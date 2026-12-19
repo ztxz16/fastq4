@@ -50,7 +50,23 @@ std::string content(const J &v, Message &msg, Images &images, int maxPatches) {
             if (images.size() >= 8) throw std::invalid_argument("too many images");
             images.emplace_back(inlineImage(uri, maxPatches));
             msg.pictures.push_back({result.size(),images.back().patches()/4});
+        } else if (part["type"].string_value()=="video" && msg.role=="user") {
+            const auto &frames = part["video"]["frames"].array_items();
+            if (maxPatches < 256 || images.size() >= 8 || frames.empty() || frames.size()>768)
+                throw std::invalid_argument("video requires --image-patches and 1 to 768 frames");
+            Images decoded;
+            size_t bytes=0;
+            for (const auto &frame : frames) {
+                decoded.emplace_back(inlineImage(frame.string_value(),65536));
+                bytes += decoded.back().rgb.size();
+                if (bytes > maxRgbBytes) throw std::invalid_argument("video frames exceed 48 MiB");
+            }
+            auto fps=number(part["video"],"fps",24);
+            images.emplace_back(videoFrames(decoded,fps,maxPatches));
+            const auto &video=images.back();
+            msg.pictures.push_back({result.size(),video.gridW*video.gridH/4,video.times});
         } else throw std::invalid_argument("unsupported content part");
+        if (!fitsMediaBudget(images)) throw std::invalid_argument("visual input exceeds 48 MiB");
     }
     return result;
 }

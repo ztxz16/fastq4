@@ -7,7 +7,7 @@
 namespace q4 {
 struct Message {
     std::string role, text, reasoning;
-    struct Picture { size_t offset; int tokens; };
+    struct Picture { size_t offset; int tokens; std::vector<double> times{}; };
     std::vector<Picture> pictures{};
     std::vector<std::string> calls{};
 };

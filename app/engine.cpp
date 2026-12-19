@@ -234,18 +234,29 @@ int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images
     if (images.empty()) return state->model->LaunchResponseTokens(tokens, cfg);
     std::map<std::string, std::vector<Data *>> inputs;
     std::vector<std::unique_ptr<Data>> holders;
-    std::vector<float> grids;
+    std::vector<float> imageGrid, videoGrid;
     for (auto &image : images) {
         std::vector<int> shape{image.height, image.width, 3};
+        if (image.frames) shape.insert(shape.begin(),image.frames);
+        if (image.frames < 0 || image.frames > 768 || image.height <= 0 || image.width <= 0 ||
+            image.gridH <= 0 || image.gridW <= 0 || image.times.size() != size_t((image.frames+1)/2) ||
+            image.rgb.size() != size_t(image.height)*image.width*3*std::max(1,image.frames))
+            throw std::invalid_argument("inconsistent visual tensor");
         auto rgb = std::make_unique<Data>(FLOAT32, shape);
         rgb->Allocate();
         std::copy(image.rgb.begin(), image.rgb.end(), reinterpret_cast<float *>(rgb->cpuData));
-        inputs["image_frames"].push_back(rgb.get());
+        inputs[image.frames ? "video_frames" : "image_frames"].push_back(rgb.get());
         holders.push_back(std::move(rgb));
-        grids.insert(grids.end(), {1.f, float(image.gridH), float(image.gridW)});
+        auto &grid = image.frames ? videoGrid : imageGrid;
+        grid.insert(grid.end(), {float(image.frames ? (image.frames+1)/2 : 1), float(image.gridH), float(image.gridW)});
     }
-    holders.emplace_back(new Data(FLOAT32, {int(images.size()), 3}, grids));
-    inputs["image_grid_thw"] = {holders.back().get()};
+    auto addGrid = [&](const char *name, const std::vector<float> &grid) {
+        if (grid.empty()) return;
+        holders.emplace_back(new Data(FLOAT32, {int(grid.size()/3), 3}, grid));
+        inputs[name] = {holders.back().get()};
+    };
+    addGrid("image_grid_thw",imageGrid);
+    addGrid("video_grid_thw",videoGrid);
     int id = state->model->LaunchResponseTokens(tokens, cfg, inputs);
     if (id >= 0) for (auto &ptr : holders) ptr.release(); // owned by ResponseContext
     return id;

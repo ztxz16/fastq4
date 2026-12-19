@@ -24,6 +24,7 @@ void help() {
     MODEL                  Qwen4 HF directory or GGUF file
     --tokenizer DIR        Qwen4 tokenizer directory (defaults to MODEL for HF)
     --image FILE           JPEG, PNG or PPM, repeat for multiple images
+    --video FILE           local video with FFmpeg support, sampled at 2 fps
     --image-patches N      preallocate vision workspace (required for HTTP images)
     --raw                  ordinary text, no chat template
     --system TEXT          system message
@@ -41,7 +42,7 @@ void help() {
     --temperature F --top-k N --top-p F --repeat-penalty F
     --context N --chunk N --batch N --threads N --no-graph --prefix
     --mtp N                0..8 drafts (default 0)
-    --draft-min-p P        0..1 | auto
+    --draft-min-p P        0..1 | auto (adaptive with sampling)
     --dflash DIR --block N external draft and block size
     --tp N --ep N --dp N   tensor, expert and attention parallelism
     --pp N                 even split across N GPUs (separate from TP)
@@ -58,7 +59,7 @@ void help() {
     --resident N           token capacity of resident KV
     --kv-mib N --gpu-ratio F   KV budget and fraction of total GPU memory
     --mtp-file PATH --vision PATH    GGUF companion files
-    --serve PORT           OpenAI text HTTP on 127.0.0.1
+    --serve PORT           OpenAI compatible HTTP on 127.0.0.1
     --model-name ID        served model ID (default qwen4)
     --bind ADDRESS         explicit IPv4 listen address)");
 }
@@ -73,7 +74,7 @@ Options parse(int argc, char **argv) {
     Plan &p = o.plan;
     Sample &s = o.sample;
     p.model = argv[1];
-    std::vector<std::string> pictures;
+    std::vector<std::pair<std::string, bool>> pictures;
     bool sampling = false, explicitK = false, explicitMoe = false;
     for (int i = 2; i < argc; ++i) {
         std::string k = argv[i];
@@ -99,7 +100,7 @@ Options parse(int argc, char **argv) {
         else if (k == "--file") o.prompt = fileContents(value());
         else if (k == "--system") o.system = value();
         else if (k == "--ids") o.ids = value();
-        else if (k == "--image") pictures.push_back(value());
+        else if (k == "--image" || k == "--video") pictures.emplace_back(value(), k == "--video");
         else if (k == "--image-patches") p.patches = integer(256,65536);
         else if (k == "--raw") o.raw = true;
         else if (k == "--encode-only") o.encodeOnly = true;
@@ -205,11 +206,13 @@ Options parse(int argc, char **argv) {
     p.batch = std::max(p.batch, o.parallel);
     p.chunk = std::min(p.chunk, p.context - 8);
     if (!pictures.empty()) {
-        if (o.port || !o.ids.empty() || o.raw) throw std::invalid_argument("--image requires chat CLI");
+        if (o.port || !o.ids.empty() || o.raw) throw std::invalid_argument("media files require chat CLI");
         const int budget = p.patches ? p.patches : 65536;
-        for (auto &path : pictures) {
-            o.images.emplace_back(decodeImage(fileContents(path), budget));
-            p.patches = std::max(p.patches, o.images.back().patches());
+        for (auto &[path, video] : pictures) {
+            if (!std::filesystem::is_regular_file(path)) throw std::invalid_argument("expected a local media file");
+            o.images.emplace_back(video ? decodeVideo(path,budget) : decodeImage(fileContents(path),budget));
+            if (!fitsMediaBudget(o.images)) throw std::invalid_argument("visual input exceeds 48 MiB");
+            p.patches = std::max({256, p.patches, o.images.back().patches()});
         }
     }
     if (!o.port && pictures.empty() && o.prompt.empty() && o.ids.empty()) throw std::invalid_argument("supply a prompt or --serve");
@@ -233,7 +236,7 @@ std::vector<int> encode(const Options &o, const Tokenizer *tokenizer) {
     std::vector<Message> messages;
     if (!o.system.empty()) messages.push_back({"system", o.system, ""});
     messages.push_back({"user", o.prompt, ""});
-    for (auto &image : o.images) messages.back().pictures.push_back({0, image.patches()/4});
+    for (auto &image : o.images) messages.back().pictures.push_back({0, image.gridW*image.gridH/4, image.times});
     return tokenizer->chat(messages, o.effort);
 }
 struct Run {

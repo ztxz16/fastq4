@@ -1,6 +1,7 @@
 #include "tokenizer.h"
 #include "json11.hpp"
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -265,9 +266,18 @@ std::vector<int> Tokenizer::chat(const std::vector<Message> &messages, const std
         size_t offset = 0;
         for (const auto &picture : m.pictures) {
             text(std::string_view(m.text).substr(offset, picture.offset-offset));
-            sp("<|vision_start|>");
-            out.insert(out.end(), picture.tokens, state->special.at("<|image_pad|>"));
-            sp("<|vision_end|>");
+            auto visual = [&](const char *pad) {
+                sp("<|vision_start|>");
+                out.insert(out.end(), picture.tokens, state->special.at(pad));
+                sp("<|vision_end|>");
+            };
+            if (picture.times.empty()) visual("<|image_pad|>");
+            else for (double t : picture.times) {
+                char tag[64];
+                std::snprintf(tag, sizeof(tag), "<%.1f seconds>", t);
+                text(tag);
+                visual("<|video_pad|>");
+            }
             offset = picture.offset;
         }
         text(std::string_view(m.text).substr(offset));
