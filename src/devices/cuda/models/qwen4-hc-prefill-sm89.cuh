@@ -412,6 +412,8 @@ static const DownPlan *GetDownPlan(DeviceState &st, int rows, std::unique_ptr<Do
     std::lock_guard<std::mutex> lock(st.mu);
     const auto it = st.plans.find(rows);
     if (it != st.plans.end()) return it->second.get();
+    // cuBLASLt plan selection belongs to the eager warmup pass.
+    if (FastllmCudaGraphIsCapturingFast()) return nullptr;
     if (!st.lt && cublasLtCreate(&st.lt) != CUBLAS_STATUS_SUCCESS) return nullptr;
     auto plan = std::make_unique<DownPlan>();
     if (!InitDownPlan(*plan, st.lt, rows)) return nullptr;
@@ -458,7 +460,7 @@ bool CanUseSm89HcPrefill(int rows, int fullWidth, int groups, int device) {
     CudaDeviceScope guard(devs);
     return FastllmCudaRuntimeArch() == 89 &&
            DecodeFusion::Current().hasLocalKernels() &&
-           !FastllmCudaGraphIsCapturingFast() &&
+           (FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
            Qwen4HasKernelImage<sm89_hc::UpMixKernel<true>, 89>();
 }
 

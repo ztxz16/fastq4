@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
     auto run = [&](const std::vector<int> &prompt, int *out) {
         int h = engine->launch(prompt, sample);
         assert(h >= 0);
+        assert(engine->replayedPrefillRows() == int(prompt.size()) / plan.chunk * plan.chunk);
         for (int i = 0; i < 16; ++i) {
             assert(engine->fetch(h, out+i, 1, stats) == 1);
             assert(out[i] >= 0 && out[i] < 248320 && stats[0] == 0);
@@ -43,6 +44,7 @@ int main(int argc, char **argv) {
     sample.repetition = 1.05f;
     int h = engine->launch(b, sample);
     assert(h >= 0 && engine->launch(a, sample) < 0);
+    assert(engine->replayedPrefillRows() == plan.chunk);
     int id;
     for (int i = 0; i < 3; ++i) assert(engine->fetch(h, &id, 1, stats) == 1);
     engine->cancel(h);

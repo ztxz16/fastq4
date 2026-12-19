@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 #include "utils/kernel_registry.h"
 #include "utils/qwen38_hybrid.h"
 #include "models/deepseekv41-indexer.cuh"
@@ -5464,7 +5465,7 @@ namespace fastllm {
     static bool TryCudaMergeMOESmallBatchFp8Indexed(
         Data &input, Data &output, Data &index, Data &score, int batch, int topk,
         Data &w1, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
-        if (batch <= 1 || batch > 64 ||
+        if (batch <= 1 || topk <= 0 || batch > 65535 / topk ||
             gateType != MoeGateSwiglu || !IsCudaMergeMoeFp8InputType(input.dataType) || input.dims.size() == 0 ||
             index.dataDevice != DataDevice::CUDA || index.dataType != DataType::INT32 ||
             score.dataDevice != DataDevice::CUDA || score.dataType != DataType::FLOAT32 ||
@@ -5672,7 +5673,7 @@ namespace fastllm {
     }
 
     static bool TryCudaResidentFp8MoE(Data &input, Data &output, Data &index, Data &score,
-            Data &middle, Data **weights, int count, float sharedScale, MoeGateType gateType) {
+            Data &middle, Data &projection, Data &routing, Data **weights, int count, float sharedScale, MoeGateType gateType) {
         if ((input.dataType != FLOAT32 && input.dataType != FLOAT16) || input.dataDevice != CUDA || !input.cudaData ||
             input.dims.size() != 2 || !weights || count < 4 ||
             count % 2 || (weights[0] && sharedScale != 0) || !weights[2] || !weights[3] ||
@@ -5690,7 +5691,12 @@ namespace fastllm {
             if (FastllmCudaRuntimeArch() == 120 &&
                 RunCudaGroupedBlockFp8Moe(input, index, score, middle, output, weights, count)) return true;
 #endif
-            if (!FastllmCudaGraphIsCapturingFast()) return false;
+            // Keep dynamic expert IDs on the device in both fixed-shape passes.
+            // The native grouped kernel above still takes precedence.
+            if (FastQ4FixedPrefillCapture() && input.dataType == FLOAT16)
+                return RunCudaBlockFp8MarlinMoe(input, index, score, middle, projection, routing,
+                                                output, weights, count);
+            if (!FastQ4FixedPrefillCapture() && !FastllmCudaGraphIsCapturingFast()) return false;
         }
         return RunCudaResidentFp8Swiglu(input, index, score, middle, output, weights, count);
     }
@@ -5782,7 +5788,7 @@ namespace fastllm {
                 precision == MoeActivationPrecision::AllowQuantized && FastllmCudaRuntimeArch() == 75 &&
                 RunCudaBlockFp8MarlinMoe(input, index, score, w1, w2, w3, output, weights, weightsBatch)) return;
             if (swigluLimit == 0.f && precision == MoeActivationPrecision::AllowQuantized &&
-                TryCudaResidentFp8MoE(input, output, index, score, w1, weights, weightsBatch, sharedScale, gateType)) return;
+                TryCudaResidentFp8MoE(input, output, index, score, w1, w2, w3, weights, weightsBatch, sharedScale, gateType)) return;
             // The NVFP4 grouped-Marlin implementation sizes and completely
             // overwrites output itself. Delay the generic zero allocation
             // until after that path so decode does not enqueue one redundant
@@ -5811,9 +5817,9 @@ namespace fastllm {
                                                         w1, weights, weightsBatch, sharedScale, gateType)) {
                         return;
                     }
-                } else if (batch > 1 && batch <= 64 && index.dims.size() >= 2) {
+                } else if (batch > 1 && (batch <= 64 || FastQ4FixedPrefillCapture()) && index.dims.size() >= 2) {
                     int topk = index.dims[1];
-                    if (TryCudaMergeMOESmallBatchInt4GroupIndexed(
+                    if (batch <= 64 && TryCudaMergeMOESmallBatchInt4GroupIndexed(
                             input, output, index, score, batch, topk, w1,
                             weights, weightsBatch, gateType)) {
                         return;
@@ -5829,6 +5835,9 @@ namespace fastllm {
             if (weights && weightsBatch >= 4 && weights[2] && weights[2]->dataType == NVFP4_BLOCK_16_E4M3) {
                 throw std::runtime_error("CUDA MoE: no compatible indexed kernel for compact NVFP4 E4M3 experts.");
             }
+            // The CPU route list would reflect the warmup tokens, not the real prompt.
+            if (FastQ4FixedPrefillCapture())
+                throw std::runtime_error("prefill requires host expert routing");
             cudaMergeMOEUsedGraphUnsafeFallback = true;
             // batch=1 fast path only needs index on CPU to choose expert weights;
             // scores can stay on CUDA and be consumed by the grouped down kernel.

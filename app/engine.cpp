@@ -202,6 +202,9 @@ Engine::Engine(const Plan &p) : state(new State) {
     }
 }
 Engine::~Engine() = default;
+int Engine::replayedPrefillRows() const noexcept {
+    return state->replay ? state->replay->replayedPrefillRows : 0;
+}
 void Engine::warm() {
     // Short hybrid requests may select paged attention even if the long
     // warmup prompt used a sparse kernel. Prime its per-device host page.

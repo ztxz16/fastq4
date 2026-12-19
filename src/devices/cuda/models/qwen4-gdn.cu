@@ -1,4 +1,5 @@
 #include "qwen4-device.cuh"
+#include "models/qwen4_prefill_capture.h"
 #include "causal-conv-decode.cuh"
 namespace {
     // FP32 sequence recurrence with independent column tiles and register state.
@@ -3217,11 +3218,16 @@ bool FastllmCudaGatedDeltaRuleSequence(
         const size_t gateCount = rows * valueHeads;
         // The WY tensor-core path stores intermediate matrices in FP16.
         // Keep the FP32 recurrence for callers supplying FP32 QKV.
-        if (halfQkvInput && capture == cudaStreamCaptureStatusNone) {
+        // Fixed prefill warms the exact shape first. Its graph pool pins the
+        // borrowed WY scratch until the last serial window is destroyed.
+        const bool eager = capture == cudaStreamCaptureStatusNone;
+        const bool fixed = capture == cudaStreamCaptureStatusActive &&
+            fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphMemoryPoolActive();
+        if (halfQkvInput && (eager || fixed)) {
             static thread_local int gdnCarveoutDev = -1;
             const int curDev = FastllmCudaGetDevice();
             const bool narrowValueTile = valueHeads <= 16 && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120);
-            if (gdnCarveoutDev != curDev) {
+            if (eager && gdnCarveoutDev != curDev) {
                 cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<__nv_bfloat16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -3280,17 +3286,17 @@ bool FastllmCudaGatedDeltaRuleSequence(
                             keyHeads, valueHeads, curSeq, curChunks);
                     }
                     const auto launch = cudaGetLastError();
-                    if (own) DeviceSync();
+                    if (own && eager) DeviceSync();
                     FastllmReleaseCudaTempBuffer(scratch, own);
                     return launch == cudaSuccess;
                 }
-                if (own) DeviceSync();
+                if (own && eager) DeviceSync();
                 FastllmReleaseCudaTempBuffer(scratch, own);
             }
         }
         if (halfQkvInput) return false;
         const size_t need = normBytes + gateCount * sizeof(float2);
-        if (capture == cudaStreamCaptureStatusNone && need <= (size_t(256) << 20)) {
+        if ((eager || fixed) && need <= (size_t(256) << 20)) {
             size_t available = 0;
             bool own = false;
             void *scratch = FastllmBorrowCudaTempBuffer(need, &available, &own);
@@ -3315,7 +3321,7 @@ bool FastllmCudaGatedDeltaRuleSequence(
                     (float *)output.cudaData, keyHeads, valueHeads, sequence);
                 const auto launch = cudaGetLastError();
                 FastllmReleaseCudaTempBuffer(scratch, own);
-                DeviceSync();
+                if (eager) DeviceSync();
                 return launch == cudaSuccess;
             }
             FastllmReleaseCudaTempBuffer(scratch, own);

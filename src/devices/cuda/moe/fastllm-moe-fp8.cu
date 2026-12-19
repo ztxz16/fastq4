@@ -5009,7 +5009,7 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
     uintptr_t addresses = 0;
     const int arch = FastllmCudaRuntimeArch();
     exactHalf = arch == 60 || arch == 70;
-    blockMarlinScales = arch == 75;
+    blockMarlinScales = arch >= 75;
     // Only select W8A16 when scaling even the largest finite E4M3 value
     // cannot overflow FP16, and the smallest nonzero value can survive.
     auto fitsMarlin = [](const fastllm::Data &w) {
@@ -5587,7 +5587,7 @@ template <typename T>
 static bool FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
                                                            fastllm::Data **weights, int weightsBatch, const int32_t *indices,
                                                            const float *scores, int batch, int topk, int hidden, int inter) {
-    if (batch <= 0 || batch > 64 || topk <= 0 || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
+    if (batch <= 0 || topk <= 0 || batch > 65535 / topk || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA ||
         input.dims.size() == 0 || input.dims[0] != batch) {
         return false;
@@ -6303,7 +6303,7 @@ template <typename T>
 static bool FastllmCudaTypedMergeMOEFP8E4M3SmallBatchIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
                                                              fastllm::Data **weights, int weightsBatch, const int32_t *indices,
                                                              const float *scores, int batch, int topk, int hidden, int inter) {
-    if (batch <= 0 || batch > 64 || topk <= 0 || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
+    if (batch <= 0 || topk <= 0 || batch > 65535 / topk || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA ||
         input.dims.size() == 0 || input.dims[0] != batch) {
         return false;

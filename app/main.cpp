@@ -37,7 +37,7 @@ void help() {
     --output-ids           print generated IDs instead of text
     --bench N              force N decoding tokens, report latency and throughput
     --strict-memory        default, no allocation or pool borrowing after warmup
-                           one GPU, one text request, fixed prefill graphs on SM120
+                           one GPU, one text request, fixed prefill graphs when supported
     --pooled-memory        explicit compatibility mode for HTTP,
                            prefix cache, drafts, hybrid, multimodal and parallelism
     --runs N               repeat the same request(s) without reloading

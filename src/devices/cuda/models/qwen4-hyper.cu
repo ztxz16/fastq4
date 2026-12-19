@@ -2407,7 +2407,8 @@ bool fastllm::qwen4::TryPlePrefillGateNorm(const Data &key, const Data &query, c
         value.dims.size() != 3 || value.dims[0] != 1 || value.dims[1] != key.dims[1] || value.dims[2] != 2048 ||
         normWeight.Count(0) != size_t(groups * 2048) ||
         normWeight.dataType != FLOAT32 || key.dataType != FLOAT32 || query.dataType != FLOAT32 || value.dataType != FLOAT32 ||
-        fastllm::kernels::Enabled() || FastllmCudaRuntimeArch() != 75 || FastllmCudaGraphIsCapturingFast()) return false;
+        fastllm::kernels::Enabled() || FastllmCudaRuntimeArch() != 75 ||
+        (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
     const int device = FastllmCudaGetDevice();
     for (const Data *t : {&key, &query, &value}) {
         if (!Qwen4AttentionCudaData(*t, device) || (uintptr_t(t->cudaData) & 15)) return false;

@@ -32,6 +32,8 @@ public:
     explicit Engine(const Plan &);
     ~Engine();
     void warm();
+    // Number of prompt rows actually executed by multi-row graphs on the last launch.
+    int replayedPrefillRows() const noexcept;
     int launch(const std::vector<int> &, const Sample &, const Images & = {});
     int fetch(int handle, int *tokens, int capacity, int *stats);
     void cancel(int handle);

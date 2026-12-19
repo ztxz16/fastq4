@@ -200,7 +200,12 @@ struct FastQ4Replay final : fastq4::Replay {
         fprintf(stderr, "fastq4 strict replay failed: %s\n", why);
         _exit(1);
     }
-    static void check(cudaError_t rc) { if (rc != cudaSuccess) fail(cudaGetErrorString(rc)); }
+    static void check(cudaError_t rc) {
+        if (rc == cudaSuccess) return;
+        if (fixedCapture && (rc == cudaErrorStreamCaptureUnsupported || rc == cudaErrorStreamCaptureInvalidated))
+            throw std::runtime_error(cudaGetErrorString(rc));
+        fail(cudaGetErrorString(rc));
+    }
     void reset() {
         for (auto &v : zeros) check(cudaMemsetAsync(v.first, 0, v.second, cudaStreamPerThread));
         history = nullptr;
@@ -340,6 +345,7 @@ struct FastQ4Replay final : fastq4::Replay {
             if (w->start + w->rows > ids.size()) break;
             prefill(ids, *w);
         }
+        replayedPrefillRows = position;
         for (size_t i = position; i < ids.size(); ++i) step(ids[i], i+1 == ids.size());
         return 0;
     }
@@ -401,6 +407,39 @@ struct FastQ4Replay final : fastq4::Replay {
     void *promptHistory = nullptr;
     std::vector<std::unique_ptr<Window>> windows;
 
+    // Only the eager probe and capture may decline a window. Once launched,
+    // a CUDA failure or a change in persistent state is always fatal.
+    struct Capture {
+        bool pool = false, active = false;
+        void *raw = nullptr;
+        ~Capture() {
+            if (active) FastllmCudaGraphEndCapture(&raw);
+            if (pool) FastllmCudaGraphMemoryPoolAbort();
+            FastllmCudaGraphDestroy(raw);
+        }
+        void begin(const std::vector<size_t> &requests) {
+            if (!FastllmCudaGraphPrepareCaptureDevice() || !FastllmCudaReserveGraphWorkspace(requests))
+                throw std::runtime_error(FastllmCudaGraphLastError());
+            pool = FastllmCudaGraphMemoryPoolBegin();
+            if (!pool) throw std::runtime_error("graph pool busy");
+            active = FastllmCudaGraphBeginCapture();
+            if (!active) throw std::runtime_error(FastllmCudaGraphLastError());
+        }
+        void finish(Window &w, Model::ForwardState &f) {
+            active = false;
+            if (!FastllmCudaGraphEndCapture(&raw) || !raw)
+                throw std::runtime_error(FastllmCudaGraphLastError());
+            f.work.reset();
+            if (!FastllmCudaGraphMemoryPoolEnd(w.pins))
+                throw std::runtime_error("cannot retain prefill workspace");
+            pool = false;
+            checkGraph(static_cast<cudaGraph_t>(raw));
+            void *exec = nullptr;
+            if (!FastllmCudaGraphInstantiate(raw, &exec) || !exec)
+                throw std::runtime_error(FastllmCudaGraphLastError());
+            w.exec = static_cast<cudaGraphExec_t>(exec);
+        }
+    };
     // Reject graphs that would depend on temporary host storage, CPU work,
     // or graph-internal allocations. All I/O copies are submitted explicitly.
     static void checkGraph(cudaGraph_t graph) {
@@ -408,23 +447,20 @@ struct FastQ4Replay final : fastq4::Replay {
         check(cudaGraphGetNodes(graph, nullptr, &count));
         std::vector<cudaGraphNode_t> nodes(count);
         check(cudaGraphGetNodes(graph, nodes.data(), &count));
-        if (!count) fail("empty prefill graph");
+        if (!count) throw std::runtime_error("empty prefill graph");
         for (auto node : nodes) {
             cudaGraphNodeType type;
             check(cudaGraphNodeGetType(node, &type));
             if (type == cudaGraphNodeTypeMemcpy) {
                 cudaMemcpy3DParms op{};
                 check(cudaGraphMemcpyNodeGetParams(node, &op));
-                if (op.kind != cudaMemcpyDeviceToDevice) fail("host transfer in prefill graph");
+                if (op.kind != cudaMemcpyDeviceToDevice) throw std::runtime_error("host transfer in prefill graph");
             } else if (type != cudaGraphNodeTypeKernel && type != cudaGraphNodeTypeMemset &&
-                       type != cudaGraphNodeTypeEmpty) fail("unsupported prefill graph node");
+                       type != cudaGraphNodeTypeEmpty) throw std::runtime_error("unsupported prefill graph node");
         }
     }
     void preparePrefill(int rows, int chunk) {
         if (rows < 0 || rows > m.max_positions || chunk < 1) fail("prefill shape");
-        // Only enable the fixed prefill kernels on the architecture on which
-        // they have been qualified. Other plans keep the strict token graph.
-        if (FastllmCudaRuntimeArch() != 120) return;
         const int width = std::min({rows, chunk, 4096});
         if (width < 16) return;
         const bool pinned = graphs[0]->usePinnedPle;
@@ -469,14 +505,34 @@ struct FastQ4Replay final : fastq4::Replay {
             const int n = std::min(rows - start, width);
             std::vector<float> pos(n);
             std::iota(pos.begin(), pos.end(), start);
-            windows.emplace_back(std::make_unique<Window>(start, n, pos));
-            auto &window = *windows.back();
-            capture(window, state);
+            auto window = std::make_unique<Window>(start, n, pos);
+            try {
+                capture(*window, state);
+            } catch (const std::runtime_error &error) {
+                // Capture has ended and the original page tables are restored.
+                // An incomplete graph cannot own live decode state. Keep only
+                // the validated prefix and exercise the token path before seal.
+                if (FastllmCudaGraphIsCapturing() || FastllmCudaGraphMemoryPoolActive())
+                    fail("unfinished prefill capture");
+                cudaGetLastError();
+                check(cudaStreamSynchronize(cudaStreamPerThread));
+                checkDecodeState(state);
+                window.reset();
+                FastllmCudaClearGraphError();
+                FastllmCudaClearThreadError();
+                FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
+                reset();
+                step(1, true);
+                fprintf(stderr, "fastq4 strict prefill fallback start=%d rows=%d reason=%s\n",
+                        start, n, error.what());
+                break;
+            }
             // Verify the actual device contents after a warm replay. Reuse
             // the sampling buffer before sealing (one read per window).
             if (n > vocab) fail("prefill position capacity");
-            check(cudaMemcpy(scores.data(), window.positions.cudaData, n * sizeof(float), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(scores.data(), window->positions.cudaData, n * sizeof(float), cudaMemcpyDeviceToHost));
             if (!std::equal(pos.begin(), pos.end(), scores.begin())) fail("invalid prefill positions");
+            windows.emplace_back(std::move(window));
             start += n;
         }
         fprintf(stderr, "fastq4 strict prefill rows=%d graphs=%zu width=%d readers=%zu\n",
@@ -536,23 +592,23 @@ struct FastQ4Replay final : fastq4::Replay {
             f.work->pleGraphEmbedding.FakeFrom(ple, 0);
             f.work->pleGraphEmbedding.Resize({1, n, m.pleEmbedDim});
             FastllmCudaAllocationRecorder record(pass ? nullptr : &requests);
-            if (pass) {
-                FastllmCudaClearThreadError();
-                FastllmCudaClearGraphError();
-                if (!FastllmCudaGraphPrepareCaptureDevice() || !FastllmCudaReserveGraphWorkspace(requests) ||
-                    !FastllmCudaGraphMemoryPoolBegin() || !FastllmCudaGraphBeginCapture())
-                    fail(FastllmCudaGraphLastError());
-            }
+            // End capture before the ForwardState releases any temporaries.
+            Capture session;
+            FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
+            if (pass) session.begin(requests);
             if (hostPinnedIds && !FastllmCudaQwen4GatherPinnedPle(m.pinnedPleCtx,
                     static_cast<int *>(pinnedIds.cudaData) + 2, pinnedIds.cudaData, ple.cudaData, n))
-                fail("pinned PLE gather");
+                throw std::runtime_error("pinned PLE gather");
             f.Prepare();
             for (int l = 0; l < m.block_cnt; ++l) {
                 if (f.BeginLayer(l) != Model::ForwardState::Continue ||
                     f.RunAttention(l) == Model::ForwardState::Complete) fail("unexpected prefill path");
                 f.RunExperts(l);
                 f.EndLayer(l);
-                if (FastllmCudaGetThreadError() || FastllmCudaGetGraphError()) fail(FastllmCudaGraphLastError());
+                if (FastllmCudaMergeMOEUsedGraphUnsafeFallback())
+                    throw std::runtime_error("host expert routing");
+                if (FastllmCudaGetThreadError() || FastllmCudaGetGraphError())
+                    throw std::runtime_error(FastllmCudaGraphLastError());
             }
             f.Finish();
             auto &logits = f.work->logits;
@@ -568,30 +624,27 @@ struct FastQ4Replay final : fastq4::Replay {
             if (out->cudaData != promptHistory)
                 check(cudaMemcpyAsync(promptHistory, out->cudaData, historyBytes, cudaMemcpyDeviceToDevice, stream));
             if (pass) {
-                void *raw = nullptr;
-                if (!FastllmCudaGraphEndCapture(&raw) || !raw) fail(FastllmCudaGraphLastError());
-                // Return every temporary to the group before publishing its pins.
-                f.work.reset();
-                if (!FastllmCudaGraphMemoryPoolEnd(w.pins))
-                    fail(FastllmCudaGraphLastError());
-                auto graph = static_cast<cudaGraph_t>(raw);
-                checkGraph(graph);
-                check(cudaGraphInstantiate(&w.exec, graph, nullptr, nullptr, 0));
-                check(cudaGraphDestroy(graph));
+                session.finish(w, f);
                 check(cudaGraphLaunch(w.exec, stream));
             }
             check(cudaStreamSynchronize(stream));
-            size_t j = 0;
-            auto same = [&](Data &v) {
-                if (j >= zeros.size() || v.cudaData != zeros[j++].first) fail("prefill moved decode state");
-            };
-            for (int l = 0; l < m.block_cnt; ++l) if (m.IsLinearAttentionLayer(l)) {
-                same(cache[l].first);
-                same(cache[l].second);
-            }
-            for (auto &kv : state.indexerTailKeyTensors) same(*kv.second);
-            for (auto &kv : state.indexerTailPositionTensors) same(*kv.second);
+            checkDecodeState(state);
         }
+    }
+    void checkDecodeState(const Model::RequestState &state) const {
+        if (!state.pleConvHistoryTensors[0] ||
+            state.pleConvHistoryTensors[0]->cudaData != promptHistory) fail("prefill moved PLE history");
+        size_t j = 0;
+        auto same = [&](const Data &v) {
+            if (j >= zeros.size() || v.cudaData != zeros[j++].first) fail("prefill moved decode state");
+        };
+        for (int l = 0; l < m.block_cnt; ++l) if (m.IsLinearAttentionLayer(l)) {
+            same(cache[l].first);
+            same(cache[l].second);
+        }
+        for (auto &kv : state.indexerTailKeyTensors) same(*kv.second);
+        for (auto &kv : state.indexerTailPositionTensors) same(*kv.second);
+        if (j != zeros.size()) fail("prefill lost decode state");
     }
     void prefill(const std::vector<int> &ids, const Window &w) {
         auto stream = cudaStreamPerThread;

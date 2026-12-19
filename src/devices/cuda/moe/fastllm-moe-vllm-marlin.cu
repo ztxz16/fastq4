@@ -16,6 +16,7 @@
  * per rank for all routed-expert layers.
  */
 
+#include "models/qwen4_prefill_capture.h"
 #include "devices/cuda/fastllm-cuda-activation.cuh"
 #include "devices/cuda/fastllm-cuda-router-topk.cuh"
 #include "fastllm-cuda.cuh"
@@ -4336,7 +4337,7 @@ static void PackBlockFp8Bank(uint8_t **bank, int experts, unsigned n, unsigned k
     }
 }
 
-static bool BlockFp8MarlinSupported() {
+static bool BlockFp8MarlinSupported(bool rawPrefill = false) {
 #ifdef CUDA_NO_TENSOR_CORE
     return false;
 #else
@@ -4346,17 +4347,20 @@ static bool BlockFp8MarlinSupported() {
     if (device != checkedDevice) {
         cudaFuncAttributes attr{};
         supported = false;
-        if (FastllmCudaRuntimeArch() == 75) {
+        const int arch = FastllmCudaRuntimeArch();
+        if (arch >= 75) {
             cudaError_t status = cudaFuncGetAttributes(&attr, BlockFp8Marlin<false>);
             if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
                 cudaGetLastError();
             else if (status != cudaSuccess)
                 throw std::runtime_error(cudaGetErrorString(status));
-            supported = status == cudaSuccess && attr.binaryVersion == 75 && attr.ptxVersion >= 75;
+            supported = status == cudaSuccess && attr.binaryVersion == arch && attr.ptxVersion >= 75;
         }
         checkedDevice = device;
     }
-    return supported;
+    // Only SM75 may repack experts in place. Other architectures reuse
+    // the raw block-scaled weights already bound to the decode graphs.
+    return supported && (rawPrefill || FastllmCudaRuntimeArch() == 75);
 #endif
 }
 
@@ -6757,7 +6761,10 @@ bool FastllmCudaTryMarlinPrefillCombineRows(const fastllm::Data &input, const fa
         index.dims[1] > 16 || input.dims[1] % 4 || input.dataDeviceIds.size() != 1 ||
         input.dataDeviceIds.front() != FastllmCudaGetDevice() ||
         weights[2]->dataDeviceIds != input.dataDeviceIds ||
-        (uintptr_t(shared.cudaData) % alignof(float4)) || FastllmCudaGraphIsCapturingFast()) return false;
+        (uintptr_t(shared.cudaData) % alignof(float4))) return false;
+    // Fixed prefill primes Marlin and its routing buffers before capture.
+    // Keep the same fused FP32 shared-expert reduction in both passes.
+    if (FastllmCudaGraphIsCapturingFast() && !FastQ4FixedPrefillCapture()) return false;
     if (sharedGate && (sharedGate->dataType != FLOAT16 ||
         sharedGate->dims != std::vector<int>{input.dims[0], 1})) return false;
     for (const Data *tensor : {&input, &index, &score, &shared, sharedGate}) {
@@ -6956,8 +6963,8 @@ bool fastllm::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, c
         weights[2]->dims[0] != 2LL * inter || weights[2]->dims[1] != hidden ||
         weights[3]->dims[0] != hidden) return false;
     CudaIndexedMoeSlots slots{};
-    if (!BlockFp8MarlinSupported() || !GetCudaBlockFp8MarlinSlots(weights, count, slots)) return false;
     const bool packed = weights[2]->dataType == FP8_E4M3_MARLIN;
+    if (!BlockFp8MarlinSupported(!packed && rows > 64) || !GetCudaBlockFp8MarlinSlots(weights, count, slots)) return false;
     if (sharedGate || sharedDown) {
         if (!sharedDown || !sharedGate || input.dataType != FLOAT16 || !packed || top != 8 ||
             rows < 128 || sharedDown->dims != input.dims || sharedGate->dims != std::vector<int>{rows, 1} ||
