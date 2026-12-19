@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 #include "qwen4-device.cuh"
 #include "qwen4-prefill-l2.cuh"
 namespace {
@@ -1712,7 +1713,7 @@ bool fastllm::qwen4::TryFusedPlePrefillInplace(
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
-    if (FastllmCudaGraphIsCapturingFast()) return false;
+    if (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) return false;
     if (hcCount != 4 || convKernel != 4 || dilation <= 0) return false;
     if (embedding.dataDevice != DataDevice::CUDA || hyperResidual.dataDevice != DataDevice::CUDA ||
         keyProjWeight.dataDevice != DataDevice::CUDA || valueProjWeight.dataDevice != DataDevice::CUDA ||

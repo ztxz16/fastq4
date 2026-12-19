@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 // Resident E4M3 experts with FP32 scales for 128x128 weight blocks.
 // Both projections share the same compact expert order and scratch.
 #include "fastllm-cuda.cuh"
@@ -290,7 +291,7 @@ bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Dat
     if (!packedRows(input) || !packedRows(indices) || !packedRows(scores) ||
         reinterpret_cast<uintptr_t>(input.cudaData) % alignof(float4))
         return false;
-    const bool capturing = FastllmCudaGraphIsCapturingFast();
+    const bool capturing = !Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast();
     if (input.dataType == FLOAT16 && capturing) return false;
     CudaIndexedMoeSlots slots{};
     if (!GetCudaVectorizedFp8MoeSlots(weights, count, slots))
@@ -329,7 +330,7 @@ bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Dat
     auto release = [](void *p) { TryFreeCudaWorkspaceAfterStream(p, cudaStreamPerThread); };
     std::unique_ptr<void, decltype(release)> lease(nullptr, release);
     void *storage = nullptr;
-    if (input.dataType == FLOAT16) {
+    if (input.dataType == FLOAT16 && !Q4FixedPrefillCapture()) {
         // The eager half path may borrow prefill memory, never grow the serving pool.
         const auto &arena = CurrentPrefillWorkspace();
         while (chunk > 0) {

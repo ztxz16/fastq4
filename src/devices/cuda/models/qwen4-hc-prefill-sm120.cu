@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 // Native SM120 fused Hyper-Connections prefill (FP32 residual, FP16 weights/activations, FP32 MMA acc).
 // Stage A: streaming FP32 combine + grouped RMSNorm -> L2-resident FP16 norm + fused 4-stream inject dot.
 // Stage B: cuBLASLt FP16xFP16->FP16 (FP32 acc) low-rank down projection (N=256) + vectorized SiLU(x/4).
@@ -929,7 +930,7 @@ bool CanUseSm120HcPrefill(int rows, int fullWidth, int hcCount, int device) {
     if (rows < 128 || fullWidth != D || hcCount != HC || device < 0 || device >= 64) return false;
     std::vector<int> devs{device};
     CudaDeviceScope scope(devs);
-    return FastllmCudaRuntimeArch() == 120 && !FastllmCudaGraphIsCapturingFast();
+    return FastllmCudaRuntimeArch() == 120 && (fastllm::Q4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast());
 }
 
 static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const Data *prevInjection,

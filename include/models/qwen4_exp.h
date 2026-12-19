@@ -60,6 +60,7 @@ namespace fastllm {
         bool DeferDenseWeight(const std::string &name) const override;
         bool RetainCudaWorkspace() const override;
         ExecutionMode GetExecutionMode() const { return executionMode; }
+        int DensePrefillLimit() const { return indexerBudget; }
         void ConfigureKvMem(const KvMemConfig &config) override;
         bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
         bool SupportsKvMemPrefixCache() const override { return true; }

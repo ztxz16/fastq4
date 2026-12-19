@@ -19,6 +19,8 @@ struct Plan {
     uint64_t kvBytes = 0;
     bool strictThinking = true;
     bool strictMemory = true, graph = true, prefix = false, automatic = false;
+    // Optional strict prefill shape. Unplanned rows use the resident token graph.
+    int prefillRows = 0;
 };
 struct Sample {
     int limit = 128, top_k = 1;

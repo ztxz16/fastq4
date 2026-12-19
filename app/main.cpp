@@ -37,8 +37,8 @@ void help() {
     --output-ids           print generated IDs instead of text
     --bench N              force N decoding tokens, report latency and throughput
     --strict-memory        default, no allocation or pool borrowing after warmup
-                           one GPU, one text request, token-at-a-time prefill
-    --pooled-memory        explicit compatibility mode for bulk prefill, HTTP,
+                           one GPU, one text request, fixed prefill graphs on SM120
+    --pooled-memory        explicit compatibility mode for HTTP,
                            prefix cache, drafts, hybrid, multimodal and parallelism
     --runs N               repeat the same request(s) without reloading
     --parallel N           launch N simultaneous requests in benchmark
@@ -318,7 +318,7 @@ int start(int argc, char **argv) {
     if (fd < 0 || !(output = fdopen(fd, "w")) || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
         throw std::runtime_error("cannot create output stream");
     std::setvbuf(output, nullptr, _IONBF, 0);
-    const auto o = parse(argc, argv);
+    auto o = parse(argc, argv);
     double start = seconds();
     std::unique_ptr<Tokenizer> tokenizer;
     if (o.ids.empty() || o.port || (!o.benchmark && !o.outputIds))
@@ -334,6 +334,7 @@ int start(int argc, char **argv) {
     double parsed = seconds();
     // Engine, executor and graph cache have process lifetime. Shut down through
     // _exit after flushing output, without racing CUDA and worker TLS destructors.
+    o.plan.prefillRows = int(input.size());
     auto *engine = new Engine(o.plan);
     double loaded = seconds();
     auto warm = [&] {

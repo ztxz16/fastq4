@@ -22,7 +22,7 @@ void Q4PreparePagedWorkspace();
 namespace q4 {
 using namespace fastllm;
 struct Engine::State {
-    int chunk, devices;
+    int chunk, devices, prefillRows;
     std::string profileOut;
     size_t reserve = 0;
     size_t hostBytes = 512ull << 20;
@@ -96,6 +96,7 @@ Engine::Engine(const Plan &p) : state(new State) {
     state->profileOut = configureKernels(p);
     SetGpuMemRatio(p.gpuRatio);
     state->chunk = p.chunk;
+    state->prefillRows = p.prefillRows;
     if (p.patches) state->hostBytes += (1ull << 30) * std::min(p.batch, 8);
     state->devices = std::max(p.tp,p.pp);
     // Larger verification batches may need a half-precision output head.
@@ -211,7 +212,7 @@ void Engine::warm() {
     FastllmCudaSetDevice(0);
     state->model->AutoWarmup();
     if (state->strict) {
-        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()));
+        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()), state->prefillRows, state->chunk);
     } else {
         Sample s;
         s.force = true;
@@ -222,6 +223,25 @@ void Engine::warm() {
         int ids[32], info[3], rc = 0;
         while ((rc = fetch(handle, ids, 32, info)) >= 0) {}
         if (rc != -1) throw std::runtime_error("worker warmup failed");
+        // Later dense windows can split over more KV pages than the first
+        // chunk. Reserve FlashInfer's peak partial output and LSE before
+        // sealing. Strict graphs have already pinned their exact storage.
+        const auto &model = *static_cast<Qwen4ExpModel *>(state->model.get());
+        if (state->chunk > 1 && state->chunk < std::min(model.DensePrefillLimit(), model.max_positions) &&
+            FastllmCudaFlashInferSupported()) {
+            int maxSm = 0;
+            for (int device = 0; device < state->devices; ++device) {
+                int sm = 0;
+                if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device) != cudaSuccess)
+                    throw std::runtime_error("cannot size paged attention workspace");
+                maxSm = std::max(maxSm, sm);
+            }
+            // FlashInfer PrefillPlanImpl permits two CTAs per SM. The
+            // largest query tile for head dimension 256 is 64 rows.
+            const int tile = model.head_dim >= 256 ? 64 : 128;
+            const size_t groups = model.num_attention_heads / std::max(1, model.num_key_value_heads);
+            state->reserve += size_t(2) * maxSm * groups * tile * (model.head_dim + 1) * sizeof(float);
+        }
         for (int device = 0; state->reserve && device < state->devices; ++device) {
             if (!HasCudaReservation(device))
                 state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, state->reserve));

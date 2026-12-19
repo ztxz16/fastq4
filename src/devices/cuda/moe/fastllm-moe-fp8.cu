@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 #include "devices/cuda/qwen4-fusion-kernels.h"
 //
 // FP8 MoE CUDA kernels and runtime helpers.

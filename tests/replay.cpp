@@ -14,19 +14,22 @@ int main(int argc, char **argv) {
     q4::Plan plan;
     plan.model = plan.tokenizer = argv[1];
     plan.automatic = true;
-    plan.context = 512;
-    plan.chunk = 128;
+    plan.context = 8192;
+    plan.chunk = 256;
+    plan.prefillRows = 4096;
     auto *engine = new q4::Engine(plan);
     const std::vector<int> a{16, 11, 220, 17, 11, 220, 18, 11};
-    std::vector<int> b(130, 1);
+    std::vector<int> b(386, 1);
+    std::vector<int> c(plan.prefillRows, 220), d(plan.prefillRows, 1);
+    std::copy(a.begin(), a.end(), c.end() - a.size());
     q4::Sample sample;
     sample.force = true;
     sample.limit = 16;
     int first[16], again[16], stats[3];
     engine->warm();
     assert(q4::memory::sealed() && q4::memory::strict());
-    auto run = [&](int *out) {
-        int h = engine->launch(a, sample);
+    auto run = [&](const std::vector<int> &prompt, int *out) {
+        int h = engine->launch(prompt, sample);
         assert(h >= 0);
         for (int i = 0; i < 16; ++i) {
             assert(engine->fetch(h, out+i, 1, stats) == 1);
@@ -35,7 +38,7 @@ int main(int argc, char **argv) {
         int extra;
         assert(engine->fetch(h, &extra, 1, stats) == -1);
     };
-    run(first);
+    run(a, first);
     sample.top_k = 20;
     sample.repetition = 1.05f;
     int h = engine->launch(b, sample);
@@ -46,7 +49,15 @@ int main(int argc, char **argv) {
     assert(engine->fetch(h, &id, 1, stats) == -1);
     sample.top_k = 1;
     sample.repetition = 1;
-    run(again);
+    run(a, again);
+    assert(std::equal(first, first+16, again));
+    // Sixteen windows cross the QSA boundary. Reuse the same graphs with
+    // different input, then check that no prior state affects this request.
+    int other[16];
+    run(c, first);
+    run(d, other);
+    assert(!std::equal(first, first+16, other));
+    run(c, again);
     assert(std::equal(first, first+16, again));
     auto s = q4::memory::stats();
     assert(!s.capacity && !s.committed && !s.borrows && !s.denied && !q4ExternalBorrows());

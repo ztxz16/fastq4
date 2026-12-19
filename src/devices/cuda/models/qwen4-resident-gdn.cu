@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 // SM89/SM120 Qwen4 GDN. Adapted from Basalt v0.7.0 gdn_prompt.cu (MIT) and Infernix
 // (Apache-2.0). License texts and attribution are in third_party/basalt_i8.
 // Each CTA carries its FP32 state across 16-token chunks. The grouped FP16 Q/K,
@@ -872,7 +873,7 @@ bool CanUseResidentGdnPrompt(const Data &qkv, int keyHeads, int vHeads,
         tokens < 64) return false;
     CudaDeviceScope device(qkv.dataDeviceIds);
     const int arch = FastllmCudaRuntimeArch();
-    return !FastllmCudaGraphIsCapturingFast() &&
+    return (fastllm::Q4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
            ResidentGdnKernelAvailable(qkv.dataDeviceIds.front(), arch);
 }
 
@@ -885,7 +886,7 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
     if (devices.size() != 1 || tokens < 64 || !std::isfinite(eps) || eps < 0) return false;
     CudaDeviceScope device(devices);
     const int arch = FastllmCudaRuntimeArch();
-    if (FastllmCudaGraphIsCapturingFast() ||
+    if ((!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
         !ResidentGdnKernelAvailable(devices.front(), arch)) return false;
     const int vHeads = beta.dims.empty() ? 0 : beta.dims.back();
     const int qkvDim = qkv.dims.empty() ? 0 : qkv.dims.back();

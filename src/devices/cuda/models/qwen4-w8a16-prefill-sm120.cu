@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 // Native SM120 TMA W8A16 (FP16 activation x FP8 block-128 weight, FP32 MMA acc)
 // prefill kernels for Qwen4 shared MoE branch and GDN a/b gate projections.
 #include "devices/cuda/qwen4-w8a16-prefill-sm120.h"
@@ -578,7 +579,7 @@ inline bool SharesStorage(const Data &a, const Data &b) {
 
 bool TrySm120Fp8SharedExpert(const Data &activation, const Data &gateUp, const Data &down,
                              const Data &gate, Data &scalarOut, Data &out, bool fuseGateToF32) {
-    if (FastllmCudaRuntimeArch() != 120 || FastllmCudaGraphIsCapturingFast()) return false;
+    if (FastllmCudaRuntimeArch() != 120 || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
     const auto &devices = activation.dataDeviceIds;
     if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
         activation.dataType != FLOAT16 || activation.dims.size() != 2 || !DenseOn(activation, devices)) return false;

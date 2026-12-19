@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 #include "../../app/memory.h"
 #include "qwen_dflash_runtime.h"
 #include <random>
@@ -3969,7 +3970,7 @@ namespace fastllm {
             (executionMode == ExecutionMode::Gpu || hybrid) && !normalizedCapture && !stableHistory &&
             !overrideHistoryIn && !overrideHistoryOut && packedRows(hyperInput) && packedRows(embeddingData) &&
             hyperInput.dataType == FLOAT32 && embeddingData.dataType == FLOAT32 &&
-            hyperInput.dims[1] == embeddingData.dims[1] && !FastllmCudaGraphIsCapturingFast() &&
+            hyperInput.dims[1] == embeddingData.dims[1] && (Q4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
             (hyperInput.dataDeviceIds.empty() || hyperInput.dataDeviceIds.front() == FastllmCudaGetDevice()) &&
             (embeddingData.dataDeviceIds.empty() || embeddingData.dataDeviceIds.front() == FastllmCudaGetDevice())) {
             // Each tile reads the preceding tile's convolution history on the same
@@ -11491,6 +11492,7 @@ namespace fastllm {
         DiskEmbeddingRowReader::Ticket plePrefetch;
         std::unique_ptr<PrefillWorkspaceScope> prefillWorkspace;
         Data pleGraphEmbedding;
+        bool fixedPrefill = false;
         Data pleAsyncEmbedding;
         bool pleAsyncPending = false;
         int pleAsyncNextP1 = -1;
@@ -11744,7 +11746,13 @@ namespace fastllm {
             }
             auto *down = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_down.weight"], downScratch, device);
             auto *up = qwen4::HyperPrefillWeight(model.weight[prefix + "input_mix_weight_up.weight"], upScratch, device);
-            if (!down || !up) return false;
+            // The generic mix writes FP32. It must not inherit an FP16
+            // allocation with an equal element count from a declined fusion.
+            if (!down || !up) {
+                mixedOut.FreeSpace();
+                if (wantDualHalf) mixedHalfOut->FreeSpace();
+                return false;
+            }
             if (fusedHc && qwen4::TryFusedHyperPrefill(*hiddenStates, &block, &prevInjection,
                     normWeight, *down, *up, inject, model.hcCount, model.rms_norm_eps,
                     dest, mixedOut, &injectionOut, wantDualHalf ? mixedHalfOut : nullptr)) {
@@ -11779,6 +11787,7 @@ namespace fastllm {
                                                 *down, *inject, *up, model.hcCount,
                                                 mixV, injV, mixedType)) {
                     AssertInFastLLM(first == 0, "Qwen tiled prefill HC failed mid-sequence.");
+                    mixedOut.FreeSpace();
                     return false;
                 }
                 first += cnt;
@@ -12025,7 +12034,7 @@ namespace fastllm {
             hostInputTokens = &f.ownedHostTokens;
         }
         if (firstLayer <= pleLayer && pleLayer < endLayer &&
-            pleDiskReader && threadTpRank <= 0 && inputIds.dims[0] == 1 && inputIds.dims[1] >= 1 &&
+            !f.fixedPrefill && pleDiskReader && threadTpRank <= 0 && inputIds.dims[0] == 1 && inputIds.dims[1] >= 1 &&
             this->pleLayer > 0 &&
             ((hostInputTokens && int(hostInputTokens->size()) >= inputIds.dims[1]) ||
              (inputIds.dataDevice == DataDevice::CPU && inputIds.cpuData &&
@@ -12282,7 +12291,7 @@ namespace fastllm {
                 }
             }
         }
-        if (!f.pleGraphEmbedding.dims.empty() &&
+        if (!f.fixedPrefill && !f.pleGraphEmbedding.dims.empty() &&
             (layer == 0 || SelectDeviceFromMap(deviceMap, layer, block_cnt) !=
                            SelectDeviceFromMap(deviceMap, layer + 1, block_cnt))) {
             const auto stageDevice = SelectDeviceFromMap(deviceMap, layer + 1, block_cnt);
@@ -12385,7 +12394,7 @@ namespace fastllm {
             bool pleAddedInplace = false;
             if (threadTpRank < 0 && verificationCapture == nullptr &&
                 f.graphMode == ExecutionMode::Gpu &&
-                !FastllmCudaGraphIsCapturingFast() &&
+                (f.fixedPrefill || !FastllmCudaGraphIsCapturingFast()) &&
                 hiddenStates->dataDevice == DataDevice::CUDA &&
                 hiddenStates->dataType == DataType::FLOAT32 &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
@@ -13086,6 +13095,7 @@ namespace fastllm {
             ProjectTargetLogits(lastHidden, logits, allVerificationTokens != nullptr);
             ToDataType(logits, DataType::FLOAT32);
         }
+        if (f.fixedPrefill) return {};
         if (f.batchSampledToken) return {*f.batchSampledToken};
         if (f.verificationPrecomputed) {
             AssertInFastLLM(allVerificationTokens && !allVerificationTokens->empty(),

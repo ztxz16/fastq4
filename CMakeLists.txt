@@ -146,6 +146,11 @@ if(Q4_TESTS)
         endforeach()
         add_test(NAME strict-inference COMMAND q4 "${Q4_TEST_MODEL}" --effort off --prompt "你好" --bench 8 --runs 2)
         set_tests_properties(strict-inference PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 arena_peak=0 arena_cursor=0 pool_requests=0 external=0 denied=0 strict=1" TIMEOUT 300 RUN_SERIAL TRUE)
+        # A single short warmup cannot exercise split-KV scratch growth.
+        string(REPEAT "word " 2050 small_chunk_prompt)
+        add_test(NAME pooled-small-chunk COMMAND q4 "${Q4_TEST_MODEL}" --effort off --prompt "${small_chunk_prompt}"
+            --chunk 128 --bench 4 --runs 2 --pooled-memory)
+        set_tests_properties(pooled-small-chunk PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" TIMEOUT 300 RUN_SERIAL TRUE)
         add_test(NAME inference COMMAND q4 "${Q4_TEST_MODEL}" --effort off --prompt "你好" --bench 8 --runs 2 --prefix --pooled-memory)
         set_tests_properties(inference PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0" TIMEOUT 300)
     endif()

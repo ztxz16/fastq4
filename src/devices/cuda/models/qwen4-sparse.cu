@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 #include "qwen4-cache-address.cuh"
 #include "qwen4-kvmem.cuh"
 namespace {
@@ -981,7 +982,7 @@ bool FastllmCudaQwen4CausalPrefill(const fastllm::Data &query, const fastllm::Da
         query.strides != std::vector<uint64_t>({uint64_t(query.dims[1]) * query.dims[2],
             uint64_t(query.dims[2]), 1}) ||
         indices.strides != std::vector<uint64_t>({uint64_t(indices.dims[1]), 1}) ||
-        FastllmCudaGraphIsCapturingFast()) return false;
+        (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
     const int prefix = denseContextLimit - previousLength, rows = query.dims[1];
     if (prefix < 32 || rows - prefix < 32) return false;
     const int heads = query.dims[0], dim = query.dims[2], width = indices.dims[1];
@@ -1052,7 +1053,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
         ? (gate.dataType == BFLOAT16 && key.dataType == BFLOAT16 && value.dataType == BFLOAT16)
         : (query.dataType == FLOAT16 && gate.dataType == FLOAT16 &&
            (key.dataType == FLOAT16 || Qwen4IsQuantizedKV(key.dataType)) && value.dataType == key.dataType);
-    if (arch < 80 || FastllmCudaGraphIsCapturingFast() ||
+    if (arch < 80 || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
         query.dims.size() != 3 || key.dims.size() != 3 || value.dims != key.dims ||
         indices.dims.size() != 2 || !validTypes ||
         indices.dataType != INT32 ||
@@ -1181,7 +1182,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
                 else launch(std::false_type{});
             }
             const auto err = cudaGetLastError();
-            if (ownPlan) FastllmCudaSyncCurrentThreadStream();
+            if (ownPlan && !FastllmCudaGraphIsCapturingFast()) FastllmCudaSyncCurrentThreadStream();
             FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
             AssertInFastLLM(err == cudaSuccess, std::string("QSA union gated prefill launch failed: ") + cudaGetErrorString(err));
             return true;
@@ -1223,7 +1224,7 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
     using namespace qwen4_prefill;
     const int device = FastllmCudaGetDevice();
     const int arch = FastllmCudaRuntimeArch();
-    if (arch < 89 || FastllmCudaGraphIsCapturingFast() ||
+    if (arch < 89 || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
         query.dims.size() != 3 || key.dims.size() != 3 || value.dims != key.dims ||
         indices.dims.size() != 2 || query.dataType != FLOAT16 || gate.dataType != FLOAT16 ||
         (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
@@ -1348,7 +1349,7 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
     if (packedKV) launch(std::true_type{});
     else launch(std::false_type{});
     const auto err = cudaGetLastError();
-    if (ownPlan) FastllmCudaSyncCurrentThreadStream();
+    if (ownPlan && !FastllmCudaGraphIsCapturingFast()) FastllmCudaSyncCurrentThreadStream();
     FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
     AssertInFastLLM(err == cudaSuccess, std::string("QSA union gated FP8-quant prefill launch failed: ") + cudaGetErrorString(err));
 
@@ -1391,7 +1392,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         query.dims[1] > 65535 || indices.dims[1] <= 0 || indices.dims[1] > 3072 ||
         query.dataDevice != CUDA || key.dataDevice != CUDA || value.dataDevice != CUDA ||
         indices.dataDevice != CUDA || output.dataDevice != CUDA || !query.cudaData ||
-        !key.cudaData || !value.cudaData || !indices.cudaData || FastllmCudaGraphIsCapturingFast())
+        !key.cudaData || !value.cudaData || !indices.cudaData || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()))
         return false;
     if (query.strides.size() != 3 || key.strides.size() != 3 || value.strides.size() != 3 ||
         indices.strides.size() != 2 || query.strides[2] != 1 || key.strides[2] != 1 ||
@@ -1545,7 +1546,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                     if (address.fp8 || address.fp4Blocks) launch(std::true_type{});
                     else launch(std::false_type{});
                     const auto err = cudaGetLastError();
-                    if (ownPlan) FastllmCudaSyncCurrentThreadStream();
+                    if (ownPlan && !FastllmCudaGraphIsCapturingFast()) FastllmCudaSyncCurrentThreadStream();
                     FastllmReleaseCudaTempBuffer(planScratch, ownPlan);
                     AssertInFastLLM(err == cudaSuccess, std::string("Qwen4 SM80+ union page4 sparse prefill launch failed: ") + cudaGetErrorString(err));
                     return true;
@@ -1701,7 +1702,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                 q, keyData, valueData, ids, out, rows, heads, groups, key.dims[1], width,
                 key.strides[0], value.strides[0], roundedScale, address, counts);
             const auto err = cudaGetLastError();
-            if (owned) FastllmCudaSyncCurrentThreadStream();
+            if (owned && !FastllmCudaGraphIsCapturingFast()) FastllmCudaSyncCurrentThreadStream();
             FastllmReleaseCudaTempBuffer(plan, owned);
             AssertInFastLLM(err == cudaSuccess, "Qwen4 SM75 sparse prefill launch failed.");
             return true;

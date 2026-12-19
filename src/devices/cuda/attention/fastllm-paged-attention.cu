@@ -1,3 +1,4 @@
+#include "models/qwen4_prefill_capture.h"
 #include "fastllm-attention-workspace.cuh"
 #include "fastllm-paged-attention-params.cuh"
 #ifdef FASTLLM_ENABLE_FLASHINFER
@@ -1021,7 +1022,7 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
         };
 
         std::shared_ptr<PrefillPlanCacheEntry> entry;
-        if (enableCudaGraph) {
+        if (enableCudaGraph || fastllm::Q4FixedPrefillCapture()) {
             {
                 std::lock_guard<std::mutex> guard(plan_cache_mutex);
                 auto &device_cache = graph_plan_cache[current_device_id];
