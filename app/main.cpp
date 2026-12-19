@@ -20,7 +20,7 @@ double seconds() {
 }
 
 void help() {
-    std::puts(R"(q4 MODEL [--prompt TEXT | --file PATH | --ids PATH | --serve PORT] [options]
+    std::puts(R"(fastq4 MODEL [--prompt TEXT | --file PATH | --ids PATH | --serve PORT] [options]
     MODEL                  Qwen4 HF directory or GGUF file
     --tokenizer DIR        Qwen4 tokenizer directory (defaults to MODEL for HF)
     --image FILE           JPEG, PNG or PPM, repeat for multiple images
@@ -299,7 +299,7 @@ void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vect
     if (o.outputIds || !o.benchmark) { std::fputc(10, output); std::fflush(output); }
     const auto &s = active.front();
     const double elapsed = seconds() - t;
-    std::fprintf(stderr, "q4 run=%d batch=%d input=%zu cached=%d output=%d ttft_ms=%.3f "
+    std::fprintf(stderr, "fastq4 run=%d batch=%d input=%zu cached=%d output=%d ttft_ms=%.3f "
                  "pp=%.1f tg=%.2f e2e=%.2f fetches=%d\n", iteration, o.parallel, ids.size(),
                  s.stats[0], total, first ? (first - t) * 1000 : 0, first > t ? (ids.size() - size_t(std::max(0,s.stats[0]))) / (first - t) : 0,
                  end > first ? (total - 1) / (end - first) : 0, total / elapsed, s.steps);
@@ -307,7 +307,7 @@ void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vect
 }
 void reportMemory() {
     auto s = memory::stats();
-    std::fprintf(stderr, "q4 sealed=%d arena_peak=%zu arena_cursor=%zu pool_requests=%zu external=%zu denied=%zu strict=%d driver=%zu\n",
+    std::fprintf(stderr, "fastq4 sealed=%d arena_peak=%zu arena_cursor=%zu pool_requests=%zu external=%zu denied=%zu strict=%d driver=%zu\n",
                  int(memory::sealed()), s.peak, s.committed, s.borrows, q4ExternalBorrows(), s.denied, int(memory::strict()), memory::driverRequests());
 }
 int start(int argc, char **argv) {
@@ -340,7 +340,7 @@ int start(int argc, char **argv) {
     auto warm = [&] {
         engine->warm();
         double ready = seconds();
-        std::fprintf(stderr, "q4 tokenizer=%.3f load=%.3f warm=%.3f ready=%.3f\n",
+        std::fprintf(stderr, "fastq4 tokenizer=%.3f load=%.3f warm=%.3f ready=%.3f\n",
                      parsed - start, loaded - parsed, ready - loaded, ready - start);
     };
     if (o.port) {
@@ -357,7 +357,7 @@ int start(int argc, char **argv) {
 int main(int argc, char **argv) {
     int rc = 1;
     try { rc = q4::start(argc, argv); }
-    catch (const std::exception &e) { std::fprintf(stderr, "q4: %s\n", e.what()); }
+    catch (const std::exception &e) { std::fprintf(stderr, "fastq4: %s\n", e.what()); }
     std::fflush(nullptr);
     _exit(rc);
 }

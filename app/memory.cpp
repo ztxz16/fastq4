@@ -162,7 +162,7 @@ Stats stats() noexcept {
     auto append = [&](const char *s) {
         while (*s && out < line + sizeof(line) - 32) *out++ = *s++;
     };
-    append("q4 FATAL allocation after seal: ");
+    append("fastq4 FATAL allocation after seal: ");
     append(name);
     *out++ = ' ';
     *out++ = '(';

@@ -40,7 +40,7 @@ void dies(const char *api, void (*action)(), bool strict = true, bool worker = f
     assert(waitpid(child, &status, 0) == child);
     if (n > 0) assert(write(STDERR_FILENO, line, n) == n);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 86);
-    constexpr char prefix[] = "q4 FATAL allocation after seal: ";
+    constexpr char prefix[] = "fastq4 FATAL allocation after seal: ";
     assert(!strncmp(line, prefix, sizeof(prefix)-1));
     auto message = line + sizeof(prefix)-1;
     assert(!strncmp(message, api, strlen(api)) && message[strlen(api)] == ' ');

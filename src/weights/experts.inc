@@ -163,6 +163,6 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
     names.erase(std::remove_if(names.begin(), names.end(), [&](const auto &n) {
         return consumed.count(n) || IsSafeTensorQuantAuxTensorName(files, n);
     }), names.end());
-    fprintf(stderr, "q4 direct import tensors=%zu MiB=%.1f workers=%d seconds=%.3f\n",
+    fprintf(stderr, "fastq4 direct import tensors=%zu MiB=%.1f workers=%d seconds=%.3f\n",
             consumed.size(), total / 1048576., workers, std::chrono::duration<double>(t2-t0).count());
 }

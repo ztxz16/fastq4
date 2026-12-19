@@ -312,7 +312,7 @@ void serve(const Options &o, Engine &engine, const Tokenizer &tok, const std::fu
         throw;
     }
     ready.set_value(listener.fd);
-    std::fprintf(stderr, "q4 serving http://%s:%d/v1 batch=%d\n", o.bind.c_str(), o.port, o.plan.batch);
+    std::fprintf(stderr, "fastq4 serving http://%s:%d/v1 batch=%d\n", o.bind.c_str(), o.port, o.plan.batch);
     worker();
     for (auto &thread : pool) thread.join();
 }

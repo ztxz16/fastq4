@@ -197,7 +197,7 @@ struct Q4Replay final : q4::Replay {
         if (!end || end != table.dims.at(0)) throw std::runtime_error("incomplete disk PLE table");
     }
     [[noreturn]] static void fail(const char *why) {
-        fprintf(stderr, "q4 strict replay failed: %s\n", why);
+        fprintf(stderr, "fastq4 strict replay failed: %s\n", why);
         _exit(1);
     }
     static void check(cudaError_t rc) { if (rc != cudaSuccess) fail(cudaGetErrorString(rc)); }
@@ -479,7 +479,7 @@ struct Q4Replay final : q4::Replay {
             if (!std::equal(pos.begin(), pos.end(), scores.begin())) fail("invalid prefill positions");
             start += n;
         }
-        fprintf(stderr, "q4 strict prefill rows=%d graphs=%zu width=%d readers=%zu\n",
+        fprintf(stderr, "fastq4 strict prefill rows=%d graphs=%zu width=%d readers=%zu\n",
                 start, windows.size(), width, readers.size());
     }
     void capture(Window &w, Model::RequestState &state) {

@@ -53,7 +53,7 @@ void Placement::apply() {
         }
     }
     std::fprintf(stderr,
-        "q4 auto device=%s free=%.0f target=%.0f fixed=%.0f table=%.0f experts=%.0f kv=%.0f workspace=%.0f cache=%.0f MiB\n",
+        "fastq4 auto device=%s free=%.0f target=%.0f fixed=%.0f table=%.0f experts=%.0f kv=%.0f workspace=%.0f cache=%.0f MiB\n",
         hybrid ? "hybrid" : "gpu", double(available)/MiB, double(limit)/MiB, double(fixed)/MiB,
         double(table)/MiB, double(experts)/MiB, double(attention)/MiB, double(workspace)/MiB, double(cache)/MiB);
 }

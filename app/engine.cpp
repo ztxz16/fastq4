@@ -61,7 +61,7 @@ std::string configureKernels(const Plan &p) {
     if (!options.count("mode")) options["mode"] = "quick";
     if (!p.profile.empty() && std::filesystem::exists(p.profile)) {
         auto previous = readObject(p.profile);
-        if (!previous["records"].is_array()) throw std::invalid_argument("not a Q4 kernel profile");
+        if (!previous["records"].is_array()) throw std::invalid_argument("not a fastq4 kernel profile");
         options["profile"] = previous;
     }
     std::string error;
@@ -92,7 +92,7 @@ Engine::Engine(const Plan &p) : state(new State) {
         throw std::invalid_argument("strict memory requires single-GPU FP16 activations, resident GPU experts, "
             "one text request, full graphs, no drafts, no prefix or offload. "
             "Use --pooled-memory explicitly for the compatibility scheduler.");
-    if (!p.strictMemory) std::fprintf(stderr, "q4 compatibility scheduler: bounded pool requests enabled\n");
+    if (!p.strictMemory) std::fprintf(stderr, "fastq4 compatibility scheduler: bounded pool requests enabled\n");
     state->profileOut = configureKernels(p);
     SetGpuMemRatio(p.gpuRatio);
     state->chunk = p.chunk;
