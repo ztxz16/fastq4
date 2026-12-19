@@ -62,6 +62,10 @@ namespace fastllm {
         ExecutionMode GetExecutionMode() const { return executionMode; }
         int DensePrefillLimit() const { return indexerBudget; }
         void ConfigureKvMem(const KvMemConfig &config) override;
+        struct KvMemServingBudget {
+            size_t pinned = 0, device = 0, snapshots = 0;
+        };
+        KvMemServingBudget KvMemServingBytes() const;
         bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
         bool SupportsKvMemPrefixCache() const override { return true; }
         bool SupportsKvMemVision() const override {

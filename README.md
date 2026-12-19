@@ -53,6 +53,8 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 `tool_choice` 支持 `auto`、`none`、`required` 和指定函数，也识别 Messages 的 `any`、`tool`。指定函数时只把对应定义交给模型。输出前校验声明、并行调用限制、参数基本类型、必填项、枚举和额外字段。需要工具却未生成有效调用时，服务报告错误。这里没有逐 token 语法约束，不保证支持完整的 JSON Schema。服务不会执行工具。
 
+HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的输出上限超过剩余空间，服务自动缩短本次生成上限。输入为空或已占满上下文时返回 HTTP 400。只有占满或超过上限时才返回 `error.code=context_length_exceeded`，客户端应缩短历史再请求。命令行仍要求输入长度与指定输出上限之和不超过 `--context`。
+
 图文 HTTP 请求使用 `image_url.url` 的内联 data URI，启动时需给出 `--pooled-memory --image-patches`，例如 `1024`。请求体上限 4 MiB。服务面向本机，未内置鉴权或 TLS。
 
 视频按每秒 2 帧均匀采样，最多 768 帧，每两帧生成一个带时间戳的视觉块。HTTP 的用户消息中可将下列对象作为 content 数组的一项。每帧使用完整 PNG 或 JPEG data URI，尺寸一致，fps 为原始帧率，默认 24。HTTP 仅接收内联媒体，不能读取客户端指定的路径。单请求至多 8 项媒体，解码后的 RGB 合计上限 48 MiB。服务的 `--image-patches` 约束单个视觉项的整个网格。分辨率较大的视频会按预算缩小。当前按恒定帧率近似时间，无音频处理。
@@ -76,7 +78,7 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 | MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 自动调节。 |
 | DFlash2 | `--dflash DIR --block 8 --draft-min-p auto`，与 MTP 二选一。接受率依赖输入。 |
 | 合批、前缀、长上下文 | `--batch 8 --prefix --context 65536 --chunk 4096`。`--parallel 8` 在基准测试中同时启动八个请求。`--context` 约束输入加输出。 |
-| KV | `--kv fp16`、`bf16` 或 `fp8`。`--resident 8192` 指定常驻 token 数，`--kv-mib` 指定预算，两者互斥。 |
+| KV | `--kv fp16`、`bf16` 或 `fp8`。兼容调度器的设备端共享 KV 池在预热时按可用显存、`--gpu-ratio` 和工作区需求定容，最多容纳 `--batch × --context` 个 token。`--kv-mib` 可进一步限制预算。`--resident 8192` 指定分层 KV 的常驻 token 数，与 `--kv-mib` 互斥。 |
 | CPU 混推 | `--moe cpu --layers 36 --expert-mib 2048` 将最后 36 层的专家放在主机，并给 GPU 专家缓存 2048 MiB。另有 `numa` 和 `disk` 后端。 |
 | PLE 大表 | `--ngram disk` 默认按需读，`cpu` 常驻内存，`cuda:0` 走 GPU 可访问的表路径。 |
 | 双卡 | 先设置 `CUDA_VISIBLE_DEVICES=0,1`。`--tp 2`、`--tp 2 --ep 2`、`--tp 2 --dp 2` 或 `--pp 2`。TP 与 PP 互斥。DP2 限文本、GPU 专家、本地 KV，支持普通或 DFlash 解码，禁用前缀。 |
@@ -133,4 +135,8 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 
 `--pooled-memory` 使用原调度器和多行预填充。预热时以占位输入运行调度器、预留主机及设备工作区并冻结算子选择。对小于密集注意力范围的多行分块，还会预留 FlashInfer 分段计算所需的临时空间。项目直接调用受保护的分配接口仍以 86 退出。C++ new 和外部库的公开 glibc 堆请求可从固定主机池取还，文本池默认预留 512 MiB 虚拟地址，图像模式另算。池耗尽以 86 退出。此模式输出 `strict=0`，存在动态借还，不具备严格模式的零借用保证。
 
-`arena_peak` 是池中同时借出的峰值字节，`arena_cursor` 是已划出块的高水位，`pool_requests` 是借用次数，`external` 是其中来自外部 C ABI 的请求数。兼容模式不单独统计驱动请求。
+默认设备端 KV 池供所有请求共用。`--context` 限制单条序列的长度。多路长对话可能需要更多显存，启动日志中的 `startup KV capacity` 给出实际总容量。显存紧张时可用 `--kv-mib` 限制池大小，代价是更早淘汰旧前缀。开启 `--prefix` 时，追加完整历史通常最有利于复用。改写旧提示的末尾也可能需要重新预填充。
+
+指定 `--resident` 时，分层 KV 仍以 `--context` 作为共享总预算。多路服务在预热阶段为主存中的 KV 和索引预留映射的页锁定内存，并为 GPU 上的常驻页和页表预留空间。并发请求从这些预留区取还内存。较长的上下文会增加启动所需的物理主存。若同时启用 `--prefix`，还会按前缀快照预算和主机池的分档方式额外预留虚拟地址，默认上限为 16 GiB，实际占用取决于写入量。
+
+`arena_peak` 是主机池中同时借出的峰值字节，`arena_cursor` 是已划出块的高水位，`pool_requests` 是借用次数，`external` 是其中来自外部 C ABI 的请求数。兼容模式不单独统计驱动请求。

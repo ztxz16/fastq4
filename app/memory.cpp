@@ -241,7 +241,7 @@ void pin(size_t bytes) {
     void *ptr = nullptr;
     if (sealed()) denied("pinned reserve", bytes);
     if (available || bytes < 4096 || bytes % 256 ||
-        cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable) != cudaSuccess)
+        cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess)
         throw std::runtime_error("cannot reserve pinned transfer memory");
     pinnedStart = uintptr_t(ptr);
     pinnedBytes = bytes;

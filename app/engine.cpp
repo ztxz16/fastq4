@@ -105,9 +105,10 @@ Engine::Engine(const Plan &p) : state(new State) {
     state->prefix = p.prefix;
     state->drafts = p.draft.empty() ? p.mtp : -1;
     state->threshold = p.min_p == "auto" ? -1.f : std::stof(p.min_p);
-    // Strict replay statically partitions the page pool. The context limit
-    // applies to each live request, including any reused prompt.
-    const int64_t budget = int64_t(p.context) * (p.strictMemory ? p.batch : 1);
+    // Only strict replay and tiered KV have a fixed token budget. A negative
+    // limit lets the paged scheduler size the shared pool after warmup.
+    const int64_t budget = p.strictMemory ? int64_t(p.context) * p.batch :
+                           p.resident ? p.context : -1;
     if (budget > INT_MAX - 65536) throw std::invalid_argument("KV token budget overflow");
     if (p.patches) state->hostBytes += (1ull << 30) * std::min(p.batch, 8);
     state->devices = std::max(p.tp,p.pp);
@@ -123,7 +124,7 @@ Engine::Engine(const Plan &p) : state(new State) {
     if (p.patches) state->reserve += std::max<size_t>(384ull << 20, size_t(p.chunk) * 131072);
     if (p.resident) state->reserve += std::max<size_t>(128ull << 20, size_t(p.context) * 1024);
 
-    memory::pin(std::max<size_t>(64ull << 20, (size_t(p.chunk) * 8192 + 4096) * (p.tp + 1)));
+    size_t pinned = std::max<size_t>(64ull << 20, (size_t(p.chunk) * 8192 + 4096) * (p.tp + 1));
     std::string tp;
     if (p.tp > 1) {
         tp = "cuda:0";
@@ -168,7 +169,8 @@ Engine::Engine(const Plan &p) : state(new State) {
     layout.direct = std::filesystem::is_directory(p.model);
     layout.automatic = p.automatic;
     layout.onDeviceTable = p.ngram == "cuda";
-    layout.tokens = p.resident ? p.resident : int(budget);
+    // Place weights with room for one full request before growing the pool.
+    layout.tokens = p.resident ? p.resident : p.strictMemory ? int(budget) : p.context;
     layout.batch = p.batch;
     layout.chunk = p.chunk;
     layout.patches = p.patches;
@@ -220,7 +222,12 @@ Engine::Engine(const Plan &p) : state(new State) {
         kv.residentTokens = p.resident;
         kv.prefillTokens = p.chunk;
         m->ConfigureKvMem(kv);
+        const auto bytes = static_cast<Qwen4ExpModel &>(*m).KvMemServingBytes();
+        pinned += bytes.pinned;
+        state->reserve += bytes.device;
+        state->hostBytes += bytes.snapshots;
     }
+    memory::pin((pinned + 255) & ~size_t(255));
 }
 Engine::~Engine() = default;
 int Engine::replayedPrefillRows() const noexcept {

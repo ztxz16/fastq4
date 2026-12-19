@@ -3,6 +3,7 @@
 #include "json11.hpp"
 #include <atomic>
 #include <cmath>
+#include <climits>
 #include "protocol.h"
 #include "events.h"
 #include <cstdio>
@@ -22,8 +23,10 @@ using Arr = J::array;
 using http::Socket;
 std::atomic<long long> requests{0};
 
-J error(const std::string &message) {
-    return Obj{{"error", Obj{{"type","invalid_request_error"},{"message",message}}}};
+J error(const std::string &message, const char *code = nullptr) {
+    Obj detail{{"type","invalid_request_error"},{"message",message}};
+    if (code) detail["code"] = code;
+    return Obj{{"error", std::move(detail)}};
 }
 int integer(const J &j, const char *key, int fallback, int lo, int hi) {
     auto &v = j[key];
@@ -111,8 +114,8 @@ std::vector<int> prompt(const Tokenizer &tok, const J &body, bool chat, std::str
 }
 Sample sampling(const Options &o, const J &body) {
     auto s = o.sample;
-    s.limit = integer(body, "max_tokens", s.limit, 1, o.plan.context);
-    s.limit = integer(body, "max_completion_tokens", s.limit, 1, o.plan.context);
+    s.limit = integer(body, "max_tokens", s.limit, 1, INT_MAX);
+    s.limit = integer(body, "max_completion_tokens", s.limit, 1, INT_MAX);
     s.top_k = integer(body, "top_k", s.top_k, 0, 248320);
     if (!s.top_k) s.top_k = 248320;
     s.temperature = number(body, "temperature", s.temperature);
@@ -125,14 +128,6 @@ Sample sampling(const Options &o, const J &body) {
         throw std::invalid_argument("additive penalties unavailable, use repetition_penalty explicitly");
     integer(body,"n",1,1,1);
     return s;
-}
-bool completeUtf8(const std::string &s) {
-    if (s.empty() || uint8_t(s.back()) < 128) return true;
-    size_t start = s.size() - 1;
-    while (start && (uint8_t(s[start]) & 0xc0) == 0x80) --start;
-    uint8_t first = s[start];
-    size_t bytes = first < 0xc0 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-    return s.size() - start >= bytes;
 }
 struct Remote;
 void report(Engine &);
@@ -175,8 +170,7 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
     auto effort = o.effort;
     Images images;
     const auto tokens = prompt(tok, body, chat, effort, images, o.plan.patches);
-    if (tokens.empty() || tokens.size() + sample.limit > size_t(o.plan.context))
-        throw std::invalid_argument("empty prompt or context limit exceeded");
+    sample.limit = protocol::completionLimit(o.plan.context, tokens.size(), sample.limit);
     bool stream = body["stream"].bool_value();
     bool reasoning = chat && effort != "off";
     std::string id = (api == Api::Responses ? "resp_" : api == Api::Messages ? "msg_" :
@@ -213,9 +207,8 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
     std::string answer, thought, pending, call;
     Arr calls;
     bool inTool = false;
-    auto flush = [&] {
-        if (pending.empty()) return true;
-        if (!completeUtf8(pending)) pending = "\xef\xbf\xbd";
+    auto flush = [&](bool final = true) {
+        if (pending.empty() || !protocol::prepareUtf8(pending, final)) return true;
         if (adapted) {
             if (!writer.add(reasoning,pending)) return false;
         } else if (stream) {
@@ -239,6 +232,7 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
             if (inTool) {
                 if (bytes != "</tool_call>") { call += bytes; continue; }
                 inTool = false;
+                protocol::prepareUtf8(call, true);
                 auto item = protocol::parseTool(call,"call_"+id+"_"+std::to_string(calls.size()),body);
                 if (!item.is_null()) {
                     try { protocol::validateCall(body,item,calls.size()); }
@@ -272,7 +266,7 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
                 continue;
             }
             stop.append(bytes, pending);
-            if (completeUtf8(pending) && !flush()) return;
+            if (!flush(false)) return;
         }
         if (stop.found) break;
     }
@@ -331,6 +325,9 @@ void listenForRequests(const Options &o, Backend &engine, const Tokenizer &tok, 
                 return;
             }
             try { handle(c, o, engine, tok); }
+            catch (const protocol::ContextLengthExceeded &ex) {
+                c.reply("400 Bad Request", error(ex.what(), "context_length_exceeded").dump());
+            }
             catch (const std::exception &ex) { c.reply("400 Bad Request", error(ex.what()).dump()); }
         }
     };

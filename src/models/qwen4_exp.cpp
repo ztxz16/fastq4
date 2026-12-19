@@ -5753,6 +5753,32 @@ namespace fastllm {
         }
     };
 
+    Qwen4ExpModel::KvMemServingBudget Qwen4ExpModel::KvMemServingBytes() const {
+        // Single-lane serving retains its warmup backing. Concurrent requests
+        // obtain private storage on admission, after the allocator is sealed.
+        if (!kvMemConfig.enabled || maxBatch <= 1) return {};
+        const uint64_t backing = CheckKvMemBudget(kvMemConfig);
+        const int64_t capacity = KvMemPoolTokens(kvMemConfig);
+        const int lookahead = KvMemLookahead();
+        const Qwen4KvPoolBudget pool(capacity, maxBatch, lookahead, kvMemConfig.residentTokens);
+        const uint64_t tokens = capacity + int64_t(maxBatch) * (lookahead + Qwen4KvMem::pageTokens - 1);
+        uint64_t layers = 1; // Include the optional MTP layer, as in CheckKvMemBudget.
+        for (int i = 0; i < block_cnt; ++i) layers += !IsLinearAttentionLayer(i);
+        const uint64_t index = tokens / indexerCompressRatio * layers * indexerHeadDim * sizeof(float);
+        const uint64_t padding = 4096 * layers * maxBatch; // per-layer alignment and pool headers
+        KvMemServingBudget bytes;
+        bytes.pinned = backing + index + padding;
+        bytes.device = backing / tokens * pool.hotTokens + layers * pool.mapBytes + padding;
+        if (PrefixCacheEnabled()) {
+            // Shared lanes copy prefixes to pageable memory. A new snapshot
+            // is built before eviction and the host pool uses power-of-two bins.
+            const auto records = std::min(2 * maxBatch, RecurrentPrefixMaxRecords(maxBatch));
+            bytes.snapshots = 4 * std::min<uint64_t>(Qwen4PrefixSnapshotByteLimit(1),
+                                                    records * (backing + index));
+        }
+        return bytes;
+    }
+
     void Qwen4ExpModel::ReserveKvMemIndices() {
         const auto &tp = threadTpState;
         if (tp) {

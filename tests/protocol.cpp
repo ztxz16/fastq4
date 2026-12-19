@@ -38,6 +38,27 @@ int main() {
     auto reject = [](auto run) {
         try { run(); assert(false); } catch (const std::invalid_argument &) {}
     };
+    assert(completionLimit(262144, 131072, 131072) == 131072);
+    assert(completionLimit(262144, 196608, 131072) == 65536);
+    assert(completionLimit(262144, 196608, 128) == 128);
+    assert(completionLimit(4096, 4095, 131072) == 1);
+    reject([]{ completionLimit(4096, 0, 1); });
+    for (int prompt : {4096, 4097}) {
+        try { completionLimit(4096, prompt, 1); assert(false); }
+        catch (const ContextLengthExceeded &e) {
+            assert(std::string(e.what()).find(std::to_string(prompt)) != std::string::npos);
+        }
+    }
+    reject([]{ completionLimit(4096, 1, 0); });
+    std::string bytes = "A\xe4\xb8";
+    assert(!prepareUtf8(bytes, false) && bytes == "A\xe4\xb8");
+    bytes += "\xad";
+    assert(prepareUtf8(bytes, false) && bytes == "A中");
+    bytes = "A\xa7" "B\xf0\x9f";
+    assert(!prepareUtf8(bytes, false));
+    assert(prepareUtf8(bytes, true) && bytes == "A\ufffdB\ufffd");
+    bytes = "\xa7";
+    assert(prepareUtf8(bytes, false) && bytes == "\ufffd");
     auto response = normalize(json(R"({
         "instructions":"system", "input":"lookup", "max_output_tokens":17,
         "tools":[{"type":"function","name":"other"},{"type":"function","name":"lookup",

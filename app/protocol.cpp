@@ -1,9 +1,44 @@
 #include "protocol.h"
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
+
+// Use the same libunistring runtime as the tokenizer.
+extern "C" {
+const uint8_t *u8_check(const uint8_t *, size_t);
+int u8_mbtoucr(uint32_t *, const uint8_t *, size_t);
+int u8_mbtouc(uint32_t *, const uint8_t *, size_t);
+}
 
 namespace fastq4::protocol {
 using Obj = Json::object;
+int completionLimit(int context, size_t prompt, int requested) {
+    if (!prompt) throw std::invalid_argument("empty prompt");
+    if (context <= 0 || prompt >= size_t(context))
+        throw ContextLengthExceeded("This model's maximum context length is " + std::to_string(context) +
+            " tokens. The prompt contains " + std::to_string(prompt) +
+            " tokens. Leave room for at least one output token.");
+    if (requested <= 0) throw std::invalid_argument("invalid completion limit");
+    return std::min(requested, context - int(prompt));
+}
+bool prepareUtf8(std::string &text, bool final) {
+    const auto *begin = reinterpret_cast<const uint8_t *>(text.data());
+    const auto *end = begin + text.size();
+    const auto *invalid = u8_check(begin, text.size());
+    if (!invalid) return true;
+    std::string clean;
+    while (invalid) {
+        uint32_t code;
+        if (!final && u8_mbtoucr(&code, invalid, end - invalid) == -2) return false;
+        clean.append(reinterpret_cast<const char *>(begin), invalid - begin);
+        clean += "\xef\xbf\xbd";
+        begin = invalid + u8_mbtouc(&code, invalid, end - invalid);
+        invalid = u8_check(begin, end - begin);
+    }
+    clean.append(reinterpret_cast<const char *>(begin), end - begin);
+    text.swap(clean);
+    return true;
+}
 namespace {
 std::string name(std::string value) {
     if (value.empty() || value.find_first_of("<>\r\n") != value.npos)

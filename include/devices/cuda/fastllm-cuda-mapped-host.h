@@ -1,5 +1,6 @@
 #pragma once
 #include "fastllm-cuda-host-upload.h"
+#include "../../../app/memory.h"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -35,7 +36,8 @@ public:
     size_t Registrations() const { return registrations_.size(); }
     void Reset() {
         if (!host_) return;
-        if (pageable_) std::free(host_);
+        if (fastq4::memory::staged(host_)) fastq4::memory::unstage(host_);
+        else if (pageable_) std::free(host_);
         else {
 #if defined(__linux__)
         if (mappedBytes_) {
@@ -86,6 +88,12 @@ public:
             host_ = std::malloc(bytes);
             pageable_ = host_ != nullptr;
             return host_ ? cudaSuccess : cudaErrorMemoryAllocation;
+        }
+        if (fastq4::memory::sealed()) {
+            host_ = fastq4::memory::stage(bytes);
+            const auto status = cudaHostGetDevicePointer(&device_, host_, 0);
+            if (status != cudaSuccess) Reset();
+            return status;
         }
         cudaError_t state = cudaHostAlloc(&host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
         if (state == cudaSuccess) {

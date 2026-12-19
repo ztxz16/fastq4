@@ -7,11 +7,15 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || (argc == 3 && std::string(argv[2]) == "shared"));
     fastq4::Plan plan;
     plan.strictMemory = false;
     plan.model = plan.tokenizer = argv[1];
     plan.automatic = plan.prefix = true;
+    if (argc == 3) {
+        plan.batch = 2;
+        plan.context = 4096;
+    }
     plan.chunk = 2048;
     auto *engine = new fastq4::Engine(plan);
     engine->warm();
@@ -30,15 +34,26 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "prefix test cached=%d\n", stats[0]);
         return stats[0];
     };
-    assert(run() == 0);
-    prompt[1160] = 15;
-    assert(run() == 0); // This pass observes the fork.
-    prompt[1160] = 16;
-    int shared = run();
-    assert(shared >= 1024 && shared <= 1160);
-    assert(run() == 1199);
-    prompt.front() = 42;
-    assert(run() == 0); // A suffix match alone is invalid.
+    if (argc == 3) {
+        // Each history fits the per-request context, but their sum exceeds it.
+        // Neither history should evict the other from the shared page pool.
+        for (int expected : {0, 2999}) {
+            for (int token : {22, 33}) {
+                prompt.assign(3000, token);
+                assert(run() == expected);
+            }
+        }
+    } else {
+        assert(run() == 0);
+        prompt[1160] = 15;
+        assert(run() == 0); // This pass observes the fork.
+        prompt[1160] = 16;
+        int shared = run();
+        assert(shared >= 1024 && shared <= 1160);
+        assert(run() == 1199);
+        prompt.front() = 42;
+        assert(run() == 0); // A suffix match alone is invalid.
+    }
     assert(fastq4::memory::stats().denied == 0);
     _exit(0);
 }
