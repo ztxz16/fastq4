@@ -58,6 +58,13 @@ void pack(int rows, int cols) {
         assert(actual == (ok ? expected : input));
     };
     verify(true);
+    Byte *host, *mapped;
+    assert(cudaHostAlloc(&host, size, cudaHostAllocMapped)==cudaSuccess);
+    assert(cudaHostGetDevicePointer(&mapped,host,0)==cudaSuccess);
+    std::memcpy(host,input.data(),size);
+    assert(fastq4::io::packExperts({{mapped,rows,cols,g,u,host}}));
+    assert(!std::memcmp(host,expected.data(),size));
+    assert(cudaFreeHost(host)==cudaSuccess);
     input[code] = 127;
     verify(false);
     input[code] = 126;

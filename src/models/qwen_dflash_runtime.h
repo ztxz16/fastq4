@@ -10,6 +10,7 @@ namespace fastllm {
     // The DFlash checkpoint owns its transformer and selector. The target supplies
     // feature rows, the embedding and the vocabulary projection at execution time.
     class QwenDFlashRuntime : private DraftWeights {
+        friend struct FastQ4Replay;
     public:
         using Session = DFlashContext;
         explicit QwenDFlashRuntime(basellm &target) {

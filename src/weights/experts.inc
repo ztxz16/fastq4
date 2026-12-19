@@ -3,7 +3,7 @@
 // Other formats, TP, adapters and NUMA experts keep their original import path.
 template<class Mapping>
 static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mapping &mapping,
-                                std::vector<std::string> &names, int workers) {
+                                std::vector<std::string> &names, int workers, fastq4::Placement *plan) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     auto &weights = model.weight.weight;
@@ -11,6 +11,7 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
     std::vector<fastq4::io::Slice> slices;
     uint64_t total = 0;
     std::vector<Data *> toPack;
+    std::vector<unsigned char *> mappedTargets;
     std::vector<std::string> staged;
     const bool single = model.deviceMap.size() == 1 && !IsThreadTensorParallelLoadEnabled();
     size_t pendingBytes = 0;
@@ -131,12 +132,21 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
             out.UpdateUnitSize();
             toPack.push_back(&out);
         }
-        out.Allocate(false);
-        auto *dst = host ? out.cpuData : static_cast<unsigned char *>(out.cudaData);
+        void *external = nullptr;
+        auto *mapped = !host && single && plan ? static_cast<unsigned char *>(
+            plan->place(out.GetBytes(), external)) : nullptr;
+        if (fp4 && !host) mappedTargets.push_back(mapped);
+        if (external) {
+            out.cudaData = external;
+            out.cudaDataBorrowed = true;
+            out.expansionSize = out.Count(0);
+            out.expansionBytes = out.GetBytes();
+        } else out.Allocate(false);
+        auto *dst = mapped ? mapped : host ? out.cpuData : static_cast<unsigned char *>(out.cudaData);
         for (int i = 0; i < count; ++i) {
             const auto &p = part[i];
-            push(*p.data, dst + i * raw, !host);
-            if (p.scale) push(*p.scale, dst + count * raw + i * scales, !host);
+            push(*p.data, dst + i * raw, !host && !mapped);
+            if (p.scale) push(*p.scale, dst + count * raw + i * scales, !host && !mapped);
             if (p.factor) push(*p.factor, out.scales.data() + i * floats, false);
             consumed.insert(keys[i]);
             if (merge) weights.erase(keys[i]);
@@ -150,7 +160,7 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
     std::vector<fastq4::io::Planar> jobs;
     for (auto *w : toPack)
         jobs.push_back({static_cast<uint8_t *>(w->cudaData), w->dims[0], w->dims[1],
-                        w->scales.front(), w->scales.back()});
+                        w->scales.front(), w->scales.back(), mappedTargets[jobs.size()]});
     if (fastq4::io::packExperts(jobs)) {
         for (auto *w : toPack) w->scales.clear();
     } else {
@@ -159,6 +169,9 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
             w->UpdateUnitSize();
         }
     }
+    if (plan && plan->mapped)
+        fprintf(stderr,"fastq4 fixed expert storage peer=%d mapped=%.1f MiB slabs=%zu\n",
+                plan->peer, double(plan->mapped)/(1<<20),plan->backing.size());
     const auto t2 = Clock::now();
     names.erase(std::remove_if(names.begin(), names.end(), [&](const auto &n) {
         return consumed.count(n) || IsSafeTensorQuantAuxTensorName(files, n);

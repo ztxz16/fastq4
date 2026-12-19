@@ -1,25 +1,118 @@
 // Included after BatchGraph and the serving cache definitions.
 #include "../../app/replay.h"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <cuda_runtime.h>
 
+cudaError_t fastq4Filter(const float *, float *, int, const uint8_t *, int);
+cudaError_t fastq4Confidence(const float *, int, int *, float *);
 cudaError_t fastq4Greedy(const float *, int, void *, int *, const uint8_t *, int);
 
 namespace fastllm {
 static thread_local bool fixedCapture = false;
 bool FastQ4FixedPrefillCapture() { return fixedCapture; }
-struct FastQ4Replay final : fastq4::Replay {
+struct FastQ4Replay {
     using Model = Qwen4ExpModel;
     using Graph = Model::BatchGraph;
     Model &m;
     std::vector<std::pair<Data, Data>> cache;
     Graph *graphs[2]{};
 
-    // Drive the real forward path before sealing, binding both graph
-    // variants to one persistent slot. No scheduler thread is needed.
-    explicit FastQ4Replay(Model &model, int rows, int chunk) : m(model) {
+    // Each slot has its own serving pages, recurrent state and PLE history.
+    // Only the descriptor table of a resident graph is rebound on a switch.
+    int handle = -1, replayedPrefillRows = 0, cached = 0;
+    Data descriptors[2], privateHistory, snapshot;
+    std::vector<int> prefixIds;
+    int prefixLength = 0, prefixP1 = 0, prefixP2 = 0;
+    const float *logitSource = nullptr;
+    static void copy(void *dst, const void *src, size_t bytes) {
+        if (dst != src) check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    }
+    void bind() {
+        for (int i = 0; i < 2; ++i) if (descriptors[i].cudaData)
+            copy(graphs[i]->indirectSpecUpload.storage.cudaData, descriptors[i].cudaData, descriptors[i].GetBytes());
+    }
+    // A prompt checkpoint is valid while all of its KV pages are left
+    // untouched. Appended tokens may overwrite the tail and GDN buffers.
+    void checkpoint(bool save) {
+        auto *at = static_cast<unsigned char *>(snapshot.cudaData);
+        auto transfer = [&](void *live, size_t n) {
+            if (save) copy(at, live, n);
+            else copy(live, at, n);
+            at += n;
+        };
+        for (auto &v : zeros) transfer(v.first, v.second);
+        transfer(history, historyBytes);
+        if (drafts && !flash) {
+            transfer(target.cudaData, hiddenBytes);
+            for (auto &v : draftTails) transfer(v.first, v.second);
+        }
+        if (save) {
+            copy(at, logitSource, vocab * sizeof(float));
+            check(cudaStreamSynchronize(cudaStreamPerThread));
+        } else logitSource = reinterpret_cast<float *>(at);
+    }
+    // A live source may be decoding. Only read its immutable prompt
+    // checkpoint and the pages covering the prompt. Destinations own all
+    // their pages, including the partial tail, so no COW or allocator is needed.
+    std::vector<const Data *> pageTables;
+    void clonePrefix(const FastQ4Replay &source) {
+        const int rows = source.prefixLength;
+        if (!rows || snapshot.GetBytes() != source.snapshot.GetBytes() ||
+                pageTables.size() != source.pageTables.size()) fail("incompatible prompt slots");
+        for (size_t i=0; i<pageTables.size(); ++i) {
+            const auto &dst = *pageTables[i], &src = *source.pageTables[i];
+            auto &pool = *dst.pagedKVCacheData;
+            const int count = 1 + (rows-1)/pool.pageLen;
+            if (&pool != src.pagedKVCacheData || count > int(dst.pageIndex.size()) ||
+                count > int(src.pageIndex.size())) fail("invalid prompt pages");
+            for (int first=0; first<count;) {
+                int end = first+1;
+                while (end < count && dst.pageIndex[end] == dst.pageIndex[end-1]+1 &&
+                                      src.pageIndex[end] == src.pageIndex[end-1]+1) ++end;
+                auto move = [&](Data &storage) {
+                    const size_t stride = storage.GetBytes()/pool.maxPages;
+                    auto *ptr = static_cast<unsigned char *>(storage.cudaData);
+                    copy(ptr + dst.pageIndex[first]*stride, ptr + src.pageIndex[first]*stride, (end-first)*stride);
+                };
+                move(pool);
+                if (pool.auxiliaryPages) move(*pool.auxiliaryPages);
+                first = end;
+            }
+        }
+        if (flash) {
+            const int start = std::max(0, rows - flash->dflashSlidingWindow);
+            for (int l=0; l<5; ++l) for (int k=0; k<2; ++k)
+                for (int h=0; h<flash->dflashKvHeads; ++h) {
+                    size_t offset = (size_t(h)*flashStride + start*128)*2;
+                    copy(static_cast<unsigned char *>(flashCache[l][k].cudaData)+offset,
+                         static_cast<unsigned char *>(source.flashCache[l][k].cudaData)+offset,
+                         size_t(rows-start)*128*2);
+                }
+        }
+        copy(snapshot.cudaData,source.snapshot.cudaData,snapshot.GetBytes());
+        prefixLength = rows;
+        prefixP1 = source.prefixP1;
+        prefixP2 = source.prefixP2;
+        std::copy_n(source.prefixIds.begin(),rows,prefixIds.begin());
+    }
+    int match(const std::vector<int> &ids) const {
+        return prefixLength && ids.size() >= size_t(prefixLength) &&
+            std::equal(prefixIds.begin(), prefixIds.begin() + prefixLength, ids.begin()) ? prefixLength : 0;
+    }
+    explicit FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool prefix, int count, float threshold) : m(model), drafts(count), cutoff(threshold) {
         if (!m.servingCache) throw std::runtime_error("strict replay needs a serving cache");
+        if (drafts < 0) {
+            if (!m.dflash || m.dflash->Lookahead() < 1 || m.dflash->Lookahead() > 7)
+                throw std::runtime_error("unsupported DFlash2 model or block");
+            flash = m.dflash.get();
+            drafts = flash->Lookahead();
+        }
+        struct TailScope {
+            explicit TailScope(bool value) { strictFlashTail = value; }
+            ~TailScope() { strictFlashTail = false; }
+        } tailScope(flash != nullptr);
         cache.reserve(m.block_cnt);
         for (int i = 0; i < m.block_cnt; ++i) {
             DataType t = m.IsLinearAttentionLayer(i) ? FLOAT32 : m.dataType;
@@ -38,6 +131,8 @@ struct FastQ4Replay final : fastq4::Replay {
         Data positions(FLOAT32, {1, 16}, pos);
         m.servingCache->preCapturingRows = 1;
         int token = m.Forward(ids, mask, positions, cache, cfg);
+        // Capture the one-row path for non-speculative tails too.
+        if (drafts) cfg.repeat_penalty = 1.05f;
         int previous = 16;
         const bool shortQsa = Model::RequestBatchState::ShortQsa(m, 1, 1);
         const bool indexed = m.max_positions > m.indexerBudget;
@@ -69,13 +164,22 @@ struct FastQ4Replay final : fastq4::Replay {
         Qwen4PagedAppendBatch pages;
         m.PlanServingPages(pages, cache, state, m.max_positions - previous);
         m.CommitServingPages(pages);
+        if (flash) prepareFlash(state);
+        else if (drafts) prepareSpeculation(state);
         for (int l = 0; l < m.block_cnt; ++l) {
             if (m.IsLinearAttentionLayer(l)) {
                 zero(cache[l].first);
                 zero(cache[l].second);
             } else if (!Qwen4IsPagedKV(cache[l].first) || !Qwen4IsPagedKV(cache[l].second)) {
                 throw std::runtime_error("strict replay requires paged KV");
+            } else if (multi && prefix) {
+                pageTables.push_back(&cache[l].first);
+                pageTables.push_back(&cache[l].second);
             }
+        }
+        if (multi && prefix && drafts && !flash) {
+            pageTables.push_back(&state.mtpState->key);
+            pageTables.push_back(&state.mtpState->value);
         }
         for (auto &kv : state.indexerTailKeyTensors) zero(*kv.second);
         for (auto &kv : state.indexerTailPositionTensors) zero(*kv.second);
@@ -100,13 +204,34 @@ struct FastQ4Replay final : fastq4::Replay {
             vocab = g->logits.Count(0);
             historyBytes = a.pleConvHistoryIn.GetBytes();
         }
+        auto reserve = [](Data &v, size_t bytes) {
+            if (!bytes || bytes > INT_MAX || !Qwen4PrepareDecodeGraphWorkspace(v, INT8, {int(bytes)}, 0))
+                throw std::runtime_error("strict slot storage");
+        };
+        if (drafts) prepareVerify(state);
+        if (multi) {
+            for (int i = 0; i < 2; ++i) {
+                auto &g = *graphs[i];
+                if (i && graphs[1] == graphs[0]) break;
+                reserve(descriptors[i], g.indirectSpecTotalBytes);
+                copy(descriptors[i].cudaData, g.indirectSpecUpload.storage.cudaData, g.indirectSpecTotalBytes);
+            }
+        }
+        if (multi || prefix || drafts) reserve(privateHistory, historyBytes);
+        if (prefix) {
+            size_t bytes = historyBytes + vocab * sizeof(float) + (drafts && !flash ? hiddenBytes + tailBytes : 0);
+            for (auto &v : zeros) bytes += v.second;
+            reserve(snapshot, bytes);
+            prefixIds.resize(m.max_positions);
+        }
         if (!graphs[0]->usePinnedPle) openTable();
-        // Force call_once, tokenizer dictionary lookups and sampling buffers
-        // to be initialized even if warmup used plain greedy generation.
-        // Prime the model's own once flag before the first real prompt.
+        // Prime the tokenizer and sampling paths before the first real prompt.
         m.PromptThinkingMask(std::vector<int>{1});
-        scores.resize(vocab);
-        candidates.resize(vocab);
+        samplingBytes = std::max(FastllmCudaTopKFirstSamplingWorkspaceBytes(1),
+                                 FastllmCudaSamplingSoftmaxWorkspaceSize(1, vocab));
+        reserve(samplingScratch, samplingBytes);
+        reserve(samplingRows, 2 * sizeof(float) * vocab);
+        reserve(samplingParams, sizeof(Sampling));
         blocked.resize(vocab);
         for (int id : m.eos_token_ids) block(id, 1);
         block(m.eos_token_id, 1);
@@ -120,16 +245,38 @@ struct FastQ4Replay final : fastq4::Replay {
         check(cudaDeviceSynchronize());
         reset();
         step(1, true);
+        if (drafts) {
+            check(fastq4Confidence(logitSource, vocab, device+512, reinterpret_cast<float *>(device)));
+            check(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+        // Initialize the sampling kernels and the CUDA runtime before sealing.
+        config.top_k = 20;
+        config.repetition = 1.05f;
+        generated = 1;
+        selectToken(logitSource);
+        generated = 0;
+        config = {};
         preparePrefill(rows, chunk);
     }
+    #include "qwen4_replay_spec.inc"
+    #include "qwen4_replay_flash.inc"
     ~FastQ4Replay() {
         for (auto &p : parts) close(p.fd);
+        if (flashInput) cudaFreeHost(flashInput);
+        if (specInput) cudaFreeHost(specInput);
+        if (verifyInput) cudaFreeHost(verifyInput);
         if (host) cudaFreeHost(host);
         if (hostIds) cudaFreeHost(hostIds);
         if (device) cudaFree(device);
     }
     struct Part { int fd; off_t offset; int64_t end; };
+    struct Sampling {
+        uint64_t seed, offset;
+        int k, ids[64], answer;
+        float temperature, p, factors[64], token;
+    };
     struct Input {
+        Sampling sampling;
         int32_t token, history[2], packet[Graph::packetWords], answer;
     };
     Input *host = nullptr;
@@ -139,8 +286,8 @@ struct FastQ4Replay final : fastq4::Replay {
     int previousToken = -1;
     const ThinkingTokens *thinking = nullptr;
     fastq4::Sample config;
-    std::vector<float> scores;
-    std::vector<std::pair<float,int>> candidates;
+    Data samplingRows, samplingScratch, samplingParams;
+    size_t samplingBytes = 0;
     std::vector<uint8_t> blocked;
     int last[64]{};
     int generated = 0;
@@ -162,8 +309,8 @@ struct FastQ4Replay final : fastq4::Replay {
     std::vector<Part> parts;
     std::vector<std::pair<void *,size_t>> zeros;
     void zero(Data &x) {
-        if (!x.cudaData || !x.GetBytes()) throw std::runtime_error("missing replay state");
-        zeros.emplace_back(x.cudaData, x.GetBytes());
+        if (!x.cudaData || (!x.GetBytes() && !x.expansionBytes)) throw std::runtime_error("missing replay state");
+        zeros.emplace_back(x.cudaData, x.isFake && x.expansionBytes ? x.expansionBytes : x.GetBytes());
     }
     void openTable() {
         auto &table = m.pleNgramDiskWeight;
@@ -210,6 +357,7 @@ struct FastQ4Replay final : fastq4::Replay {
         for (auto &v : zeros) check(cudaMemsetAsync(v.first, 0, v.second, cudaStreamPerThread));
         history = nullptr;
         position = 0;
+        for (auto &v : draftTails) check(cudaMemsetAsync(v.first, 0, v.second, cudaStreamPerThread));
         p1 = p2 = m.eosToken;
     }
     void gather(int token, float *dst, int prev, int before, std::vector<uint8_t> &buf) {
@@ -239,41 +387,34 @@ struct FastQ4Replay final : fastq4::Replay {
             dst += m.ngramHeadDim;
         }
     }
-    // The non-greedy path uses the same top-k, top-p and repeat penalty
-    // as LLMSampling, with a pre-sized candidate array and history ring.
-    int sampleHost(int mask) {
+    // Preserve prompt logits and speculative rows. Combine duplicate IDs
+    // before applying the last-64-token repetition penalty in parallel.
+    void sampleDevice(const float *logits, int mask) {
+        auto &a = host->sampling;
+        a.k = std::clamp(config.top_k, 1, vocab);
+        a.temperature = config.temperature > 0 ? config.temperature : 1.f;
+        a.p = config.top_p;
+        a.seed = (uint64_t(rand()) << 32) | unsigned(rand());
+        a.offset = 0;
+        int n = 0;
         if (config.repetition != 1.f) {
             for (int i = 0; i < std::min(64, generated); ++i) {
-                auto &score = scores[last[i]];
-                score = score < 0 ? score * config.repetition : score / config.repetition;
+                int j = 0;
+                while (j < n && a.ids[j] != last[i]) ++j;
+                if (j == n) { a.ids[n] = last[i]; a.factors[n++] = 1.f; }
+                a.factors[j] *= config.repetition;
             }
         }
-        int k = std::clamp(config.top_k, 1, vocab);
-        float inv = config.temperature > 0 ? 1.f/config.temperature : 1.f;
-        int count = 0;
-        for (int i = 0; i < vocab; ++i) {
-            if (!(blocked[i] & mask) && std::isfinite(scores[i]))
-                candidates[count++] = {-scores[i]*inv, i};
-        }
-        if (!count) fail("no valid candidate");
-        k = std::min(k, count);
-        std::partial_sort(candidates.begin(), candidates.begin()+k, candidates.begin()+count);
-        if (k == 1) return candidates[0].second;
-        float sum = 0;
-        for (int i = 0; i < k; ++i) {
-            scores[i] = expf(candidates[0].first - candidates[i].first);
-            sum += scores[i];
-        }
-        float total = 0;
-        for (int i = 0; i < k; ++i) {
-            scores[i] /= sum;
-            total += scores[i];
-            if (total > config.top_p) { k = i+1; break; }
-        }
-        float pick = (rand() % 10001) * 0.0001f * total;
-        for (int i = 0; i < k-1; ++i)
-            if ((pick -= scores[i]) <= 0) return candidates[i].second;
-        return candidates[k-1].second;
+        auto stream = cudaStreamPerThread;
+        auto *params = static_cast<Sampling *>(samplingParams.cudaData);
+        auto *row = static_cast<float *>(samplingRows.cudaData);
+        check(cudaMemcpyAsync(params, &a, sizeof(a), cudaMemcpyHostToDevice, stream));
+        check(fastq4Filter(logits, row, vocab, reinterpret_cast<const uint8_t *>(device+513), mask));
+        if (!FastllmCudaTopKFirstSamplingToDeviceWithRng(row, row+vocab, &params->temperature,
+                &params->k, &params->p, params->ids, params->factors, n, &params->answer,
+                &params->token, 1, vocab, &params->seed, &params->offset,
+                samplingScratch.cudaData, samplingBytes)) fail("target sampling");
+        check(cudaMemcpyAsync(&host->answer, &params->answer, sizeof(int), cudaMemcpyDeviceToHost, stream));
     }
     void step(int token, bool sample) {
         if (token < 0 || token >= vocab || position >= m.max_positions) fail("token or position out of range");
@@ -306,6 +447,12 @@ struct FastQ4Replay final : fastq4::Replay {
         AdvancePLEHistory(token, m.eosToken, p1, p2);
         ++position;
         check(cudaGraphLaunch(static_cast<cudaGraphExec_t>(g.residentExec), stream));
+        if (flash) appendFlash(g.dflashPreAllKv, position-1, 1);
+        else if (drafts) copy(target.cudaData, g.LayerScratch(m.block_cnt - 1).residual.cudaData, hiddenBytes);
+        if (privateHistory.cudaData) {
+            copy(privateHistory.cudaData, history, historyBytes);
+            history = privateHistory.cudaData;
+        }
         if (!sample) {
             check(cudaStreamSynchronize(stream));
             return;
@@ -313,56 +460,87 @@ struct FastQ4Replay final : fastq4::Replay {
         selectToken(static_cast<const float *>(g.logits.cudaData));
     }
     void selectToken(const float *logits) {
+        logitSource = logits;
         auto stream = cudaStreamPerThread;
         const int mask = (config.force ? 1 : 0) | (thinking ? 2 : 0);
         if (config.top_k == 1 && config.repetition == 1.f) {
             check(fastq4Greedy(logits, vocab, device, device+512,
                            reinterpret_cast<const uint8_t *>(device+513), mask));
             check(cudaMemcpyAsync(&host->answer, device+512, sizeof(int), cudaMemcpyDeviceToHost, stream));
-            check(cudaStreamSynchronize(stream));
-            next = host->answer;
-        } else {
-            check(cudaMemcpyAsync(scores.data(), logits, vocab * sizeof(float),
-                                  cudaMemcpyDeviceToHost, stream));
-            check(cudaStreamSynchronize(stream));
-            next = sampleHost(mask);
-        }
+        } else sampleDevice(logits, mask);
+        check(cudaStreamSynchronize(stream));
+        next = host->answer;
         if (next < 0 || next >= vocab) fail("no valid candidate");
     }
-    int launch(const std::vector<int> &ids, const fastq4::Sample &s) override {
+    int launch(const std::vector<int> &ids, const fastq4::Sample &s, const FastQ4Replay *source) {
         if (left || ids.empty() || s.limit <= 0 || ids.size()+s.limit > size_t(m.max_positions) ||
             !std::isfinite(s.temperature) || s.temperature < 0 || !(s.repetition > 0) ||
             !std::isfinite(s.repetition) || !(s.top_p > 0 && s.top_p <= 1))
             return -1;
-        reset();
+        for (int token : ids) if (unsigned(token) >= unsigned(vocab)) return -1;
+        if (source && source != this) clonePrefix(*source);
+        cached = match(ids);
+        if (cached) {
+            position = cached;
+            p1 = prefixP1;
+            p2 = prefixP2;
+            history = privateHistory.cudaData;
+            checkpoint(false);
+        } else reset();
         generated = 0;
+        pending = tried = accepted = rounds = committed = 0;
+        threshold = cutoff < 0 ? 0.2f : cutoff;
         config = s;
         if (s.temperature == 0) config.top_k = 1;
         else if (s.top_k <= 0) config.top_k = vocab;
         left = s.limit;
         thinking = m.PromptThinkingMask(ids);
+        if (cached && position == ids.size()) selectToken(logitSource);
         for (auto &w : windows) {
+            if (w->start < position) continue;
+            if (w->start != position) break;
+            if (position && history != promptHistory) copy(promptHistory, history, historyBytes);
             if (w->start + w->rows > ids.size()) break;
+            if (drafts && !flash && w->start) runDraft(w->start-1, &ids[w->start], 1, target.cudaData);
             prefill(ids, *w);
         }
-        replayedPrefillRows = position;
-        for (size_t i = position; i < ids.size(); ++i) step(ids[i], i+1 == ids.size());
+        replayedPrefillRows = position - cached;
+        for (size_t i = position; i < ids.size(); ++i) {
+            if (drafts && !flash && i)
+                runDraft(i - 1, &ids[i], 1, target.cudaData);
+            step(ids[i], i+1 == ids.size());
+        }
+        if (!prefixIds.empty() && cached != position) {
+            prefixLength = position;
+            prefixP1 = p1;
+            prefixP2 = p2;
+            std::copy(ids.begin(), ids.end(), prefixIds.begin());
+            checkpoint(true);
+        }
         return 0;
     }
-    int fetch(int *ids, int *stats) override {
-        stats[0] = stats[1] = stats[2] = 0;
-        if (!left) return -1;
-        if (generated) step(previousToken, true);
-        if (!config.force && (blocked[next] & 1)) {
-            left = 0;
+    int fetch(int *ids, int capacity, int *stats) {
+        stats[0] = cached;
+        stats[1] = stats[2] = 0;
+        if (!left) {
+            if (drafts) fprintf(stderr, "fastq4 %s rounds=%d proposed=%d accepted=%d threshold=%.3f\n", flash ? "DFlash2" : "MTP", rounds, tried, accepted, threshold);
             return -1;
         }
-        if (thinking && next == thinking->close) thinking = nullptr;
-        last[generated++ % 64] = previousToken = *ids = next;
-        --left;
-        return 1;
+        if (generated) {
+            if (drafts) {
+                if (!committed) { shifted[0] = previousToken; committed = 1; }
+                const int count = std::min({left, capacity, drafts+1}) - 1;
+                if (count) {
+                    if (flash) proposeFlash(count);
+                    else propose(count);
+                    if (pending) return verify(ids, pending+1);
+                } else if (!flash) runDraft(position-committed, shifted, committed, target.cudaData);
+                committed = 0;
+            }
+            step(previousToken, true);
+        }
+        return emit(ids) ? 1 : -1;
     }
-    void cancel() override { left = 0; }
 
     // The scheduler stays outside the sealed region. The only runtime inputs
     // of each contiguous window are IDs, PLE rows and the preceding KV state.
@@ -530,8 +708,9 @@ struct FastQ4Replay final : fastq4::Replay {
             // Verify the actual device contents after a warm replay. Reuse
             // the sampling buffer before sealing (one read per window).
             if (n > vocab) fail("prefill position capacity");
-            check(cudaMemcpy(scores.data(), window->positions.cudaData, n * sizeof(float), cudaMemcpyDeviceToHost));
-            if (!std::equal(pos.begin(), pos.end(), scores.begin())) fail("invalid prefill positions");
+            std::vector<float> actual(n);
+            check(cudaMemcpy(actual.data(), window->positions.cudaData, n * sizeof(float), cudaMemcpyDeviceToHost));
+            if (actual != pos) fail("invalid prefill positions");
             windows.emplace_back(std::move(window));
             start += n;
         }
@@ -568,6 +747,16 @@ struct FastQ4Replay final : fastq4::Replay {
                 v->pageIndex.resize((w.start + n - 1) / v->pageLen + 1);
             }
         }
+        if (drafts && !flash) {
+            for (auto *v : {&state.mtpState->key, &state.mtpState->value}) {
+                views.saved.emplace_back(v, v->pageIndex);
+                // AcquireServingCache includes the draft lookahead even
+                // with zero appended target rows. Every window has >=16 rows.
+                if (w.start + n - 1 > int64_t(v->pageIndex.size()) * v->pageLen)
+                    fail("MTP prefill page capacity");
+                v->pageIndex.resize((w.start+n-2)/v->pageLen+1);
+            }
+        }
         for (int pass = 0; pass < 2; ++pass) {
             // Rewind logical lengths only. Resizing the KV reservation would
             // release pages already referenced by the resident decode graphs.
@@ -581,6 +770,15 @@ struct FastQ4Replay final : fastq4::Replay {
             const int tail = w.start % m.indexerCompressRatio;
             for (auto &kv : state.indexerTailKeyTensors) kv.second->Resize({tail, m.indexerHeadDim});
             for (auto &kv : state.indexerTailPositionTensors) kv.second->Resize({tail});
+            if (drafts && !flash) {
+                auto &d = *state.mtpState;
+                for (auto *v : {&d.key, &d.value}) {
+                    v->Resize({v->dims[0],w.start,v->dims[2]});
+                    v->lastPageLen = w.start ? (w.start-1)%v->pageLen+1 : 0;
+                }
+                d.attentionState.indexerTailKeyTensors.at(m.block_cnt)->Resize({tail,m.indexerHeadDim});
+                d.attentionState.indexerTailPositionTensors.at(m.block_cnt)->Resize({tail});
+            }
             state.processedTokens.clear();
             state.previousToken1 = state.previousToken2 = m.eosToken;
             state.pleConvHistoryIndex = 0;
@@ -588,7 +786,9 @@ struct FastQ4Replay final : fastq4::Replay {
             check(cudaStreamSynchronize(stream));
             Model::ForwardState f(m, ExecutionMode::Gpu, 1, ids, mask, w.positions, cache, cfg, lastTokens,
                 nullptr, nullptr, nullptr, nullptr, nullptr, false, false, false, &tokens, false, nullptr, nullptr);
+            Data targetHidden;
             f.work->fixedPrefill = true;
+            if (drafts && !flash) f.work->targetMultiHidden = &targetHidden;
             f.work->pleGraphEmbedding.FakeFrom(ple, 0);
             f.work->pleGraphEmbedding.Resize({1, n, m.pleEmbedDim});
             FastllmCudaAllocationRecorder record(pass ? nullptr : &requests);
@@ -611,6 +811,35 @@ struct FastQ4Replay final : fastq4::Replay {
                     throw std::runtime_error(FastllmCudaGraphLastError());
             }
             f.Finish();
+            if (flash) {
+                auto &features = state.mtpState->dflashSession->features;
+                for (auto &feature : features) {
+                    if (feature.dataType != FLOAT16) ToDataType(feature,FLOAT16);
+                }
+                if (!pass && !flash->PreparePrecomputeScratch(0,n,flashComb,flashProj,flashBf16,
+                        flashCtx,flashHalf,flashKvHalf,flashKv))
+                    throw std::runtime_error("DFlash2 prefill workspace");
+                if (!flash->PrecomputeAllKv(0,n,features,flashComb,flashProj,flashBf16,
+                        flashCtx,flashHalf,flashKvHalf,flashKv))
+                    throw std::runtime_error("DFlash2 prefill projection");
+                for (auto &v : features) v.FreeSpace();
+            } else if (drafts) {
+                if (!targetHidden.cudaData || targetHidden.GetBytes() != hiddenBytes * n)
+                    fail("missing MTP prefill features");
+                // Pair target row t with prompt token t+1. Leave the last
+                // row pending for the next window or the first sampled ID.
+                copy(target.cudaData, static_cast<unsigned char *>(targetHidden.cudaData) +
+                     hiddenBytes * (n-1), hiddenBytes);
+                Data features, shiftedIds;
+                features.FakeFrom(targetHidden, 0);
+                features.Resize({1,n-1,m.hcCount*m.embed_dim});
+                shiftedIds.FakeFrom(inputIds, sizeof(float));
+                shiftedIds.Resize({1,n-1});
+                std::vector<int> at(n-1);
+                std::iota(at.begin(),at.end(),w.start);
+                m.RunMtpDraft(*state.mtpState, features, std::vector<int>(n-1,1), at,
+                              nullptr, false, &shiftedIds, nullptr, nullptr, 0, nullptr, nullptr, &w.positions);
+            }
             auto &logits = f.work->logits;
             if (!logits.cudaData || logits.dataType != FLOAT32 || logits.Count(0) != vocab)
                 fail("invalid prefill output");
@@ -623,6 +852,9 @@ struct FastQ4Replay final : fastq4::Replay {
                 fail("invalid prefill history");
             if (out->cudaData != promptHistory)
                 check(cudaMemcpyAsync(promptHistory, out->cudaData, historyBytes, cudaMemcpyDeviceToDevice, stream));
+            // Owned outside ForwardState. Drop this transient before closing
+            // the shared scratch group, just like the model work tensors.
+            targetHidden.FreeSpace();
             if (pass) {
                 session.finish(w, f);
                 check(cudaGraphLaunch(w.exec, stream));
@@ -680,6 +912,7 @@ struct FastQ4Replay final : fastq4::Replay {
                                   cudaMemcpyHostToDevice, stream));
         }
         check(cudaGraphLaunch(w.exec, stream));
+        if (flash) appendFlash(flashKv,position,w.rows);
         position += w.rows;
         history = promptHistory;
         if (position == ids.size()) selectToken(static_cast<const float *>(promptLogits.cudaData));
@@ -687,6 +920,66 @@ struct FastQ4Replay final : fastq4::Replay {
     }
 };
 }
-std::unique_ptr<fastq4::Replay> fastq4::prepareReplay(fastllm::Qwen4ExpModel &model, int rows, int chunk) {
-    return std::make_unique<fastllm::FastQ4Replay>(model, rows, chunk);
+namespace fastq4 {
+// One submission thread owns the per-thread CUDA stream. Handles can be
+// interleaved, but a caller cannot fetch from a slot after it was recycled.
+class ReplaySlots final : public Replay {
+    using Slot = fastllm::FastQ4Replay;
+    std::vector<std::unique_ptr<Slot>> slots;
+    Slot *bound = nullptr;
+    int nextHandle = 0;
+    Slot *find(int h) {
+        if (h >= 0) for (auto &p : slots) if (p->handle == h) return p.get();
+        return nullptr;
+    }
+    void bind(Slot *s) {
+        if (bound != s) s->bind();
+        bound = s;
+    }
+public:
+    ReplaySlots(fastllm::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix, int drafts, float threshold) {
+        if (int64_t(m.max_positions) * count > m.tokensLimit)
+            throw std::runtime_error("insufficient strict KV pool for batch times context");
+        for (int i = 0; i < count; ++i)
+            slots.emplace_back(new Slot(m, rows, chunk, count > 1, prefix, drafts, threshold));
+    }
+    int launch(const std::vector<int> &ids, const Sample &cfg) override {
+        Slot *s = nullptr, *source = nullptr;
+        int best = 0, local = -1;
+        for (auto &p : slots) {
+            const int matched = p->match(ids);
+            if (matched > best) { source = p.get(); best = matched; }
+            if (p->handle < 0 && (matched > local ||
+                    (matched == local && s && p->prefixLength < s->prefixLength))) {
+                s = p.get();
+                local = matched;
+            }
+        }
+        if (!s) return -1;
+        bind(s);
+        if (s->launch(ids, cfg, best > local ? source : nullptr) < 0) return -1;
+        replayedPrefillRows = s->replayedPrefillRows;
+        while (find(nextHandle)) nextHandle = nextHandle == INT_MAX ? 0 : nextHandle + 1;
+        s->handle = nextHandle;
+        nextHandle = nextHandle == INT_MAX ? 0 : nextHandle + 1;
+        return s->handle;
+    }
+    int fetch(int h, int *out, int capacity, int *stats) override {
+        Slot *s = find(h);
+        if (!s) return -1;
+        bind(s);
+        int n = s->fetch(out, capacity, stats);
+        if (n < 0) cancel(h);
+        return n;
+    }
+    void cancel(int h) override {
+        if (Slot *s = find(h)) {
+            s->left = 0;
+            s->handle = -1;
+        }
+    }
+};
+std::unique_ptr<Replay> prepareReplay(fastllm::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix, int drafts, float threshold) {
+    return std::make_unique<ReplaySlots>(m, rows, chunk, count, prefix, drafts, threshold);
+}
 }

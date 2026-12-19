@@ -1316,7 +1316,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             rows >= 1 && rows <= (threadTpRank < 0 && frames.size() == 1 ? 8 : 64);
         for (size_t i = 0; i < frames.size() && allVerifyWithDFlash; ++i) {
             const auto *w = frames[i]->work.get();
-            if (!w->verificationCapture || !w->requestState || !w->requestState->mtpState ||
+            if ((!w->verificationCapture && !strictFlashTail) || !w->requestState || !w->requestState->mtpState ||
                 !w->requestState->mtpState->dflashSession) {
                 allVerifyWithDFlash = false;
             }

@@ -12,5 +12,6 @@ struct Options {
     int runs = 1, parallel = 1, port = 0;
 };
 void serve(const Options &, Engine &, const Tokenizer &, const std::function<void()> &warm);
+int strictService(const Options &);
 void reportMemory();
 }

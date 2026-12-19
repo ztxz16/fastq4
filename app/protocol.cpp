@@ -18,8 +18,8 @@ std::string literal(const Json &v) {
 std::vector<std::string> schemas(const Json &body) {
     auto &choice=body["tool_choice"];
     if (choice == "none") return {};
-    if (!choice.is_null() && choice != "auto")
-        throw std::invalid_argument("supported tool_choice values are auto and none");
+    if (!choice.is_null() && choice != "auto" && choice != "required")
+        throw std::invalid_argument("invalid tool_choice");
     const auto &items = body["tools"];
     if (!items.is_null() && !items.is_array()) throw std::invalid_argument("expected tools array");
     std::vector<std::string> out;
@@ -50,7 +50,7 @@ std::string toolBody(const Json &call) {
 
 // Consume the bytes between two *token* boundaries. Text resembling a tag
 // in a normal response or in a reasoning block does not open a tool call.
-Json parseTool(std::string_view text, const std::string &id) {
+Json parseTool(std::string_view text, const std::string &id, const Json &body) {
     auto eat = [&](std::string_view word) {
         if (text.substr(0,word.size())!=word) return false;
         text.remove_prefix(word.size());
@@ -67,11 +67,20 @@ Json parseTool(std::string_view text, const std::string &id) {
     std::string fn;
     eat("\n");
     if (!eat("<function=") || !field(">\n",fn) || fn.empty()) return {};
+    Json properties;
+    for (const auto &tool : body["tools"].array_items()) {
+        if (tool["function"]["name"] == fn)
+            properties = tool["function"]["parameters"]["properties"];
+    }
     while (eat("<parameter=")) {
         std::string key, value, error;
         if (!field(">\n",key) || key.empty() || !field("\n</parameter>\n",value)) return {};
         Json parsed=Json::parse(value,error);
-        args.emplace(key,error.empty()?parsed:Json(value));
+        // XML parameters have no quotes around string values. Preserve
+        // numeric-looking strings and literals such as "true" as text.
+        if (!error.empty() || (properties[key]["type"]=="string" && !parsed.is_string()))
+            parsed = Json(value);
+        if (!args.emplace(key,parsed).second) return {};
     }
     if (!eat("</function>") || (!text.empty() && text!="\n")) return {};
     return Obj{{"type","function"},{"id",id},{"function",Obj{{"name",fn},{"arguments",Json(args).dump()}}}};
@@ -92,7 +101,8 @@ void Stop::append(std::string_view bytes, std::string &out) {
     held += bytes;
     size_t end=held.npos, keep=0;
     for (auto &s : strings) {
-        end=std::min(end,held.find(s));
+        auto where=held.find(s);
+        if (where<end) { end=where; matched=s; }
         for (size_t n=std::min(s.size()-1,held.size()); n>keep; --n) {
             if (held.compare(held.size()-n,n,s,0,n)==0) { keep=n; break; }
         }

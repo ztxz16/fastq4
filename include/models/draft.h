@@ -143,6 +143,8 @@ namespace fastllm {
                                          bool tp4FcSharded = false);
         bool HasDFlashWeights() const;
         int DFlashDraftsPerStep() const;
+        // Borrowed for the lifetime of the sealed, single-device scheduler.
+        void *PrepareReplayProposal(DFlashContext &context, void *&packet);
         void PrepareDFlashWeightsForDevice(int device);
         void PrepareDFlashBackboneTensorParallelWeights(int device);
         bool PrepareDFlashDraftShortlist(const std::vector<int> &devices);

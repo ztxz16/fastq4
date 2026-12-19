@@ -88,7 +88,10 @@ __global__ void DFlashSelectPath(const float2 * __restrict__ candidates, const f
             prob = __fmul_rn(prob, __fdiv_rn(1.f, sum));
             sProb[lane] = prob;
             __syncwarp();
-            if (lane == 0) {
+            if (request->greedyConfidence) {
+                prev = __ffs(__ballot_sync(0xffffffffu, lane < topK && s == best)) - 1;
+                if (prev < 0) { prev = 0; validScore = false; }
+            } else if (lane == 0) {
                 float cumulative = 0.f;
                 int chosen = topK - 1;
                 const float u = request->uniforms[pos];

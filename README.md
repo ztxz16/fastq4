@@ -1,10 +1,10 @@
 # fastq4
 
-只提供 Qwen4-Exp / Qwen3.8-Flash-Next 的独立 C++ / CUDA 推理程序。命令行、分词、图像与视频处理、HTTP、调度和推理都在同一进程内完成。构建和运行不依赖 Python、PyTorch、Triton、原 FastLLM 安装或旁边的仓库。一个进程加载一个模型，切换模型请重新启动进程。
+只提供 Qwen4-Exp / Qwen3.8-Flash-Next 的独立 C++ / CUDA 推理程序。命令行、分词、图像与视频处理、HTTP、调度和推理均由原生代码实现。严格 HTTP 服务将分词和网络处理放在单独的子进程。构建和运行不依赖 Python、PyTorch、Triton、原 FastLLM 安装或旁边的仓库。一个进程加载一个模型，切换模型请重新启动进程。
 
 这个版本从 FastLLM 提取 Qwen4 的执行路径，保留已优化的底层算子。新入口见 [app/main.cpp](app/main.cpp)，来源见 [NOTICE.md](NOTICE.md)。
 
-**默认启用严格内存模式。** 单卡文本推理使用固定的 CUDA 图和缓冲区，封存后不允许借用内存池。各 SM 均按提示长度尝试预捕获多行预填充图。需要推测解码、服务或并行时须显式传入 `--pooled-memory`。两种模式的内存保证和性能不同，详见[内存契约](#内存契约)。
+**默认启用严格内存模式。** 单卡文本推理使用固定的 CUDA 图和缓冲区，封存后不允许借用内存池。各 SM 均按提示长度尝试预捕获多行预填充图。文本推测解码、固定并发槽位、前缀缓存和 HTTP 推理都能使用严格模式。需要连续合批、模型并行、CPU 专家计算或多模态时，显式传入 `--pooled-memory`。两种模式的内存保证和性能不同，详见[内存契约](#内存契约)。
 
 ## 快速开始
 
@@ -34,10 +34,10 @@ Q=./dist/bin/fastq4
 "$Q" "$MODEL" --raw --file input.txt --encode-only
 "$Q" "$MODEL" --pooled-memory --prompt '描述图片。' --image sample.png --effort off
 "$Q" "$MODEL" --pooled-memory --video clip.mp4 --prompt '描述画面变化。' --effort off
-"$Q" "$MODEL" --pooled-memory --projection fp8 --precision w4a4 --threads 24 \
+"$Q" "$MODEL" --projection fp8 --precision w4a4 --threads 24 \
   --prompt '从 1 开始列出自然数' --effort off --bench 128 --runs 7
-"$Q" "$MODEL" --pooled-memory --mtp 3 --draft-min-p auto --prefix --context 65536 \
-  --batch 8 --serve 8000 --model-name qwen4
+"$Q" "$MODEL" --mtp 3 --draft-min-p auto --prefix --context 32768 \
+  --batch 2 --serve 8000 --model-name qwen4
 ```
 
 最后一条命令默认监听 `127.0.0.1`。启动日志中的 `fastq4 serving` 表示预热和内存封存均已完成。另开终端运行下面的请求。
@@ -49,7 +49,11 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4","messages":[{"role":"user","content":"三加五等于几？只回答数字。"}],"temperature":0,"chat_template_kwargs":{"enable_thinking":false},"max_tokens":32}'
 ```
 
-接口支持 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions` 和 `POST /v1/completions`。支持流式 SSE、`stream_options.include_usage`、历史消息、思考内容、自动工具调用、工具返回、停止字符串和前缀用量。`tool_choice` 接受 `auto`、`none`。图文 HTTP 请求使用 `image_url.url` 的内联 data URI，启动时需给出 `--image-patches`，例如 `1024`。请求体上限 4 MiB。服务面向本机，未内置鉴权或 TLS。
+接口支持 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions` 和 `POST /v1/completions`。支持流式 SSE、`stream_options.include_usage`、历史消息、思考内容、自动工具调用、工具返回、停止字符串和前缀用量。另有无状态的 `POST /v1/responses` 和 `POST /v1/messages`，可传文本、思考设置、函数调用历史和工具结果，支持流式和非流式输出。Responses 不提供会话持久化、后台执行或托管工具。
+
+`tool_choice` 支持 `auto`、`none`、`required` 和指定函数，也识别 Messages 的 `any`、`tool`。指定函数时只把对应定义交给模型。输出前校验声明、并行调用限制、参数基本类型、必填项、枚举和额外字段。需要工具却未生成有效调用时，服务报告错误。这里没有逐 token 语法约束，不保证支持完整的 JSON Schema。服务不会执行工具。
+
+图文 HTTP 请求使用 `image_url.url` 的内联 data URI，启动时需给出 `--pooled-memory --image-patches`，例如 `1024`。请求体上限 4 MiB。服务面向本机，未内置鉴权或 TLS。
 
 视频按每秒 2 帧均匀采样，最多 768 帧，每两帧生成一个带时间戳的视觉块。HTTP 的用户消息中可将下列对象作为 content 数组的一项。每帧使用完整 PNG 或 JPEG data URI，尺寸一致，fps 为原始帧率，默认 24。HTTP 仅接收内联媒体，不能读取客户端指定的路径。单请求至多 8 项媒体，解码后的 RGB 合计上限 48 MiB。服务的 `--image-patches` 约束单个视觉项的整个网格。分辨率较大的视频会按预算缩小。当前按恒定帧率近似时间，无音频处理。
 
@@ -61,14 +65,15 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 ## 选择计算路径
 
-下表列出全功能调度器的选项。涉及 HTTP、图像或视频、合批、前缀缓存、MTP、DFlash2、多卡、混推、KV 卸载、BF16 激活或关闭图时，命令行需加 `--pooled-memory`。默认严格模式只支持单卡、单请求、全 GPU 专家、FP16 激活和可完整回放的文本图。自动放置若选中混推，将在封存前报错。
+严格模式使用一张计算卡、FP16 激活、常驻 KV 和完整解码图。CPU 或磁盘专家计算、连续合批、TP、PP、DP、EP、多模态、KV 卸载、BF16 激活和关闭图仍需显式指定 `--pooled-memory`。
 
 | 目的 | 参数与边界 |
 |---|---|
 | 单卡自动 | 默认按可用显存估计专家放置。`--gpu-mib 11264` 可指定估算目标，非硬上限。`--moe cuda:0` 显式全卡专家。 |
+| 借用显存或主存 | 严格 Auto 对支持直接加载的 safetensors 专家，在预算不足时用固定页锁定主存。可指定 `--expert-peer 1` 使用支持 P2P 的第二张可见卡。计算保留在主卡。实测 NVFP4 和 FP8，NVFP4 借存仅启用 SM120 的直接布局。GGUF 借存仍需兼容模式。 |
 | NVFP4 | SM120 下识别到 NVFP4 时默认投影用 FP8、预填充用 Ordered。`--projection fp8 --precision w4a4` 启用快速路径。另有 `--precision w4a8`。 |
 | FP8 或 GGUF | FP8 直接传模型目录。GGUF 传文件或分片首文件，并给 `--tokenizer DIR`。可用 `--mtp-file FILE`、`--vision FILE` 加载配套权重。 |
-| MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 在采样时自适应。 |
+| MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 自动调节。 |
 | DFlash2 | `--dflash DIR --block 8 --draft-min-p auto`，与 MTP 二选一。接受率依赖输入。 |
 | 合批、前缀、长上下文 | `--batch 8 --prefix --context 65536 --chunk 4096`。`--parallel 8` 在基准测试中同时启动八个请求。`--context` 约束输入加输出。 |
 | KV | `--kv fp16`、`bf16` 或 `fp8`。`--resident 8192` 指定常驻 token 数，`--kv-mib` 指定预算，两者互斥。 |
@@ -77,7 +82,7 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 | 双卡 | 先设置 `CUDA_VISIBLE_DEVICES=0,1`。`--tp 2`、`--tp 2 --ep 2`、`--tp 2 --dp 2` 或 `--pp 2`。TP 与 PP 互斥。DP2 限文本、GPU 专家、本地 KV，支持普通或 DFlash 解码，禁用前缀。 |
 | 调试 | `--no-graph` 关闭 CUDA Graph，`--kernel-tune quick --kernel-profile profile.json` 测量并写出配置，`--kernel-tune cache --kernel-profile profile.json` 复用。 |
 
-`--draft-min-p auto` 沿用原版行为。普通贪心解码继续用固定最大草稿窗口。要运行自适应对照，在单卡命令中同时传 `--top-k 20 --top-p 0.95 --temperature 1`，并检查请求没有再次把温度改为零。
+严格模式预捕获不同验证长度。`--draft-min-p 0` 使用完整可用窗口，正数按草稿置信度截断，`auto` 根据接受情况调节阈值。MTP 和 DFlash2 都选高概率草稿，验证时按目标模型分布依次取样，命中后继续，未命中时输出目标 token。严格 DFlash2 依赖可捕获的 GPU 选择器，块长上限为 8。兼容模式沿用原调度器，普通贪心解码仍用固定最大窗口。要运行自适应对照，在单卡命令中同时传 `--top-k 20 --top-p 0.95 --temperature 1`，并检查请求没有再次把温度改为零。
 
 ## 迭代与测试
 
@@ -95,7 +100,7 @@ ninja -C build
 CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 ```
 
-开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。无 GPU 时可加 `-E packing` 运行纯主机测试。
+开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。权重包含 MTP 时可配置 `-DFASTQ4_TEST_MTP=ON`，另可设置 `-DFASTQ4_TEST_DRAFT=/path/to/Dflash2` 测试外部草稿。无 GPU 时可加 `-E packing` 运行纯主机测试。
 
 - `app/` 是命令行、HTTP、分词器和推理接口。改协议不需要编译 CUDA。`app/engine.cpp` 把参数转为后端配置。
 - `src/weights/` 负责放置估算、文件读取、逐张量计划和投影转换。`src/model.cpp` 处理权重映射，模型只保留 Qwen4。不同厂商导出和不匹配布局保留兼容读取。
@@ -104,17 +109,21 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 
 ## 内存契约
 
-加载阶段先为可直接放置的权重确定目标及偏移。按文件和偏移排序，4 MiB 合并读取，最多 16 个读线程，每线程两套页锁定窗口和异步 CUDA 流。单一连续 CPU 区间直接 `pread` 到目标。GPU 经固定窗口上传到最终地址，gate/up 直接写入合并后的对应区间，符合条件的 NVFP4 在卡上重排。主机专家分批交给混推布局转换器，限制临时占用。日志 `fastq4 direct import` 显示实际走该路径的张量、字节和线程数。TP、GGUF、部分转换与其他特殊布局仍有中间步骤。磁盘模式的 PLE 大表按需读取，首次请求可能承担缺页和 I/O。
+加载阶段先为可直接放置的权重确定目标及偏移。按文件和偏移排序，4 MiB 合并读取，最多 16 个读线程，每线程两套页锁定窗口和异步 CUDA 流。单一连续 CPU 区间直接 `pread` 到目标。GPU 经固定窗口上传到最终地址，gate/up 直接写入合并后的对应区间，符合条件的 NVFP4 在卡上重排。兼容模式的主机专家分批交给混推布局转换器。严格模式的 NVFP4 映射权重最多用 64 MiB 临时显存分批重排，按连续区间回传。日志 `fastq4 direct import` 显示实际走该路径的张量、字节和线程数。TP、GGUF、部分转换与其他特殊布局仍有中间步骤。磁盘模式的 PLE 大表按需读取，首次请求可能承担缺页和 I/O。
 
 ### 严格模式
 
-默认启用，也可显式传入 `--strict-memory`。命令行分词在预热前完成。预热只用输入长度规划图，使用占位数据运行，实际输入在封存后处理。解码图、KV 页表、GDN 和 PLE 状态、主机输入区、采样数组和输出区均在封存前绑定。每次请求从位置零开始，在上下文长度越过索引预算时切换 QSA 图。磁盘 PLE 使用预先打开的文件和固定行缓冲。推理入口见 [qwen4_replay.inc](src/models/qwen4_replay.inc)。严格模式所需的解码图或配置不受支持时启动失败，程序不会自动切换到兼容模式。
+默认启用，也可显式传入 `--strict-memory`。命令行分词在预热前完成。预热只用输入长度规划图，使用占位数据运行，实际输入在封存后处理。解码图、KV 页表、GDN 和 PLE 状态、主机输入区、采样数组和输出区均在封存前绑定。未命中前缀时从位置零开始，在上下文长度越过索引预算时切换 QSA 图。磁盘 PLE 使用预先打开的文件和固定行缓冲。推理入口见 [qwen4_replay.inc](src/models/qwen4_replay.inc)。严格模式所需的解码图或配置不受支持时启动失败，程序不会自动切换到兼容模式。
 
 严格模式的命令行按输入分词结果自动设置 `Plan::prefillRows`。嵌入调用可在创建引擎前将它设为预计的提示长度。每个窗口最多取 `min(--chunk, 4096)` 行，最多预捕获 32 个窗口。每个窗口保存独立的绝对位置和注意力调度表，顺序回放时共享临时缓冲区。磁盘 PLE 由已有线程池分段读取。冷启动和额外常驻显存随图数量增加。每个窗口先用占位输入运行，记录所需空间，再捕获、检查节点、实例化并试回放。图内只允许内核、设备间复制、清零和空节点。若某个窗口依赖主机专家路由或无法安全捕获，预热日志会输出 `strict prefill fallback` 及原因。引擎保留通过检查的前缀图，从第一个未覆盖的位置开始使用常驻单 token 图。未规划的长度、无法完整使用的窗口和少于 16 行的尾部也使用该路径。执行失败或持久状态地址变化仍会报错。
 
 `fastq4 strict prefill` 记录预热时图覆盖的行数、宽度和图数。嵌入调用可用 `Engine::replayedPrefillRows()` 查询最近一次成功启动请求中实际由多行图处理的行数。各架构按能力选择 GDN、PLE 和专家计算内核。
 
-封存对进程内全部线程生效。受保护的分配请求会立即打印 `fastq4 FATAL allocation after seal`、接口名和大小，再执行 `_exit(86)`。不重试、不借池、不运行清理回调。禁止第二次封存。封存前分配的内存仍可释放。
+`--batch N` 按每个请求的 `--context` 预留 N 份独立状态。多个句柄由同一推理线程交替推进，当前没有将这些请求合成一次 GPU 前向。`--prefix` 为每个槽保留上一个完整提示的快照，命中要求该提示是新输入的起始部分。优先选最长匹配。另一请求占用匹配槽时，复制提示 KV、压缩索引、递归状态和草稿历史到空闲槽。不会复用已经生成的答案。上下文、并发和草稿窗口都会影响常驻显存。估计预算仍要留驱动和工作区余量。
+
+严格 HTTP 在引擎初始化前启动前端子进程，通过本地套接字传递 token 和固定大小的指令。推理进程封存，网络、JSON 和分词子进程仍可分配内存。服务每槽预捕获最多 8 个窗口，每窗最多 256 行。超出覆盖范围、长度不对齐或缓存命中后错过窗口起点时，剩余预填充以单 token 图执行。长提示和高并发吞吐优先的场合可显式选择兼容模式。
+
+封存对推理进程内全部线程生效。受保护的分配请求会立即打印 `fastq4 FATAL allocation after seal`、接口名和大小，再执行 `_exit(86)`。不重试、不借池、不运行清理回调。禁止第二次封存。封存前分配的内存仍可释放。
 
 - [memory.cpp](app/memory.cpp) 通过链接器保护直接调用的 C、NUMA 和 CUDA 接口，覆盖常规、数组、对齐及 nothrow 形式的 C++ new。页锁定临时区、后端 CUDA 分配器及工作区的借用入口也会拒绝请求。
 - [indirect.cpp](app/indirect.cpp) 拦截经 ELF 公开符号调用的 malloc 家族、mmap、mmap64、mremap，以及 [cuda_alloc.inc](app/cuda_alloc.inc) 中的 CUDA Runtime 和 Driver 分配接口。直接调用者落在加载的 CUDA 驱动可执行段时，允许驱动自身的内部分配，单独统计为 `driver`。应用调用 cuMemAlloc 等驱动接口仍会被拦截。没有整线程或整个 CUDA 调用期间的豁免。

@@ -2435,7 +2435,7 @@ namespace fastllm {
             Data &scComb, Data &scProj, Data &scProjBf16,
             Data &scCtx, Data &scHalf, Data &scAllKvFp16,
             Data &outAllKv) {
-        if (rows <= 0 || rows > 64 || dflashTargetLayerIds.empty()) return false;
+        if (rows <= 0 || rows > 4096 || dflashTargetLayerIds.empty()) return false;
         PrepareDFlashWeightsForDevice(device);
         PrepareDFlashRotary(device);
         auto fcIt = weight.weight.find("dflash.fc.weight");
@@ -2508,7 +2508,7 @@ namespace fastllm {
             Data &scCtx, Data &scHalf, Data &scAllKvFp16,
             Data &outAllKv,
             bool tp4FcSharded) {
-        if (rows <= 0 || rows > 64 || features.size() != dflashTargetLayerIds.size()) return false;
+        if (rows <= 0 || rows > 4096 || features.size() != dflashTargetLayerIds.size()) return false;
         auto fcIt = weight.weight.find("dflash.fc.weight");
         auto normIt = weight.weight.find("dflash.hidden_norm.weight");
         auto allKvIt = weight.weight.find("dflash.all_kv.weight");
@@ -4356,6 +4356,26 @@ namespace fastllm {
             FastllmCudaSyncCurrentThreadStream();
             candidateTopK.ToDevice(DataDevice::CPU);
         }
+    }
+
+    void *DraftWeights::PrepareReplayProposal(DFlashContext &context, void *&packet) {
+        GenerationConfig sample;
+        sample.top_k = 20;
+        sample.temperature = 1;
+        sample.do_sample = true;
+        for (int i=0; i<3; ++i) {
+            DFlashDraftBatchAsync pending;
+            RunDFlashDraftBatch(0, {0}, {1}, {&sample}, {&context}, &pending);
+            if (pending.active) FinishDFlashDraftBatchAsync(pending);
+            ClearDFlashDeviceProposalPending(context);
+        }
+        auto &g = GetQwen35CudaGraphWorkspace(this, 0).dflashBatches[{1,dflashRuntimeBlockSize}];
+        if (!g || !g->proposal.exec ||
+            g->kvViews.GetBytes() != sizeof(FastllmDFlashKvView)*dflashLayers +
+                2*dflashCheckpointBlockSize*sizeof(float) + sizeof(FastllmDFlashSelection))
+            throw std::runtime_error("strict DFlash requires the full GPU selector graph");
+        packet = g->kvViews.cudaData;
+        return g->proposal.exec;
     }
 
     std::vector<int> DraftWeights::RunDFlashDraft(

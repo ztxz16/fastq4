@@ -7977,7 +7977,8 @@ namespace fastllm {
             Data *sampledTokenValues,
             int sampledTokenOffset,
             float *topProbability,
-            std::mutex *embeddingMutex) {
+            std::mutex *embeddingMutex,
+            const Data *fixedPositions) {
         // Rejection replay can finish on an earlier pipeline device.
         ApplyDeviceMap(this->deviceMap, this->block_cnt, this->block_cnt);
         const int sequence = (int)inputTokens.size();
@@ -8003,19 +8004,25 @@ namespace fastllm {
         Data *tokenIds = &hostTokenIds;
         if (deviceTokenIds != nullptr) {
             AssertInFastLLM(
-                sequence == 1 &&
+                (sequence == 1 || fixedPositions) &&
                 deviceTokenIds->dataType == DataType::FLOAT32 &&
                 deviceTokenIds->dataDevice == DataDevice::CUDA &&
                 deviceTokenIds->cudaData != nullptr &&
-                deviceTokenIds->Count(0) >= 1,
+                deviceTokenIds->Count(0) >= uint64_t(sequence),
                 "Qwen4-Exp MTP received an invalid device token.");
             tokenIdsView.FakeFrom(*deviceTokenIds, 0);
-            tokenIdsView.Resize({1, 1});
+            tokenIdsView.Resize({1, sequence});
             tokenIdsView.dataDeviceIds = deviceTokenIds->dataDeviceIds;
             tokenIds = &tokenIdsView;
         }
-        Data mtpPositionIds(
-            DataType::FLOAT32, {axes, sequence}, positionValues);
+        Data mtpPositionIds;
+        if (fixedPositions) {
+            if (!FastQ4FixedPrefillCapture() || axes != 1 || sampleToken || nextMultiHidden ||
+                !fixedPositions->cudaData || fixedPositions->Count(0) < uint64_t(sequence))
+                throw std::runtime_error("invalid MTP prefill view");
+            mtpPositionIds.FakeFrom(*fixedPositions, 0);
+            mtpPositionIds.Resize({1,sequence});
+        } else mtpPositionIds.CopyFrom(Data(DataType::FLOAT32, {axes, sequence}, positionValues));
 
         MtpDraftCudaGraphState::Segment *draftGraphSegment = nullptr;
         std::unique_lock<std::mutex> draftGraphLock;
@@ -12063,7 +12070,10 @@ namespace fastllm {
         requestState->causalServingCache |= generationConfig.causalServingCache || autoWarmupRunning.load();
         if (requestState->mtpState)
             requestState->mtpState->attentionState.causalServingCache = requestState->causalServingCache;
-        if (!prefill) AcquireServingCache(pastKeyValues, *requestState, inputIds.dims[1], pages);
+        // Fixed replay already owns all prompt and lookahead pages. Bind
+        // views for this window without appending a second speculative tail.
+        if (!prefill) AcquireServingCache(pastKeyValues, *requestState,
+                                         f.fixedPrefill ? 0 : inputIds.dims[1], pages);
         // Bind only after this forward owns all its KV pages. TP workers
         // with different local placements must make the same decision.
         if (f.graphMode == ExecutionMode::Hybrid && !pages && !prefill && attentionDpRank < 0 &&
@@ -13293,6 +13303,7 @@ namespace fastllm {
         }
     }
 
+static thread_local bool strictFlashTail = false;
 #include "qwen4_exp_batch.inc"
 #include "qwen4_exp_dp.inc"
 

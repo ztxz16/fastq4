@@ -29,5 +29,44 @@ int main() {
     assert(parseTool("\n<function=unfinished>", "id").is_null());
     assert(schemas(Obj{{"tools",Json::array{fn}}}).size()==1);
     assert(schemas(Obj{{"tools",Json::array{fn}},{"tool_choice","none"}}).empty());
+    auto json = [](const std::string &input) {
+        std::string err;
+        auto result = Json::parse(input, err);
+        assert(err.empty());
+        return result;
+    };
+    auto reject = [](auto run) {
+        try { run(); assert(false); } catch (const std::invalid_argument &) {}
+    };
+    auto response = normalize(json(R"({
+        "instructions":"system", "input":"lookup", "max_output_tokens":17,
+        "tools":[{"type":"function","name":"other"},{"type":"function","name":"lookup",
+            "parameters":{"type":"object","properties":{"zip":{"type":"string"},
+                "days":{"type":"integer","enum":[1,2]}},"required":["zip"],"additionalProperties":false}}],
+        "tool_choice":{"type":"function","name":"lookup"},"parallel_tool_calls":false})"), Api::Responses);
+    assert(response["messages"][1]["content"]=="lookup" && response["max_tokens"]==17);
+    assert(response["tool_choice"]=="required" && schemas(response).size()==1);
+    auto check = [&](const std::string &input, size_t i=0) {
+        auto call = parseTool(toolBody(Obj{{"name","lookup"},{"arguments",input}}),"id",response);
+        return validateCall(response,call,i);
+    };
+    auto zip = check(R"({"zip":"123","days":1})");
+    assert(json(zip["function"]["arguments"].string_value())["zip"]=="123");
+    reject([&]{ check("{}"); });
+    reject([&]{ check(R"({"zip":"z","days":2.5})"); });
+    reject([&]{ check(R"({"zip":"z","days":3})"); });
+    reject([&]{ check(R"({"zip":"z","extra":false})"); });
+    reject([&]{ check(R"({"zip":"z"})",1); });
+    reject([&]{ validateCall(response, parsed, 0); });
+    reject([&]{ normalize(Obj{{"store",true},{"input","a"}}, Api::Responses); });
+    reject([&]{ normalize(Obj{{"tool_choice","required"}}, Api::Chat); });
+    auto msg=normalize(json(R"({"max_tokens":32,"system":"bot","messages":[{"role":"user","content":"test"}],
+        "tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"},
+        "stop_sequences":["end"]})"), Api::Messages);
+    assert(msg["tool_choice"]=="required" && msg["stop"][0]=="end");
+    assert(msg["tools"][0]["function"]["parameters"]["type"]=="object");
+    auto continuation=normalize(json(R"({"input":[{"type":"function_call","name":"lookup","arguments":"{}"},
+        {"type":"function_call_output","output":"ok"}]})"), Api::Responses);
+    assert(continuation["messages"][0]["role"]=="assistant" && continuation["messages"][1]["role"]=="tool");
     try { Stop invalid(""); assert(false); } catch (const std::invalid_argument &) {}
 }

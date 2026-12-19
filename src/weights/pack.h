@@ -8,6 +8,7 @@ struct Planar {
     unsigned char *base;
     int rows, cols;
     float first, second;
+    unsigned char *host = nullptr; // mapped allocation for bulk staging at load time
 };
 bool packExperts(const std::vector<Planar> &all);
 }

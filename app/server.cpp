@@ -4,11 +4,15 @@
 #include <atomic>
 #include <cmath>
 #include "protocol.h"
+#include "events.h"
 #include <cstdio>
 #include <ctime>
 #include <algorithm>
 #include <thread>
 #include <future>
+#include <mutex>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 
 namespace fastq4 {
 namespace {
@@ -130,12 +134,17 @@ bool completeUtf8(const std::string &s) {
     size_t bytes = first < 0xc0 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
     return s.size() - start >= bytes;
 }
+struct Remote;
+void report(Engine &);
+void report(Remote &);
+template<class Backend>
 struct RequestGuard {
-    Engine &engine;
+    Backend &engine;
     int handle;
     ~RequestGuard() { if (handle >= 0) engine.cancel(handle); }
 };
-void handle(const Socket &client, const Options &o, Engine &engine, const Tokenizer &tok) {
+template<class Backend>
+void handle(const Socket &client, const Options &o, Backend &engine, const Tokenizer &tok) {
     http::Request req(client);
     if (req.action == "GET /health") {
         client.reply("200 OK", R"({"status":"ok"})");
@@ -146,7 +155,11 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
             {"id",o.modelName},{"object","model"},{"owned_by","local"}}}}}).dump());
         return;
     }
-    const bool chat = req.action == "POST /v1/chat/completions";
+    using protocol::Api;
+    const auto api = req.action == "POST /v1/responses" ? Api::Responses :
+        req.action == "POST /v1/messages" ? Api::Messages : Api::Chat;
+    const bool adapted = api != Api::Chat;
+    const bool chat = adapted || req.action == "POST /v1/chat/completions";
     if (!chat && req.action != "POST /v1/completions") {
         client.reply("404 Not Found", error("unknown endpoint").dump());
         return;
@@ -154,6 +167,8 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
     std::string err;
     J body = J::parse(req.body, err);
     if (!err.empty() || !body.is_object()) throw std::invalid_argument("expected JSON object");
+    if (chat) body = protocol::normalize(body, api);
+    if (!body["stream"].is_null() && !body["stream"].is_bool()) throw std::invalid_argument("stream must be boolean");
     auto sample = sampling(o, body);
     protocol::Stop stop(body["stop"]);
     const bool tools = chat && !body["tools"].array_items().empty() && body["tool_choice"] != "none";
@@ -164,8 +179,10 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
         throw std::invalid_argument("empty prompt or context limit exceeded");
     bool stream = body["stream"].bool_value();
     bool reasoning = chat && effort != "off";
-    std::string id = (chat ? "chatcmpl-" : "cmpl-") + std::to_string(++requests);
+    std::string id = (api == Api::Responses ? "resp_" : api == Api::Messages ? "msg_" :
+        chat ? "chatcmpl-" : "cmpl-") + std::to_string(++requests);
     long long created = std::time(nullptr);
+    protocol::Writer writer(api,client,id,o.modelName,created,stream,int(tokens.size()),body["parallel_tool_calls"]!=false);
     auto response = [&](const Arr &choices) {
         return Obj{{"id",id},{"created",created},{"model",o.modelName},
                    {"object",chat ? (stream ? "chat.completion.chunk" : "chat.completion") : "text_completion"},
@@ -180,12 +197,17 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
         else choice["text"] = value;
         return event(response(Arr{choice}));
     };
+    auto generationError = [&](const std::string &reason) {
+        if (adapted) writer.error(reason);
+        else if (stream) client.send("data: " + error(reason).dump() + "\n\ndata: [DONE]\n\n");
+        else client.reply("502 Bad Gateway", error(reason).dump());
+    };
     int h = engine.launch(tokens, sample, images);
     if (h < 0) { client.reply("503 Service Unavailable", error("busy").dump()); return; }
-    RequestGuard guard{engine,h};
+    RequestGuard<Backend> guard{engine,h};
     if (stream) {
         if (!client.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                         "Connection: close\r\n\r\n") || (chat && !emit("role","assistant"))) return;
+                         "Connection: close\r\n\r\n") || (adapted ? !writer.start() : chat && !emit("role","assistant"))) return;
     }
     int stats[3]{}, count = 0;
     std::string answer, thought, pending, call;
@@ -194,7 +216,9 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
     auto flush = [&] {
         if (pending.empty()) return true;
         if (!completeUtf8(pending)) pending = "\xef\xbf\xbd";
-        if (stream) {
+        if (adapted) {
+            if (!writer.add(reasoning,pending)) return false;
+        } else if (stream) {
             if (!emit(reasoning ? "reasoning_content" : "content",pending)) return false;
         } else (reasoning ? thought : answer) += pending;
         pending.clear();
@@ -206,8 +230,7 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
         if (got < 0) {
             guard.handle = -1;
             if (got == -1) break;
-            if (stream) client.send("data: " + error("generation failed").dump() + "\n\ndata: [DONE]\n\n");
-            else client.reply("500 Internal Server Error", error("generation failed").dump());
+            generationError("generation failed");
             return;
         }
         for (int i = 0; i < got && !stop.found; ++i) {
@@ -216,9 +239,13 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
             if (inTool) {
                 if (bytes != "</tool_call>") { call += bytes; continue; }
                 inTool = false;
-                auto item = protocol::parseTool(call,"call_"+id+"_"+std::to_string(calls.size()));
+                auto item = protocol::parseTool(call,"call_"+id+"_"+std::to_string(calls.size()),body);
                 if (!item.is_null()) {
-                    if (stream) {
+                    try { protocol::validateCall(body,item,calls.size()); }
+                    catch (const std::invalid_argument &ex) { generationError(ex.what()); return; }
+                    if (adapted) {
+                        if (!writer.tool(item)) return;
+                    } else if (stream) {
                         auto part = item.object_items();
                         part["index"] = int(calls.size());
                         Obj delta{{"tool_calls",Arr{part}}};
@@ -252,12 +279,18 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
     stop.finish(pending);
     if (inTool) pending += "<tool_call>"+call;
     if (!flush()) return;
+    if (body["tool_choice"]=="required" && calls.empty()) {
+        generationError("model did not produce the required tool call");
+        return;
+    }
     const char *finish = !calls.empty() ? "tool_calls" : count >= sample.limit && !stop.found ? "length" : "stop";
     Obj choice{{"index",0},{"finish_reason",finish}};
     Obj usage{{"prompt_tokens",int(tokens.size())},{"completion_tokens",count},
               {"total_tokens",int(tokens.size()) + count},
               {"prompt_tokens_details",Obj{{"cached_tokens",std::max(stats[0],0)}}}};
-    if (stream) {
+    if (adapted) {
+        writer.finish(finish,count,std::clamp(stats[0],0,int(tokens.size())),stop.matched);
+    } else if (stream) {
         if (chat) choice["delta"] = Obj{};
         else choice["text"] = "";
         if (!event(response(Arr{choice}))) return;
@@ -278,10 +311,11 @@ void handle(const Socket &client, const Options &o, Engine &engine, const Tokeni
         result["usage"] = usage;
         client.reply("200 OK", J(result).dump());
     }
-    reportMemory();
+    report(engine);
 }
 }
-void serve(const Options &o, Engine &engine, const Tokenizer &tok, const std::function<void()> &warm) {
+template<class Backend>
+void listenForRequests(const Options &o, Backend &engine, const Tokenizer &tok, const std::function<void()> &warm) {
     // Create all HTTP threads before the seal. No traffic reaches the engine
     // until CUDA prefill, decode, the scheduler and all memory pools are ready.
     std::promise<int> ready;
@@ -316,4 +350,115 @@ void serve(const Options &o, Engine &engine, const Tokenizer &tok, const std::fu
     worker();
     for (auto &thread : pool) thread.join();
 }
+// Local, same-binary wire protocol. All storage reachable from the inference
+// loop is allocated before Engine::warm seals the process. The HTTP parser,
+// tokenizer and network threads live in a separate, unsealed process.
+namespace {
+enum class Op { Launch, Fetch, Cancel, Report };
+struct Command {
+    Op op;
+    int arg;
+    Sample sample{};
+};
+struct Result {
+    int rc = 0, stats[3]{}, ids[64]{};
+};
+static bool transfer(int fd, void *buffer, size_t bytes, bool send) {
+    auto *p = static_cast<char *>(buffer);
+    while (bytes) {
+        auto n = send ? ::send(fd, p, bytes, MSG_NOSIGNAL) : ::recv(fd, p, bytes, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        bytes -= size_t(n);
+        p += n;
+    }
+    return true;
+}
+struct Remote {
+    int fd;
+    std::mutex lock;
+    explicit Remote(int fd) : fd(fd) {}
+    Result call(Command cmd, const std::vector<int> *tokens = nullptr) {
+        std::lock_guard<std::mutex> guard(lock);
+        Result r;
+        if (!transfer(fd, &cmd, sizeof(cmd), true) ||
+            (tokens && !transfer(fd, const_cast<int *>(tokens->data()), tokens->size()*sizeof(int), true)) ||
+            !transfer(fd, &r, sizeof(r), false)) _exit(1);
+        return r;
+    }
+    int launch(const std::vector<int> &tokens, const Sample &sample, const Images &images) {
+        if (!images.empty()) throw std::invalid_argument("strict service accepts text only");
+        return call({Op::Launch, int(tokens.size()), sample}, &tokens).rc;
+    }
+    int fetch(int h, int *out, int capacity, int *stats) {
+        auto r = call({Op::Fetch, h});
+        if (r.rc > capacity) _exit(1);
+        if (r.rc > 0) std::copy_n(r.ids, r.rc, out);
+        std::copy_n(r.stats, 3, stats);
+        return r.rc;
+    }
+    void cancel(int h) { call({Op::Cancel, h}); }
+};
+void report(Engine &) { reportMemory(); }
+void report(Remote &r) { r.call({Op::Report, 0}); }
+}
+
+void serve(const Options &o, Engine &engine, const Tokenizer &tok, const std::function<void()> &warm) {
+    listenForRequests(o, engine, tok, warm);
+}
+
+int strictService(const Options &o) {
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets))
+        throw std::runtime_error("cannot set up inference channel");
+    const pid_t parent = getpid();
+    auto pid = fork();
+    if (pid < 0) throw std::runtime_error("cannot start HTTP process");
+    if (!pid) {
+        close(sockets[0]);
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != parent) _exit(1);
+        Remote remote(sockets[1]);
+        Tokenizer tokenizer(o.plan.tokenizer);
+        listenForRequests(o, remote, tokenizer, [&] {
+            char ready;
+            if (!transfer(remote.fd, &ready, 1, false) || ready != 1) _exit(1);
+        });
+        _exit(0);
+    }
+    close(sockets[1]);
+    Socket channel(sockets[0]);
+    Plan plan = o.plan;
+    // Moderately sized windows also help requests far shorter than --chunk.
+    plan.prefillRows = std::min(plan.context, std::min(plan.chunk, 256) * 8);
+    plan.chunk = std::min(plan.chunk, 256);
+    auto *engine = new Engine(plan);
+    std::vector<int> input(plan.context);
+    engine->warm();
+    std::fprintf(stderr, "fastq4 strict inference pid=%d HTTP frontend pid=%d (unsealed)\n", int(parent), int(pid));
+    char ready = 1;
+    if (!transfer(channel.fd, &ready, 1, true)) return 1;
+    Command cmd;
+    while (transfer(channel.fd, &cmd, sizeof(cmd), false)) {
+        Result result;
+        switch (cmd.op) {
+        case Op::Launch:
+            if (cmd.arg < 1 || cmd.arg > plan.context) _exit(1);
+            input.resize(cmd.arg);
+            if (!transfer(channel.fd, input.data(), input.size() * sizeof(int), false)) _exit(1);
+            result.rc = engine->launch(input, cmd.sample);
+            break;
+        case Op::Fetch:
+            result.rc = engine->fetch(cmd.arg, result.ids, 64, result.stats);
+            break;
+        case Op::Cancel: engine->cancel(cmd.arg); break;
+        case Op::Report: reportMemory(); break;
+        default: _exit(1);
+        }
+        if (!transfer(channel.fd, &result, sizeof(result), true)) break;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return 1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 }

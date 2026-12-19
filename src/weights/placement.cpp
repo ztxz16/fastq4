@@ -1,5 +1,6 @@
 #include "placement.h"
 #include "fastllm.h"
+#include "fastllm-cuda.cuh"
 #include "moe_cache_config.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
@@ -7,6 +8,51 @@
 #include <stdexcept>
 
 namespace fastq4 {
+namespace {
+void check(cudaError_t rc) {
+    if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+struct Device {
+    int old;
+    explicit Device(int dev) { check(cudaGetDevice(&old)); check(cudaSetDevice(dev)); }
+    ~Device() { cudaSetDevice(old); }
+};
+}
+Placement::~Placement() {
+    if (backing.empty()) return;
+    int original = 0;
+    cudaGetDevice(&original);
+    if (peer >= 0) cudaSetDevice(peer);
+    for (auto &s : backing) {
+        if (peer >= 0) cudaFree(s.owner);
+        else cudaFreeHost(s.owner);
+    }
+    cudaSetDevice(original);
+}
+void *Placement::place(uint64_t bytes, void *&deviceAddress) {
+    deviceAddress = nullptr;
+    if (!strict || !hybrid || !bytes) return nullptr;
+    bytes = (bytes + 255) & ~uint64_t(255);
+    if (bytes <= localBudget) { localBudget -= bytes; return nullptr; }
+    if (backing.empty() || backing.back().bytes - backing.back().used < bytes) {
+        backing.push_back({nullptr,nullptr,std::max<uint64_t>(128ull<<20,bytes),0});
+        auto &s = backing.back();
+        if (peer >= 0) {
+            Device guard(peer);
+            check(cudaMalloc(&s.owner,s.bytes));
+            s.device = s.owner;
+        } else {
+            check(cudaHostAlloc(&s.owner,s.bytes,cudaHostAllocMapped));
+            check(cudaHostGetDevicePointer(&s.device,s.owner,0));
+        }
+    }
+    auto &slab = backing.back();
+    auto offset = slab.used;
+    slab.used += bytes;
+    mapped += bytes;
+    deviceAddress = static_cast<unsigned char *>(slab.device) + offset;
+    return peer >= 0 ? nullptr : static_cast<unsigned char *>(slab.owner) + offset;
+}
 void Placement::observe(const std::string &name, uint64_t n, bool packed) {
     if (name.find("ngram_embedding.") != std::string::npos ||
         name.find("ple_embedding.weight") != std::string::npos ||
@@ -22,24 +68,53 @@ void Placement::observe(const std::string &name, uint64_t n, bool packed) {
 }
 void Placement::apply() {
     if (!automatic) return;
+    if (peer >= 0) {
+        int access = 0;
+        check(cudaDeviceCanAccessPeer(&access,0,peer));
+        if (!access) throw std::runtime_error("GPU 0 cannot access requested expert peer");
+    }
     constexpr uint64_t MiB=1ull<<20;
     size_t available, total;
     if (cudaMemGetInfo(&available,&total)!=cudaSuccess)
         throw std::runtime_error("cannot query available CUDA memory");
     uint64_t limit = ceiling ? std::min<uint64_t>(available,ceiling) : available;
+    if (strict) limit = std::min(limit, uint64_t(double(total) * gpuRatio));
     // Conservative Qwen4-35B estimates. Keep untied input/output tables,
     // graph workspaces, recurrent state and paged attention separate.
     uint64_t attention = uint64_t(tokens) * 24 * 1024 + batch * 72 * MiB;
     uint64_t workspace = 1700 * MiB + uint64_t(chunk) * 270 * 1024;
     if (patches) workspace += 512 * MiB + uint64_t(patches)*128*1024;
     if (batch >= 8) workspace += (batch > 16 ? 2560 : 1280)*MiB;
+    if (strict) {
+        if (prefix) workspace += 66 * MiB * batch;
+        if (drafts) workspace += uint64_t(batch)*(96+16*drafts)*MiB;
+        if (externalDraft) workspace += 1024*MiB + uint64_t(tokens)*5120;
+    }
     if (onDeviceTable) fixed += table;
     uint64_t reserved = fixed + attention + workspace;
     if (!experts || !fixed) throw std::invalid_argument("unrecognized checkpoint layout, specify --moe");
     uint64_t budget = limit > reserved ? limit - reserved : 0;
     hybrid = budget < experts + experts/16;
     uint64_t cache = 0;
-    if (hybrid) {
+    if (hybrid && strict) {
+        if (!direct || (nvfp4 && FastllmCudaRuntimeArch() != 120))
+            throw std::invalid_argument("strict overflow needs direct safetensors weights and a supported GPU layout");
+        if (limit <= reserved)
+            throw std::invalid_argument("insufficient strict GPU budget for backbone and KV, reduce context, batch or chunk");
+        localBudget = budget*16/17;
+        if (peer >= 0) {
+            size_t freePeer, totalPeer;
+            {
+                Device other(peer);
+                check(cudaMemGetInfo(&freePeer,&totalPeer));
+            }
+            if (freePeer < experts+experts/16-localBudget+256*MiB)
+                throw std::runtime_error("insufficient memory on expert peer");
+            auto rc=cudaDeviceEnablePeerAccess(peer,0);
+            if (rc == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            else check(rc);
+        }
+    } else if (hybrid) {
         if (limit < fixed + 1024*MiB)
             throw std::invalid_argument("GPU budget too low even with host experts, reduce context or use a smaller checkpoint");
         fastllm::SetMoeDeviceMap({{"cpu",1}});
@@ -54,7 +129,7 @@ void Placement::apply() {
     }
     std::fprintf(stderr,
         "fastq4 auto device=%s free=%.0f target=%.0f fixed=%.0f table=%.0f experts=%.0f kv=%.0f workspace=%.0f cache=%.0f MiB\n",
-        hybrid ? "hybrid" : "gpu", double(available)/MiB, double(limit)/MiB, double(fixed)/MiB,
+        hybrid ? (strict ? (peer >= 0 ? "peer" : "mapped-host") : "hybrid") : "gpu", double(available)/MiB, double(limit)/MiB, double(fixed)/MiB,
         double(table)/MiB, double(experts)/MiB, double(attention)/MiB, double(workspace)/MiB, double(cache)/MiB);
 }
 }

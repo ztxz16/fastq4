@@ -22,11 +22,15 @@ void FastQ4PreparePagedWorkspace();
 namespace fastq4 {
 using namespace fastllm;
 struct Engine::State {
-    int chunk, devices, prefillRows;
+    int chunk, devices, prefillRows, slots;
+    bool prefix;
+    int drafts;
+    float threshold;
     std::string profileOut;
     size_t reserve = 0;
     size_t hostBytes = 512ull << 20;
     std::vector<std::unique_ptr<CudaMemoryReservation>> budgets;
+    Placement layout; // Owns external weight storage until model teardown.
     std::unique_ptr<basellm> model;
     bool strict = false;
     std::unique_ptr<Replay> replay;
@@ -86,17 +90,25 @@ void configureExpertPlacement(const Plan &p, const std::map<std::string, int> &p
 
 Engine::Engine(const Plan &p) : state(new State) {
     state->strict = p.strictMemory;
-    if (p.strictMemory && (p.batch != 1 || p.tp != 1 || p.pp != 1 || p.dp != 1 || p.ep != 1 ||
-            p.mtp || !p.draft.empty() || !p.graph || p.moe != "cuda:0" || p.resident ||
-            p.patches || p.prefix || p.activation != "fp16"))
-        throw std::invalid_argument("strict memory requires single-GPU FP16 activations, resident GPU experts, "
-            "one text request, full graphs, no drafts, no prefix or offload. "
+    if (p.strictMemory && (p.batch < 1 || p.tp != 1 || p.pp != 1 || p.dp != 1 || p.ep != 1 ||
+            !p.graph || p.moe != "cuda:0" || p.resident ||
+            p.patches || p.activation != "fp16"))
+        throw std::invalid_argument("strict memory requires one compute GPU, FP16 activations, GPU expert computation, "
+            "text requests, full graphs and resident KV. "
             "Use --pooled-memory explicitly for the compatibility scheduler.");
     if (!p.strictMemory) std::fprintf(stderr, "fastq4 compatibility scheduler: bounded pool requests enabled\n");
     state->profileOut = configureKernels(p);
     SetGpuMemRatio(p.gpuRatio);
     state->chunk = p.chunk;
     state->prefillRows = p.prefillRows;
+    state->slots = p.batch;
+    state->prefix = p.prefix;
+    state->drafts = p.draft.empty() ? p.mtp : -1;
+    state->threshold = p.min_p == "auto" ? -1.f : std::stof(p.min_p);
+    // Strict replay statically partitions the page pool. The context limit
+    // applies to each live request, including any reused prompt.
+    const int64_t budget = int64_t(p.context) * (p.strictMemory ? p.batch : 1);
+    if (budget > INT_MAX - 65536) throw std::invalid_argument("KV token budget overflow");
     if (p.patches) state->hostBytes += (1ull << 30) * std::min(p.batch, 8);
     state->devices = std::max(p.tp,p.pp);
     // Larger verification batches may need a half-precision output head.
@@ -124,10 +136,12 @@ Engine::Engine(const Plan &p) : state(new State) {
     env("FASTLLM_EP", std::to_string(p.ep));
     env("FASTLLM_QWEN35_MM_MAX_PATCHES", std::to_string(p.patches));
     env("FASTLLM_QWEN4_ENABLE_MTP", std::to_string(p.mtp));
-    env("FASTLLM_QWEN4_MTP_MIN_P", p.min_p);
+    // Strict sampling can shorten verification even under a static threshold.
+    // Pre-capture all widths before the allocator closes.
+    env("FASTLLM_QWEN4_MTP_MIN_P", p.strictMemory && state->drafts ? "auto" : p.min_p);
     env("FASTLLM_DFLASH_MODEL_PATH", p.draft);
     env("FASTLLM_DFLASH_BLOCK_SIZE", p.block ? std::to_string(p.block) : "");
-    env("FASTLLM_PREFIX_CACHE", p.prefix ? "1" : "0");
+    env("FASTLLM_PREFIX_CACHE", p.prefix && !p.strictMemory ? "1" : "0");
     env("FASTLLM_CUDA_SERVING_WARMUP", "1");
     env("FASTLLM_CUDA_GRAPH", p.graph ? "1" : "0");
     SetThreads(p.threads);
@@ -139,19 +153,26 @@ Engine::Engine(const Plan &p) : state(new State) {
     SetMoeCudaCacheBytes(p.experts);
     SetNgramDevice(p.ngram);
     SetCudaSharedExpert(true);
-    SetMaxTokens(p.context);
+    SetMaxTokens(int(budget));
     SetCudaSlabMB(gpu || p.layers >= 0 ? 225 : 64);
     SetCudaEmbedding(true);
     SetCudaGraph(p.graph);
     ContextOptions context;
     context.maxLength = p.context;
-    Placement layout;
+    auto &layout = state->layout;
+    layout.strict = p.strictMemory;
+    layout.peer = p.peer;
+    layout.prefix = p.prefix;
+    layout.drafts = p.mtp ? p.mtp : (!p.draft.empty() ? (p.block ? p.block-1 : 7) : 0);
+    layout.externalDraft = !p.draft.empty();
+    layout.direct = std::filesystem::is_directory(p.model);
     layout.automatic = p.automatic;
     layout.onDeviceTable = p.ngram == "cuda";
-    layout.tokens = p.resident ? p.resident : p.context;
+    layout.tokens = p.resident ? p.resident : int(budget);
     layout.batch = p.batch;
     layout.chunk = p.chunk;
     layout.patches = p.patches;
+    layout.gpuRatio = p.gpuRatio;
     layout.ceiling = p.target;
     auto &m = state->model;
     if (std::filesystem::is_directory(p.model)) {
@@ -162,8 +183,8 @@ Engine::Engine(const Plan &p) : state(new State) {
         m = CreateLLMModelFromGGUFFile(p.model, p.tokenizer, p.mtp_file, p.vision, context, &layout);
     }
     if (!m || m->model_struct != "qwen4_exp") throw std::runtime_error("only Qwen4 is supported");
-    if (p.strictMemory && layout.hybrid)
-        throw std::runtime_error("strict replay cannot use automatic host offload");
+    if (layout.strict && layout.hybrid && !layout.mapped)
+        throw std::runtime_error("no eligible direct expert matrices for strict placement");
     // The native frontend owns BPE. The scheduler only needs special tokens
     // for the reasoning mask. Copy IDs from the selected companion tokenizer.
     auto cfg = std::filesystem::path(p.tokenizer) / "tokenizer_config.json";
@@ -189,9 +210,9 @@ Engine::Engine(const Plan &p) : state(new State) {
     if (p.dp > 1) static_cast<Qwen4ExpModel *>(m.get())->ConfigureAttentionParallel(p.dp);
     m->maxBatch = p.batch;
     m->max_positions = p.context;
-    m->tokensLimit = p.context;
+    m->tokensLimit = int(budget);
     m->SetChunkedPrefillSize(p.chunk);
-    m->SetSaveHistoryChat(p.prefix);
+    m->SetSaveHistoryChat(p.prefix && !p.strictMemory);
     if (p.resident) {
         KvMemConfig kv;
         kv.enabled = true;
@@ -215,7 +236,7 @@ void Engine::warm() {
     FastllmCudaSetDevice(0);
     state->model->AutoWarmup();
     if (state->strict) {
-        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()), state->prefillRows, state->chunk);
+        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()), state->prefillRows, state->chunk, state->slots, state->prefix, state->drafts, state->threshold);
     } else {
         Sample s;
         s.force = true;
@@ -304,12 +325,12 @@ int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images
     return id;
 }
 int Engine::fetch(int h, int *ids, int size, int *stats) {
-    if (state->replay) return h == 0 && ids && stats && size > 0 ? state->replay->fetch(ids, stats) : -2;
+    if (state->replay) return ids && stats && size > 0 ? state->replay->fetch(h, ids, size, stats) : -2;
     return state->model->FetchResponseTokensBatch(h, ids, size, stats);
 }
 void Engine::cancel(int h) {
     if (state->replay) {
-        if (!h) state->replay->cancel();
+        state->replay->cancel(h);
     } else state->model->AbortResponse(h);
 }
 }

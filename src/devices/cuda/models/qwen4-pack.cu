@@ -104,8 +104,47 @@ bool packExperts(const std::vector<Planar> &all) {
     unsigned invalid = 0;
     check(cudaMemcpy(&invalid, error.p, sizeof(unsigned), cudaMemcpyDeviceToHost));
     if (invalid) return false;
-    convert<false><<<grid, 256, 18 * cols>>>(items.p, error.p);
-    check(cudaGetLastError());
+    // Small scattered PCIe stores to mapped host RAM are expensive.
+    // Pack a slab on the GPU, then transfer the entire slab back in one DMA.
+    // All weights must pass validation before any of them are rewritten.
+    auto run = [&](const Planar *src, size_t count) {
+        check(cudaMemcpy(items.p, src, count * sizeof(Planar), cudaMemcpyHostToDevice));
+        convert<false><<<dim3(tiles, unsigned(count)), 256, 18 * cols>>>(items.p, error.p);
+        check(cudaGetLastError());
+    };
+    if (std::none_of(all.begin(), all.end(), [](const Planar &w){return w.host;})) {
+        convert<false><<<grid, 256, 18 * cols>>>(items.p, error.p);
+        check(cudaGetLastError());
+    } else {
+        constexpr size_t capacity = 64u << 20;
+        Buffer<unsigned char> scratch(capacity);
+        std::vector<Planar> group;
+        for (size_t i = 0; i < all.size();) {
+            auto *base = all[i].host;
+            if (!base) {
+                size_t begin = i++;
+                while (i < all.size() && !all[i].host) ++i;
+                run(&all[begin], i-begin);
+                continue;
+            }
+            group.clear();
+            size_t end = 0;
+            while (i < all.size() && all[i].host) {
+                auto w = all[i];
+                size_t offset = uintptr_t(w.host) - uintptr_t(base);
+                size_t size = size_t(w.rows)*w.cols/16*9 + w.rows/32*sizeof(float);
+                if (offset != ((end + 255) & ~size_t(255)) || size > capacity-offset) break;
+                w.base = scratch.p + offset;
+                end = offset + size;
+                group.push_back(w);
+                ++i;
+            }
+            if (!end) { run(&all[i++], 1); continue; }
+            check(cudaMemcpy(scratch.p, base, end, cudaMemcpyHostToDevice));
+            run(group.data(), group.size());
+            check(cudaMemcpy(base, scratch.p, end, cudaMemcpyDeviceToHost));
+        }
+    }
     check(cudaStreamSynchronize(cudaStreamPerThread));
     return true;
 }

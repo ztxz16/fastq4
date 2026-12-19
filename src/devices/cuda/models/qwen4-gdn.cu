@@ -4298,7 +4298,8 @@ void FastllmCudaQwen4LaunchLinearUpdates(
         std::copy_n(prepared.data() + begin, count, batch.layers);
         Qwen4CommitLinearUpdatesKernel<<<dim3(blocksX, count), 256, 0,
             stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread>>>(batch, committedInputs, mode);
-        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 recurrent update commit failed.");
+        if (cudaGetLastError() != cudaSuccess)
+            fastllm::AssertInFastLLM(false, "Qwen4 recurrent update commit failed.");
     }
 }
 

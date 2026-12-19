@@ -73,6 +73,8 @@ struct FastllmDFlashSelection {
     float *probabilities;
     float temperature, uniforms[16];
     int anchor, vocab;
+    // Greedy proposals with normalized confidence for adaptive verification.
+    int greedyConfidence = 0;
 };
 
 void FastllmCudaDFlashSelect(const float *candidates, const float *hidden,

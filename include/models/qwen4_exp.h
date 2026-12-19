@@ -1059,7 +1059,8 @@ namespace fastllm {
                         Data *sampledTokenValues = nullptr,
                         int sampledTokenOffset = 0,
                         float *topProbability = nullptr,
-                        std::mutex *embeddingMutex = nullptr);
+                        std::mutex *embeddingMutex = nullptr,
+                        const Data *fixedPositions = nullptr);
         void CaptureRequestRuntimeCheckpoint(
             RequestState &state,
             const std::map<int, int> &qsaLengths,

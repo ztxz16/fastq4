@@ -4222,7 +4222,7 @@ namespace fastllm {
         tensors.swap(parallelTensors);
         if (serialTensors.empty() && !isAwqModel && !useMoeDataType && loraDicts.empty() &&
             dtypeConfigString.empty())
-            LoadResidentWeights(*model, safeTensors, tensorMap, tensors, threadNum);
+            LoadResidentWeights(*model, safeTensors, tensorMap, tensors, threadNum, placement);
         loadProgressTotal = std::max(1, (int)serialTensors.size() + (int)tensors.size());
         totalBytes = 0;
         for (auto &tensorName : serialTensors) {

@@ -37,16 +37,16 @@ void help() {
     --output-ids           print generated IDs instead of text
     --bench N              force N decoding tokens, report latency and throughput
     --strict-memory        default, no allocation or pool borrowing after warmup
-                           one GPU, one text request, fixed prefill graphs when supported
-    --pooled-memory        explicit compatibility mode for HTTP,
-                           prefix cache, drafts, hybrid, multimodal and parallelism
+                           one compute GPU, text, fixed request slots and optional drafts
+    --pooled-memory        compatibility scheduler for continuous batching, CPU MoE,
+                           multimodal inputs, KV offload and model parallelism
     --runs N               repeat the same request(s) without reloading
     --parallel N           launch N simultaneous requests in benchmark
     --max-tokens N         stop after N tokens or EOS (default 128)
     --temperature F --top-k N --top-p F --repeat-penalty F
     --context N --chunk N --batch N --threads N --no-graph --prefix
     --mtp N                0..8 drafts (default 0)
-    --draft-min-p P        0..1 | auto (adaptive with sampling)
+    --draft-min-p P        0..1 | auto (adaptive verification)
     --dflash DIR --block N external draft and block size
     --tp N --ep N --dp N   tensor, expert and attention parallelism
     --pp N                 even split across N GPUs (separate from TP)
@@ -57,13 +57,14 @@ void help() {
     --ngram DEVICE         disk | cpu | cuda:0
     --moe DEVICE           auto | cuda:0 | cpu | numa | disk (single GPU defaults to auto)
     --auto                 estimate expert placement from available GPU memory
-    --gpu-mib N            target memory for single-GPU auto planning (estimate)
+    --gpu-mib N            estimated GPU 0 budget, strict mode maps overflow to host
+    --expert-peer N        back overflow with CUDA peer N instead of host (strict)
     --layers N             last N expert layers on --moe device, rest on GPU
     --expert-mib N         GPU expert cache size
     --resident N           token capacity of resident KV
     --kv-mib N --gpu-ratio F   KV budget and fraction of total GPU memory
     --mtp-file PATH --vision PATH    GGUF companion files
-    --serve PORT           OpenAI compatible HTTP on 127.0.0.1
+    --serve PORT           Chat, Completions, Responses and Messages on 127.0.0.1
     --model-name ID        served model ID (default qwen4)
     --bind ADDRESS         explicit IPv4 listen address)");
 }
@@ -155,6 +156,7 @@ Options parse(int argc, char **argv) {
         else if (k == "--ngram") p.ngram = value();
         else if (k == "--moe") { p.moe = value(); explicitMoe = true; }
         else if (k == "--auto") p.automatic = true;
+        else if (k == "--expert-peer") p.peer = integer(1, 63);
         else if (k == "--gpu-mib") p.target = uint64_t(integer()) << 20;
         else if (k == "--layers") p.layers = integer(0, 4096);
         else if (k == "--expert-mib") p.experts = uint64_t(integer(0)) << 20;
@@ -163,8 +165,6 @@ Options parse(int argc, char **argv) {
     }
     if (explicitStrict && pooled) throw std::invalid_argument("conflicting memory modes");
     p.strictMemory = !pooled;
-    if (p.strictMemory && o.port)
-        throw std::invalid_argument("HTTP needs --pooled-memory. Strict replay will not switch modes.");
     auto choice = [](const char *key, const std::string &value, std::initializer_list<const char *> allowed) {
         if (std::find(allowed.begin(), allowed.end(), value) == allowed.end())
             throw std::invalid_argument(std::string("invalid ") + key + " " + value);
@@ -187,8 +187,8 @@ Options parse(int argc, char **argv) {
     if (!s.top_k) s.top_k = 248320;
     if (s.temperature == 0) s.top_k = 1;
     if (!p.draft.empty() && p.mtp) throw std::invalid_argument("choose MTP or DFlash2");
-    if (p.strictMemory && !o.encodeOnly && (p.mtp || !p.draft.empty()))
-        throw std::invalid_argument("speculative decoding needs --pooled-memory");
+    if (p.strictMemory && !o.encodeOnly && p.block > 8)
+        throw std::invalid_argument("strict DFlash2 supports blocks up to 8");
     if (p.ngram == "cuda:0") p.ngram = "cuda";
     if (p.ngram != "cuda" && p.ngram != "cpu" && p.ngram != "disk")
         throw std::invalid_argument("invalid --ngram device");
@@ -199,6 +199,8 @@ Options parse(int argc, char **argv) {
     if (p.moe == "cuda:0" && (p.experts || p.layers >= 0))
         throw std::invalid_argument("--layers and --expert-mib require host or disk experts");
     if ((!explicitMoe && p.tp == 1 && p.pp == 1) || p.target) p.automatic = true;
+    if (p.peer >= 0 && (!p.strictMemory || !p.automatic))
+        throw std::invalid_argument("--expert-peer requires strict automatic placement");
     if (p.automatic && (p.tp > 1 || p.pp > 1 || p.moe != "cuda:0"))
         throw std::invalid_argument("automatic placement requires a single GPU without manual expert placement");
     if (p.dp == 2) p.ep = 2;
@@ -319,6 +321,7 @@ int start(int argc, char **argv) {
         throw std::runtime_error("cannot create output stream");
     std::setvbuf(output, nullptr, _IONBF, 0);
     auto o = parse(argc, argv);
+    if (o.port && o.plan.strictMemory) return strictService(o);
     double start = seconds();
     std::unique_ptr<Tokenizer> tokenizer;
     if (o.ids.empty() || o.port || (!o.benchmark && !o.outputIds))

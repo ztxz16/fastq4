@@ -12,6 +12,7 @@ struct Plan {
     std::string moe = "cuda:0", ngram = "disk", projection = "auto", precision = "auto";
     std::string kv = "fp16", activation = "fp16";
     int threads = 16, chunk = 4096, context = 32768, batch = 1, tp = 1, pp = 1, ep = 1, dp = 1, mtp = 0, block = 0;
+    int peer = -1; // Optional GPU backing for cold experts, computation stays on GPU 0.
     int patches = 0, resident = 0, layers = -1;
     uint64_t experts = 0, target = 0;
     std::string tune, policy, profile;
