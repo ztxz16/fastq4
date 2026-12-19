@@ -2,7 +2,7 @@
 #include "memory.h"
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <mutex>
 #include <new>
@@ -10,6 +10,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cuda_runtime.h>
+#include <cuda.h>
+#include <link.h>
+#include <dlfcn.h>
 
 namespace {
 using namespace q4::memory;
@@ -22,14 +25,33 @@ struct alignas(64) Bin {
     std::mutex lock;
     Header *head = nullptr;
 };
+enum class Mode { loading, pooled, strict };
 struct Storage {
-    std::atomic<bool> active{false};
+    std::atomic<Mode> mode{Mode::loading};
     std::byte *base = nullptr;
     size_t capacity = 0;
     std::atomic<size_t> used{0}, high{0}, cursor{0}, count{0}, blocked{0};
     Bin bins[40];
 };
 Storage storage;
+// Resolve the actual driver once. Only the instruction immediately calling
+// the ABI entry may be in a driver text segment. Never exempt an entire
+// thread, a CUDA call scope, cuBLAS or a user callback.
+struct TextRange { uintptr_t start, end; };
+TextRange driverText[8]{};
+size_t ranges = 0;
+std::atomic<size_t> driverCount{0};
+
+int findDriver(dl_phdr_info *info, size_t, void *base) {
+    if (info->dlpi_addr != uintptr_t(base)) return 0;
+    for (int i = 0; i < info->dlpi_phnum && ranges < 8; ++i) {
+        auto &p = info->dlpi_phdr[i];
+        if (p.p_type != PT_LOAD || !(p.p_flags & PF_X)) continue;
+        uintptr_t start = info->dlpi_addr + p.p_vaddr;
+        driverText[ranges++] = {start, start + p.p_memsz};
+    }
+    return 1;
+}
 
 // Only touch the small header next to the user's aligned pointer. The original
 // block boundary is recovered on return, even for over-aligned new.
@@ -81,7 +103,9 @@ void release(void *p) noexcept {
     bin.head = raw;
 }
 void *allocate(size_t n, size_t alignment = 16) {
-    if (sealed()) return borrow(n, alignment);
+    auto mode = storage.mode.load(std::memory_order_acquire);
+    if (mode == Mode::strict) denied("operator new", n);
+    if (mode == Mode::pooled) return borrow(n, alignment);
     void *p = nullptr;
     if (alignment <= 16) p = std::malloc(n ? n : 1);
     else if (posix_memalign(&p, alignment, n ? n : 1)) p = nullptr;
@@ -95,16 +119,36 @@ size_t pooledSize(void *p) noexcept {
     const auto *h = static_cast<Header *>(p) - 1;
     return (size_t(1)<<h->index) - h->extra - sizeof(Header);
 }
+void sealStrict() {
+    if (sealed()) denied("duplicate seal", 0);
+    Dl_info driver{};
+    if (dladdr(reinterpret_cast<void *>(&cuInit), &driver) && driver.dli_fbase)
+        dl_iterate_phdr(findDriver, driver.dli_fbase);
+    storage.mode.store(Mode::strict, std::memory_order_release);
+}
+bool driverCaller(const void *address) noexcept {
+    auto pc = uintptr_t(address);
+    for (size_t i = 0; i < ranges; ++i) {
+        if (pc >= driverText[i].start && pc < driverText[i].end) {
+            driverCount.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
+}
+size_t driverRequests() noexcept { return driverCount.load(std::memory_order_relaxed); }
+bool strict() noexcept { return storage.mode.load(std::memory_order_acquire) == Mode::strict; }
 void seal(size_t bytes) {
-    if (sealed() || bytes < 1u << 20 || bytes > (size_t(1) << 38))
+    if (sealed()) denied("duplicate seal", bytes);
+    if (bytes < 1u << 20 || bytes > (size_t(1) << 38))
         throw std::logic_error("invalid or duplicate memory seal");
     auto p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) throw std::bad_alloc();
     storage.base = static_cast<std::byte *>(p);
     storage.capacity = bytes;
-    storage.active.store(true, std::memory_order_release);
+    storage.mode.store(Mode::pooled, std::memory_order_release);
 }
-bool sealed() noexcept { return storage.active.load(std::memory_order_acquire); }
+bool sealed() noexcept { return storage.mode.load(std::memory_order_acquire) != Mode::loading; }
 Stats stats() noexcept {
     return {storage.capacity, storage.used.load(), storage.high.load(), storage.cursor.load(),
             storage.count.load(), storage.blocked.load()};
@@ -112,8 +156,26 @@ Stats stats() noexcept {
 [[noreturn]] void denied(const char *name, size_t bytes) noexcept {
     storage.blocked.fetch_add(1);
     char line[192];
-    int len = snprintf(line, sizeof(line), "q4 FATAL allocation after seal: %s (%zu bytes)\n", name, bytes);
-    if (len > 0) { auto written = write(STDERR_FILENO, line, std::min<size_t>(len, sizeof(line))); (void)written; }
+    // Allocation failure must never call stdio, acquire a pool mutex, or
+    // run destructors. The decimal conversion needs at most 20 bytes.
+    char *out = line;
+    auto append = [&](const char *s) {
+        while (*s && out < line + sizeof(line) - 32) *out++ = *s++;
+    };
+    append("q4 FATAL allocation after seal: ");
+    append(name);
+    *out++ = ' ';
+    *out++ = '(';
+    char *digits = out;
+    do { *out++ = char('0' + bytes % 10); } while ((bytes /= 10));
+    std::reverse(digits, out);
+    for (char c : " bytes)\n") if (c) *out++ = c;
+    for (char *cur = line; cur < out;) {
+        ssize_t n = write(STDERR_FILENO, cur, out - cur);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        cur += n;
+    }
     _exit(86);
 }
 }
@@ -161,18 +223,7 @@ Q4_GUARD(void *, valloc, (size_t n), (n), n)
 Q4_GUARD(void *, pvalloc, (size_t n), (n), n)
 Q4_GUARD(void *, mmap, (void *p, size_t n, int r, int f, int d, off_t o), (p,n,r,f,d,o), n)
 Q4_GUARD(void *, numa_alloc_onnode, (size_t n, int node), (n,node), n)
-Q4_GUARD(cudaError_t, cudaMalloc, (void **p, size_t n), (p,n), n)
-Q4_GUARD(cudaError_t, cudaMallocHost, (void **p, size_t n), (p,n), n)
-Q4_GUARD(cudaError_t, cudaMallocManaged, (void **p, size_t n, unsigned f), (p,n,f), n)
-Q4_GUARD(cudaError_t, cudaHostAlloc, (void **p, size_t n, unsigned f), (p,n,f), n)
-Q4_GUARD(cudaError_t, cudaHostRegister, (void *p, size_t n, unsigned f), (p,n,f), n)
-#define Q4_ASYNC(S) \
-    Q4_GUARD(cudaError_t, cudaMallocAsync##S, (void **p, size_t n, cudaStream_t s), (p,n,s), n) \
-    Q4_GUARD(cudaError_t, cudaMallocFromPoolAsync##S, \
-             (void **p, size_t n, cudaMemPool_t pool, cudaStream_t s), (p,n,pool,s), n)
-Q4_ASYNC()
-Q4_ASYNC(_ptsz)
-#undef Q4_ASYNC
+#include "cuda_alloc.inc"
 #undef Q4_GUARD
 
 namespace q4::memory {
@@ -188,7 +239,8 @@ size_t pinnedBytes = 0;
 }
 void pin(size_t bytes) {
     void *ptr = nullptr;
-    if (sealed() || available || bytes < 4096 || bytes % 256 ||
+    if (sealed()) denied("pinned reserve", bytes);
+    if (available || bytes < 4096 || bytes % 256 ||
         cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable) != cudaSuccess)
         throw std::runtime_error("cannot reserve pinned transfer memory");
     pinnedStart = uintptr_t(ptr);
@@ -199,6 +251,7 @@ bool staged(const void *ptr) noexcept {
     return uintptr_t(ptr) - pinnedStart < pinnedBytes;
 }
 void *stage(size_t bytes) {
+    if (strict()) denied("pinned workspace", bytes);
     std::lock_guard<std::mutex> guard(pinnedLock);
     if (bytes > (size_t(1) << 40)) denied("pinned size", bytes);
     size_t need = (bytes + 511) & ~size_t(255);

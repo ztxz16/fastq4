@@ -9,6 +9,7 @@
 int main(int argc, char **argv) {
     assert(argc == 2);
     q4::Plan plan;
+    plan.strictMemory = false;
     plan.model = plan.tokenizer = argv[1];
     plan.automatic = plan.prefix = true;
     plan.chunk = 2048;

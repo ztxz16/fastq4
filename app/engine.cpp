@@ -1,6 +1,7 @@
 #include "memory.h"
 #include <cuda_runtime.h>
 #include "engine.h"
+#include "replay.h"
 #include "../src/weights/placement.h"
 #include "model.h"
 #include "fastllm-cuda.cuh"
@@ -27,6 +28,8 @@ struct Engine::State {
     size_t hostBytes = 512ull << 20;
     std::vector<std::unique_ptr<CudaMemoryReservation>> budgets;
     std::unique_ptr<basellm> model;
+    bool strict = false;
+    std::unique_ptr<Replay> replay;
 };
 static DataType type(const std::string &s) {
     if (s == "auto") return DATA_AUTO_NONE;
@@ -82,6 +85,14 @@ void configureExpertPlacement(const Plan &p, const std::map<std::string, int> &p
 }
 
 Engine::Engine(const Plan &p) : state(new State) {
+    state->strict = p.strictMemory;
+    if (p.strictMemory && (p.batch != 1 || p.tp != 1 || p.pp != 1 || p.dp != 1 || p.ep != 1 ||
+            p.mtp || !p.draft.empty() || !p.graph || p.moe != "cuda:0" || p.resident ||
+            p.patches || p.prefix || p.activation != "fp16"))
+        throw std::invalid_argument("strict memory requires single-GPU FP16 activations, resident GPU experts, "
+            "one text request, full graphs, no drafts, no prefix or offload. "
+            "Use --pooled-memory explicitly for the compatibility scheduler.");
+    if (!p.strictMemory) std::fprintf(stderr, "q4 compatibility scheduler: bounded pool requests enabled\n");
     state->profileOut = configureKernels(p);
     SetGpuMemRatio(p.gpuRatio);
     state->chunk = p.chunk;
@@ -150,6 +161,8 @@ Engine::Engine(const Plan &p) : state(new State) {
         m = CreateLLMModelFromGGUFFile(p.model, p.tokenizer, p.mtp_file, p.vision, context, &layout);
     }
     if (!m || m->model_struct != "qwen4_exp") throw std::runtime_error("only Qwen4 is supported");
+    if (p.strictMemory && layout.hybrid)
+        throw std::runtime_error("strict replay cannot use automatic host offload");
     // The native frontend owns BPE. The scheduler only needs special tokens
     // for the reasoning mask. Copy IDs from the selected companion tokenizer.
     auto cfg = std::filesystem::path(p.tokenizer) / "tokenizer_config.json";
@@ -197,18 +210,22 @@ void Engine::warm() {
     }
     FastllmCudaSetDevice(0);
     state->model->AutoWarmup();
-    Sample s;
-    s.force = true;
-    s.limit = 4;
-    std::vector<int> prompt(state->chunk, 1);
-    int handle = launch(prompt, s);
-    if (handle < 0) throw std::runtime_error("worker warmup launch failed");
-    int ids[32], info[3], rc = 0;
-    while ((rc = fetch(handle, ids, 32, info)) >= 0) {}
-    if (rc != -1) throw std::runtime_error("worker warmup failed");
-    for (int device = 0; state->reserve && device < state->devices; ++device) {
-        if (!HasCudaReservation(device))
-            state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, state->reserve));
+    if (state->strict) {
+        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()));
+    } else {
+        Sample s;
+        s.force = true;
+        s.limit = 4;
+        std::vector<int> prompt(state->chunk, 1);
+        int handle = launch(prompt, s);
+        if (handle < 0) throw std::runtime_error("worker warmup launch failed");
+        int ids[32], info[3], rc = 0;
+        while ((rc = fetch(handle, ids, 32, info)) >= 0) {}
+        if (rc != -1) throw std::runtime_error("worker warmup failed");
+        for (int device = 0; state->reserve && device < state->devices; ++device) {
+            if (!HasCudaReservation(device))
+                state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, state->reserve));
+        }
     }
     kernels::Freeze();
     if (!state->profileOut.empty()) {
@@ -219,9 +236,11 @@ void Engine::warm() {
         if (!out) throw std::runtime_error("cannot write kernel profile");
         std::filesystem::rename(temp, state->profileOut);
     }
-    memory::seal(state->hostBytes);
+    if (state->strict) memory::sealStrict();
+    else memory::seal(state->hostBytes);
 }
 int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images &images) {
+    if (state->replay) return images.empty() ? state->replay->launch(tokens, s) : -1;
     GenerationConfig cfg;
     cfg.input_token_length = int(tokens.size());
     cfg.output_token_limit = s.limit;
@@ -262,8 +281,13 @@ int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images
     return id;
 }
 int Engine::fetch(int h, int *ids, int size, int *stats) {
+    if (state->replay) return h == 0 && ids && stats && size > 0 ? state->replay->fetch(ids, stats) : -2;
     return state->model->FetchResponseTokensBatch(h, ids, size, stats);
 }
-void Engine::cancel(int h) { state->model->AbortResponse(h); }
+void Engine::cancel(int h) {
+    if (state->replay) {
+        if (!h) state->replay->cancel();
+    } else state->model->AbortResponse(h);
+}
 }
 

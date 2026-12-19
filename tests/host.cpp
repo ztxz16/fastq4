@@ -1,4 +1,7 @@
+#include "deny.h"
 #include "fastllm.h"
+#include "fastllm-cuda.cuh"
+#include "cudaworkspace.h"
 #include "qwen4_exp.h"
 #include "../app/engine.h"
 #include "devices/numas/numasdevice.h"
@@ -31,6 +34,20 @@ static void testPlacement() {
     q4::configureExpertPlacement(q4::Plan(), pipeline, "");
 }
 int main() {
+    dies("FastllmCudaMalloc", []{sink = FastllmCudaMalloc(1);});
+    dies("FastllmCudaDirectMalloc", []{sink = FastllmCudaDirectMalloc(1);});
+    dies("FastllmCudaTryMalloc", []{void *p; FastllmCudaTryMalloc(&p,1);});
+    dies("FastllmCudaTryDirectMalloc", []{void *p; FastllmCudaTryDirectMalloc(&p,1);});
+    dies("FastllmCudaTryMallocBigBuffers", []{FastllmCudaTryMallocBigBuffers(1,1);});
+    dies("FastllmCudaMallocBigBuffer", []{FastllmCudaMallocBigBuffer(1);});
+    dies("pinned workspace", []{sink = FastllmCudaTryHostMalloc(1);});
+    dies("pinned workspace", []{sink = FastllmCudaHostMalloc(1);});
+    // A valid borrowed region would satisfy this call with no cudaMalloc.
+    // Exit without a CUDA teardown, as this test also runs on CPU-only hosts.
+    alignas(256) static unsigned char backing[4096];
+    alignas(CudaWorkspace) static unsigned char storage[sizeof(CudaWorkspace)];
+    static auto *workspace = new (storage) CudaWorkspace(0, {{backing,sizeof(backing)}}, []{});
+    dies("CUDA workspace", []{sink = workspace->Allocate(128);});
     testPlacement();
     SetThreads(8);
     std::vector<std::unique_ptr<Data>> buffers;

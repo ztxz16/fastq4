@@ -1,3 +1,4 @@
+#include "../../../app/memory.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
 
@@ -233,6 +234,7 @@ void *CurrentThreadStreamTag() {
 }
 
 void *CudaWorkspace::Allocate(size_t bytes) {
+    if (q4::memory::strict()) q4::memory::denied("CUDA workspace", bytes);
     if (bytes > std::numeric_limits<size_t>::max() - alignment + 1) return nullptr;
     bytes = std::max(alignment, (bytes + alignment - 1) / alignment * alignment);
     std::lock_guard<std::mutex> guard(mutex);

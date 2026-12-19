@@ -4,6 +4,8 @@
 
 这个版本从 FastLLM 提取 Qwen4 的执行路径，保留已优化的底层算子。新入口见 [app/main.cpp](app/main.cpp)，来源见 [NOTICE.md](NOTICE.md)。
 
+**默认启用严格内存模式。** 单卡文本推理使用固定的 CUDA 图和缓冲区，封存后不允许借用内存池。输入按单个 token 处理，长提示首 token 延迟显著上升。需要批量预填充、推测解码、服务或并行时须显式传入 `--pooled-memory`。两种模式的内存保证和性能不同，详见[内存契约](#内存契约)。
+
 ## 快速开始
 
 目标环境为 Linux x86-64、glibc、GCC 和 GNU ld、CMake 3.24+、Ninja、CUDA Toolkit、cuBLAS / cuBLASLt、NCCL、libnuma、libpcre2-8、GNU libunistring。实测 CUDA 13.5。需要 NVIDIA 驱动以及对应的开发头文件和库。当前用 `-march=native`，在目标机上构建。
@@ -30,11 +32,11 @@ Q=./dist/bin/q4
 "$Q" --help
 "$Q" "$MODEL" --prompt '为什么海水是咸的？' --effort low --max-tokens 256
 "$Q" "$MODEL" --raw --file input.txt --encode-only
-"$Q" "$MODEL" --prompt '描述图片。' --image sample.png --effort off
-"$Q" "$MODEL" --video clip.mp4 --prompt '描述画面变化。' --effort off
-"$Q" "$MODEL" --projection fp8 --precision w4a4 --threads 24 \
+"$Q" "$MODEL" --pooled-memory --prompt '描述图片。' --image sample.png --effort off
+"$Q" "$MODEL" --pooled-memory --video clip.mp4 --prompt '描述画面变化。' --effort off
+"$Q" "$MODEL" --pooled-memory --projection fp8 --precision w4a4 --threads 24 \
   --prompt '从 1 开始列出自然数' --effort off --bench 128 --runs 7
-"$Q" "$MODEL" --mtp 3 --draft-min-p auto --prefix --context 65536 \
+"$Q" "$MODEL" --pooled-memory --mtp 3 --draft-min-p auto --prefix --context 65536 \
   --batch 8 --serve 8000 --model-name qwen4
 ```
 
@@ -58,6 +60,8 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 普通 CLI 默认贪心。显式采样或启动服务时默认 `top_k=20`、`top_p=0.95`、`temperature=1`。`top_k=0` 放开全词表，`temperature=0` 为贪心。`repetition_penalty` 为乘性重复惩罚，非零 `frequency_penalty` 或 `presence_penalty` 返回 400。`--effort auto` 对原版 tiktoken 词表用 high，对新版 HF 词表用 xhigh。新版的 low、xhigh 和工具说明来自模型的 `chat_template.jinja` 或 tokenizer 配置，只读取固定说明文字。程序不执行模板脚本。`--effort off` 或请求中的 `enable_thinking: false` 关闭思考。推理时只需要模型目录中已有的权重、配置、分词器及模板文件。
 
 ## 选择计算路径
+
+下表列出全功能调度器的选项。涉及 HTTP、图像或视频、合批、前缀缓存、MTP、DFlash2、多卡、混推、KV 卸载、BF16 激活或关闭图时，命令行需加 `--pooled-memory`。默认严格模式只支持单卡、单请求、全 GPU 专家、FP16 激活和可完整回放的文本图。自动放置若选中混推，将在封存前报错。
 
 | 目的 | 参数与边界 |
 |---|---|
@@ -89,7 +93,7 @@ ninja -C build
 CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 ```
 
-开发阶段直接用 `build/q4`，安装副本要单独执行 `cmake --install` 更新。`Q4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。`Q4_TEST_MODEL` 为空时跳过依赖真实模型的三项测试。无 GPU 时可加 `-E packing` 运行纯主机测试。
+开发阶段直接用 `build/q4`，安装副本要单独执行 `cmake --install` 更新。`Q4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。`Q4_TEST_MODEL` 为空时跳过依赖真实模型的测试。无 GPU 时可加 `-E packing` 运行纯主机测试。
 
 - `app/` 是命令行、HTTP、分词器和推理接口。改协议不需要编译 CUDA。`app/engine.cpp` 把参数转为后端配置。
 - `src/weights/` 负责放置估算、文件读取、逐张量计划和投影转换。`src/model.cpp` 处理权重映射，模型只保留 Qwen4。不同厂商导出和不匹配布局保留兼容读取。
@@ -100,7 +104,18 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 
 加载阶段先为可直接放置的权重确定目标及偏移。按文件和偏移排序，4 MiB 合并读取，最多 16 个读线程，每线程两套页锁定窗口和异步 CUDA 流。单一连续 CPU 区间直接 `pread` 到目标。GPU 经固定窗口上传到最终地址，gate/up 直接写入合并后的对应区间，符合条件的 NVFP4 在卡上重排。主机专家分批交给混推布局转换器，限制临时占用。日志 `q4 direct import` 显示实际走该路径的张量、字节和线程数。TP、GGUF、部分转换与其他特殊布局仍有中间步骤。磁盘模式的 PLE 大表按需读取，首次请求可能承担缺页和 I/O。
 
-预热运行模型预捕获及调度器上的真实请求，预留主机、页锁定和 GPU 工作区，冻结算子选择，再在进程内永久封存。项目直接调用受保护的 `malloc/calloc/realloc/mmap`、CUDA 分配或注册等接口将打印 `q4 FATAL allocation after seal` 并以 86 退出。显式使用驱动虚拟内存的专家缓存和多卡通信另有检查。KV 已分配物理页可以重映射。禁止通过额外分配器或 `LD_PRELOAD` 替换本项目的分配符号。
+### 严格模式
 
-`operator new` 及外部库经公开 glibc 接口发出的请求在固定主机池内取还，文本池默认预留 512 MiB 虚拟地址，图像模式另算。`arena_peak` 是池中同时借出的峰值字节，`arena_cursor` 是已划出块的高水位，`pool_requests` 是借用次数，`external` 是其中来自外部 ABI 的调用数。池耗尽同样退出，禁止回退。`sealed=1 denied=0` 表示本次运行没有触发受保护接口。池内仍有动态借用和回收，首次触页也可能带来物理内存增长。封存无法证明 glibc 私有入口、闭源库和驱动内部完全无分配。
+默认启用，也可显式传入 `--strict-memory`。命令行分词在预热前完成。模型预热后绑定常驻的解码图、KV 页表、GDN 和 PLE 状态、主机输入区、采样数组和输出区。每次请求从位置零开始，在上下文长度越过索引预算时切换 QSA 图。磁盘 PLE 使用预先打开的文件和固定行缓冲。推理入口见 [qwen4_replay.inc](src/models/qwen4_replay.inc)。`--chunk` 影响预热，严格模式的请求阶段逐 token 预填充。配置或图不支持时启动失败，绝不自动降级。
 
+封存对进程内全部线程生效。受保护的分配请求会立即打印 `q4 FATAL allocation after seal`、接口名和大小，再执行 `_exit(86)`。不重试、不借池、不运行清理回调。禁止第二次封存。封存前分配的内存仍可释放。
+
+- [memory.cpp](app/memory.cpp) 通过链接器保护直接调用的 C、NUMA 和 CUDA 接口，覆盖常规、数组、对齐及 nothrow 形式的 C++ new。页锁定临时区、后端 CUDA 分配器及工作区的借用入口也会拒绝请求。
+- [indirect.cpp](app/indirect.cpp) 拦截经 ELF 公开符号调用的 malloc 家族、mmap、mmap64、mremap，以及 [cuda_alloc.inc](app/cuda_alloc.inc) 中的 CUDA Runtime 和 Driver 分配接口。直接调用者落在加载的 CUDA 驱动可执行段时，允许驱动自身的内部分配，单独统计为 `driver`。应用调用 cuMemAlloc 等驱动接口仍会被拦截。没有整线程或整个 CUDA 调用期间的豁免。
+- 成功运行检查 `sealed=1 arena_peak=0 arena_cursor=0 pool_requests=0 external=0 denied=0 strict=1`。其中 `driver` 只记录可见且获准的驱动调用。保护依赖 Linux x86-64、glibc、GNU ld 与当前链接方式。不可用替代分配器或 LD_PRELOAD 替换这些符号。私有入口、原始系统调用、显式符号查找和闭源库内部行为不在可证范围，计数也不代表物理驻留量恒定。
+
+### 显式兼容模式
+
+`--pooled-memory` 使用原调度器和多行预填充。预热时运行真实请求、预留主机及设备工作区并冻结算子选择。项目直接调用受保护的分配接口仍以 86 退出。C++ new 和外部库的公开 glibc 堆请求可从固定主机池取还，文本池默认预留 512 MiB 虚拟地址，图像模式另算。池耗尽以 86 退出。此模式输出 `strict=0`，存在动态借还，不具备严格模式的零借用保证。
+
+`arena_peak` 是池中同时借出的峰值字节，`arena_cursor` 是已划出块的高水位，`pool_requests` 是借用次数，`external` 是其中来自外部 C ABI 的请求数。兼容模式不单独统计驱动请求。

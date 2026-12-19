@@ -36,6 +36,10 @@ void help() {
     --encode-only          print token IDs without loading weights
     --output-ids           print generated IDs instead of text
     --bench N              force N decoding tokens, report latency and throughput
+    --strict-memory        default, no allocation or pool borrowing after warmup
+                           one GPU, one text request, token-at-a-time prefill
+    --pooled-memory        explicit compatibility mode for bulk prefill, HTTP,
+                           prefix cache, drafts, hybrid, multimodal and parallelism
     --runs N               repeat the same request(s) without reloading
     --parallel N           launch N simultaneous requests in benchmark
     --max-tokens N         stop after N tokens or EOS (default 128)
@@ -75,6 +79,7 @@ Options parse(int argc, char **argv) {
     Sample &s = o.sample;
     p.model = argv[1];
     std::vector<std::pair<std::string, bool>> pictures;
+    bool explicitStrict = false, pooled = false;
     bool sampling = false, explicitK = false, explicitMoe = false;
     for (int i = 2; i < argc; ++i) {
         std::string k = argv[i];
@@ -111,6 +116,8 @@ Options parse(int argc, char **argv) {
         else if (k == "--bind") o.bind = value();
         else if (k == "--bench") { o.benchmark = s.force = true; s.limit = integer(); }
         else if (k == "--runs") o.runs = integer();
+        else if (k == "--strict-memory") explicitStrict = true;
+        else if (k == "--pooled-memory") pooled = true;
         else if (k == "--parallel") o.parallel = integer(1, 512);
         else if (k == "--max-tokens") s.limit = integer();
         else if (k == "--top-k") { s.top_k = integer(0,248320); explicitK = sampling = true; }
@@ -154,6 +161,10 @@ Options parse(int argc, char **argv) {
         else if (k == "--resident") p.resident = integer();
         else throw std::invalid_argument("unknown option " + k);
     }
+    if (explicitStrict && pooled) throw std::invalid_argument("conflicting memory modes");
+    p.strictMemory = !pooled;
+    if (p.strictMemory && o.port)
+        throw std::invalid_argument("HTTP needs --pooled-memory. Strict replay will not switch modes.");
     auto choice = [](const char *key, const std::string &value, std::initializer_list<const char *> allowed) {
         if (std::find(allowed.begin(), allowed.end(), value) == allowed.end())
             throw std::invalid_argument(std::string("invalid ") + key + " " + value);
@@ -176,6 +187,8 @@ Options parse(int argc, char **argv) {
     if (!s.top_k) s.top_k = 248320;
     if (s.temperature == 0) s.top_k = 1;
     if (!p.draft.empty() && p.mtp) throw std::invalid_argument("choose MTP or DFlash2");
+    if (p.strictMemory && !o.encodeOnly && (p.mtp || !p.draft.empty()))
+        throw std::invalid_argument("speculative decoding needs --pooled-memory");
     if (p.ngram == "cuda:0") p.ngram = "cuda";
     if (p.ngram != "cuda" && p.ngram != "cpu" && p.ngram != "disk")
         throw std::invalid_argument("invalid --ngram device");
@@ -244,8 +257,8 @@ struct Run {
     double first = 0, end = 0;
     bool done = false;
 };
-void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vector<int> &ids, int iteration) {
-    std::vector<Run> active(o.parallel);
+void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vector<int> &ids, int iteration, std::vector<Run> &active) {
+    for (auto &s : active) s = Run{};
     int pending = o.parallel;
     double t = seconds(), first = 0, end = 0;
     for (auto &s : active) {
@@ -294,8 +307,8 @@ void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vect
 }
 void reportMemory() {
     auto s = memory::stats();
-    std::fprintf(stderr, "q4 sealed=%d arena_peak=%zu arena_cursor=%zu pool_requests=%zu external=%zu denied=%zu\n",
-                 int(memory::sealed()), s.peak, s.committed, s.borrows, q4ExternalBorrows(), s.denied);
+    std::fprintf(stderr, "q4 sealed=%d arena_peak=%zu arena_cursor=%zu pool_requests=%zu external=%zu denied=%zu strict=%d driver=%zu\n",
+                 int(memory::sealed()), s.peak, s.committed, s.borrows, q4ExternalBorrows(), s.denied, int(memory::strict()), memory::driverRequests());
 }
 int start(int argc, char **argv) {
     if (argc < 2 || std::string_view(argv[1]) == "--help") { help(); return argc < 2; }
@@ -333,8 +346,9 @@ int start(int argc, char **argv) {
         serve(o, *engine, *tokenizer, warm);
         return 0;
     }
+    std::vector<Run> active(o.parallel);
     warm();
-    for (int i = 1; i <= o.runs; ++i) run(o, *engine, tokenizer.get(), input, i);
+    for (int i = 1; i <= o.runs; ++i) run(o, *engine, tokenizer.get(), input, i, active);
     reportMemory();
     return 0;
 }

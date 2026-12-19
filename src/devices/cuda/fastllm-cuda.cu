@@ -530,6 +530,7 @@ cudaError_t FastllmCudaCheckedFree(void *pointer) {
 
 // Pool internals already hold their device lock and perform their own recovery.
 static cudaError_t FastllmCudaCheckedMallocRaw(void **ret, size_t size, const char *file, int line) {
+    if (q4::memory::strict()) q4::memory::denied("FastllmCudaCheckedMallocRaw", size);
     if (ret == nullptr) return cudaErrorInvalidValue;
     *ret = nullptr;
     if (size == 0) return cudaSuccess;
@@ -5493,6 +5494,7 @@ static cudaError_t FastllmCudaCheckedMallocWithIdlePoolRetry(
 
 static size_t FastllmCudaReleaseIdleCachedBuffersForDevice(int device);
 cudaError_t FastllmCudaCheckedMalloc(void **ret, size_t size, const char *file, int line) {
+    if (q4::memory::strict()) q4::memory::denied("FastllmCudaCheckedMalloc", size);
     // Direct operator allocations must be able to reclaim eager scratch too.
     // Keep the common successful allocation free of pool locks, and never
     // release graph-owned memory or attempt cudaFree during capture.
@@ -5563,6 +5565,7 @@ void *FastllmCudaMallocModelWeight(size_t size, const std::string &name) {
 
 void *FastllmCudaMallocModelWeightGrouped(size_t size, const std::string &name,
                                         bool transientExpert, bool releasableSource) {
+    if (q4::memory::strict()) q4::memory::denied("weight slab", size);
     // A repack source must be independently reclaimable even when the ordinary
     // model-weight slab option is disabled. Reuse the existing refcounted slab
     // allocator, with bounded groups instead of one cudaMalloc per TP expert.
@@ -5882,6 +5885,7 @@ static void CudaMemDebugRemove(void *ptr) {
 #endif // CUDA_MEM_DEBUG
 
 void * FastllmCudaDirectMalloc(size_t size) {
+    if (q4::memory::strict()) q4::memory::denied("FastllmCudaDirectMalloc", size);
     if (FastllmCudaGraphIsCapturingFast()) {
         FastllmCudaSetThreadError();
         return nullptr;
@@ -5906,6 +5910,7 @@ void * FastllmCudaDirectMalloc(size_t size) {
 
 FastllmCudaTryMallocResult FastllmCudaTryDirectMalloc(
         void **ret, size_t size) {
+    if (q4::memory::strict()) q4::memory::denied("FastllmCudaTryDirectMalloc", size);
     if (ret == nullptr) {
         return FASTLLM_CUDA_TRY_MALLOC_ERROR;
     }
@@ -6469,6 +6474,7 @@ static void FastllmCudaRecordAllocation(void *pointer, size_t size) {
 
 static void *FastllmCudaMallocImpl(
         size_t size, FastllmCudaTryMallocResult *tryResult) {
+    if (q4::memory::strict()) q4::memory::denied("FastllmCudaMalloc", size);
     if (tryResult != nullptr) {
         *tryResult = FASTLLM_CUDA_TRY_MALLOC_ERROR;
     }
@@ -6660,6 +6666,7 @@ retryPoolAllocation:
 
 FastllmCudaTryMallocResult FastllmCudaTryMalloc(
         void **ret, size_t size) {
+    if (q4::memory::strict()) q4::memory::denied("FastllmCudaTryMalloc", size);
     if (ret == nullptr) {
         return FASTLLM_CUDA_TRY_MALLOC_ERROR;
     }
@@ -7008,6 +7015,7 @@ void FastllmCudaFree(void *ret) {
 }
 
 int FastllmCudaTryMallocBigBuffers(size_t size, int count) {
+    if (q4::memory::strict()) q4::memory::denied("FastllmCudaTryMallocBigBuffers", size);
     if (size == 0 || count <= 0) {
         return 0;
     }
@@ -7064,6 +7072,7 @@ int FastllmCudaTryMallocBigBuffers(size_t size, int count) {
 }
 
 void FastllmCudaMallocBigBuffer(size_t size) {
+    if (q4::memory::strict()) q4::memory::denied("FastllmCudaMallocBigBuffer", size);
     void * ret = nullptr;
     int id = -1;
     cudaGetDevice(&id);
@@ -7219,6 +7228,7 @@ PrefillHostPool &GetPrefillHostPool() {
 } // namespace
 
 void *fastllm::AcquirePrefillHostBuffer(size_t bytes) {
+    if (q4::memory::strict()) q4::memory::denied("prefill host buffer", bytes);
     if (bytes < PrefillHostPool::minBytes || bytes > PrefillHostPool::maxBytes ||
         FastllmCudaRuntimeArch() != 89) return FastllmCudaHostMalloc(bytes);
     auto &pool = GetPrefillHostPool();

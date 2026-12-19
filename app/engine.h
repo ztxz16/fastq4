@@ -18,7 +18,7 @@ struct Plan {
     float gpuRatio = 0.9f;
     uint64_t kvBytes = 0;
     bool strictThinking = true;
-    bool graph = true, prefix = false, automatic = false;
+    bool strictMemory = true, graph = true, prefix = false, automatic = false;
 };
 struct Sample {
     int limit = 128, top_k = 1;

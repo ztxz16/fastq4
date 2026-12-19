@@ -14840,3 +14840,5 @@ namespace fastllm {
                      (std::streamsize)cpu.Count(0) * sizeof(float));
     }
 }
+
+#include "qwen4_replay.inc"
