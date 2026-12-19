@@ -1,7 +1,7 @@
 #pragma once
 #include <vector>
 
-namespace q4::io {
+namespace fastq4::io {
 // Layout of a complete device-resident projection before conversion.
 // Two multipliers are used for gate+up. Both are identical for down.
 struct Planar {

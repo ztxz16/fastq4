@@ -930,7 +930,7 @@ bool CanUseSm120HcPrefill(int rows, int fullWidth, int hcCount, int device) {
     if (rows < 128 || fullWidth != D || hcCount != HC || device < 0 || device >= 64) return false;
     std::vector<int> devs{device};
     CudaDeviceScope scope(devs);
-    return FastllmCudaRuntimeArch() == 120 && (fastllm::Q4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast());
+    return FastllmCudaRuntimeArch() == 120 && (fastllm::FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast());
 }
 
 static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const Data *prevInjection,

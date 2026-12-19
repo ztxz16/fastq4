@@ -17,9 +17,9 @@
 
 // Defined beside the paged attention workspace so no FlashInfer headers
 // enter the frontend build.
-void Q4PreparePagedWorkspace();
+void FastQ4PreparePagedWorkspace();
 
-namespace q4 {
+namespace fastq4 {
 using namespace fastllm;
 struct Engine::State {
     int chunk, devices, prefillRows;
@@ -207,7 +207,7 @@ void Engine::warm() {
     // warmup prompt used a sparse kernel. Prime its per-device host page.
     for (int device = 0; device < state->devices; ++device) {
         FastllmCudaSetDevice(device);
-        Q4PreparePagedWorkspace();
+        FastQ4PreparePagedWorkspace();
     }
     FastllmCudaSetDevice(0);
     state->model->AutoWarmup();

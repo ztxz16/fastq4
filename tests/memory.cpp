@@ -13,8 +13,8 @@
 #include <unistd.h>
 
 int main() {
-    dies("duplicate seal", []{q4::memory::seal(1u<<20);});
-    dies("pinned reserve", []{q4::memory::pin(4096);});
+    dies("duplicate seal", []{fastq4::memory::seal(1u<<20);});
+    dies("pinned reserve", []{fastq4::memory::pin(4096);});
     dies("malloc", []{sink = malloc(1);});
     dies("calloc", []{sink = calloc(1,17);});
     dies("memalign", []{sink = memalign(64,1);});
@@ -35,7 +35,7 @@ int main() {
     dies("operator new", []{sink = ::operator new(4, std::nothrow);});
     dies("operator new", []{sink = ::operator new[](1, std::align_val_t(128), std::nothrow);});
     dies("operator new", []{sink = ::operator new(1, std::align_val_t(256));});
-    dies("pinned workspace", []{sink = q4::memory::stage(1);});
+    dies("pinned workspace", []{sink = fastq4::memory::stage(1);});
     dies("aligned_alloc", []{sink = aligned_alloc(64,64);});
     dies("cudaMallocHost", []{void *p; cudaMallocHost(&p,1);});
     dies("cudaHostRegister", []{cudaHostRegister(nullptr,1,0);});
@@ -59,7 +59,7 @@ int main() {
     dies("cuMemAddressReserve", []{CUdeviceptr p; cuMemAddressReserve(&p,4096,0,0,0);});
     dies("cuMemPoolCreate", []{CUmemoryPool p; cuMemPoolCreate(&p,nullptr);});
     dies("operator new", []{
-        while (!q4::memory::strict()) std::this_thread::yield();
+        while (!fastq4::memory::strict()) std::this_thread::yield();
         sink = ::operator new(1);
     }, true, true);
     std::atomic<bool> ready{false};
@@ -75,11 +75,11 @@ int main() {
             ::operator delete(p, a);
         }
     });
-    q4::memory::seal(1u<<20);
+    fastq4::memory::seal(1u<<20);
     ::operator delete(before);
     ready = true;
     for (auto &t : users) t.join();
-    auto s = q4::memory::stats();
+    auto s = fastq4::memory::stats();
     assert(s.borrows >= 80000 && !s.denied && s.peak <= s.committed && s.committed <= s.capacity);
     printf("concurrent borrows=%zu peak=%zu cursor=%zu\n",s.borrows,s.peak,s.committed);
 }

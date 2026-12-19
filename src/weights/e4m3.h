@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace q4 {
+namespace fastq4 {
 // Convert a finite normalized block value to E4M3FN, ties to even.
 // Adding 2^14 gives a float spacing of 2^-9 for subnormal rounding.
 inline uint8_t e4m3(float x) {

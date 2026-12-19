@@ -3,7 +3,7 @@
 #include <string_view>
 #include <vector>
 
-namespace q4::protocol {
+namespace fastq4::protocol {
 using Json = json11::Json;
 std::vector<std::string> schemas(const Json &body);
 std::string toolBody(const Json &call);

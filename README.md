@@ -12,7 +12,7 @@
 
 ```bash
 # 在本项目根目录
-cmake -S . -B build -G Ninja -DQ4_SM=120 -DQ4_TESTS=ON
+cmake -S . -B build -G Ninja -DFASTQ4_SM=120 -DFASTQ4_TESTS=ON
 cmake --build build --parallel 32
 CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$PWD/dist"
@@ -21,7 +21,7 @@ MODEL=/data/models/Qwen4-35B-A3B-NVFP4
 ./dist/bin/fastq4 "$MODEL" --prompt '中国的首都是哪里？只回答城市名。' --effort off
 ```
 
-`Q4_SM` 一次只编一代架构，取值如 `75`、`89`、`120`。SM120 构建目标为 `sm_120f`。不同架构分开建目录，低内存主机可降低 `--parallel`。头文件或链接库装在非标准目录时，先配置 CMake 的搜索路径。安装后 `fastq4` 和 `libfastq4core.so` 保持同目录即可。项目不包含模型权重。
+`FASTQ4_SM` 一次只编一代架构，取值如 `75`、`89`、`120`。SM120 构建目标为 `sm_120f`。不同架构分开建目录，低内存主机可降低 `--parallel`。头文件或链接库装在非标准目录时，先配置 CMake 的搜索路径。安装后 `fastq4` 和 `libfastq4core.so` 保持同目录即可。项目不包含模型权重。
 
 可选的本地视频解码依赖 FFmpeg 开发库 libavformat、libavcodec、libswscale 和 libavutil。配置阶段输出 `Local video input enabled` 表示可直接使用 `--video`。没有这些开发库时仍可通过 HTTP 传视频帧列表。
 
@@ -81,19 +81,21 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 ## 迭代与测试
 
+C++ 入口见 [app/engine.h](app/engine.h)，内存接口见 [app/memory.h](app/memory.h)。使用旧版头文件的程序需要将命名空间更新为 `fastq4` 和 `fastq4::memory`，再重新编译并链接 `libfastq4core.so`。构建选项统一使用 `FASTQ4_` 前缀，建议用新的构建目录配置。
+
 ```bash
 ninja -C build fastq4
 # 实验时只降低正在修改的源文件的优化级别
-cmake -S . -B build -DQ4_FAST_EDIT=ON \
-  -DQ4_EDIT_FILES='src/models/qwen4_exp.cpp;src/devices/cuda/models/qwen4-io.cu'
+cmake -S . -B build -DFASTQ4_FAST_EDIT=ON \
+  -DFASTQ4_EDIT_FILES='src/models/qwen4_exp.cpp;src/devices/cuda/models/qwen4-io.cu'
 ninja -C build fastq4
 # 性能对比前恢复优化并打开模型级回归
-cmake -S . -B build -DQ4_FAST_EDIT=OFF -DQ4_TESTS=ON -DQ4_TEST_MODEL="$MODEL"
+cmake -S . -B build -DFASTQ4_FAST_EDIT=OFF -DFASTQ4_TESTS=ON -DFASTQ4_TEST_MODEL="$MODEL"
 ninja -C build
 CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 ```
 
-开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`Q4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。`Q4_TEST_MODEL` 为空时跳过依赖真实模型的测试。无 GPU 时可加 `-E packing` 运行纯主机测试。
+开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。无 GPU 时可加 `-E packing` 运行纯主机测试。
 
 - `app/` 是命令行、HTTP、分词器和推理接口。改协议不需要编译 CUDA。`app/engine.cpp` 把参数转为后端配置。
 - `src/weights/` 负责放置估算、文件读取、逐张量计划和投影转换。`src/model.cpp` 处理权重映射，模型只保留 Qwen4。不同厂商导出和不匹配布局保留兼容读取。

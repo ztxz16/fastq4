@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace q4 {
+namespace fastq4 {
 struct Image {
     int width = 0, height = 0;
     int gridW = 0, gridH = 0;

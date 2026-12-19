@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace q4 {
+namespace fastq4 {
 struct Plan {
     std::string model, tokenizer, draft, mtp_file, vision, min_p = "0";
     std::string moe = "cuda:0", ngram = "disk", projection = "auto", precision = "auto";

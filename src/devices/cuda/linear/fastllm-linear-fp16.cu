@@ -7145,7 +7145,7 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, Data &router, Dat
     const auto &devices = input.dataDeviceIds;
     if (input.dims.size() != 2 || input.dims[0] < 32 || input.dims[0] > 65535 ||
         devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
-        (input.dataType != FLOAT32 && input.dataType != FLOAT16) || !DenseOn(input, devices) || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturing())) return false;
+        (input.dataType != FLOAT32 && input.dataType != FLOAT16) || !DenseOn(input, devices) || (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturing())) return false;
     const int rows = input.dims[0], width = input.dims[1];
     const bool fp8Shared = gateUp.dataType == FP8_E4M3;
     if (fp8Shared && (input.dataType != FLOAT32 || !FastllmCudaCanUnpackBlockFp8LinearWeight(gateUp) ||

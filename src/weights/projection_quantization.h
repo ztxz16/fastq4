@@ -92,7 +92,7 @@ inline void LoadQuantizedProjection(Data &dst, DataType format, DataType sourceT
                 for (int i = r; i < endRow; ++i) {
                     for (int j = c; j < endCol; ++j) {
                         size_t index = (size_t)i * cols + j;
-                        auto code = q4::e4m3(scale ? value(source[index]) / scale : 0.0f);
+                        auto code = fastq4::e4m3(scale ? value(source[index]) / scale : 0.0f);
                         if (materializeHalf) halfOutput[index] = float_to_half(fp8.dict[code] * scale);
                         else dst.cpuData[index] = code;
                     }

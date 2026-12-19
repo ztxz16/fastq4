@@ -291,7 +291,7 @@ bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Dat
     if (!packedRows(input) || !packedRows(indices) || !packedRows(scores) ||
         reinterpret_cast<uintptr_t>(input.cudaData) % alignof(float4))
         return false;
-    const bool capturing = !Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast();
+    const bool capturing = !FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast();
     if (input.dataType == FLOAT16 && capturing) return false;
     CudaIndexedMoeSlots slots{};
     if (!GetCudaVectorizedFp8MoeSlots(weights, count, slots))
@@ -330,7 +330,7 @@ bool RunCudaGroupedBlockFp8Moe(const Data &input, const Data &indices, const Dat
     auto release = [](void *p) { TryFreeCudaWorkspaceAfterStream(p, cudaStreamPerThread); };
     std::unique_ptr<void, decltype(release)> lease(nullptr, release);
     void *storage = nullptr;
-    if (input.dataType == FLOAT16 && !Q4FixedPrefillCapture()) {
+    if (input.dataType == FLOAT16 && !FastQ4FixedPrefillCapture()) {
         // The eager half path may borrow prefill memory, never grow the serving pool.
         const auto &arena = CurrentPrefillWorkspace();
         while (chunk > 0) {

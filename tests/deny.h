@@ -22,12 +22,12 @@ void dies(const char *api, void (*action)(), bool strict = true, bool worker = f
         close(fds[1]);
         if (worker) {
             std::thread thread(action);
-            q4::memory::sealStrict();
+            fastq4::memory::sealStrict();
             thread.join();
             _exit(0);
         }
-        if (strict) q4::memory::sealStrict();
-        else q4::memory::seal(1u << 20);
+        if (strict) fastq4::memory::sealStrict();
+        else fastq4::memory::seal(1u << 20);
         action();
         _exit(0);
     }

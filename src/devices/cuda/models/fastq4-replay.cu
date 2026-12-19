@@ -30,7 +30,7 @@ __global__ void reduce(const float *logits, int count, Winner *scratch, int *ans
 }
 }
 
-cudaError_t q4Greedy(const float *logits, int count, void *scratch, int *answer, const uint8_t *blocked, int mask) {
+cudaError_t fastq4Greedy(const float *logits, int count, void *scratch, int *answer, const uint8_t *blocked, int mask) {
     static_assert(sizeof(Winner) * lanes <= 2048);
     auto *w = static_cast<Winner *>(scratch);
     reduce<false><<<lanes, lanes, 0, cudaStreamPerThread>>>(logits, count, w, answer, blocked, mask);

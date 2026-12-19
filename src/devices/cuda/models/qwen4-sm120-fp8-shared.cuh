@@ -11,7 +11,7 @@ struct SharedDownScales { float down[64]; };
 __global__ __launch_bounds__(256, 2)
 void Qwen4Fp8RouteShared(const float *__restrict__ input, const half *__restrict__ router,
                          const void *__restrict__ gate, const uint8_t *__restrict__ up,
-                         const Q4_GRID_CONSTANT SharedUpScales scales,
+                         const FASTQ4_GRID_CONSTANT SharedUpScales scales,
                          int *__restrict__ ids, float *__restrict__ scores, half *__restrict__ hidden,
                          Sm70MoeRouteMeta *__restrict__ meta, int *arrived, int rows, float routeScale) {
 #if __CUDA_ARCH__ == 1200
@@ -147,7 +147,7 @@ __global__ __launch_bounds__(128, 6)
 void Qwen4GroupedDownSharedFp8(
         const half *__restrict__ routed, const half *__restrict__ shared,
         uint8_t *const *__restrict__ table, const uint8_t *__restrict__ weight,
-        const Q4_GRID_CONSTANT SharedDownScales scales, Sm70MoeRouteMeta *meta,
+        const FASTQ4_GRID_CONSTANT SharedDownScales scales, Sm70MoeRouteMeta *meta,
         Sm70W2Scratch *scratch, Out *output, int rows) {
 #if __CUDA_ARCH__ == 1200
     const int tid = threadIdx.x, lane = tid & 31, split = tid >> 6;

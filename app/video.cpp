@@ -7,7 +7,7 @@
 
 // A video is one RGB tensor with a temporal grid. Pair sampled frames before
 // spatial merging, and give the last unpaired frame its own timestamp.
-namespace q4 {
+namespace fastq4 {
 namespace {
 Image layout(int width, int height, int count, double fps, int budget,
              std::vector<int> &indices) {
@@ -62,13 +62,13 @@ Image videoFrames(const Images &frames, double fps, int budget) {
 }
 }
 
-#ifdef Q4_VIDEO
+#ifdef FASTQ4_VIDEO
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 }
-namespace q4 {
+namespace fastq4 {
 namespace {
 struct Decoder {
     AVFormatContext *file=nullptr;
@@ -178,7 +178,7 @@ Image decodeVideo(const std::string &path,int budget) {
 }
 }
 #else
-namespace q4 {
+namespace fastq4 {
 Image decodeVideo(const std::string &,int) {
     throw std::invalid_argument("video files require FFmpeg development libraries at build time");
 }

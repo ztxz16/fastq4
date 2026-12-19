@@ -4,12 +4,12 @@
 #include <unistd.h>
 #include <cuda_runtime.h>
 
-cudaError_t q4Greedy(const float *, int, void *, int *, const uint8_t *, int);
+cudaError_t fastq4Greedy(const float *, int, void *, int *, const uint8_t *, int);
 
 namespace fastllm {
 static thread_local bool fixedCapture = false;
-bool Q4FixedPrefillCapture() { return fixedCapture; }
-struct Q4Replay final : q4::Replay {
+bool FastQ4FixedPrefillCapture() { return fixedCapture; }
+struct FastQ4Replay final : fastq4::Replay {
     using Model = Qwen4ExpModel;
     using Graph = Model::BatchGraph;
     Model &m;
@@ -18,7 +18,7 @@ struct Q4Replay final : q4::Replay {
 
     // Drive the real forward path before sealing, binding both graph
     // variants to one persistent slot. No scheduler thread is needed.
-    explicit Q4Replay(Model &model, int rows, int chunk) : m(model) {
+    explicit FastQ4Replay(Model &model, int rows, int chunk) : m(model) {
         if (!m.servingCache) throw std::runtime_error("strict replay needs a serving cache");
         cache.reserve(m.block_cnt);
         for (int i = 0; i < m.block_cnt; ++i) {
@@ -122,7 +122,7 @@ struct Q4Replay final : q4::Replay {
         step(1, true);
         preparePrefill(rows, chunk);
     }
-    ~Q4Replay() {
+    ~FastQ4Replay() {
         for (auto &p : parts) close(p.fd);
         if (host) cudaFreeHost(host);
         if (hostIds) cudaFreeHost(hostIds);
@@ -138,7 +138,7 @@ struct Q4Replay final : q4::Replay {
     int vocab = 0, position = 0, p1 = 0, p2 = 0, left = 0, next = 0;
     int previousToken = -1;
     const ThinkingTokens *thinking = nullptr;
-    q4::Sample config;
+    fastq4::Sample config;
     std::vector<float> scores;
     std::vector<std::pair<float,int>> candidates;
     std::vector<uint8_t> blocked;
@@ -311,7 +311,7 @@ struct Q4Replay final : q4::Replay {
         auto stream = cudaStreamPerThread;
         const int mask = (config.force ? 1 : 0) | (thinking ? 2 : 0);
         if (config.top_k == 1 && config.repetition == 1.f) {
-            check(q4Greedy(logits, vocab, device, device+512,
+            check(fastq4Greedy(logits, vocab, device, device+512,
                            reinterpret_cast<const uint8_t *>(device+513), mask));
             check(cudaMemcpyAsync(&host->answer, device+512, sizeof(int), cudaMemcpyDeviceToHost, stream));
             check(cudaStreamSynchronize(stream));
@@ -324,7 +324,7 @@ struct Q4Replay final : q4::Replay {
         }
         if (next < 0 || next >= vocab) fail("no valid candidate");
     }
-    int launch(const std::vector<int> &ids, const q4::Sample &s) override {
+    int launch(const std::vector<int> &ids, const fastq4::Sample &s) override {
         if (left || ids.empty() || s.limit <= 0 || ids.size()+s.limit > size_t(m.max_positions) ||
             !std::isfinite(s.temperature) || s.temperature < 0 || !(s.repetition > 0) ||
             !std::isfinite(s.repetition) || !(s.top_p > 0 && s.top_p <= 1))
@@ -378,7 +378,7 @@ struct Q4Replay final : q4::Replay {
         }
     };
     struct ReadTask final : MultiThreadBaseOp {
-        Q4Replay *owner;
+        FastQ4Replay *owner;
         int start, end, offset;
         const int *ids;
         std::vector<uint8_t> buf;
@@ -634,6 +634,6 @@ struct Q4Replay final : q4::Replay {
     }
 };
 }
-std::unique_ptr<q4::Replay> q4::prepareReplay(fastllm::Qwen4ExpModel &model, int rows, int chunk) {
-    return std::make_unique<fastllm::Q4Replay>(model, rows, chunk);
+std::unique_ptr<fastq4::Replay> fastq4::prepareReplay(fastllm::Qwen4ExpModel &model, int rows, int chunk) {
+    return std::make_unique<fastllm::FastQ4Replay>(model, rows, chunk);
 }

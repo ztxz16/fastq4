@@ -3023,7 +3023,7 @@ namespace fastllm {
     std::unique_ptr<basellm> CreateLLMModelFromGGUFFile(
             const std::string &fileName, const std::string &originalPath,
             const std::string &externalMtpPath, const std::string &mmprojPath,
-            const ContextOptions &contextOptions, q4::Placement *placement) {
+            const ContextOptions &contextOptions, fastq4::Placement *placement) {
         std::vector <ReadGGUFTask> readGGUFTasks;
         std::map <std::string, ReadGGUFTask*> readGGUFTaskDict;
         std::unique_ptr<SafeTensors> dflashSafeTensors;
@@ -3789,7 +3789,7 @@ namespace fastllm {
             int groupCnt, bool skipTokenizer, const std::string &modelConfig, const std::string &loraPath,
             bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
             const std::string &dtypeConfigString, const ContextOptions &contextOptions, bool pdPrefillOnly,
-            DataType projectionType, q4::Placement *placement) {
+            DataType projectionType, fastq4::Placement *placement) {
         if (moeGroupCnt == -1) {
             moeGroupCnt = groupCnt;
         }

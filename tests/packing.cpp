@@ -14,7 +14,7 @@ void rounding() {
     for (int s : {0,128}) {
         for (int b = 0; b < 126; ++b) {
             auto check = [s](float x, int code) {
-                assert(q4::e4m3(s ? -x : x) == s+code);
+                assert(fastq4::e4m3(s ? -x : x) == s+code);
             };
             float a=value(b), c=value(b+1), m=(a+c)/2;
             check(a,b);
@@ -53,7 +53,7 @@ void pack(int rows, int cols) {
     assert(cudaMalloc(&dst,size)==cudaSuccess);
     auto verify = [&](bool ok) {
         assert(cudaMemcpy(dst,input.data(),size,cudaMemcpyHostToDevice)==cudaSuccess);
-        assert(q4::io::packExperts({{dst,rows,cols,g,u}})==ok);
+        assert(fastq4::io::packExperts({{dst,rows,cols,g,u}})==ok);
         assert(cudaMemcpy(actual.data(),dst,size,cudaMemcpyDeviceToHost)==cudaSuccess);
         assert(actual == (ok ? expected : input));
     };

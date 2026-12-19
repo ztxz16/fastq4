@@ -52,7 +52,7 @@ private:
         const auto &api = Api();
         if (!bytes || offset > reserved || bytes > reserved - offset) return false;
         // KV aliases reuse physical pages. New backing is only legal during setup.
-        if (!shared && ::q4::memory::sealed()) ::q4::memory::denied("cuMemCreate", bytes);
+        if (!shared && ::fastq4::memory::sealed()) ::fastq4::memory::denied("cuMemCreate", bytes);
         if (!shared && api.cuMemCreateFn(&handle, bytes, &prop, 0) != CUDA_SUCCESS) return false;
         auto rc = api.cuMemMapFn(base + offset, bytes, 0, handle, 0);
         if (rc != CUDA_SUCCESS && !shared) api.cuMemReleaseFn(handle);
@@ -87,7 +87,7 @@ public:
             api.cuMemGetAllocationGranularityFn(&granule, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
             !granule || maximum > SIZE_MAX - granule) return nullptr;
         reserved = Round(maximum);
-        if (::q4::memory::sealed()) ::q4::memory::denied("cuMemAddressReserve", reserved);
+        if (::fastq4::memory::sealed()) ::fastq4::memory::denied("cuMemAddressReserve", reserved);
         if (api.cuMemAddressReserveFn(&base, reserved, 0, 0, 0) != CUDA_SUCCESS) return nullptr;
         initial = Round(bytes);
         block = block ? Round(block) : initial;

@@ -1313,8 +1313,8 @@ namespace fastllm {
             if (ready) FastllmCudaEventSynchronize(ready);
             else ready = FastllmCudaEventCreate();
             if (hostBytes < bytes) {
-                q4::memory::unstage(host);
-                host = q4::memory::stage(bytes);
+                fastq4::memory::unstage(host);
+                host = fastq4::memory::stage(bytes);
                 hostBytes = bytes;
             }
             AssertInFastLLM(host && ready, "Qwen4 input staging allocation failed.");
@@ -1371,7 +1371,7 @@ namespace fastllm {
                 FastllmCudaEventSynchronize(ready);
                 FastllmCudaEventDestroy(ready);
             }
-            q4::memory::unstage(host);
+            fastq4::memory::unstage(host);
             storage.FreeSpace();
             if (previousDevice >= 0) FastllmCudaSetDevice(previousDevice);
         }
@@ -3970,7 +3970,7 @@ namespace fastllm {
             (executionMode == ExecutionMode::Gpu || hybrid) && !normalizedCapture && !stableHistory &&
             !overrideHistoryIn && !overrideHistoryOut && packedRows(hyperInput) && packedRows(embeddingData) &&
             hyperInput.dataType == FLOAT32 && embeddingData.dataType == FLOAT32 &&
-            hyperInput.dims[1] == embeddingData.dims[1] && (Q4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
+            hyperInput.dims[1] == embeddingData.dims[1] && (FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
             (hyperInput.dataDeviceIds.empty() || hyperInput.dataDeviceIds.front() == FastllmCudaGetDevice()) &&
             (embeddingData.dataDeviceIds.empty() || embeddingData.dataDeviceIds.front() == FastllmCudaGetDevice())) {
             // Each tile reads the preceding tile's convolution history on the same
@@ -6832,7 +6832,7 @@ namespace fastllm {
             struct QsaPosAsyncStage {
                 Data dev;
                 float *pinned = nullptr;
-                ~QsaPosAsyncStage() { if (pinned) q4::memory::unstage(pinned); }
+                ~QsaPosAsyncStage() { if (pinned) fastq4::memory::unstage(pinned); }
             };
             static thread_local std::map<int, QsaPosAsyncStage> qsaPosStageMap;
             // Stage shared position IDs before recurrent replay without blocking default-stream copies.
@@ -6850,7 +6850,7 @@ namespace fastllm {
                     Qwen4CudaDeviceGuard posGuard({device});
                     auto &stage = qsaPosStageMap[device];
                     if (!stage.pinned) {
-                        stage.pinned = static_cast<float *>(q4::memory::stage(64 * sizeof(float)));
+                        stage.pinned = static_cast<float *>(fastq4::memory::stage(64 * sizeof(float)));
                     }
                     if (stage.dev.dataDevice != CUDA || stage.dev.dataType != FLOAT32 ||
                         stage.dev.dataDeviceIds != std::vector<int>{device} || !stage.dev.cudaData ||

@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 extern "C" void *libraryAllocation(int);
-size_t q4ExternalBorrows();
+size_t fastq4ExternalBorrows();
 int main() {
     auto *before=static_cast<char *>(std::malloc(64));
     assert(before);
@@ -30,7 +30,7 @@ int main() {
     dies("posix_memalign", []{void *p; (void)posix_memalign(&p,64,1); sink=p;});
     dies("valloc", []{sink = valloc(1);});
     dies("pvalloc", []{sink = pvalloc(1);});
-    q4::memory::seal(4<<20);
+    fastq4::memory::seal(4<<20);
     auto *after=static_cast<char *>(std::realloc(before,8192));
     assert(after && malloc_usable_size(after)>=8192);
     for(int i=0;i<64;++i) assert(after[i]==123);
@@ -46,7 +46,7 @@ int main() {
     assert(posix_memalign(&aligned,4096,0)==0 && !(uintptr_t(aligned)&4095));
     assert(malloc_usable_size(aligned)>0);
     std::free(aligned);
-    auto s=q4::memory::stats();
-    assert(s.used==0 && s.borrows>=3 && q4ExternalBorrows()>=3 && s.denied==0);
+    auto s=fastq4::memory::stats();
+    assert(s.used==0 && s.borrows>=3 && fastq4ExternalBorrows()>=3 && s.denied==0);
     puts("C ABI allocations are served by the sealed pool");
 }

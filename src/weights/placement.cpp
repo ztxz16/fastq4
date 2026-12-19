@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <stdexcept>
 
-namespace q4 {
+namespace fastq4 {
 void Placement::observe(const std::string &name, uint64_t n, bool packed) {
     if (name.find("ngram_embedding.") != std::string::npos ||
         name.find("ple_embedding.weight") != std::string::npos ||

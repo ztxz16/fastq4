@@ -982,7 +982,7 @@ bool FastllmCudaQwen4CausalPrefill(const fastllm::Data &query, const fastllm::Da
         query.strides != std::vector<uint64_t>({uint64_t(query.dims[1]) * query.dims[2],
             uint64_t(query.dims[2]), 1}) ||
         indices.strides != std::vector<uint64_t>({uint64_t(indices.dims[1]), 1}) ||
-        (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
+        (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
     const int prefix = denseContextLimit - previousLength, rows = query.dims[1];
     if (prefix < 32 || rows - prefix < 32) return false;
     const int heads = query.dims[0], dim = query.dims[2], width = indices.dims[1];
@@ -1053,7 +1053,7 @@ bool FastllmCudaQwen4GatedSparsePrefill(const fastllm::Data &query, const fastll
         ? (gate.dataType == BFLOAT16 && key.dataType == BFLOAT16 && value.dataType == BFLOAT16)
         : (query.dataType == FLOAT16 && gate.dataType == FLOAT16 &&
            (key.dataType == FLOAT16 || Qwen4IsQuantizedKV(key.dataType)) && value.dataType == key.dataType);
-    if (arch < 80 || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
+    if (arch < 80 || (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
         query.dims.size() != 3 || key.dims.size() != 3 || value.dims != key.dims ||
         indices.dims.size() != 2 || !validTypes ||
         indices.dataType != INT32 ||
@@ -1224,7 +1224,7 @@ bool TryGatedSparsePrefillOutProj(const Data &query, const Data &key, const Data
     using namespace qwen4_prefill;
     const int device = FastllmCudaGetDevice();
     const int arch = FastllmCudaRuntimeArch();
-    if (arch < 89 || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
+    if (arch < 89 || (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
         query.dims.size() != 3 || key.dims.size() != 3 || value.dims != key.dims ||
         indices.dims.size() != 2 || query.dataType != FLOAT16 || gate.dataType != FLOAT16 ||
         (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
@@ -1392,7 +1392,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         query.dims[1] > 65535 || indices.dims[1] <= 0 || indices.dims[1] > 3072 ||
         query.dataDevice != CUDA || key.dataDevice != CUDA || value.dataDevice != CUDA ||
         indices.dataDevice != CUDA || output.dataDevice != CUDA || !query.cudaData ||
-        !key.cudaData || !value.cudaData || !indices.cudaData || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()))
+        !key.cudaData || !value.cudaData || !indices.cudaData || (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()))
         return false;
     if (query.strides.size() != 3 || key.strides.size() != 3 || value.strides.size() != 3 ||
         indices.strides.size() != 2 || query.strides[2] != 1 || key.strides[2] != 1 ||

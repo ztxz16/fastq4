@@ -875,7 +875,7 @@ bool cuda::nvfp4_tma_moe::TryPackedPrefill(const Data &input, const Data &ids, c
         output.isFake || output.cudaDataBorrowed || workspace.isFake || workspace.cudaDataBorrowed ||
         &workspace == &output || (output.cudaData && workspace.cudaData == output.cudaData) ||
         (gate && (gate->dataType != FLOAT16 || gate->Count(0) != input.dims[0])) ||
-        FastllmCudaRuntimeArch() != 120 || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
+        FastllmCudaRuntimeArch() != 120 || (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
     for (const Data *d : {&input, &ids, &scores, &shared, gate}) {
         if (d && (d->dataDevice != CUDA || !d->cudaData || d->dataDeviceIds != input.dataDeviceIds ||
                   (uintptr_t(d->cudaData) & 15) || d->cudaData == output.cudaData ||

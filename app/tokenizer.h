@@ -4,7 +4,7 @@
 #include <string_view>
 #include <vector>
 
-namespace q4 {
+namespace fastq4 {
 struct Message {
     std::string role, text, reasoning;
     struct Picture { size_t offset; int tokens; std::vector<double> times{}; };

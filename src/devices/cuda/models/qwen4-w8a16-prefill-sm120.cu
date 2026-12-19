@@ -579,7 +579,7 @@ inline bool SharesStorage(const Data &a, const Data &b) {
 
 bool TrySm120Fp8SharedExpert(const Data &activation, const Data &gateUp, const Data &down,
                              const Data &gate, Data &scalarOut, Data &out, bool fuseGateToF32) {
-    if (FastllmCudaRuntimeArch() != 120 || (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
+    if (FastllmCudaRuntimeArch() != 120 || (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
     const auto &devices = activation.dataDeviceIds;
     if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
         activation.dataType != FLOAT16 || activation.dims.size() != 2 || !DenseOn(activation, devices)) return false;

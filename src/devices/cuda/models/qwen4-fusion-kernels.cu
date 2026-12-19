@@ -108,9 +108,9 @@ __device__ __forceinline__ void project32(float *d, const uint4 *w, uint4 x) {
 namespace fastllm::qwen4 {
 
 #if CUDART_VERSION >= 12000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
-#define Q4_GRID_CONSTANT __grid_constant__
+#define FASTQ4_GRID_CONSTANT __grid_constant__
 #else
-#define Q4_GRID_CONSTANT
+#define FASTQ4_GRID_CONSTANT
 #endif
 
 // The FP8 HC and router kernels can prefetch weights before their input
@@ -1657,7 +1657,7 @@ __global__ __launch_bounds__(64 * kSplitWarps, (kInter == 512 && kSplitWarps == 
 __global__ __launch_bounds__(64 * kSplitWarps, 2)
 #endif
 void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
-        const Q4_GRID_CONSTANT Table gateTable,
+        const FASTQ4_GRID_CONSTANT Table gateTable,
         const half * __restrict__ xHalfBase,
         const half * __restrict__ zeroRow,
         Sm70MoeRouteMeta * __restrict__ meta,
@@ -2661,7 +2661,7 @@ __global__ __launch_bounds__(128, Fp8 ? 5 : 8)
 void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         const half * __restrict__ routedAct,
         const half * __restrict__ sharedAct,
-        const Q4_GRID_CONSTANT Table downTable,
+        const FASTQ4_GRID_CONSTANT Table downTable,
         const half * __restrict__ sharedDownW,
         const uint4 * __restrict__ sharedTile,
         const Sm70MoeRouteMeta * __restrict__ meta,
@@ -6627,7 +6627,7 @@ __device__ __forceinline__ unsigned VerifyCohort(unsigned *counter) {
     return ticket[0];
 }
 #include "qwen4-hc-verify.cuh"
-#undef Q4_GRID_CONSTANT
+#undef FASTQ4_GRID_CONSTANT
 // On Turing, adjacent lanes each need 64 bytes from different weight rows.
 // Read complete 32-byte sectors in pairs and exchange the other half in registers.
 __device__ __forceinline__ void FetchHyperPair(uint4 (&w)[4], const uint4 *base, int lane, int stride) {

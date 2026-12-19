@@ -52,12 +52,12 @@ struct Qwen4ExpModel::BatchGraph {
         PinnedBuffer() = default;
         PinnedBuffer(const PinnedBuffer &) = delete;
         PinnedBuffer &operator=(const PinnedBuffer &) = delete;
-        ~PinnedBuffer() { if (pinnedHost) q4::memory::unstage(pinnedHost); }
+        ~PinnedBuffer() { if (pinnedHost) fastq4::memory::unstage(pinnedHost); }
         void *EnsurePinnedHost(size_t bytes) {
             if (bytes > pinnedBytes) {
                 if (FastllmCudaGraphIsCapturingFast()) return nullptr;
-                if (pinnedHost) q4::memory::unstage(pinnedHost);
-                pinnedHost = q4::memory::stage(bytes);
+                if (pinnedHost) fastq4::memory::unstage(pinnedHost);
+                pinnedHost = fastq4::memory::stage(bytes);
                 pinnedBytes = pinnedHost ? bytes : 0;
             }
             return pinnedHost;

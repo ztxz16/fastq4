@@ -15,7 +15,7 @@
 #include <dlfcn.h>
 
 namespace {
-using namespace q4::memory;
+using namespace fastq4::memory;
 struct alignas(16) Header {
     Header *next;
     uint32_t index;
@@ -113,7 +113,7 @@ void *allocate(size_t n, size_t alignment = 16) {
     return p;
 }
 }
-namespace q4::memory {
+namespace fastq4::memory {
 size_t pooledSize(void *p) noexcept {
     if (!owned(p)) return 0;
     const auto *h = static_cast<Header *>(p) - 1;
@@ -194,39 +194,39 @@ void operator delete(void *p, std::align_val_t) noexcept { release(p); }
 void operator delete[](void *p, std::align_val_t) noexcept { release(p); }
 void operator delete(void *p, size_t, std::align_val_t) noexcept { release(p); }
 void operator delete[](void *p, size_t, std::align_val_t) noexcept { release(p); }
-#define Q4_NOTHROW(OP) \
+#define FASTQ4_NOTHROW(OP) \
     void *operator OP(size_t n, const std::nothrow_t &) noexcept { \
         try { return allocate(n); } catch (...) { return nullptr; } } \
     void *operator OP(size_t n, std::align_val_t a, const std::nothrow_t &) noexcept { \
         try { return allocate(n, size_t(a)); } catch (...) { return nullptr; } }
-Q4_NOTHROW(new)
-Q4_NOTHROW(new[])
-#undef Q4_NOTHROW
+FASTQ4_NOTHROW(new)
+FASTQ4_NOTHROW(new[])
+#undef FASTQ4_NOTHROW
 
 // GNU ld --wrap checks every direct C/CUDA allocation in the linked project.
 // Calls inside the driver and external DSOs do not use these references.
-#define Q4_GUARD(TYPE, FUNC, ARGS, FORWARD, N) \
+#define FASTQ4_GUARD(TYPE, FUNC, ARGS, FORWARD, N) \
     extern "C" TYPE __real_##FUNC ARGS; \
     extern "C" TYPE __wrap_##FUNC ARGS { \
-        if (q4::memory::sealed()) q4::memory::denied(#FUNC, (N)); \
+        if (fastq4::memory::sealed()) fastq4::memory::denied(#FUNC, (N)); \
         return __real_##FUNC FORWARD; \
     }
-Q4_GUARD(void *, malloc, (size_t n), (n), n)
-Q4_GUARD(void *, calloc, (size_t k, size_t n), (k,n), k*n)
-Q4_GUARD(void *, realloc, (void *p, size_t n), (p,n), n)
-Q4_GUARD(void *, aligned_alloc, (size_t a, size_t n), (a,n), n)
-Q4_GUARD(int, posix_memalign, (void **p, size_t a, size_t n), (p,a,n), n)
-Q4_GUARD(void *, mmap64, (void *p, size_t n, int r, int f, int d, off64_t o), (p,n,r,f,d,o), n)
-Q4_GUARD(void *, reallocarray, (void *p, size_t k, size_t n), (p,k,n), n)
-Q4_GUARD(void *, memalign, (size_t a, size_t n), (a,n), n)
-Q4_GUARD(void *, valloc, (size_t n), (n), n)
-Q4_GUARD(void *, pvalloc, (size_t n), (n), n)
-Q4_GUARD(void *, mmap, (void *p, size_t n, int r, int f, int d, off_t o), (p,n,r,f,d,o), n)
-Q4_GUARD(void *, numa_alloc_onnode, (size_t n, int node), (n,node), n)
+FASTQ4_GUARD(void *, malloc, (size_t n), (n), n)
+FASTQ4_GUARD(void *, calloc, (size_t k, size_t n), (k,n), k*n)
+FASTQ4_GUARD(void *, realloc, (void *p, size_t n), (p,n), n)
+FASTQ4_GUARD(void *, aligned_alloc, (size_t a, size_t n), (a,n), n)
+FASTQ4_GUARD(int, posix_memalign, (void **p, size_t a, size_t n), (p,a,n), n)
+FASTQ4_GUARD(void *, mmap64, (void *p, size_t n, int r, int f, int d, off64_t o), (p,n,r,f,d,o), n)
+FASTQ4_GUARD(void *, reallocarray, (void *p, size_t k, size_t n), (p,k,n), n)
+FASTQ4_GUARD(void *, memalign, (size_t a, size_t n), (a,n), n)
+FASTQ4_GUARD(void *, valloc, (size_t n), (n), n)
+FASTQ4_GUARD(void *, pvalloc, (size_t n), (n), n)
+FASTQ4_GUARD(void *, mmap, (void *p, size_t n, int r, int f, int d, off_t o), (p,n,r,f,d,o), n)
+FASTQ4_GUARD(void *, numa_alloc_onnode, (size_t n, int node), (n,node), n)
 #include "cuda_alloc.inc"
-#undef Q4_GUARD
+#undef FASTQ4_GUARD
 
-namespace q4::memory {
+namespace fastq4::memory {
 namespace {
 struct Chunk {
     size_t bytes;

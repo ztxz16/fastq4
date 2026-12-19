@@ -11,17 +11,17 @@
 #include <random>
 
 using namespace fastllm;
-namespace q4 {
+namespace fastq4 {
 void configureExpertPlacement(const Plan &, const std::map<std::string,int> &, const std::string &);
 }
 static void testPlacement() {
-    q4::Plan plan;
+    fastq4::Plan plan;
     const std::map<std::string,int> pipeline{{"cuda:0",1}};
     for (auto tp : {std::string(), std::string("cuda:0,1")}) {
         for (int tail : {36, 0, 4, 40, -1}) {
             plan.layers = tail;
             plan.moe = "numa";
-            q4::configureExpertPlacement(plan, pipeline, tp);
+            fastq4::configureExpertPlacement(plan, pipeline, tp);
             Qwen4ExpModel model;
             model.basellm::InitParams();
             model.block_cnt = 40;
@@ -31,7 +31,7 @@ static void testPlacement() {
             }
         }
     }
-    q4::configureExpertPlacement(q4::Plan(), pipeline, "");
+    fastq4::configureExpertPlacement(fastq4::Plan(), pipeline, "");
 }
 int main() {
     dies("FastllmCudaMalloc", []{sink = FastllmCudaMalloc(1);});

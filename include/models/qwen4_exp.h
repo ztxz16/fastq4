@@ -180,7 +180,7 @@ namespace fastllm {
         std::vector<std::vector<Data *>> weights, biass;
         float rope_base = 10000000.f;
         friend struct Qwen4PrefixCacheTestAccess;
-        friend struct Q4Replay;
+        friend struct FastQ4Replay;
         friend struct Qwen4MtpSamplingTestAccess;
         friend struct Qwen4GGUFTestAccess;
         struct PrefixSnapshot;

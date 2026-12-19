@@ -1713,7 +1713,7 @@ bool fastllm::qwen4::TryFusedPlePrefillInplace(
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
-    if (!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) return false;
+    if (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) return false;
     if (hcCount != 4 || convKernel != 4 || dilation <= 0) return false;
     if (embedding.dataDevice != DataDevice::CUDA || hyperResidual.dataDevice != DataDevice::CUDA ||
         keyProjWeight.dataDevice != DataDevice::CUDA || valueProjWeight.dataDevice != DataDevice::CUDA ||

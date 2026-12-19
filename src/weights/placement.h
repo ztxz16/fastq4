@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <string>
 
-namespace q4 {
+namespace fastq4 {
 struct Placement {
     bool automatic = false;
     bool nvfp4 = false;

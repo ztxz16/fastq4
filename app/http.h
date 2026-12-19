@@ -10,7 +10,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 
-namespace q4::http {
+namespace fastq4::http {
 struct Socket {
     int fd;
     explicit Socket(int fd) : fd(fd) {}

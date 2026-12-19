@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace q4::io {
+namespace fastq4::io {
 // Destinations are allocated before any worker starts. No shared file cursor.
 struct Slice {
     std::string path;

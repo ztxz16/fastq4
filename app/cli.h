@@ -2,7 +2,7 @@
 #include "engine.h"
 #include <functional>
 #include "tokenizer.h"
-namespace q4 {
+namespace fastq4 {
 struct Options {
     Plan plan;
     Sample sample;

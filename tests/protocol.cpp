@@ -2,7 +2,7 @@
 #include <cassert>
 #include <stdexcept>
 
-using namespace q4::protocol;
+using namespace fastq4::protocol;
 using Obj=Json::object;
 int main() {
     std::string output;

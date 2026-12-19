@@ -27,7 +27,7 @@ void *growPixels(void *src, size_t old, size_t n) {
 #define STBI_FREE(p) ::operator delete(p)
 #include "../third_party/stb/stb_image.h"
 
-namespace q4 {
+namespace fastq4 {
 Image decodeImage(std::string_view bytes, int maxPatches) {
     if (maxPatches < 256) throw std::invalid_argument("enable image input with --image-patches");
     auto src = reinterpret_cast<const stbi_uc *>(bytes.data());

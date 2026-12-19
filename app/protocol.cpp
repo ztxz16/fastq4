@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace q4::protocol {
+namespace fastq4::protocol {
 using Obj = Json::object;
 namespace {
 std::string name(std::string value) {

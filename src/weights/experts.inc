@@ -8,14 +8,14 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
     const auto t0 = Clock::now();
     auto &weights = model.weight.weight;
     std::unordered_set<std::string> consumed;
-    std::vector<q4::io::Slice> slices;
+    std::vector<fastq4::io::Slice> slices;
     uint64_t total = 0;
     std::vector<Data *> toPack;
     std::vector<std::string> staged;
     const bool single = model.deviceMap.size() == 1 && !IsThreadTensorParallelLoadEnabled();
     size_t pendingBytes = 0;
     auto publish = [&] {
-        q4::io::read(slices, workers, 0);
+        fastq4::io::read(slices, workers, 0);
         slices.clear();
         // The hybrid expert cache may take ownership of the final CPU slab.
         // Publish complete matrices only after the read barrier.
@@ -147,11 +147,11 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
     }
     if (!total) return;
     publish();
-    std::vector<q4::io::Planar> jobs;
+    std::vector<fastq4::io::Planar> jobs;
     for (auto *w : toPack)
         jobs.push_back({static_cast<uint8_t *>(w->cudaData), w->dims[0], w->dims[1],
                         w->scales.front(), w->scales.back()});
-    if (q4::io::packExperts(jobs)) {
+    if (fastq4::io::packExperts(jobs)) {
         for (auto *w : toPack) w->scales.clear();
     } else {
         for (auto *w : toPack) {

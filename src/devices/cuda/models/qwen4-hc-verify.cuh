@@ -59,7 +59,7 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
         const uint4 *__restrict__ wd, const uint4 *__restrict__ wu, const half *__restrict__ wi,
         float *__restrict__ residual, void *__restrict__ out, float *__restrict__ gates,
         HcBatch *pool, int count, int k, float eps, bool fp16, bool floatBlock, const float *__restrict__ sharedBlock,
-        const Q4_GRID_CONSTANT Scales scales) {
+        const FASTQ4_GRID_CONSTANT Scales scales) {
 #if QWEN4_VERIFY_MMA
     constexpr bool Fp8 = std::is_same_v<Scales, HcVerifyScales>;
     if constexpr (Fp8) {

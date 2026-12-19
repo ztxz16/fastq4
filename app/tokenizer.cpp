@@ -30,7 +30,7 @@ void pcre2_match_data_free_8(Match *);
 int pcre2_match_8(const Regex *,const unsigned char *,size_t,size_t,uint32_t,Match *,void *);
 size_t *pcre2_get_ovector_pointer_8(Match *);
 }
-namespace q4 {
+namespace fastq4 {
 namespace {
 std::string base64(const std::string &input) {
     constexpr std::string_view alphabet =

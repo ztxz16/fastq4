@@ -10,7 +10,7 @@
 #include <thread>
 #include <future>
 
-namespace q4 {
+namespace fastq4 {
 namespace {
 using J = json11::Json;
 using Obj = J::object;

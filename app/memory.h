@@ -1,7 +1,7 @@
 #pragma once
 #include <cstddef>
 
-namespace q4::memory {
+namespace fastq4::memory {
 struct Stats {
     size_t capacity;
     size_t used;

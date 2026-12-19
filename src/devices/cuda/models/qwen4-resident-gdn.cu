@@ -873,7 +873,7 @@ bool CanUseResidentGdnPrompt(const Data &qkv, int keyHeads, int vHeads,
         tokens < 64) return false;
     CudaDeviceScope device(qkv.dataDeviceIds);
     const int arch = FastllmCudaRuntimeArch();
-    return (fastllm::Q4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
+    return (fastllm::FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
            ResidentGdnKernelAvailable(qkv.dataDeviceIds.front(), arch);
 }
 
@@ -886,7 +886,7 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
     if (devices.size() != 1 || tokens < 64 || !std::isfinite(eps) || eps < 0) return false;
     CudaDeviceScope device(devices);
     const int arch = FastllmCudaRuntimeArch();
-    if ((!fastllm::Q4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
+    if ((!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
         !ResidentGdnKernelAvailable(devices.front(), arch)) return false;
     const int vHeads = beta.dims.empty() ? 0 : beta.dims.back();
     const int qkvDim = qkv.dims.empty() ? 0 : qkv.dims.back();

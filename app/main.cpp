@@ -10,8 +10,8 @@
 #include <stdexcept>
 #include <unistd.h>
 
-size_t q4ExternalBorrows();
-namespace q4 {
+size_t fastq4ExternalBorrows();
+namespace fastq4 {
 namespace {
 FILE *output = nullptr;
 
@@ -308,7 +308,7 @@ void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vect
 void reportMemory() {
     auto s = memory::stats();
     std::fprintf(stderr, "fastq4 sealed=%d arena_peak=%zu arena_cursor=%zu pool_requests=%zu external=%zu denied=%zu strict=%d driver=%zu\n",
-                 int(memory::sealed()), s.peak, s.committed, s.borrows, q4ExternalBorrows(), s.denied, int(memory::strict()), memory::driverRequests());
+                 int(memory::sealed()), s.peak, s.committed, s.borrows, fastq4ExternalBorrows(), s.denied, int(memory::strict()), memory::driverRequests());
 }
 int start(int argc, char **argv) {
     if (argc < 2 || std::string_view(argv[1]) == "--help") { help(); return argc < 2; }
@@ -356,7 +356,7 @@ int start(int argc, char **argv) {
 }
 int main(int argc, char **argv) {
     int rc = 1;
-    try { rc = q4::start(argc, argv); }
+    try { rc = fastq4::start(argc, argv); }
     catch (const std::exception &e) { std::fprintf(stderr, "fastq4: %s\n", e.what()); }
     std::fflush(nullptr);
     _exit(rc);

@@ -5,29 +5,29 @@
 #include <cstdio>
 #include <unistd.h>
 
-size_t q4ExternalBorrows();
+size_t fastq4ExternalBorrows();
 
 int main(int argc, char **argv) {
     assert(argc == 2);
     // Different input lengths, a KV page boundary, interrupted generation,
     // a changed output address and a return to the original prompt.
-    q4::Plan plan;
+    fastq4::Plan plan;
     plan.model = plan.tokenizer = argv[1];
     plan.automatic = true;
     plan.context = 8192;
     plan.chunk = 256;
     plan.prefillRows = 4096;
-    auto *engine = new q4::Engine(plan);
+    auto *engine = new fastq4::Engine(plan);
     const std::vector<int> a{16, 11, 220, 17, 11, 220, 18, 11};
     std::vector<int> b(386, 1);
     std::vector<int> c(plan.prefillRows, 220), d(plan.prefillRows, 1);
     std::copy(a.begin(), a.end(), c.end() - a.size());
-    q4::Sample sample;
+    fastq4::Sample sample;
     sample.force = true;
     sample.limit = 16;
     int first[16], again[16], stats[3];
     engine->warm();
-    assert(q4::memory::sealed() && q4::memory::strict());
+    assert(fastq4::memory::sealed() && fastq4::memory::strict());
     auto run = [&](const std::vector<int> &prompt, int *out) {
         int h = engine->launch(prompt, sample);
         assert(h >= 0);
@@ -59,9 +59,9 @@ int main(int argc, char **argv) {
     assert(!std::equal(first, first+16, other));
     run(c, again);
     assert(std::equal(first, first+16, again));
-    auto s = q4::memory::stats();
-    assert(!s.capacity && !s.committed && !s.borrows && !s.denied && !q4ExternalBorrows());
+    auto s = fastq4::memory::stats();
+    assert(!s.capacity && !s.committed && !s.borrows && !s.denied && !fastq4ExternalBorrows());
     std::fprintf(stderr, "strict replay reset and cancellation OK, driver=%zu\n",
-                 q4::memory::driverRequests());
+                 fastq4::memory::driverRequests());
     _exit(0);
 }

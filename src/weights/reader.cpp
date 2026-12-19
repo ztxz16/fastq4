@@ -12,7 +12,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace q4::io {
+namespace fastq4::io {
 namespace {
 constexpr size_t window = 4 << 20;
 void check(cudaError_t rc) {

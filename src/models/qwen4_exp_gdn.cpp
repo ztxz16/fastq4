@@ -139,7 +139,7 @@ namespace fastllm {
                 batch == 1 &&
                 this->head_k_dim == 128 && this->head_v_dim == 128 &&
                 qkv.dataDevice == DataDevice::CUDA && qkv.dataType == DataType::FLOAT16 &&
-                qwen4::SupportsGdnConvPrefill(sequence) && (Q4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast());
+                qwen4::SupportsGdnConvPrefill(sequence) && (FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast());
             fastllm::CausalDepthwiseConv1DPrefill(
                 qkv, this->weight[linear + "conv1d.weight"],
                 pastConv, this->linearConvKernel, true, currentConvolved,
@@ -203,7 +203,7 @@ namespace fastllm {
         bool deferredFusedConvPostConv = false;
         const bool canDeferFusedConvPostConv =
             !projections && !convInputCapture &&
-            (Q4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) && !qwen4MtpDecodeEquivalentTarget &&
+            (FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) && !qwen4MtpDecodeEquivalentTarget &&
             !GetKVCacheInCPU() && sequence >= kGdnChunkSize &&
             this->head_k_dim == 128 && this->head_v_dim == 128 &&
             this->linearConvKernel == 4 &&
@@ -251,7 +251,7 @@ namespace fastllm {
         }
         const bool trimPrefill = prefillReservation && executionMode == ExecutionMode::Gpu && batch == 1 &&
             sequence >= kGdnChunkSize && input.dataDevice == CUDA && !capture && !projections &&
-            !Q4FixedPrefillCapture() && !FastllmCudaGraphIsCapturingFast();
+            !FastQ4FixedPrefillCapture() && !FastllmCudaGraphIsCapturingFast();
         if (trimPrefill) {
             ReleasePrefillTemporary(typedInput);
             if (!deferredFusedConvPostConv) ReleasePrefillTemporary(localQkv);

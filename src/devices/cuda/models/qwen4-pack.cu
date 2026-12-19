@@ -5,7 +5,7 @@
 #include <cmath>
 #include <algorithm>
 
-namespace q4::io {
+namespace fastq4::io {
 namespace {
 void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));

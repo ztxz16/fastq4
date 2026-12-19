@@ -2,7 +2,7 @@
 #include "engine.h"
 
 namespace fastllm { class Qwen4ExpModel; }
-namespace q4 {
+namespace fastq4 {
 // The owner, CUDA stream and all bound addresses live for the engine lifetime.
 struct Replay {
     virtual ~Replay() = default;

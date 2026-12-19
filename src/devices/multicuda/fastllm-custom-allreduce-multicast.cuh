@@ -86,7 +86,7 @@ private:
         size = (bytes + granularity - 1) / granularity * granularity;
         prop.size = size;
         // This group owns both physical allocations and per-device VA reservations.
-        if (::q4::memory::sealed()) ::q4::memory::denied("cuMulticastCreate", size);
+        if (::fastq4::memory::sealed()) ::fastq4::memory::denied("cuMulticastCreate", size);
         if (api.cuMulticastCreateFn(&group, &prop) != CUDA_SUCCESS) return false;
         // All devices must join before BindMem or Map; these operations can
         // otherwise wait for a missing peer indefinitely.

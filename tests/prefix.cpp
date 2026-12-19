@@ -8,15 +8,15 @@
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    q4::Plan plan;
+    fastq4::Plan plan;
     plan.strictMemory = false;
     plan.model = plan.tokenizer = argv[1];
     plan.automatic = plan.prefix = true;
     plan.chunk = 2048;
-    auto *engine = new q4::Engine(plan);
+    auto *engine = new fastq4::Engine(plan);
     engine->warm();
-    assert(q4::memory::sealed());
-    q4::Sample s;
+    assert(fastq4::memory::sealed());
+    fastq4::Sample s;
     s.force = true;
     s.limit = 4;
     std::vector<int> prompt(1200);
@@ -39,6 +39,6 @@ int main(int argc, char **argv) {
     assert(run() == 1199);
     prompt.front() = 42;
     assert(run() == 0); // A suffix match alone is invalid.
-    assert(q4::memory::stats().denied == 0);
+    assert(fastq4::memory::stats().denied == 0);
     _exit(0);
 }

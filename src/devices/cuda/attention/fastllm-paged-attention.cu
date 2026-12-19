@@ -1022,7 +1022,7 @@ bool FastllmCudaHalfPagedAttentionBatch(fastllm::Data &q, fastllm::Data &kCaches
         };
 
         std::shared_ptr<PrefillPlanCacheEntry> entry;
-        if (enableCudaGraph || fastllm::Q4FixedPrefillCapture()) {
+        if (enableCudaGraph || fastllm::FastQ4FixedPrefillCapture()) {
             {
                 std::lock_guard<std::mutex> guard(plan_cache_mutex);
                 auto &device_cache = graph_plan_cache[current_device_id];
