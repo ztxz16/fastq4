@@ -1,7 +1,6 @@
 // Shared PP host-expert cooperation. Numerical adapters remain in the CUDA backend.
 #include "utils/hybrid_parallel.h"
 #include "utils.h"
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "fastllm-multicuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 namespace fastllm {
@@ -29,9 +28,7 @@ HybridMoePeerRuntime::HybridMoePeerRuntime(const std::vector<CudaPrefillStage> &
     HybridCudaDeviceGuard guard;
     for (const auto &stage : stages)
         devices.push_back(stage.device);
-#ifdef USE_NUMAS
     workerCpus = GetNumasCudaWorkerCpuSets(devices);
-#endif
     // Peer copies otherwise silently stage through host memory, even with
     // NVLink present. Failure leaves the existing staged-copy fallback.
     peerAccess = FastllmCudaPeerAccessInit(devices);
@@ -61,20 +58,15 @@ HybridMoePeerRuntime::~HybridMoePeerRuntime() {
 }
 
 bool HybridMoePeerRuntime::Readback(const Data &input, const Data &index, const Data &score) {
-#ifdef USE_NUMAS
     const auto found = std::find(devices.begin(), devices.end(), FastllmCudaGetDevice());
     return found != devices.end() &&
         FastllmCudaMoeExpertParallelReadback(*experts, found - devices.begin(), input, index, score);
-#else
-    return false;
-#endif
 }
 bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
                                const Data &score, Data &output,
                                Data **moeWeights, int weightsCount,
                                const std::function<void()> &sharedExpert,
                                Data **deferredPeer, bool preparedReadback) {
-#ifdef USE_NUMAS
     if (input.dataDevice != CUDA ||
         input.dims.size() != 2 || input.dims[0] < 1 ||
         input.dims[0] > FASTLLM_CUDA_MOE_CACHE_MAX_BATCH || !FastllmCudaMoeCacheRequested() ||
@@ -199,9 +191,5 @@ bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
     }
     AddTo(output, sum[owner]);
     return true;
-#else
-    return false;
-#endif
 }
 } // namespace fastllm
-#endif

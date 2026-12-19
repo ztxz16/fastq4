@@ -110,12 +110,10 @@ namespace fastllm {
                             Data &keyCache, Data &valueCache) = 0;
     };
 
-#ifdef USE_CUDA
     // Publishes a non-owning compact paged-attention view into key/valueCache.
     // RoPE must use absolute positions. Supports ordinary causal MHA/GQA;
     // sliding-window attention and position-dependent biases need another view.
     void KvMemAppend(const Data &rawQ, const Data &rawK, const Data &k, const Data &v,
                      Data &keyCache, Data &valueCache);
-#endif
 }
 #endif

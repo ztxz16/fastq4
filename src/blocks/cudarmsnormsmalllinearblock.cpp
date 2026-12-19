@@ -1,4 +1,3 @@
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-rmsnorm-small-linear.h"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
@@ -74,4 +73,3 @@ bool CudaRMSNormSmallLinearBlock(Data &x, Data &g, Data &w, const Data &b, Data 
     return false;
 }
 } // namespace fastllm
-#endif

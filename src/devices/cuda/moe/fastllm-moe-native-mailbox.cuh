@@ -633,12 +633,10 @@ struct NativeMoeMailbox {
             return 0.0;
         }
         auto &x = *group.exchange;
-#ifdef USE_NUMAS
         if (x.numa && x.prefillNumaWorkers.empty()) {
             x.prefillNumaWorkers = fastllm::GetNumasExpertWorkerIds();
             if (x.prefillNumaNodes <= 0) x.prefillNumaNodes = int(x.prefillNumaWorkers.size());
         }
-#endif
         const int base = w.table * layout.experts;
         const int nodes = x.prefillNumaNodes > 0 ? x.prefillNumaNodes : 1;
         static thread_local std::vector<int> taskByExpert, cursors, routeOrder;
@@ -1051,7 +1049,6 @@ struct NativeMoeMailbox {
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, cache.device) != cudaSuccess) return nullptr;
         if (layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0) (void)Mxfp4BatchMmaSupported();
-        WarmupMxfp4KernelPlan(layout,cache,w.rows,topk);
         WarmupGGUF(group, cache, w, layout, true);
         const auto launch = fastllm::cuda::RecordCopyConfiguration(layout.recordStride, kMaxTopK, prop);
         if (layout.weightType==fastllm::EXL3) {
@@ -1403,10 +1400,8 @@ void FinishNativeMoeMailbox(DeviceCache &cache, bool observe) {
 }
 #else
 void FinishNativeMoeMailbox(DeviceCache &, bool) {}
-#ifdef USE_NUMAS
 bool TryNativeMoeMailbox(OffloadGroup &, DeviceCache &, int,
         const fastllm::Data &, const fastllm::Data &, const fastllm::Data &, fastllm::Data &,
         fastllm::Data **, int, int, const std::function<void()> &, const std::vector<int> *) { return false; }
-#endif
 #endif
 } // namespace

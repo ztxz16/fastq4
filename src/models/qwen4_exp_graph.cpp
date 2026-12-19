@@ -9,19 +9,14 @@
 #include "qwen4_exp_execution.h"
 #include "models/qwen4_paged_cache.h"
 #include "utils.h"
-#ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm-cuda-mtp.cuh"
-#endif
 namespace fastllm {
-#ifdef USE_CUDA
     void FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
     bool FastllmCudaMergeMOEUsedGraphUnsafeFallback();
-#endif
-#ifdef USE_CUDA
     static void Qwen4GraphRMSNormRope(Data &input, Data &weight,
             const Data &positions, float eps, int rotateDim, float theta) {
         weight.ToDevice(DataDevice::CUDA, input.dataDeviceIds);
@@ -31,17 +26,13 @@ namespace fastllm {
             RopeEncoding(input, positions, rotateDim, theta, 1.0f, true);
         }
     }
-#endif
     void Qwen4ExpModel::DecodeCudaGraphState::DestroyGraphs() {
-#ifdef USE_CUDA
         const int previousDevice = FastllmCudaGetDevice();
         if (device >= 0) {
             FastllmCudaSetDevice(device);
         }
         hybridFullGraphs.clear();
-#ifndef USE_ROCM
         hostExperts.reset();
-#endif
         for (auto &item : segments) {
             Segment &segment = item.second;
             if (segment.exec != nullptr) {
@@ -64,19 +55,14 @@ namespace fastllm {
         if (previousDevice >= 0) {
             FastllmCudaSetDevice(previousDevice);
         }
-#else
-        segments.clear();
-#endif
     }
 
     void Qwen4ExpModel::DecodeCudaGraphState::Reset(int newDevice) {
         DestroyGraphs();
-#ifdef USE_CUDA
         const int previousDevice = FastllmCudaGetDevice();
         if (device >= 0) {
             FastllmCudaSetDevice(device);
         }
-#endif
         pleEmbedding.FreeSpace();
         hiddenStates[0].FreeSpace();
         hiddenStates[1].FreeSpace();
@@ -104,11 +90,9 @@ namespace fastllm {
         for (auto &item : qsaTailPositionSnapshots) {
             item.second.FreeSpace();
         }
-#ifdef USE_CUDA
         if (previousDevice >= 0) {
             FastllmCudaSetDevice(previousDevice);
         }
-#endif
         linearCachePointers.clear();
         fullCacheSignature.clear();
         qsaScoreWorkspaces.clear();
@@ -123,16 +107,13 @@ namespace fastllm {
 
     Qwen4ExpModel::DecodeCudaGraphState::~DecodeCudaGraphState() {
         DestroyGraphs();
-#ifdef USE_CUDA
         if (pinnedDecodeMeta != nullptr) {
             FastllmCudaHostFree(pinnedDecodeMeta);
             pinnedDecodeMeta = nullptr;
         }
-#endif
     }
 
 
-#ifdef USE_CUDA
     bool Qwen4ExpModel::RunFullAttentionBatchGraph(int layer, const std::string &attention,
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
             FullAttentionProjections projections, Data &unprojected, bool projectionsReady, Data *pagedBatchMeta,
@@ -207,7 +188,6 @@ namespace fastllm {
                 num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
                 indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta, exchange);
         };
-#if !defined(USE_ROCM)
         if (!projectionsReady && (indirectQsaPack || Qwen4GetKvMem(*batch.front().key))) {
             const Data *qsaWeights[4] = {
                 &weight[attention + "q_proj.weight"],
@@ -222,7 +202,6 @@ namespace fastllm {
                 return runProjected();
             }
         }
-#endif
         if (indirectQsaPack && !projectionsReady) {
             return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
@@ -671,7 +650,6 @@ namespace fastllm {
                         blockCache->strides[0]);
         return true;
     }
-#endif
 
     bool Qwen4ExpModel::TryRunDecodeCudaGraphBackbone(
         ExecutionMode graphMode, int graphStartLayer, bool startBeforeAttention,
@@ -680,9 +658,6 @@ namespace fastllm {
         std::vector<std::pair<Data, Data>> &pastKeyValues, RequestState &requestState, Data &logits,
         Data *targetMultiHidden, TargetVerificationCapture *verificationCapture, int graphEndLayer,
         Data *stageOutput, Data *pleEmbedding) {
-#ifndef USE_CUDA
-        return false;
-#else
         // Native TP verification uses the batched target with rank-owned KV and
         // recurrent state. Scalar calls before admission must run the ordinary layers.
         if (threadTpOwner && !threadTpOwner->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
@@ -1164,10 +1139,8 @@ namespace fastllm {
                 segment.allocationRequests.clear();
                 FastllmCudaAllocationRecorder record(
                     (threadTpRank < 0 || prepareReusableTp) ? &segment.allocationRequests : nullptr);
-#ifndef USE_ROCM
                 FastllmCudaSplitKGraphCounters::Scope counters(
                     segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Measure);
-#endif
                 runBody();
                 segment.warmed = true;
                 if (FastllmCudaMergeMOEUsedGraphUnsafeFallback()) {
@@ -1196,9 +1169,7 @@ namespace fastllm {
                 // their events. Retire every producer on this device before
                 // entering capture; graph replay needs no such synchronization.
                 ForceDeviceSync();
-#ifndef USE_ROCM
                 segment.splitKCounters.Reserve();
-#endif
                 captureOk = ThreadTpAllTrue(!FastllmCudaGetThreadError());
             }
             if (captureOk && (threadTpRank < 0 || prepareReusableTp)) {
@@ -1229,10 +1200,8 @@ namespace fastllm {
                 const bool previousParallelMarkers =
                     FastllmCudaGraphSetParallelMarkersEnabled(enableParallelRegions);
                 try {
-#ifndef USE_ROCM
                     FastllmCudaSplitKGraphCounters::Scope counters(
                         segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Capture);
-#endif
                     runBody();
                 } catch (...) {
                     bodyThrew = true;
@@ -1490,6 +1459,5 @@ namespace fastllm {
         }
         Qwen4BorrowCudaStorage(logits, graphState->logits);
         return true;
-#endif
     }
 } // namespace fastllm

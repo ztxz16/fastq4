@@ -1,4 +1,4 @@
-// Included once by qwen4-kernels.cu. The cache policy is independent of QSA
+// Included once by qwen4-sparse.cu. The cache policy is independent of QSA
 // ranking: retain requested hits, then use unrequested slots for missing pages.
 // Overflow reads the host backing directly, never drops an attention token.
 #include "models/qwen4_paged_cache.h"

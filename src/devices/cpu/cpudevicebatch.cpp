@@ -10,10 +10,6 @@
 #include <cfloat>
 #include <cmath>
 
-#ifdef __aarch64__
-#include <arm_neon.h>
-#include "armMath.h"
-#endif
 
 #include "utils.h"
 #include "device.h"

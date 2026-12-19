@@ -1,21 +1,14 @@
 #include "utils/hybrid_moe.h"
 #include "utils.h"
 #include "moe_cache_config.h"
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
-#endif
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
-#endif
 
 namespace fastllm {
-#ifdef USE_CUDA
 HybridMoeGraph::~HybridMoeGraph() { Reset(); }
 void HybridMoeGraph::Reset() {
     const int previous = FastllmCudaGetDevice();
@@ -118,15 +111,10 @@ void RunRemoteHybridMoe(HybridMoeRemoteWorkspace &remote,
     allocate(output, remote.output.dataType, remote.output.dims, source);
     copy(output, remote.output);
 }
-#endif
 
 bool IsSharedHostMoeDevice(const std::string &device) {
     if (device == "numa" || device.rfind("numa:", 0) == 0) return true;
-#ifdef USE_NUMAS
     return device == "cpu";
-#else
-    return false;
-#endif
 }
 bool MoeHasNativeFp32Output(const Data *weight, HybridMoeMath math) {
     return weight && weight->dataType == EXL3 && math == HybridMoeMath::DeepSeekV41;
@@ -166,13 +154,9 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
 bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeights,
                                  bool allowStreaming, const std::map<int, uint64_t> &deviceBudgets,
                                  bool fullyResident) const {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     if (layers.empty()) return false;
-#ifdef USE_NUMAS
     HostMoePlacementScope placement(allCpu);
-#endif
     std::function<void()> registerWeights = allNuma ? registerNumaWeights : std::function<void()>{};
-#ifdef USE_NUMAS
     if (allCpu) {
         // Registration belongs to the host backend, regardless of the model's
         // math profile. Keep the cache backend's snapshot/packing order intact.
@@ -192,7 +176,6 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
             if (!pending.empty()) RegisterHostMoeWeightBatch(pending, true);
         };
     }
-#endif
     std::vector<FastllmCudaMoeCacheLayer> cacheLayers;
     cacheLayers.reserve(layers.size());
     for (const auto &layer : layers) {
@@ -263,13 +246,9 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
             group.size(), double(bytes(group, -1) / (1ULL << 30)), ok ? "ready" : "host fallback");
     }
     return prepared && FastllmCudaLinkMoeCacheGroups(keys);
-#else
-    return false;
-#endif
 }
 
 struct HybridMoeBatch::Impl {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     int device = -1;
     Data **weights = nullptr;
     int count = 0, layer = -1;
@@ -283,14 +262,12 @@ struct HybridMoeBatch::Impl {
         graph.Reset();
         FastllmCudaSetDevice(previous);
     }
-#endif
 };
 HybridMoeBatch::HybridMoeBatch() = default;
 HybridMoeBatch::~HybridMoeBatch() = default;
 bool HybridMoeBatch::Run(const Data &input, const Data &index, const Data &score,
                         Data &output, Data **weights, int count, int layer,
                         const std::function<void()> &launchParallel) {
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
     if (FastllmCudaGraphIsCapturingFast() || input.dims.size() != 2 || input.dims[0] < 1 ||
         input.dataDevice != CUDA || input.dataDeviceIds.size() != 1 ||
         index.dataDevice != CUDA || score.dataDevice != CUDA ||
@@ -333,32 +310,23 @@ bool HybridMoeBatch::Run(const Data &input, const Data &index, const Data &score
     AssertInFastLLM(impl->graph.Launch(), "Hybrid batch expert replay failed");
     output.CopyFrom(impl->output);
     return true;
-#else
-    return false;
-#endif
 }
 
 HybridMoeDecodeStep::~HybridMoeDecodeStep() { Finish(); }
 void HybridMoeDecodeStep::Begin(Data **weights, int count, int topk,
                                const std::vector<int> *devices) {
     Finish();
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     policy = FastllmCudaBeginMoeDecode(weights, count, topk, devices);
-#endif
 }
 void HybridMoeDecodeStep::WaitCpu() {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     FastllmCudaWaitMoeDecodeCpu(policy);
-#endif
 }
 void HybridMoeDecodeStep::Finish() {
     if (!policy) return;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     void *current = policy;
     policy = nullptr;
     if (deviceLocal) FastllmCudaEndMoeDecodeOnDevice(current);
     else FastllmCudaEndMoeDecode(current);
-#endif
 }
 HybridMoeDecodeGroup::~HybridMoeDecodeGroup() {
     // Preserve deterministic device order. Individual destructors become no-ops.
@@ -381,7 +349,6 @@ void HybridMoeDecodeGroup::Finish(int device) {
 void HybridMoePrefetch(std::vector<std::vector<Data *>> &weights,
                        int layer, int endLayer, bool pipelinedPrefill,
                        int rows, const std::string &expertDevice) {
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
     if (!pipelinedPrefill || rows < 1024 || layer < 0 || layer >= endLayer ||
         layer >= int(weights.size()) ||
         !IsSharedHostMoeDevice(expertDevice)) return;
@@ -389,33 +356,20 @@ void HybridMoePrefetch(std::vector<std::vector<Data *>> &weights,
     if (table.size() <= 2) return;
     HostMoePlacementScope placement(table[2]);
     FastllmCudaPrefetchMoeGGUFHost(table.data(), int(table.size()) / 2 - 1);
-#endif
 }
 bool RunHybridMoe(const Data &input, const Data &index, const Data &score,
                   Data &output, Data **weights, int count, int layer,
                   const std::function<void()> &launchParallel) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
-#ifdef USE_NUMAS
     HostMoePlacementScope placement(weights && count >= 4 ? weights[2] : nullptr);
-#endif
     return FastllmCudaMergeMOEHybrid(input, index, score, output, weights, count,
                                    layer, launchParallel);
-#else
-    return false;
-#endif
 }
 bool RunHybridMoeOnDevices(const Data &input, const Data &index, const Data &score,
                           Data &output, Data **weights, int count, int layer,
                           const std::vector<int> &devices,
                           const std::function<void()> &launchParallel) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
-#ifdef USE_NUMAS
     HostMoePlacementScope placement(weights && count >= 4 ? weights[2] : nullptr);
-#endif
     return FastllmCudaMergeMOEHybridOnDevices(input, index, score, output,
         weights, count, layer, devices, launchParallel);
-#else
-    return false;
-#endif
 }
 }

@@ -1,12 +1,10 @@
 #include "devices/cuda/fastllm-cuda-vision.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 
-#ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-rope.cuh"
 #if !defined(FASTLLM_CUDA_LEGACY_ONLY) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
 #define FASTLLM_ENABLE_FLASHINFER
 #include "devices/cuda/fastllm-dense-prefill.cuh"
-#endif
 #endif
 
 #include <algorithm>
@@ -76,7 +74,6 @@ bool FastllmCudaVisionFloat32ToHalf(const fastllm::Data &input,
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-#ifndef USE_ROCM
 namespace {
     void VisionCudaTensor(fastllm::Data &out, const fastllm::Data &like,
                           fastllm::DataType type, const std::vector<int> &shape) {
@@ -309,4 +306,3 @@ bool FastllmCudaVisionAddPosition(fastllm::Data &hidden, fastllm::Data &weight,
                                                hidden.dims.back(), side, h, w, merge);
     return true;
 }
-#endif

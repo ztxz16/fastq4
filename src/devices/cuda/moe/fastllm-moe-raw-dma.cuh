@@ -78,15 +78,11 @@ struct RawExpertDmaSource {
             cudaGetLastError(); return false;
         }
         std::vector<int> cpus;
-#ifdef USE_NUMAS
         fastllm::HostMoePlacementScope placement(group.tableKeys.empty() ? nullptr : group.tableKeys.front());
         const auto sets = fastllm::GetNumasCudaWorkerCpuSets({device});
         if (sets.size() == 1) cpus = sets.front();
-#endif
         worker = std::thread([this, device, cpus] {
-#ifdef USE_NUMAS
             fastllm::BindNumasWorkerCpuSet(cpus);
-#endif
             cudaError_t status = cudaSetDevice(device);
             void *scratch = nullptr;
             if (status == cudaSuccess) status = cudaMalloc(&scratch, 16);

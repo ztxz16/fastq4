@@ -4,9 +4,7 @@
 #include "qwen4_exp_tp.h"
 #include "models/qwen4_paged_cache.h"
 #include "utils.h"
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
 namespace fastllm {
     void Qwen4ExpModel::HybridTpState::Init(Qwen4ExpModel &model, const std::vector<int> &devices) {
         hostMoeLayers.assign(model.block_cnt, false);
@@ -20,15 +18,12 @@ namespace fastllm {
         }
         hostMoe =
             std::any_of(hostMoeLayers.begin(), hostMoeLayers.end(), [](bool host) { return host; });
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (hostMoe && model.MoeCudaCacheRequested())
             expertParallel = FastllmCudaCreateMoeExpertParallel(devices.size());
-#endif
     }
     std::vector<std::vector<int>>
     Qwen4ExpModel::HybridWorkerCpuSets(const std::vector<int> &devices) const {
         std::vector<std::vector<int>> workerCpus(devices.size());
-#ifdef USE_NUMAS
         for (int layer = 0; layer < block_cnt; ++layer) {
             const auto device = SelectMoeDeviceForLayer(layer);
             if (device == "numa" || device.rfind("numa:", 0) == 0) {
@@ -36,25 +31,20 @@ namespace fastllm {
                 break;
             }
         }
-#endif
         return workerCpus;
     }
     void Qwen4ExpModel::HybridTpState::BindWorker(int rank) {
-#ifdef USE_NUMAS
         // The persistent worker belongs to this TP group for its lifetime.
         static thread_local bool placementReady = false;
         if (!placementReady) {
             BindNumasWorkerCpuSet(workerCpus[rank]);
             placementReady = true;
         }
-#endif
     }
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 
     bool Qwen4ExpModel::TryPipelineMoeReadback(const Data &input, const Data &index,
                                                const Data &score) {
-#ifdef USE_NUMAS
         if (hybridOwnedPp) return false;
         if (threadTpRank >= 0) {
             return threadTpRank == 0 && threadTpOwner && threadTpOwner->hybrid.expertParallel &&
@@ -64,9 +54,6 @@ namespace fastllm {
         if (threadTpState || !hybridPeer)
             return false;
         return hybridPeer->Readback(input, index, score);
-#else
-        return false;
-#endif
     }
 
     bool Qwen4ExpModel::TryRunPipelineMoe(int layer, const Data &input, const Data &index,
@@ -74,7 +61,6 @@ namespace fastllm {
                                           std::vector<Data *> &moeWeights,
                                           const std::function<void()> &sharedExpert,
                                           Data **deferredPeer, bool preparedReadback) {
-#ifdef USE_NUMAS
         if (hybridOwnedPp) return false;
         if (threadTpState || threadTpRank >= 0 || input.dataDevice != CUDA ||
             input.dims.size() != 2 || input.dims[0] < 1 ||
@@ -89,11 +75,7 @@ namespace fastllm {
         }
         return hybridPeer->Run(layer, input, index, score, output,
             moeWeights.data(), int(moeWeights.size()), sharedExpert, deferredPeer, preparedReadback);
-#else
-        return false;
-#endif
     }
-#endif
 
     Qwen4ExpModel::HybridExecutionScope::HybridExecutionScope(Qwen4ExpModel &model,
                                                               const Data &inputIds,
@@ -116,7 +98,6 @@ namespace fastllm {
         if (!mtpIteration && model.executionMode == ExecutionMode::Hybrid &&
             (model.threadTpRank < 0 || model.hybridEpWorld > 1) && (inputIds.dims[1] == 1 || verifierPolicy) &&
             Qwen4CudaOnlyDeviceMap(model.deviceMap) && !model.weights.empty()) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             if (model.hybridOwnedPp) {
                 // Each immutable PP owner has one complete-forward policy.
                 // No peer reads these caches, so their admission lifetimes
@@ -134,7 +115,6 @@ namespace fastllm {
                     return;
                 }
             }
-#endif
             // A resident prefix is not a host-cache key. Find the first target
             // layer that owns the shared cache so later NUMA layers still use
             // complete-forward observation and admission.

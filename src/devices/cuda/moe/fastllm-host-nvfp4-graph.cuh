@@ -89,9 +89,6 @@ struct HostNVFP4Graph::Impl {
     uint8_t *records = nullptr;
     Data gateOutput;
     std::vector<std::shared_ptr<NVFP4Split>> splits;
-#ifdef _WIN32
-    std::vector<std::weak_ptr<PageableExpertSource>> producers;
-#endif
     std::map<int, std::unique_ptr<Layer>> layers;
     std::exception_ptr failure;
 
@@ -299,22 +296,12 @@ void *HostNVFP4Graph::Prepare(int layer, const std::vector<Data *> &table, const
     if (!ok || ended != cudaSuccess || !child->graph ||
         cudaGraphInstantiate(&child->exec, child->graph, nullptr, nullptr, 0) != cudaSuccess) return nullptr;
     auto graph = child->graph;
-#ifdef _WIN32
-    if (cache && cache->pageableSource && cache->pageableSource->worker.joinable() &&
-        std::none_of(s.producers.begin(), s.producers.end(), [&](const auto &p) {
-            return p.lock() == cache->pageableSource;
-        })) s.producers.emplace_back(cache->pageableSource);
-#endif
     s.layers.emplace(layer, std::move(child));
     return graph;
 }
 
 void HostNVFP4Graph::WakeForReplay() {
     for (auto &split : impl->splits) split->WakeForReplay();
-#ifdef _WIN32
-    for (auto &p : impl->producers)
-        if (auto source = p.lock()) source->WakeForReplay();
-#endif
 }
 
 bool HostNVFP4Graph::Launch(int layer) {

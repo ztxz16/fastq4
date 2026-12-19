@@ -12,7 +12,6 @@ bool FastllmCudaVisionLinearFloat32(const fastllm::Data &input,
 // intentionally truncates toward zero and is not equivalent to this epilogue.
 bool FastllmCudaVisionFloat32ToHalf(const fastllm::Data &input,
                                   fastllm::Data &output);
-#ifndef USE_ROCM
 void FastllmCudaVisionPackPixels(fastllm::Data &rgb, fastllm::Data &pixels, int device,
                                  int frames, int gridH, int gridW, int patch, int time, int merge,
                                  const std::vector<float> &mean, const std::vector<float> &stddev);
@@ -26,5 +25,4 @@ constexpr int FastllmVisionAttentionHeadRows = 65536;
 bool FastllmCudaVisionAttention(fastllm::Data &qkv, fastllm::Data &positionH,
                                 fastllm::Data &positionW, fastllm::Data &angles,
                                 int frames, int heads, int dim, fastllm::Data &output);
-#endif
 #endif

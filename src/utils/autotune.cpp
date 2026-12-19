@@ -1,9 +1,7 @@
 #include "utils/autotune.h"
 #include "devices/disk/diskdevice.h"
 #include "json11.hpp"
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
-#endif
 #include <chrono>
 #include <cstdio>
 #include <mutex>
@@ -120,21 +118,17 @@ AutotuneOpScope::AutotuneOpScope(const std::string &op, const std::string &backe
         r = {{"kind", "op"}, {"op", op}, {"backend", backend}};
         auto input = datas.find("input");
         if (input != datas.end() && input->second) r["shape"] = Ints(input->second->dims);
-#ifdef USE_CUDA
         impl->cuda = FastllmCudaGetDevice();
         FastllmCudaSyncCurrentThreadStream();
-#endif
         if (op == "MergeMOE" && datas.count("index") && datas.count("weights")) {
             const auto &ids = *datas.at("index");
             const size_t count = ids.Count(0);
             // Prevent a malformed or unexpected operator from allocating an unbounded trace.
             if (ids.dataType == INT32 && ids.dims.size() == 2 && count <= 1024 * 1024) {
                 std::vector<int> values(count);
-#ifdef USE_CUDA
                 if (ids.dataDevice == CUDA && ids.cudaData)
                     FastllmCudaCopyFromDeviceToHost(values.data(), ids.cudaData, count * sizeof(int));
                 else
-#endif
                 if (ids.cpuData) memcpy(values.data(), ids.cpuData, count * sizeof(int));
                 else values.clear();
                 r["ids"] = Ints(values);
@@ -168,12 +162,10 @@ AutotuneOpScope::~AutotuneOpScope() {
     // A nested scope must unwind even if the byte limit disabled recording.
     if (!impl) { if (entered) --depth; return; }
     try {
-#ifdef USE_CUDA
         if (impl->cuda >= 0) {
             FastllmCudaSetDevice(impl->cuda);
             FastllmCudaSyncCurrentThreadStream();
         }
-#endif
         impl->record["ms"] = (Now() - impl->start) * 1000;
         if (impl->disk) {
             auto after = GetDiskMoeCacheStats();

@@ -1,6 +1,5 @@
 // Included after the disk cache helpers. Only the ordinary GGUF disk adapter
 // uses this coordinator; CPU compute still uses the configured worker pool.
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/fastllm-cuda-disk-moe-async.h"
 namespace fastllm {
 struct DiskMoeAsyncRuntime {
@@ -450,13 +449,3 @@ bool DiskMoeAsyncScope::TryRun(int layer,const Data &input,const Data &index,con
     return r.mailbox->Run(layer,input,index,score,output,seq,shared);
 }
 }
-#else
-namespace fastllm {
-struct DiskMoeAsyncScope::Impl {};
-static void ReleaseDiskMoeAsync(const Data *){}
-DiskMoeAsyncScope::DiskMoeAsyncScope(const std::vector<std::vector<Data *>> &,int,bool,bool){}
-DiskMoeAsyncScope::~DiskMoeAsyncScope()=default;
-void DiskMoeAsyncScope::Finish(){}
-bool DiskMoeAsyncScope::TryRun(int,const Data &,const Data &,const Data &,Data &,const std::function<void()> &){return false;}
-}
-#endif

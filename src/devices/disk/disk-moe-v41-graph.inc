@@ -1,11 +1,8 @@
 // A graph leases resident records for its PP stage or TP cache owners. CPU
 // misses may read/compute beside GPU hits, but submit CUDA only after retirement.
 #include "devices/cuda/fastllm-cuda-disk-v41-graph.h"
-#ifdef USE_CUDA
 #include "devices/multicuda/fastllm-multicuda.cuh"
-#endif
 namespace fastllm {
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
 // Reuse disk's compact CPU kernel, including BF16 and block-32 FP8 boundaries.
 static void DiskGraphNativeCpu(const std::vector<float> &input, std::vector<float> &output,
                                const std::vector<Data *> &table, const std::vector<int32_t> &indices,
@@ -439,22 +436,4 @@ bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {
         std::rethrow_exception(failure);
     return ok && !FastllmCudaGetThreadError();
 }
-#else
-struct DiskMoeV41Graph::Impl {};
-DiskMoeV41Graph::DiskMoeV41Graph() : impl(new Impl) {}
-DiskMoeV41Graph::~DiskMoeV41Graph() = default;
-bool DiskMoeV41Graph::RegisterStandardFp8(const std::vector<Data *> &) {
-    return false;
-}
-bool DiskMoeV41Graph::Supports(const std::vector<Data *> &) {
-    return false;
-}
-void *DiskMoeV41Graph::Add(const Data &, const Data &, const Data &, Data &, const std::vector<Data *> &,
-                           float) {
-    return nullptr;
-}
-bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {
-    return launch();
-}
-#endif
 } // namespace fastllm

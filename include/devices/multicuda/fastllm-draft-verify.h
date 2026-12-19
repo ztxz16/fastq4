@@ -122,7 +122,5 @@ bool FastllmCudaProposeDraft(const std::vector<int> &devices, const std::vector<
         const std::function<float *(int, int, int)> &samplingMemory,
         const std::function<FastllmDraftReplay *()> &replay,
         const std::function<bool(const FastllmDraftHeadCall &)> &run);
-#ifndef USE_ROCM
 bool FastllmCudaTryDraftReduceAddNorm(int device, float eps, fastllm::Data &hidden, fastllm::Data &branch,
                                       fastllm::Data &gamma, fastllm::Data &output);
-#endif

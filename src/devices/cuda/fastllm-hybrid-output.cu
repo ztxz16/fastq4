@@ -1,5 +1,4 @@
 #include "devices/cuda/fastllm-cuda-hybrid-output.h"
-#ifndef USE_ROCM
 #include "fastllm-cuda.cuh"
 #include "utils.h"
 #include <math_constants.h>
@@ -177,4 +176,3 @@ bool FastllmCudaHybridTop1(const fastllm::Data &input, fastllm::Data &output) {
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Hybrid greedy selection failed.");
     return true;
 }
-#endif

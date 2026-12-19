@@ -2,9 +2,7 @@
 
 #include "fastllm-nvfp4-exchange-gemm.cuh"
 #include "fastllm-exchange-block-fp8.cuh"
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
 
 namespace {
 bool InitExchangeUpload(ExpertExchange &x, int buffers) {
@@ -167,9 +165,7 @@ void RunCanonicalExchangePrefill(OffloadGroup &group, DeviceCache &cache, int ta
         }
         x.prefillBytes = hostBytes;
     }
-#ifdef USE_NUMAS
     if (x.numa && x.prefillNumaWorkers.empty()) x.prefillNumaWorkers = GetNumasExpertWorkerIds();
-#endif
     auto *hostInput = static_cast<float *>(x.prefillHost.Host());
     auto *hostOutput = hostInput + elements;
     void *raw = packed ? static_cast<void *>(hostOutput + elements) : hostInput;
@@ -404,12 +400,10 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     auto d2hStream = x.prefillD2hStream;
     const bool hostCompute = NVFP4CpuSplitEnabled() && fastllm::HostNVFP4DecodeSupported(input.dataType);
 
-#ifdef USE_NUMAS
     if (hostCompute && x.numa && x.prefillNumaWorkers.empty()) {
         x.prefillNumaWorkers = fastllm::GetNumasExpertWorkerIds();
         if (x.prefillNumaNodes <= 0) x.prefillNumaNodes = int(x.prefillNumaWorkers.size());
     }
-#endif
 
     int ccMajor = 0;
     cudaDeviceGetAttribute(&ccMajor, cudaDevAttrComputeCapabilityMajor, cache.device);

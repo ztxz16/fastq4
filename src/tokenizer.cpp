@@ -12,10 +12,6 @@
 #include <thread>
 #include <algorithm>
 
-#ifdef PY_API
-#include <pybind11/embed.h>
-namespace py = pybind11;
-#endif
 namespace fastllm {
     namespace {
         // HY v4 and JoyAI publish the same three regex splits before ByteLevel BPE.
@@ -569,15 +565,6 @@ namespace fastllm {
                         findPos = nextSpecialTokenPos + nextSpecialTokenLen;
                     }
                     if (subStr.length() > 0) {
-#ifdef USE_SENTENCEPIECE
-                        if (spProcessor != nullptr) {
-                            std::vector<int> ids;
-                            spProcessor->Encode(subStr, &ids);
-                            for (int id : ids) {
-                                v.push_back(id);
-                            }
-                        } else
-#endif
                         {
                             encodePlain(subStr);
                         }
@@ -858,13 +845,6 @@ namespace fastllm {
         for (int i = 0; i < data.Count(0); i++) {
             tokens.push_back((int) ((float *) data.cpuData)[i]);
         }
-#ifdef USE_SENTENCEPIECE
-        if (spProcessor != nullptr) {
-            std::string result;
-            spProcessor->Decode(tokens, &result);
-            return result;
-        }
-#endif
         return DecodeTokens(tokens);
     }
 

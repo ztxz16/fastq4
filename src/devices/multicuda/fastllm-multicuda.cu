@@ -33,9 +33,7 @@
 #include "devices/multicuda/ncclsubmitrendezvous.h"
 #include "devices/multicuda/tp2prefill.h"
 #include "devices/cuda/fastllm-cuda-fp8.h"
-#ifndef USE_ROCM
 #include "devices/multicuda/tp2mlppipeline.cuh"
-#endif
 #include "fastllm.h"
 #include "utils.h"
 #include "gguf.h"
@@ -52,9 +50,6 @@
 using namespace nvcuda;
 #endif
 
-#ifdef USE_ROCM
-#include "fastllm-hip.h"
-#endif
 
 #define checkCudaErrors(message, val) showError(val, message, __FILE__, __LINE__)
 extern void showError(cudaError_t result, char const* const message, const char* const file, int const line);
@@ -184,9 +179,6 @@ cudaError_t FastllmCudaMemcpy2D(void* dst, size_t dpitch, const void* src,
         state = cudaMemcpy2D(dst, dpitch, src, spitch, width, height, type);
     }
 
-#ifdef USE_ROCM
-    cudaDeviceSynchronize();
-#endif
 
     if (state != cudaSuccess) {
         checkCudaErrors("Error: CUDA error when memcpy2D!", state);
@@ -727,7 +719,6 @@ static fastllm::Data *CreateMultiCudaLocalTensor(const fastllm::Data &src, const
 }
 
 static void ClearGGUFExtraCudaCaches(fastllm::Data &data) {
-#ifdef USE_CUDA
     if (!IsGGUFTensor(data)) {
         return;
     }
@@ -741,7 +732,6 @@ static void ClearGGUFExtraCudaCaches(fastllm::Data &data) {
             FastllmCudaFree(ptr);
         }
     }
-#endif
     data.extraCudaData.clear();
     data.extraCudaHalfData.clear();
 }
@@ -2190,12 +2180,10 @@ static std::mutex g_ncclInitMutex;
 // Follows the main communicator group's lifetime. As with g_ncclComms,
 // initialization/replacement must not overlap active collectives.
 static std::unique_ptr<fastllm::NcclSubmitRendezvous> g_ncclSubmitRendezvous;
-#ifndef USE_ROCM
 // Experimental opt-in, initialized with the main communicator before warmup.
 // Keep small collectives and graph capture on the established paths.
 static std::unique_ptr<fastllm::TP2WHT6AllReduce> g_tp2WHT6AllReduce;
 static std::map<int, std::unique_ptr<fastllm::TP2MlpPipeline>> g_tp2MlpPipelines;
-#endif
 
 struct FastllmNcclGraphPeerComms {
     int devices[2] = {-1, -1};
@@ -2464,9 +2452,7 @@ uint64_t FastllmGetNcclGeneration() {
     return g_ncclGeneration.load(std::memory_order_acquire);
 }
 
-#ifndef USE_ROCM
 static void FastllmTp2DmaArReset();
-#endif
 
 bool FastllmInitNccl(const std::vector<int>& devices) {
     std::lock_guard<std::mutex> initGuard(g_ncclInitMutex);
@@ -2499,14 +2485,10 @@ bool FastllmInitNccl(const std::vector<int>& devices) {
     // every rank will consistently reject the stale state and use NCCL.
     g_ncclGeneration.fetch_add(1, std::memory_order_acq_rel);
     FastllmCudaCustomAllReduceReset();
-#ifndef USE_ROCM
     FastllmTp2DmaArReset();
-#endif
     g_ncclSubmitRendezvous.reset();
-#ifndef USE_ROCM
     g_tp2WHT6AllReduce.reset();
     g_tp2MlpPipelines.clear();
-#endif
 
     for (auto &it : g_ncclComms) {
         if (it.second != nullptr) {
@@ -2561,7 +2543,6 @@ bool FastllmInitNccl(const std::vector<int>& devices) {
     // 通知 CUDA 分配器：NCCL 已激活。此后真实 cudaMalloc 前会先排空在途集合通信，
     // 避免 cudaMalloc 与 NCCL 主机 proxy 争用 CUDA 驱动锁导致的跨 rank 死锁。
     FastllmCudaSetNcclActive(true);
-#ifndef USE_ROCM
     auto enabled = [](const char *name) {
         const char *value = std::getenv(name);
         return value && std::strcmp(value, "1") == 0;
@@ -2602,7 +2583,6 @@ bool FastllmInitNccl(const std::vector<int>& devices) {
             }
         }
     }
-#endif
     printf("NCCL Initialized for %d devices.\n", numGPUs);
     return true;
 }
@@ -3251,26 +3231,18 @@ __global__ __launch_bounds__(512, 1) void FastllmTP2P2PReduceInPlaceKernel(
 }
 
 __device__ __forceinline__ FastllmTP2Packed<half> FastllmTP2LoadStreamingHalf(const FastllmTP2Packed<half> *p) {
-#ifdef USE_ROCM
-    return *p;
-#else
     FastllmTP2Packed<half> v;
     auto *u = reinterpret_cast<uint4 *>(&v);
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(u->x), "=r"(u->y), "=r"(u->z), "=r"(u->w) : "l"(p));
     return v;
-#endif
 }
 
 __device__ __forceinline__ void FastllmTP2StoreStreamingHalf(FastllmTP2Packed<half> *p,
                                                              FastllmTP2Packed<half> v) {
-#ifdef USE_ROCM
-    *p = v;
-#else
     const auto *u = reinterpret_cast<const uint4 *>(&v);
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                  :: "l"(p), "r"(u->x), "r"(u->y), "r"(u->z), "r"(u->w));
-#endif
 }
 
 // SM70 NV1 posted-write Reduce-Scatter + All-Gather for large FP16 collectives.
@@ -3421,7 +3393,6 @@ static bool FastllmSubmitTP2P2PSumSlice(void *data, void *dest, int count, size_
     return true;
 }
 
-#ifndef USE_ROCM
 namespace {
 constexpr int FASTLLM_TP2_HOST_SLOTS = 8;
 constexpr int FASTLLM_TP2_HOST_BLOCKS = 4;
@@ -4091,23 +4062,12 @@ bool FastllmTP2DraftHeadPeerPublish(const void *packedSrc, size_t bytes) {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-#else
-// Mapped-host signalling uses NVIDIA PTX. Other backends retain their normal collectives and draft head.
-bool FastllmTryTP2HostAllReduce(void *, void *, int, int, int) { return false; }
-bool FastllmInitTP2DraftHead(int, int, size_t, int, int) { return false; }
-bool FastllmTP2DraftHeadSend(const void *, size_t) { return false; }
-bool FastllmTP2DraftHeadRecv(void *, size_t) { return false; }
-bool FastllmTP2DraftHeadPeerWaitLoad(void *, size_t) { return false; }
-bool FastllmTP2DraftHeadPeerPublish(const void *, size_t) { return false; }
-#endif
 
 void FastllmWarmTP2P2PAllReduce() {
     // Warmup forces synchronous collectives, but the first serving call
     // needs the peer buffers already allocated before the pool is frozen.
     FastllmInitTP2P2PState(FastllmGetTP2P2PState());
-#ifndef USE_ROCM
     FastllmInitTP2HostState(FastllmGetTP2HostState());
-#endif
 }
 
 bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count,
@@ -4195,7 +4155,6 @@ static bool FastllmCanUseTP2P2PAllReduceAddImpl(
 }
 
 bool FastllmCanUseTP2WHT6AllReduceAdd(int count, int dataType, int deviceId) {
-#ifndef USE_ROCM
     if (!g_tp2WHT6AllReduce || g_ncclWorldSize != 2 ||
         dataType != fastllm::DataType::FLOAT16 || count <= 0) return false;
     size_t bytes = (size_t)count * sizeof(half);
@@ -4209,14 +4168,10 @@ bool FastllmCanUseTP2WHT6AllReduceAdd(int count, int dataType, int deviceId) {
         return false;
     }
     return capture == cudaStreamCaptureStatusNone;
-#else
-    return false;
-#endif
 }
 
 bool FastllmTryTP2WHT6AllReduceAdd(const fastllm::Data &partial,
                                   fastllm::Data &residual, int deviceId) {
-#ifndef USE_ROCM
     if (!g_tp2WHT6AllReduce || partial.dataType != residual.dataType || partial.Count(0) != residual.Count(0) ||
         !partial.cudaData || !residual.cudaData ||
         !FastllmCanUseTP2WHT6AllReduceAdd(partial.Count(0), partial.dataType, deviceId)) return false;
@@ -4244,16 +4199,12 @@ bool FastllmTryTP2WHT6AllReduceAdd(const fastllm::Data &partial,
         }
     }
     return true;
-#else
-    return false;
-#endif
 }
 
 bool FastllmTryTP2MlpOverlap(const fastllm::Data &input,
         fastllm::Data &gateUp, const fastllm::Data &gateUpBias,
         fastllm::Data &down, const fastllm::Data &downBias,
         fastllm::Data &residual, int deviceId) {
-#ifndef USE_ROCM
     if (g_tp2MlpPipelines.empty() || g_ncclWorldSize != 2 || !g_ncclSubmitRendezvous ||
         FastllmCudaGetNcclForceSync() ||
         !gateUpBias.dims.empty() || !downBias.dims.empty() ||
@@ -4319,9 +4270,6 @@ bool FastllmTryTP2MlpOverlap(const fastllm::Data &input,
         static_cast<half *>(residual.cudaData), getFastllmCublasHandle(),
         reduction, cudaStreamPerThread));
     return true;
-#else
-    return false;
-#endif
 }
 
 bool FastllmCanUseTP2P2PAllReduceAdd(int count, int dataType, int deviceId) {
@@ -4456,7 +4404,6 @@ void FastllmNcclBroadcastFrom(void* send, void* recv, int count, int dataType, i
         FastllmCudaSetThreadError();
         return;
     }
-#ifndef USE_ROCM
     if (g_ncclWorldSize == 2 && rootRank == 0 && dataType == fastllm::FLOAT32 &&
         count <= 65536 && count % 8192 == 0 && FastllmCudaGraphIsCapturingFast() &&
         FastllmCudaCustomBroadcastFp32(send, recv, count, deviceId)) {
@@ -4465,7 +4412,6 @@ void FastllmNcclBroadcastFrom(void* send, void* recv, int count, int dataType, i
     if (FastllmTryTP2HostBroadcast(send, recv, count, dataType, rootRank, deviceId)) {
         return;
     }
-#endif
 
     // Eager ranks must finish preparing and submitting the same collective
     // before one enters a new cuBLAS kernel/module. Otherwise lazy CUDA driver
@@ -4521,7 +4467,6 @@ void FastllmNcclBroadcast(void* data, int count, int dataType, int root, int dev
 }
 
 // 功能：将所有卡上的 data 数据进行 Sum 求和，结果保存在 dest 中 (支持 in-place，即 data == dest)
-#ifndef USE_ROCM
 namespace {
 
 template <typename T>
@@ -5272,7 +5217,6 @@ bool FastllmTryTP4DirectP2PAllGather(const void *localSrc, void *fullDst, int lo
                                      int dataType, int deviceId) {
     return TryDirectAllGather<4>(localSrc, fullDst, localCount, dataType, deviceId);
 }
-#endif
 
 static void FastllmNcclAllReduceImpl(void* data, void* dest, int count,
                                     int dataType, int deviceId,

@@ -77,7 +77,6 @@ bool ComputeNVFP4Batch(const fastllm::Data &input, fastllm::Data &activation,
         int topk, float *partial) {
     if (!SupportsNVFP4WideDecode(layout) || !partial || !view.records ||
             !view.routeSlots || view.routeCount < 1) return false;
-#ifndef USE_ROCM
     // Reuse the exact vectorized scalar projections for contiguous verifier
     // routes. Remapped and dynamically compacted plans use the general path.
     if (input.dataType == fastllm::FLOAT32 && topk == 8 && view.routeCount == 64 &&
@@ -98,7 +97,6 @@ bool ComputeNVFP4Batch(const fastllm::Data &input, fastllm::Data &activation,
                 layout.recordStride, layout.downOffset, layout.scalesOffset, nullptr, view.slotOffsets);
         return cudaGetLastError() == cudaSuccess;
     }
-#endif
     switch (input.dataType) {
     case fastllm::FLOAT32:
             if (layout.hidden == 2048 && layout.inter == 512 && layout.gateScaleCols == 128 &&

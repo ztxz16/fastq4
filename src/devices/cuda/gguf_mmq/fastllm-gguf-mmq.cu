@@ -1,7 +1,5 @@
 #include "fastllm-cuda-gguf-projections.h"
-#ifndef USE_ROCM
 #include "devices/cuda/fastllm-mma16816.cuh"
-#endif
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "fastllm-cuda-gguf-linear-add.h"
@@ -1700,7 +1698,6 @@ static __global__ void q6_verify_logits(const char *weight, const block_q8_1_mmq
 #endif
 }
 
-#ifndef USE_ROCM
 // Share one grid between Q8_1 packing and the narrow FP16 projections.
 // Four K partitions and pairwise reduction match the packed gate kernel.
 template<mmq_q8_1_ds_layout Layout>
@@ -1747,7 +1744,6 @@ static __global__ void __launch_bounds__(128) pack_q8_with_gate_pair(
     }
 #endif
 }
-#endif
 
 } // namespace fastllm_gguf_mmq
 

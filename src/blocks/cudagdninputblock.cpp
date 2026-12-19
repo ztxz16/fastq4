@@ -1,4 +1,3 @@
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-gdn.h"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
@@ -68,4 +67,3 @@ bool CudaGdnInputConvBlock(Data &input, Data &weight, const Data &bias, const Da
     return false;
 }
 } // namespace fastllm
-#endif

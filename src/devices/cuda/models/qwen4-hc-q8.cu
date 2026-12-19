@@ -1,4 +1,3 @@
-#ifndef USE_ROCM
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "qwen4-hc-repack-sm75.cuh"
 #include "devices/cuda/fastllm-fp8-fused.h"
@@ -1561,4 +1560,3 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
     return true;
 }
 }
-#endif

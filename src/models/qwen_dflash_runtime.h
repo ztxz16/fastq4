@@ -1,17 +1,15 @@
 #pragma once
 
-#include "models/qwen3_5.h"
+#include "draft.h"
 #include "utils.h"
-#ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
-#endif
 
 namespace fastllm {
     struct QwenDFlashSession;
 
     // The DFlash checkpoint owns its transformer and selector. The target supplies
     // feature rows, the embedding and the vocabulary projection at execution time.
-    class QwenDFlashRuntime : private Qwen3_5Model {
+    class QwenDFlashRuntime : private DraftWeights {
     public:
         using Session = DFlashContext;
         explicit QwenDFlashRuntime(basellm &target) {
@@ -37,11 +35,9 @@ namespace fastllm {
             }
             return GetTensorMap(external);
         }
-#ifdef USE_CUDA
-        using Qwen3_5Model::ReserveDFlashProposalSlots;
-#endif
+        using DraftWeights::ReserveDFlashProposalSlots;
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
-        using Qwen3_5Model::DFlashWindowReserveBytes;
+        using DraftWeights::DFlashWindowReserveBytes;
         long long DraftGraphBytes(int device, bool root, long long vocab, int maxBatch, bool largestFirst) const {
             // Qwen4 runs the draft on the root, with an optional peer vocabulary
             // shard. Use the loaded shard width, including alignment padding.
@@ -138,7 +134,6 @@ namespace fastllm {
         DFlashDeviceProposalView PendingProposal(const QwenDFlashSession &session) const;
         void ClearPendingProposal(QwenDFlashSession &session) const;
         void MaterializePendingPrefix(QwenDFlashSession &session, std::vector<int> &tokens) const;
-#ifdef USE_CUDA
         struct HostProposal {
             const int *tokens;
             const int *ids;
@@ -153,7 +148,6 @@ namespace fastllm {
                          const std::vector<const GenerationConfig*> &configs,
                          std::vector<std::vector<int>*> &outputs,
                          std::vector<std::vector<unsigned char>*> &accepteds);
-#endif
     private:
         bool bound = false;
         std::vector<int> boundTpDevices;
@@ -175,13 +169,9 @@ namespace fastllm {
     }
 
     inline void QwenDFlashRuntime::SetBatchPendingProposals(DraftBatchAsync &state) const {
-#ifdef USE_CUDA
         SetDFlashBatchPendingProposals(state);
         state.active = false;
         state.contexts.clear();
-#else
-        (void)state;
-#endif
     }
     inline DFlashDeviceProposalView QwenDFlashRuntime::PendingProposal(const QwenDFlashSession &session) const {
         return GetDFlashDeviceProposalView(session.proposal);
@@ -224,7 +214,6 @@ namespace fastllm {
     }
 
     inline void QwenDFlashRuntime::EnsureBound(basellm &target, int device) {
-#ifdef USE_CUDA
         if (!bound) {
             auto &source = target.weight.weight;
             for (auto it = source.begin(); it != source.end();) {
@@ -239,14 +228,10 @@ namespace fastllm {
             AssertInFastLLM(HasDFlashWeights(), "DFlash draft checkpoint is incomplete.");
             bound = true;
         }
-#else
-        (void)target; (void)device;
-#endif
     }
 
     inline void QwenDFlashRuntime::BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2,
                                                   const std::vector<int> &tpDevices) {
-#ifdef USE_CUDA
         if (bound) return;
         FastllmCudaSetDevice(device);
         const bool enableSm70Tp4Mlp =
@@ -334,13 +319,9 @@ namespace fastllm {
             }
         }
         bound = true;
-#else
-        (void)parent; (void)device; (void)deferHeadForTp2;
-#endif
     }
 
     inline void QwenDFlashRuntime::BindEmbedding(basellm &target, int device) {
-#ifdef USE_CUDA
         const std::string name = language_prefix + "embed_tokens.weight";
         Data &owner = target.weight.weight.at(name);
         // Host TP ranks borrow the same table. Moving a rank's view to
@@ -359,13 +340,9 @@ namespace fastllm {
         view.name = name;
         view.weightType = owner.weightType;
         view.lockInCPU = hostLookup;
-#else
-        (void)target; (void)device;
-#endif
     }
 
     inline void QwenDFlashRuntime::SetPrecomputedAllKv(QwenDFlashSession &session, const Data &allKv, int rows) const {
-#ifdef USE_CUDA
         auto &dst = session.proposal.precomputedAllKv;
         if (!dst.cudaDataBorrowed) dst.FreeSpace();
         dst.dataType = allKv.dataType;
@@ -382,9 +359,6 @@ namespace fastllm {
         dst.multiDeviceData = false;
         session.proposal.precomputedRows = rows;
         session.proposal.hasPrecomputedAllKv = true;
-#else
-        (void)session; (void)allKv; (void)rows;
-#endif
     }
 
     inline void QwenDFlashRuntime::ClearPrecomputedAllKv(QwenDFlashSession &session) const {
@@ -394,7 +368,6 @@ namespace fastllm {
 
     inline std::vector<int> QwenDFlashRuntime::Advance(basellm &target, QwenDFlashSession &session,
             int committed, int anchor, const GenerationConfig &config, bool allowDeviceProposal) {
-#ifdef USE_CUDA
         AssertInFastLLM(!session.features.empty() && session.features.front().dataDevice == CUDA,
                         "DFlash requires captured CUDA attention inputs.");
         const int device = session.features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
@@ -403,16 +376,12 @@ namespace fastllm {
         AppendDFlashTargetHidden(device, committed, session.proposal, session.features);
         session.features.clear();
         if (anchor >= 0) return RunDFlashDraft(device, {device}, anchor, config, session.proposal, allowDeviceProposal);
-#else
-        ErrorInFastLLM("DFlash requires CUDA.");
-#endif
         return {};
     }
 
     inline int QwenDFlashRuntime::AppendBatch(basellm &target,
             const std::vector<QwenDFlashSession*> &sessions,
             const std::vector<int> &committed) {
-#ifdef USE_CUDA
         AssertInFastLLM(!sessions.empty() && sessions.size() == committed.size(),
                         "DFlash batch append input mismatch.");
         AssertInFastLLM(!sessions[0]->features.empty() && sessions[0]->features.front().dataDevice == CUDA,
@@ -518,11 +487,6 @@ namespace fastllm {
         }
         for (size_t b = 0; b < batch; ++b) sessions[b]->features.clear();
         return device;
-#else
-        (void)target; (void)sessions; (void)committed;
-        ErrorInFastLLM("DFlash requires CUDA.");
-        return -1;
-#endif
     }
 
     inline std::vector<std::vector<int>> QwenDFlashRuntime::DraftBatch(basellm &target, int device,
@@ -530,7 +494,6 @@ namespace fastllm {
             const std::vector<int> &anchors,
             const std::vector<const GenerationConfig*> &configs,
             DraftBatchAsync *asyncOut) {
-#ifdef USE_CUDA
         if (sessions.empty()) return {};
         EnsureBound(target, device);
         std::vector<DFlashContext*> contexts(sessions.size());
@@ -538,24 +501,12 @@ namespace fastllm {
         const std::vector<int> draftDevs =
             (dflashTpPairedMlpPrepared && boundTpDevices.size() > 1) ? boundTpDevices : std::vector<int>{device};
         return RunDFlashDraftBatch(device, draftDevs, anchors, configs, contexts, asyncOut);
-#else
-        (void)target; (void)device; (void)sessions; (void)anchors; (void)configs; (void)asyncOut;
-        ErrorInFastLLM("DFlash requires CUDA.");
-        return {};
-#endif
     }
 
     inline std::vector<std::vector<int>> QwenDFlashRuntime::FinishDraftBatch(DraftBatchAsync &state) {
-#ifdef USE_CUDA
         return FinishDFlashDraftBatchAsync(state);
-#else
-        (void)state;
-        ErrorInFastLLM("DFlash requires CUDA.");
-        return {};
-#endif
     }
 
-#ifdef USE_CUDA
     inline QwenDFlashRuntime::HostProposal QwenDFlashRuntime::ReadHostProposal(
             const QwenDFlashSession &session, const std::vector<int> &targetInputs) const {
         const int count = int(targetInputs.size()) - 1;
@@ -642,5 +593,4 @@ namespace fastllm {
             std::fill_n(accepteds[b]->begin(), lengths[b], 1);
         }
     }
-#endif
 }

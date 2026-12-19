@@ -120,26 +120,6 @@ static bool Fp8MarlinDeviceSupported(int &runtimeArch) {
 #endif
 }
 
-static bool Fp8MarlinShouldPreserveRowMajorForTriton(int arch) {
-#if defined(_WIN32) || defined(USE_ROCM)
-    (void)arch;
-    return false;
-#else
-    if (arch != 89) {
-        return false;
-    }
-    const char *globalEnv = std::getenv("FASTLLM_CUDA_TRITON");
-    if (globalEnv != nullptr && globalEnv[0] != '\0') {
-        return Fp8MarlinEnvFlagDefaultEnabled(
-                   "FASTLLM_CUDA_TRITON", false) &&
-               Fp8MarlinEnvFlagDefaultEnabled(
-                   "FASTLLM_CUDA_TRITON_LINEAR_FP8", true);
-    }
-    return Fp8MarlinEnvFlagDefaultEnabled(
-        "FASTLLM_CUDA_TRITON_LINEAR_FP8", false);
-#endif
-}
-
 constexpr int FP8_PREFILL_MIN_ROWS = 1024;
 constexpr int FP8_PREFILL_SMALL_WORKSPACE_MIN_ROWS = 1536;
 
@@ -476,8 +456,6 @@ extern "C" bool FastllmCudaPrepareFp8MarlinLayout(fastllm::Data &weight) {
         weight.dims[1] % FP8_GROUP_SIZE ||
         cudaGetDevice(&device) != cudaSuccess || device != weight.dataDeviceIds[0]) return false;
     if (HasFp8MarlinOnDevice(weight)) return true;
-    // Keep the same native/Triton architecture preferences as the dispatcher.
-    if (Fp8MarlinShouldPreserveRowMajorForTriton(arch)) return false;
 #if defined(FASTLLM_ENABLE_DEEPGEMM_FP8_SM90)
     if (arch == 90 && weight.dims[0] % 128 == 0) return false;
 #endif
@@ -726,14 +704,6 @@ extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatFP8E4M3(
     }
 #endif
 
-    // Triton SM89 FP8 consumes row-major weights, while Marlin repacks cudaData
-    // in place during warmup. Preserve fresh eligible weights so Triton remains
-    // available; already packed weights continue using Marlin.
-    if (bias.dims.empty() && !weight.scales.empty() &&
-        !HasFp8MarlinOnDevice(weight) &&
-        Fp8MarlinShouldPreserveRowMajorForTriton(arch)) {
-        return false;
-    }
 
     // Warm the dedicated handle before the KV budget is calibrated, even
     // though the small warmup GEMM itself still goes through Marlin/GEMV.

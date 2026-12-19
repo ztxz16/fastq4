@@ -1,7 +1,6 @@
 #ifndef FASTLLM_CUDA_CHUNKED_PREFILL_H
 #define FASTLLM_CUDA_CHUNKED_PREFILL_H
 
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "executor.h"
 #include "utils/persistent_worker_group.h"
@@ -285,5 +284,4 @@ namespace fastllm {
         PersistentWorkerGroup workers;
     };
 }
-#endif
 #endif

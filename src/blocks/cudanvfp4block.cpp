@@ -1,4 +1,3 @@
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "devices/cpu/cpudevice.h"
@@ -34,4 +33,3 @@ bool CudaNvfp4LinearAddBlock(Data &input, Data &weight, const Data &bias, Data &
     return false;
 }
 } // namespace fastllm
-#endif

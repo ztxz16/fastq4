@@ -24,11 +24,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#ifdef _WIN32
-#include <process.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace fastllm { namespace inference_trace {
 
@@ -41,11 +37,7 @@ inline long long UnixNanoseconds() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 inline int ProcessId() {
-#ifdef _WIN32
-    return _getpid();
-#else
     return getpid();
-#endif
 }
 inline double Rate(long long tokens, double milliseconds) {
     return milliseconds > 0 ? tokens * 1000.0 / milliseconds : 0;

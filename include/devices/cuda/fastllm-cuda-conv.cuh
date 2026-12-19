@@ -9,9 +9,6 @@ namespace fastllm { namespace cuda_conv {
 __device__ __forceinline__ float SiluPromoted(float x) {
     const float e = expf(-x);
     const double denominator = 1.0 + double(e);
-#if defined(USE_ROCM)
-    return float(double(x) / denominator);
-#else
     double reciprocal;
     asm("rcp.approx.ftz.f64 %0, %1;" : "=d"(reciprocal) : "d"(denominator));
     const double seedError = __fma_rn(-denominator, reciprocal, 1.0);
@@ -30,7 +27,6 @@ __device__ __forceinline__ float SiluPromoted(float x) {
         (tail >= 0x10000000ULL - 32 && tail <= 0x10000000ULL + 32))
         return float(double(x) / denominator);
     return rounded;
-#endif
 }
 // The FP32 denominator and correctly rounded division differ from the
 // promoted result by at most a few FP32 ulps for normal finite values.
@@ -58,7 +54,6 @@ __device__ __forceinline__ half SiluHalfRZ(float x) {
         return __float2half_rz(y);
     return SiluHalfRZ_Slow(x);
 #else
-#ifndef USE_ROCM
     // Exhaustively verified 0 / 2^32 bit-exact fast path on SM120:
     // uses 4-cycle MUFU __expf + __fdividef with proven safe rounding margins
     // for normal FP16, subnormal FP16, zero, and underflow (x < -20), falling
@@ -83,15 +78,12 @@ __device__ __forceinline__ half SiluHalfRZ(float x) {
             return __float2half_rz(yFast);
         }
     }
-#endif
     const float e = expf(-x);
-#ifndef USE_ROCM
     const float y = __fdiv_rn(x, __fadd_rn(1.f, e));
     const unsigned bits = __float_as_uint(y) & 0x7fffffffU;
     const unsigned tail = bits & 8191U;
     if (bits >= 0x38800000U && bits < 0x477fe000U && tail > 4 && tail < 8192 - 4)
         return __float2half_rz(y);
-#endif
     return __float2half_rz(float(double(x) / (1.0 + double(e))));
 #endif
 }

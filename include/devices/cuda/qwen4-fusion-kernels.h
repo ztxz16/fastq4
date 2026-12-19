@@ -3,7 +3,6 @@
 
 namespace fastllm::qwen4 {
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 bool Sm70StrictReduction();
 
 void RetireSm70ScaleTables(uint8_t **gate, uint8_t **down);
@@ -67,6 +66,5 @@ bool FastllmSm70DraftEmbedRmsNormBf16(const Data &tokenIds, const Data &embedWei
                                       const Data &normWeight, float eps,
                                       Data &hiddenOut, Data &normOut);
 
-#endif
 
 } // namespace fastllm::qwen4

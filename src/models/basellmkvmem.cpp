@@ -21,9 +21,6 @@ namespace fastllm {
             kvMemConfig = config;
             return;
         }
-#ifndef USE_CUDA
-        throw std::invalid_argument("KVMem requires a CUDA build");
-#else
         if (!SupportsKvMem() || !CanUseGPUForward() || !use_new_engine) {
             throw std::invalid_argument("KVMem is not supported by this model/backend");
         }
@@ -65,7 +62,6 @@ namespace fastllm {
         maxBatch = 1;
         saveHistoryChat = false;
         tokensLimit = promptLimit = config.maxTokens;
-#endif
     }
 
     void basellm::PrepareKvMemCaches(int batch, int devices,

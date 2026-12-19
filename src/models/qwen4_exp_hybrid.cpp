@@ -3,26 +3,18 @@
 #include <optional>
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_hybrid.h"
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/host-nvfp4-graph.h"
 #include "devices/cuda/fastllm-moe-exchange.h"
 #include "devices/moe_decode_scheduler.h"
-#endif
 #include "qwen4_exp_tp.h"
 #include "models/qwen4_paged_cache.h"
 #include "executor.h"
 #include "devices/disk/diskdevice.h"
 #include "utils.h"
-#ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
-#ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
-#endif
-#endif
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
 #include "models/qwen4_kvmem.h"
 
 #include <algorithm>
@@ -35,7 +27,6 @@
 #endif
 namespace fastllm {
     bool Qwen4ExpModel::IsStreamingHybridBackboneWeight(const std::string &name) const {
-#ifdef USE_CUDA
         const auto format = weight.dicts.find("gguf_architecture");
         if (executionMode != ExecutionMode::Hybrid || threadTpRank >= 0 ||
             format == weight.dicts.end() || format->second != "qwen4exp" ||
@@ -49,13 +40,9 @@ namespace fastllm {
         return name == "lm_head.weight" ||
             (Qwen4StartsWith(name, languagePrefix) &&
              name.find(".mlp.experts.") == std::string::npos && !ngramWeights.count(name));
-#else
-        return false;
-#endif
     }
 
     void Qwen4ExpModel::FinishHybridBackboneLoad() {
-#ifdef USE_CUDA
         if (!loadingHybridBackbone) return;
         loadingHybridBackbone = false;
         // Readers and merge jobs have joined. Restore GDN rows before any
@@ -101,7 +88,6 @@ namespace fastllm {
         // experts, without adding allocator scans to the per-tensor path.
         malloc_trim(0);
 #endif
-#endif
     }
 
     void Qwen4ExpModel::RunHybridMoE(const MoEExecutionPlan &plan, const Data &input, Data &output,
@@ -127,9 +113,7 @@ namespace fastllm {
         const bool runRoutedExperts = !hostMoe || threadTpRank == 0 || ep2Hybrid;
         const std::string moeDevice = SelectSpecialWeightDevice(
             mlp + "experts.0.gateup_proj.weight", deviceLayer);
-#ifdef USE_NUMAS
         HostMoePlacementScope placement(moeDevice == "cpu");
-#endif
         // GPU routing and the shared expert do not use the host worker pool.
         // Defer its guard until routed MoE; CPU and decode paths retain it.
         HybridMoePipelineGuard hostExperts(flattened, moeDevice,
@@ -156,7 +140,6 @@ namespace fastllm {
             SelectMoEExperts(routerLogits, expertIndex, expertScore);
             expertsSelected = true;
         };
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         const bool sharedHostMoe = IsSharedHostMoeDevice(moeDevice);
         const bool hostPrefill =
             hostMoe && !ep2Hybrid && sharedHostMoe && batch * sequence >= kNumasMoeGpuPrefillMinRows;
@@ -172,15 +155,12 @@ namespace fastllm {
             selectExperts();
             PrefetchNumasMoeDecodeInput(flattened, expertIndex, expertScore, deviceLayer);
         }
-#endif
-#ifdef USE_CUDA
         // Shared and routed experts consume the same normalized input and
         // router result but do not depend on one another. During CUDA graph
         // capture these markers let the generic MoE graph optimizer turn the
         // following serial region into two branches. They are no-ops for
         // eager, CPU and mixed-device execution.
         FastllmCudaGraphMarkParallelFork(deviceLayer);
-#endif
         // Keep every shared-branch allocation alive through the routed
         // branch's join marker.  The graph optimizer may execute those two
         // branches concurrently, so allowing the capture memory pool to
@@ -196,7 +176,6 @@ namespace fastllm {
             }
             RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedResult);
         };
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         // A verifier can pack several independent requests into one routing
         // batch. Keep ordinary prompt chunks on the prefill path.
         const bool packedFp8 = (prepared || batchWorkspace) && FastllmCudaMoePackedFp8Candidate(moeWeights);
@@ -248,7 +227,6 @@ namespace fastllm {
                 return;
             }
         }
-#if defined(USE_NUMAS)
         if (!prefill && threadTpRank < 0 && sharedHostMoe &&
             batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
             FastllmCudaMoeCacheRequested()) {
@@ -264,7 +242,6 @@ namespace fastllm {
                 return;
             }
         }
-#endif
         if (hostMoe && !ep2Hybrid && threadTpOwner->hybrid.expertParallel &&
             batch * sequence <= epRows && MoeCudaCacheRequested()) {
             selectExperts();
@@ -279,8 +256,6 @@ namespace fastllm {
                 return;
             }
         }
-#endif
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         // A packed verifier may exceed the small decode adapter's row limit.
         // Only the FP8 routing backend has the larger per-route workspace.
         const bool wideVerify = batchWorkspace && packedFp8 && !prefill && !prepared &&
@@ -306,8 +281,6 @@ namespace fastllm {
                 return;
             }
         }
-#endif
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (runRoutedExperts && moeDevice == "disk" && batch * sequence == 1) {
             selectExperts();
             if (DiskMoeAsyncScope::TryRun(deviceLayer, flattened, expertIndex, expertScore, output,
@@ -324,10 +297,8 @@ namespace fastllm {
                 }
             }
         }
-#endif
         runSharedExpert(runRoutedExperts ? sharedOutput : output);
 
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         if (hostPrefill) {
             selectExperts();
             // NUMA prefill launches expert workers on both TP devices. Their
@@ -339,9 +310,7 @@ namespace fastllm {
             FastllmCudaSyncCurrentThreadStream();
             threadTpOwner->Barrier();
         }
-#endif
 
-#ifdef USE_CUDA
         FastllmCudaGraphMarkParallelFirstDone(deviceLayer);
         FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
         if (!runRoutedExperts ||
@@ -356,31 +325,25 @@ namespace fastllm {
             if (runRoutedExperts)
                 output.CopyFrom(sharedOutput);
             output.Reshape(input.dims);
-#if defined(USE_NUMAS) && !defined(USE_ROCM)
             // The owner's prefill workers also use this GPU. Do not enqueue
             // a waiting NCCL collective while they may allocate workspace.
             if (hostPrefill)
                 threadTpOwner->Barrier();
-#endif
             if (reduceOutput)
                 ThreadTpAllReduce(output);
             return;
         }
-#endif
         selectExperts();
         // The shared host backend acquires the guard around CPU work after preparing its private
         // CUDA branch. The generic CPU backend retains the outer guard.
         if (moeDevice == "cpu") {
-#ifdef USE_NUMAS
             if (!CanRunHostMoe({{"weights", (Data *)moeWeights.data()}, {"biass", (Data *)moeBiass.data()}},
                     {{"weights___batch", int(moeWeights.size())}, {"biass___batch", int(moeBiass.size())}}))
-#endif
                 hostExperts.LockCpu();
         }
         const std::string outputDevice =
             SelectDeviceFromMap(this->deviceMap, deviceLayer + 1, this->block_cnt);
         bool hybridMoe = false;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (outputDevice.find("cuda") == 0) {
             hybridMoe = fastllm::RunHybridMoe(flattened, expertIndex, expertScore, output,
                                               moeWeights.data(), moeWeights.size(), deviceLayer);
@@ -390,7 +353,6 @@ namespace fastllm {
                 AssertInFastLLM(hybridMoe, "Qwen4 hybrid rank could not execute its local expert cache.");
             }
         }
-#endif
         const bool useMoeCudaCache =
             hybridMoe || TryApplyMoeCudaCache(flattened, expertIndex, expertScore, moeWeights,
                                               outputDevice, MoeGateSwiglu);
@@ -417,9 +379,7 @@ namespace fastllm {
             MergeMOE(flattened, *routedIndex, *routedScore, moeWeights, moeBiass, w1, w2, w3,
                      temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer);
         }
-#ifdef USE_CUDA
         FastllmCudaGraphMarkParallelJoin(deviceLayer);
-#endif
         routedOutput.Reshape(input.dims);
         sharedOutput.Reshape(input.dims);
 
@@ -434,10 +394,8 @@ namespace fastllm {
         if (sharedOutput.dataType != output.dataType)
             ToDataType(sharedOutput, output.dataType);
         AddTo(output, sharedOutput);
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
         if (hostPrefill)
             threadTpOwner->Barrier();
-#endif
         if (reduceOutput)
             ThreadTpAllReduce(output);
     }
@@ -475,7 +433,6 @@ namespace fastllm {
         return placements;
     }
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     static int HybridBackboneDevice(const std::string &backbone) {
         std::map<int, int> ratios;
         const auto devices = ParseDeviceIds(backbone, "cuda", ratios);
@@ -510,13 +467,11 @@ namespace fastllm {
             StageMoeExchangeWeight(*moeExchangeLoad, layer->second, int(expert), down, it->second);
     }
 
-#endif
 
     void Qwen4ExpModel::PrepareHybridExperts(bool hasMtpWeights) {
         // DiskMergeMOE owns the GPU tier for whole disk layers, including
         // models with CUDA-resident layers. Other placements keep their planner.
         const bool diskCache = !DiskMoeLayerIndices(weights).empty();
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         // Validate placement before NUMA repacks the canonical source. Only
         // opt in for models whose eager and graph paths share one GPU cache.
         stagedNVFP4Layers.clear();
@@ -541,8 +496,6 @@ namespace fastllm {
             CancelMoeExchangeLoad(*moeExchangeLoad);
             moeExchangeLoad.reset();
         }
-#endif
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (MoeCudaCacheRequested() && !diskCache && threadTpState && threadTpState->hybrid.hostMoe &&
             !threadTpState->attentionDp2 && threadTpState->devices.size() >= 2 &&
             num_experts > 0 && (num_experts % int(threadTpState->devices.size())) == 0) {
@@ -612,7 +565,6 @@ namespace fastllm {
                                       SelectMoeDeviceForLayer(layer), dev);
                     }
                     std::function<void()> registerRankNuma = [&, r] {
-#ifdef USE_NUMAS
                         std::vector<std::pair<Data *, std::string>> pending;
                         pending.reserve(size_t(block_cnt) * size_t(localExperts) * 2);
                         bool anyCpu = false;
@@ -629,7 +581,6 @@ namespace fastllm {
                         if (!pending.empty()) {
                             RegisterHostMoeWeightBatch(pending, anyCpu);
                         }
-#endif
                     };
                     allPrepared &= rankCache.Prepare(registerRankNuma);
                 }
@@ -687,10 +638,8 @@ namespace fastllm {
                     ReleaseMoeCudaCache(stageTables[s]);
             }
         }
-#endif
         if (MoeCudaCacheRequested() && !diskCache) {
             HybridMoeCachePlan cache(HybridMoeMath::Qwen38FlashNext);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             std::vector<CudaPrefillStage> stages;
             const char *owned = std::getenv("FASTLLM_QWEN38_OWNED_PP");
             hybridOwnedPp = owned && std::string(owned) == "1" &&
@@ -701,9 +650,6 @@ namespace fastllm {
                     if (layer >= stage.firstLayer && layer < stage.endLayer) return stage.device;
                 return -1;
             };
-#else
-            auto cacheOwner = [](int) { return -1; };
-#endif
             const bool includeDraft = hasMtpWeights && !weights.empty() && weights[0].size() > 2 &&
                 weights[0][2]->isGGUFData && mtpMoeWeights[2]->isGGUFData;
             const int targetLayers = includeDraft ? block_cnt : static_cast<int>(weights.size());
@@ -714,24 +660,18 @@ namespace fastllm {
                     "mtp.layers.0.mlp.experts.0.gateup_proj.weight", block_cnt - 1), cacheOwner(block_cnt - 1));
             }
             std::function<void()> registerNumaWeights;
-#ifdef USE_NUMAS
             registerNumaWeights = [this] { WarmupNumaMoeWeights(); };
-#endif
             const bool cachePrepared = cache.Prepare(registerNumaWeights);
             if (!cachePrepared) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
                 hybridOwnedPp = false;
-#endif
                 std::fprintf(stderr, "[Fastllm] Qwen4 CUDA expert cache unavailable; using the "
                                      "configured MoE device.\n");
             }
         }
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         // The staged backend executes routed projections on CUDA. Preserve an
         // explicit CPU-compute placement when the expert GPU budget is zero.
         if (graphDevice >= 0)
             stagedNVFP4Layers = HostNVFP4Graph::StagedLayers(weights, placements, graphDevice);
-#endif
         // Direct API callers can skip AutoWarmup. Register all NUMA experts
         // before requests (and before TP borrows their storage), even without
         // a CUDA expert cache. Lazy per-route registration frees source heaps
@@ -761,9 +701,6 @@ namespace fastllm {
             kvMemConfig = config;
             return;
         }
-#ifndef USE_CUDA
-        throw std::invalid_argument("KVMem requires a CUDA build");
-#else
         if (GetFastllmEnv().skipWarmup) throw std::invalid_argument("KVMem requires warmup");
         const uint64_t hostBytes = CheckKvMemBudget(config);
         kvMemConfig = config;
@@ -772,7 +709,6 @@ namespace fastllm {
         saveHistoryChat = false;
         tokensLimit = static_cast<int>(KvMemPoolTokens(config));
         promptLimit = config.maxTokens;
-#endif
     }
 
     void Qwen4ExpModel::ValidateKvMemModel(const KvMemConfig &config) const {
@@ -817,7 +753,6 @@ namespace fastllm {
         return 2 * layers * tokens * rowBytes;
     }
 
-#ifdef USE_CUDA
     void Qwen4ExpModel::PrepareQsaKvMemCache(int layer, const Data &key, int heads, RequestState &state,
                                             Data &pastKey, Data &pastValue) {
         Qwen4CudaDeviceGuard deviceGuard(key.dataDeviceIds);
@@ -852,13 +787,11 @@ namespace fastllm {
         }
         storage->Attach(pastKey, pastValue, storage);
     }
-#endif
 
     size_t Qwen4ExpModel::RetainQsaKvMemStorage(
             const std::vector<std::pair<Data, Data>> &cache,
             const std::shared_ptr<KvMemCache> &mtp, ServingCache &reserved) const {
         size_t bytes = 0;
-#ifdef USE_CUDA
         if (maxBatch > 1) return 0;  // Concurrent requests own their backing storage.
         for (int layer = 0; layer <= block_cnt; ++layer) {
             auto owner = layer == block_cnt ? mtp : cache[layer].first.kvMemCache;
@@ -868,7 +801,6 @@ namespace fastllm {
             bytes += storage->gpuBytes;
             reserved.kvMemStorage.emplace(layer, std::move(storage));
         }
-#endif
         return bytes;
     }
 
@@ -901,7 +833,6 @@ namespace fastllm {
             const Data *precomputedEmbedding, PrefillStageContext *prefill) {
         int asyncDevice = 0;
         bool asyncDisk = false;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (batch == 1 && inputIds.dims == std::vector<int>({1, 1}) &&
             !DiskMoeLayerIndices(weights).empty() &&
             !prefill && !threadTpState && threadTpRank < 0 && Qwen4MtpDraftsPerStep() == 0 &&
@@ -913,7 +844,6 @@ namespace fastllm {
             for (int l = 1; l < block_cnt && asyncDisk; ++l)
                 asyncDisk = SelectDeviceFromMap(deviceMap, l + 1, block_cnt) == SelectDeviceFromMap(deviceMap, 1, block_cnt);
         }
-#endif
         // Embedding may migrate inputIds to CUDA. Keep the original host token
         // for PLE so ordinary decode does not copy it back from the device.
         std::vector<int> inputTokens;

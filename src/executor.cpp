@@ -10,35 +10,20 @@
 #include "devices/cpu/cpudevice.h"
 #include "devices/disk/diskdevice.h"
 
-#ifdef __ANDROID__
-#include <android/log.h>
-#endif
 
-#ifdef USE_CUDA
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/multicuda/multicudadevice.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
-#endif
 
-#ifdef USE_TFACC
-#include "devices/tfacc/tfaccdevice.h"
-#endif
 
-#ifdef USE_TOPS
-#include "devices/tops/topsdevice.h"
-#endif
 
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
 
 namespace fastllm {
     static bool UsesSharedHostMoe(BaseDevice *device, const DataDict &datas, const IntDict &params) {
         if (device->deviceType == "numa") return true;
-#ifdef USE_NUMAS
         if (device->deviceType == "cpu") return CanRunHostMoe(datas, params);
-#endif
         return false;
     }
 
@@ -54,7 +39,6 @@ namespace fastllm {
               opType == "FusedSigmoidSelectExpert"))) {
             return false;
         }
-#ifdef USE_CUDA
         if (opType == "MergeMOE" &&
             (device->deviceType == "cuda" || sharedHostMoe) &&
             (name == "w1" || name == "w2" || name == "w3")) {
@@ -71,11 +55,9 @@ namespace fastllm {
             }
             return false;
         }
-#endif
         return true;
     }
 
-#ifdef USE_CUDA
     static bool KeepKimiK3NumaTensorOnSource(
             const std::string &opType, const std::string &name,
             BaseDevice *device, const Data *data) {
@@ -107,7 +89,6 @@ namespace fastllm {
                name == "output";
     }
 
-#ifndef USE_ROCM
     static bool KeepCudaMoeCacheWeightsOnHost(
             const std::string &opType, const std::string &name,
             BaseDevice *device, const DataDict &datas,
@@ -137,7 +118,6 @@ namespace fastllm {
             reinterpret_cast<Data **>(weightsIt->second),
             weightsBatchIt->second, gateType);
     }
-#endif
 
     static bool KeepMultiCudaMergeMoeTensorOnSource(const std::string &opType,
                                                      const std::string &name,
@@ -183,9 +163,7 @@ namespace fastllm {
         return false;
     }
 
-#endif
 
-#ifdef USE_CUDA
     static void SelectCudaDeviceForCandidate(BaseDevice *device) {
         if (device == nullptr) {
             return;
@@ -221,7 +199,6 @@ namespace fastllm {
             }
         }
     }
-#endif
 
     Executor::Executor() : Executor(Scope::All) {}
     Executor::Executor(bool localOnly) : Executor(localOnly ? Scope::Local : Scope::All) {}
@@ -229,23 +206,13 @@ namespace fastllm {
     Executor::Executor(Scope scope) {
         const bool localOnly = scope != Scope::All;
         this->devices.clear();
-#ifdef USE_CUDA
         if (FastllmCudaGetDeviceCount() > 0) {
             this->devices.push_back((BaseDevice*) new CudaDevice());
             if (!localOnly)
                 this->devices.push_back((BaseDevice*) new MultiCudaDevice((CudaDevice*)this->devices.back()));
         }
-#endif
         if (scope == Scope::CudaOnly) return;
-#ifdef USE_TOPS
-        this->devices.push_back((BaseDevice*) new TopsDevice());
-#endif
-#ifdef USE_TFACC
-        this->devices.push_back((BaseDevice*) new TfaccDevice());
-#endif
-#ifdef USE_NUMAS
         if (!localOnly) this->devices.push_back((BaseDevice*) new NumasDevice());
-#endif
         this->devices.push_back((BaseDevice*) new DiskDevice());
         this->devices.push_back((BaseDevice*) new CpuDevice());
     }
@@ -311,9 +278,7 @@ namespace fastllm {
 
     bool Executor::CanRunOnFirstDevice(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
                        const fastllm::IntDict &intParams) {
-#ifdef USE_CUDA
         SelectCudaDeviceForCandidate(this->devices[0]);
-#endif
         return this->devices[0]->CanRun(opType, datas, floatParams, intParams);
     }
 
@@ -348,21 +313,17 @@ namespace fastllm {
             if (lockInCPU && device->deviceType != "cpu") {
                 continue;
             }
-#ifdef USE_CUDA
             SelectCudaDeviceForCandidate(device);
-#endif
             if (device->CanRun(opType, datas, floatParams, intParams)) {
                 const bool sharedHostMoe = opType == "MergeMOE" && UsesSharedHostMoe(device, datas, intParams);
                 bool intParamsSize = intParams.size();
                 for (auto &it: datas) {
                     if (intParamsSize > 0 && intParams.find(it.first + "___batch") != intParams.end()) {
                         int batch = intParams.find(it.first + "___batch")->second;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
                         if (KeepCudaMoeCacheWeightsOnHost(
                                 opType, it.first, device, datas, intParams)) {
                             continue;
                         }
-#endif
                         // The disk Kimi operator materializes only the routed
                         // experts selected by this invocation. Moving all 896
                         // lazy entries here would defeat that bounded loading
@@ -375,7 +336,6 @@ namespace fastllm {
                             ((Data**)it.second)[0]->isDiskWeight) {
                             continue;
                         }
-#ifdef USE_NUMAS
                         // Kimi-K3 registers all three routed-expert tables in
                         // NUMA arenas during model warmup.  Revalidating and
                         // calling ToDevice() for 3 * 896 weights on every
@@ -390,7 +350,6 @@ namespace fastllm {
                                 ((Data**)it.second)[0])) {
                             continue;
                         }
-#endif
                         if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
                             if ((device->deviceType == "cpu" || device->deviceType == "numa" || device->deviceType == "tfacc" || device->deviceType == "disk") && 
                                 ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
@@ -411,7 +370,6 @@ namespace fastllm {
                     } else {
                         if (it.second) {
                             const bool copyData = TensorNeedsDeviceCopy(opType, it.first, device, datas, sharedHostMoe);
-#ifdef USE_CUDA
                             if (!KeepKimiK3NumaTensorOnSource(
                                     opType, it.first, device, it.second) &&
                                 !KeepHostMoeTensorOnSource(it.first, it.second, sharedHostMoe) &&
@@ -420,9 +378,6 @@ namespace fastllm {
                                     intParams)) {
                                 it.second->ToDevice((void *) device, copyData);
                             }
-#else
-                            it.second->ToDevice((void *) device, copyData);
-#endif
                         }
                     }
                 }
@@ -438,9 +393,7 @@ namespace fastllm {
                 device->Reshape(opType, datas, floatParams, intParams);
                 AutotuneOpScope tuning(opType, sharedHostMoe ? "numa" : device->deviceType, datas, intParams);
                 device->Run(opType, datas, floatParams, intParams);
-#ifdef USE_CUDA
                 SyncCudaDeviceForProfiler(device);
-#endif
                 run = true;
                 break;
             }
@@ -463,9 +416,7 @@ namespace fastllm {
             if (device->deviceType != deviceType) {
                 continue;
             }
-#ifdef USE_CUDA
             SelectCudaDeviceForCandidate(device);
-#endif
             if (!device->CanRun(opType, datas, floatParams, intParams)) {
                 continue;
             }
@@ -474,12 +425,10 @@ namespace fastllm {
             for (auto &it: datas) {
                 if (intParamsSize > 0 && intParams.find(it.first + "___batch") != intParams.end()) {
                     int batch = intParams.find(it.first + "___batch")->second;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
                     if (KeepCudaMoeCacheWeightsOnHost(
                             opType, it.first, device, datas, intParams)) {
                         continue;
                     }
-#endif
                     if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
                         if ((device->deviceType == "cpu" || device->deviceType == "numa" || device->deviceType == "tfacc" || device->deviceType == "disk") &&
                             ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
@@ -500,7 +449,6 @@ namespace fastllm {
                 } else {
                     if (it.second) {
                         const bool copyData = TensorNeedsDeviceCopy(opType, it.first, device, datas, sharedHostMoe);
-#ifdef USE_CUDA
                         if (!KeepKimiK3NumaTensorOnSource(
                                 opType, it.first, device, it.second) &&
                             !KeepHostMoeTensorOnSource(it.first, it.second, sharedHostMoe) &&
@@ -509,18 +457,13 @@ namespace fastllm {
                                 intParams)) {
                             it.second->ToDevice((void *) device, copyData);
                         }
-#else
-                        it.second->ToDevice((void *) device, copyData);
-#endif
                     }
                 }
             }
             device->Reshape(opType, datas, floatParams, intParams);
             AutotuneOpScope tuning(opType, sharedHostMoe ? "numa" : device->deviceType, datas, intParams);
             device->Run(opType, datas, floatParams, intParams);
-#ifdef USE_CUDA
             SyncCudaDeviceForProfiler(device);
-#endif
             run = true;
             break;
         }
@@ -554,13 +497,5 @@ namespace fastllm {
             sum += it.second;
         }
         printf("total spend %f\n", sum);
-#ifdef __ANDROID__
-        __android_log_print(ANDROID_LOG_INFO, "FastllmProfiler", "===== Profiler Results =====");
-        for (auto &it : profiler) {
-            __android_log_print(ANDROID_LOG_INFO, "FastllmProfiler",
-                "%s spend %.4f s (%.1f%%)", it.first.c_str(), it.second, sum > 0 ? it.second * 100.0f / sum : 0);
-        }
-        __android_log_print(ANDROID_LOG_INFO, "FastllmProfiler", "total spend %.4f s", sum);
-#endif
     }
 }

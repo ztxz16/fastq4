@@ -25,9 +25,7 @@
 #include <string>
 #include <vector>
 
-#ifdef USE_CUDA
 struct FastllmMtpDraftOutput;
-#endif
 namespace fastllm {
     namespace qwen4 { struct PrefillL2Policy; }
     class CudaWorkspace;
@@ -258,10 +256,8 @@ namespace fastllm {
         bool loadingHybridBackbone = false;
         void FinishHybridBackboneLoad();
         std::vector<std::string> HybridNVFP4Placements() const;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         void PrepareHybridExpertLoad();
         void StageHybridExpert(const std::string &weightName);
-#endif
         int SplitThreadTpWeight(const std::string &name, Data &source);
         void StreamHybridThreadTpWeight(const std::string &name, Data &source);
         void PrepareThreadTp();
@@ -287,7 +283,6 @@ namespace fastllm {
         struct ForwardWorkspace;
         struct BatchedRequest;
         struct BatchGraph;
-#ifdef USE_CUDA
         bool AgreeGraph(bool value);
         void BindDpGraphPair(BatchGraph &graph);
         void RunDpPeerExperts();
@@ -300,7 +295,6 @@ namespace fastllm {
         void SampleIndependentTpBatch(BatchGraph &graph, const std::vector<ForwardState*> &frames);
         void FinishBatchGraph(BatchGraph &graph, const std::vector<ForwardState*> &frames,
                               const std::vector<BatchedRequest*> &drafts);
-#endif
         struct PlePrefetch {
             std::vector<int> tokens;
             int chunkSize = 0;
@@ -367,6 +361,7 @@ namespace fastllm {
             std::string prefixSessionKey;
             int prefixRequestId = 0;
             int lastPrefixSnapshotLen = 0;
+            int sharedPromptBoundary = 0;
             // Keeps snapshot storage alive while restoring fixed linear slots
             // and request-local QSA state. Nonlinear KV retains page references
             // and detaches only a shared partial page before append.
@@ -377,7 +372,6 @@ namespace fastllm {
             // hidden state.
             std::shared_ptr<MtpRuntimeState> mtpState;
             bool mtpDisabled = false;
-#ifdef USE_CUDA
             // Double-buffered per-request GDN rank-one updates so the next
             // indirect verify graph commits the previous accepted prefix in
             // registers while writing the current round updates to the other slot.
@@ -386,7 +380,6 @@ namespace fastllm {
             int deferredLinearPendingSlot = 0;
             int deferredLinearCommitted = 0;
             int deferredLinearDevice = -1;
-#endif
             PlePrefetch pleHint;
             std::shared_ptr<PinnedInputStaging> pleRawFp8Staging;
             // Peer convolution history is valid across consecutive parallel prefill chunks.
@@ -400,9 +393,7 @@ namespace fastllm {
             std::mutex *hostExpertMutex = nullptr;
             RequestState *state = nullptr;
         };
-#ifdef USE_CUDA
         std::unique_ptr<CudaChunkedPrefillPipeline> prefillPipeline;
-#ifndef USE_ROCM
         using HybridPeerState = HybridMoePeerRuntime;
         std::unique_ptr<HybridPeerState> hybridPeer;
         bool hybridOwnedPp = false;
@@ -410,8 +401,6 @@ namespace fastllm {
                 const Data &score, Data &output, std::vector<Data *> &moeWeights,
                 const std::function<void()> &sharedExpert, Data **deferredPeer, bool preparedReadback);
         bool TryPipelineMoeReadback(const Data &input, const Data &index, const Data &score);
-#endif
-#endif
         std::map<int, Data> prefillLinearInvScales;
 
         // Fixed tables stay valid for every batch. Elastic tables must be
@@ -451,10 +440,8 @@ namespace fastllm {
             // If nonzero, only this many recurrent checkpoints have their own
             // storage. Additional checkpoints may use idle paged KV space.
             int fixedPrefixRecords = 0;
-#ifdef USE_CUDA
             std::vector<std::shared_ptr<void>> BorrowPrefixStorage(
                 const std::vector<std::pair<Data, Data>> &cache, int chunkRows) const;
-#endif
             // Single-request KVMem can retain the backing store after warmup.
             std::map<int, std::shared_ptr<Qwen4KvMem>> kvMemStorage;
             std::map<int, std::shared_ptr<Data>> kvMemIndices;
@@ -471,9 +458,7 @@ namespace fastllm {
             std::map<int, std::shared_ptr<QsaHostMirrorTransfer>> qsaHostMirrors;
             std::map<int, std::vector<std::shared_ptr<QsaHostMirrorTransfer>>> qsaHostMirrorExtras;
             std::mutex qsaMutex;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             std::shared_ptr<const qwen4::PrefillL2Policy> prefillL2;
-#endif
             // One request credit per physical GDN slot, shared across TP ranks.
             std::vector<const ResponseContext *> requestOwners;
             int verifyLookahead = 0;
@@ -490,7 +475,6 @@ namespace fastllm {
         bool UsesNativeMtpServingGraphs() const;
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
-#ifdef USE_CUDA
         int KvMemPrefixCapacity(int tokens) const;
         void PrepareQsaKvMemCache(int layer, const Data &key, int heads, RequestState &state,
                                   Data &pastKey, Data &pastValue);
@@ -499,7 +483,6 @@ namespace fastllm {
         int KvMemIndexOwner(int layer, int tokens) const;
         std::shared_ptr<Data> AllocateKvMemIndex(int layer, int device, int tokens,
                                                  const std::shared_ptr<Data> &previous = {});
-#endif
         int ResidentKvTokens(int requestTokens) const;
         bool BindResidentPages(std::vector<std::pair<Data, Data>> &cache, int device, int resident) const;
         bool SupportsDirectQsaIndex() const {
@@ -532,9 +515,7 @@ namespace fastllm {
         void FinishQsaKvMemWarmup();
         void AcquireServingCache(std::vector<std::pair<Data, Data>> &cache,
                                  RequestState &state, int appendTokens = 1, Qwen4PagedAppendBatch *batch = nullptr);
-#ifdef USE_CUDA
         void RecycleQsaHostMirrors(const Data *key);
-#endif
         std::shared_ptr<QsaHostMirrorTransfer> &GetQsaHostMirror(
                 RequestState &state, int layer);
 
@@ -562,10 +543,8 @@ namespace fastllm {
             std::vector<Data> linearSecond;
             bool deferredRecurrentStorage = false;
             RequestRuntimeCheckpoint request;
-#ifdef USE_CUDA
             // Last member: outstanding copies finish before tensor destruction.
             std::shared_ptr<Qwen4RuntimeTensorTransfer> transfer;
-#endif
         };
 
         struct TargetVerificationCapture {
@@ -574,9 +553,7 @@ namespace fastllm {
             std::vector<Data> linearBetas;
             // Per-token key, innovation and decay: O(rows * heads * head_dim).
             std::vector<Data> linearUpdates;
-#ifdef USE_CUDA
             std::shared_ptr<Qwen4TargetCommitPlan> commitPlan;
-#endif
             // Non-owning destination for verifier-time recurrent outputs.
             // The live caches remain the replay baseline while the existing
             // checkpoint buffers provide stable CUDA graph output pointers.
@@ -635,11 +612,9 @@ namespace fastllm {
             int plePrefetchP1 = -1;
             int plePrefetchP2 = -1;
             size_t plePrefetchSlot = 0;
-#ifdef USE_CUDA
             FastllmMtpDraftOutput PrepareDraftOutput(int vocab, int device, float *peak = nullptr);
             float LastProposalPeak() const;
             bool MatchesSampledPrefix(const std::vector<int> &inputTokens, int drafts, int vocab) const;
-#endif
             std::vector<float> draftPeaks;
         };
 
@@ -660,7 +635,7 @@ namespace fastllm {
 
         struct PrefixSnapshot {
             std::shared_ptr<KvMemPrefix> tiered;
-            enum class Priority { Intermediate, PreviousPrompt, AlternateBranch, LatestPrompt };
+            enum class Priority { Intermediate, PreviousPrompt, AlternateBranch, LatestPrompt, SharedPrompt };
             Priority priority = Priority::Intermediate;
             // Several clients can finish at the same physical checkpoint.
             std::vector<std::string> promptOwners;
@@ -773,12 +748,10 @@ namespace fastllm {
         PrefixUpdate stagedTpPrompt;
 
         std::vector<uint64_t> pleMultipliers;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         void *pinnedPleCtx = nullptr;
         int pinnedPleDevice = -1;
         bool pinnedPleTried = false;
         bool EnsurePinnedPleContext(int device);
-#endif
         std::vector<int64_t> pleHeadVocabSizes;
         std::vector<int64_t> pleHeadOffsets;
         std::vector<bool> linearLayers;
@@ -814,9 +787,7 @@ namespace fastllm {
         bool IsLinearAttentionLayer(int layer) const;
         void PrepareVision();
         std::string VisionDevice() const;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         void PrepareVisionRanks();
-#endif
         void RunVisionBlocks(std::unordered_map<std::string, Data> &weights, Data &hiddenStates,
                              const std::vector<float> &positionsH, const std::vector<float> &positionsW,
                              int temporalChunks, int spatialPatchCount, int heads, int rankDevice);
@@ -896,12 +867,10 @@ namespace fastllm {
             Data *overrideHistoryIn = nullptr, Data *overrideHistoryOut = nullptr);
         bool TryCommitPLEPrefix(RequestState &state, const Data &normalized,
                                 const std::vector<int> &tokens, int count);
-#ifdef USE_CUDA
         bool StagePackedPrefillPLE(const std::vector<int> &tokens, RequestState &state,
             std::shared_ptr<PinnedInputStaging> &staging, Data &embedding, int device);
         bool StagePackedPLE(const std::vector<std::array<int,3>> &keys, PinnedInputStaging &staging,
                             Data &destination, const std::vector<int> &dims, int device, bool overlapUpload = false);
-#endif
         void RunThreadTpPLE(const Data &hyperInput, const Data &inputIds,
                     RequestState &state, Data &output,
                     const std::vector<int> *hostInputTokens,
@@ -951,7 +920,6 @@ namespace fastllm {
                               const FullAttentionProjections *projections = nullptr,
                               Data *outputProjectionInput = nullptr,
                               Qwen4KvPrefetch *prefetch = nullptr);
-#ifdef USE_CUDA
         // Shared by target decode/verification and the MTP draft. Storage
         // preparation never commits a token; graph replay owns all GPU work.
         bool PrepareFullAttentionGraphStorage(int layer, Data &pastKey, Data &pastValue,
@@ -975,7 +943,6 @@ namespace fastllm {
             FullAttentionProjections projections, Data &unprojected, bool projectionsReady = true,
             Data *pagedBatchMeta = nullptr,
             const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0);
-#endif
         void RunFullAttentionWithPrefix(
                               int stateLayer,
                               const std::string &attentionPrefix,
@@ -1042,9 +1009,7 @@ namespace fastllm {
         struct MoEPrepared {
             Data index, score;
             MoEResult result;
-#ifdef USE_CUDA
             std::shared_ptr<HybridMoeRemoteWorkspace> remote;
-#endif
             // Optional stable, graph-owned destination; never owned here.
             Data *outputTarget = nullptr;
             bool readbackPrepared = false;
@@ -1073,7 +1038,6 @@ namespace fastllm {
             const MtpRuntimeState &source, int cachedLen) const;
         std::shared_ptr<MtpRuntimeState> CloneMtpPrefixState(
             const MtpRuntimeState &source, int cachedLen) const;
-#ifdef USE_CUDA
         int SampleMtpDraftLogits(MtpRuntimeState &state, const Data &logits,
             bool deviceSampling, int sampledTokenOffset, float *embeddingToken = nullptr, float *peak = nullptr);
         std::vector<int> SampleThreadTpMtpBatch(const std::vector<MtpRuntimeState*> &states, const Data &shard, float *peaks);
@@ -1082,7 +1046,6 @@ namespace fastllm {
             Data *sampledTokenIds, Data *sampledTokenValues, int sampledTokenOffset,
             Data *nextMultiHidden, float *topProbability, int &token,
             const Data *tokenIds = nullptr);
-#endif
         int RunMtpDraft(MtpRuntimeState &state,
                         const Data &targetHiddenStates,
                         const std::vector<int> &inputTokens,
@@ -1135,10 +1098,8 @@ namespace fastllm {
             const TargetRuntimeCheckpoint &checkpoint,
             TargetVerificationCapture &capture,
             bool synchronize = true);
-#ifdef USE_CUDA
         void VerifyNativeMtpLogits(const std::vector<ForwardWorkspace*> &lanes, Data &logits,
                                    const std::function<void()> &submitted = {});
-#endif
         void ProjectTargetLogits(Data &hidden, Data &logits, bool verifying);
         std::vector<std::vector<int>> ForwardTargetBatch(const std::vector<ForwardState*> &frames,
             const std::function<void()> &publishKv);

@@ -25,9 +25,6 @@
 #include "devices/cpu/alivethreadpool.h"
 #include "json11.hpp"
 
-#ifdef USE_SENTENCEPIECE
-#include <sentencepiece_processor.h>
-#endif
 
 namespace fastllm {
     struct RopeConfig;
@@ -48,7 +45,6 @@ namespace fastllm {
         bool skipWarmup = false;
         bool cudaGraph = false;
         bool cudaMemCheck = false;
-        bool cudaTriton = false;
         bool useFusedTransferAttn = true;
         bool useFusedGdnPrefill = true;
     };
@@ -124,34 +120,14 @@ namespace fastllm {
         using value_type = T;
         
         T* allocate(std::size_t n) {
-            std::size_t size = n * sizeof(T);
-            
-            // 分配额外的内存用于对齐和存储原始指针
-            std::size_t total_size = size + Alignment - 1 + sizeof(void*);
-            void* raw_ptr = std::malloc(total_size);
-            
-            if (!raw_ptr) throw std::bad_alloc();
-            
-            // 计算对齐后的地址
-            void* aligned_ptr = reinterpret_cast<void*>(
-                (reinterpret_cast<std::uintptr_t>(raw_ptr) + sizeof(void*) + Alignment - 1) 
-                & ~(Alignment - 1)
-            );
-            
-            // 在对齐地址前存储原始指针
-            *(reinterpret_cast<void**>(aligned_ptr) - 1) = raw_ptr;
-            
-            return static_cast<T*>(aligned_ptr);
+            if (n > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
+            return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(Alignment)));
         }
-        
+
         void deallocate(T* p, std::size_t) noexcept {
-            if (p) {
-                // 获取原始指针并释放
-                void* raw_ptr = *(reinterpret_cast<void**>(p) - 1);
-                std::free(raw_ptr);
-            }
+            ::operator delete(p, std::align_val_t(Alignment));
         }
-        
+
         template<typename U>
         struct rebind {
             using other = alignedAllocator<U, Alignment>;
@@ -1045,9 +1021,6 @@ namespace fastllm {
         std::wstring_convert<std::codecvt_utf8<wchar_t>> converter;
         std::unordered_map <wchar_t, wchar_t> byteCharDict;
         std::unordered_map <wchar_t, wchar_t> charByteDict;
-#ifdef USE_SENTENCEPIECE
-        std::unique_ptr<sentencepiece::SentencePieceProcessor> spProcessor;
-#endif
 
         Tokenizer ();
 

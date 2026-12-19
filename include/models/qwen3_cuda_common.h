@@ -9,17 +9,14 @@
 #include <string>
 #include <vector>
 
-#ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include "devices/multicuda/tp2prefill.h"
-#endif
 
 namespace fastllm {
 
-#ifdef USE_CUDA
 
     inline void Qwen3CudaClearMultiDeviceState(Data &data) {
         for (auto &it : data.multiDeviceDatas) {
@@ -457,14 +454,6 @@ namespace fastllm {
                (downBias.dims.empty() || downBias.dataType == DataType::FLOAT32);
     }
 
-    inline bool Qwen3CudaCanUseTritonSwigluLinear(
-            int tokens, const Data &gateUp, const Data &down, const Data &downBias) {
-        // Preserve the fused gate/up GEMM and repacked weight paths.
-        return (gateUp.dataType == DataType::FP8_E4M3 ||
-                gateUp.dataType == DataType::FP8_E4M3_BLOCK_128) &&
-               !FastllmCudaHasFp8MarlinLayout(down) &&
-               CanUseCudaTritonSwigluLinear(tokens, !downBias.dims.empty());
-    }
 
     inline bool Qwen3CudaTrySwigluLinearResidualReduce(
             Qwen3CudaDirectRunner &runner,
@@ -478,8 +467,7 @@ namespace fastllm {
         }
         int tokens = input.Count(0) / input.dims.back();
         bool cutlass = CanUseCudaCutlassSwigluLinear(tokens);
-        bool triton = Qwen3CudaCanUseTritonSwigluLinear(tokens, gateUp, down, downBias);
-        if (!cutlass && !triton) {
+        if (!cutlass) {
             return false;
         }
         Qwen3CudaLinear(runner, input, gateUp, gateUpBias, gateUpResult);
@@ -497,8 +485,7 @@ namespace fastllm {
             return true;
         }
         if (!(cutlass && FastllmCudaCutlassLinearFP8E4M3Block128FromSwiglu(
-                gateUpResult, down, downBias, middle, n, m, k)) &&
-            !(triton && DoCudaTritonSwigluLinear(gateUpResult, down, downBias, middle))) {
+                gateUpResult, down, downBias, middle, n, m, k))) {
             Qwen3CudaSwiglu(runner, gateUpResult, swigluResult);
             Qwen3CudaLinearAddBlock(runner, &swigluResult, &down, &downBias, &middle, &hiddenStates);
             return true;
@@ -523,8 +510,7 @@ namespace fastllm {
         }
         int tokens = input.Count(0) / input.dims.back();
         bool cutlass = CanUseCudaCutlassSwigluLinear(tokens, true);
-        bool triton = Qwen3CudaCanUseTritonSwigluLinear(tokens, gateUp, down, downBias);
-        if (!cutlass && !triton) {
+        if (!cutlass) {
             return false;
         }
 
@@ -573,10 +559,7 @@ namespace fastllm {
             !(cutlass && FastllmCudaCutlassLinearFP8E4M3Block128FromSwiglu(
                 gateUpResult, down, downBias,
                 directPartialOutput ? hiddenStates : middle,
-                n, m, k)) &&
-            !(triton && DoCudaTritonSwigluLinear(
-                gateUpResult, down, downBias,
-                directPartialOutput ? hiddenStates : middle))) {
+                n, m, k))) {
             return false;
         }
 
@@ -602,115 +585,6 @@ namespace fastllm {
         FastllmNcclAllReduce(
             hiddenStates.cudaData, hiddenStates.cudaData,
             hiddenStates.Count(0), hiddenStates.dataType, gpuId);
-        return true;
-    }
-
-    inline bool Qwen3CudaTryTpGdnOutputGateLinearResidualReduce(
-            Qwen3CudaDirectRunner &runner,
-            const Data &headMajorInput, Data &normWeight,
-            const Data &combinedGateInput,
-            int batch, int seqLen, int gateOffset,
-            int gateHeads, float eps,
-            Data &weight, Data &bias,
-            Data &middle, Data &hiddenStates,
-            bool tensorParallel, bool firstTensorParallelRank,
-            int gpuId) {
-        if (GetFastllmEnv().cudaGraph ||
-            !GetFastllmEnv().cudaTriton ||
-            !tensorParallel ||
-            !Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_GDN_OUTPUT_GATE_QUANT_TP") ||
-            batch <= 0 || seqLen <= 0 ||
-            gateOffset < 0 || gateHeads <= 0 ||
-            headMajorInput.dataType != DataType::FLOAT16 ||
-            normWeight.dataType != DataType::FLOAT32 ||
-            combinedGateInput.dataType != DataType::FLOAT16 ||
-            hiddenStates.dataType != DataType::FLOAT16 ||
-            weight.dataType != DataType::FP8_E4M3 ||
-            weight.blockM != 128 || weight.blockK != 128 ||
-            weight.scales.empty() ||
-            weight.dims.size() != 2 ||
-            hiddenStates.dims.empty() ||
-            !bias.dims.empty()) {
-            return false;
-        }
-
-        int n = batch * seqLen;
-        int m = gateHeads * 128;
-        int k = weight.dims[0];
-        int minTokens = Qwen3CudaEnvInt(
-            "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_GDN_OUTPUT_GATE_QUANT_TP_MIN_BATCH",
-            128);
-        if (n < minTokens || m <= 0 || k <= 0 ||
-            (m % 128) != 0 || (k % 128) != 0 ||
-            weight.dims[1] != m ||
-            hiddenStates.dims.back() != k ||
-            hiddenStates.Count(0) != (uint64_t)n * k ||
-            normWeight.Count(0) != 128) {
-            return false;
-        }
-
-        middle.dataType = hiddenStates.dataType;
-        Qwen3CudaPrepareLocalOutput(middle, runner.DeviceId());
-        middle.Resize(hiddenStates.dims);
-        middle.Allocate(false);
-
-        bool useQuant = FastllmCanUseTP2WHT6AllReduceAdd(
-            hiddenStates.Count(0), (int)hiddenStates.dataType, gpuId);
-        bool useP2P = FastllmCanUseTP2P2PAllReduceAdd(
-            hiddenStates.Count(0),
-            (int)hiddenStates.dataType, gpuId);
-        bool directPartialOutput =
-            !firstTensorParallelRank && !useP2P && !useQuant &&
-            Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_TP_DIRECT_OUTPUT");
-        int exactMinTokens = Qwen3CudaEnvInt(
-            "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP_MIN_BATCH",
-            128);
-        bool exactResidual = false;
-        if (firstTensorParallelRank && !useP2P && !useQuant &&
-            n >= exactMinTokens &&
-            Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP")) {
-            exactResidual =
-                FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGateAdd(
-                    headMajorInput, normWeight, combinedGateInput,
-                    batch, seqLen, gateOffset, gateHeads, eps,
-                    weight, bias, hiddenStates, n, m, k);
-        }
-        if (!exactResidual &&
-            !FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGate(
-                headMajorInput, normWeight, combinedGateInput,
-                batch, seqLen, gateOffset, gateHeads, eps,
-                weight, bias,
-                directPartialOutput ? hiddenStates : middle,
-                n, m, k)) {
-            return false;
-        }
-
-        if (useQuant && FastllmTryTP2WHT6AllReduceAdd(middle, hiddenStates, gpuId)) {
-            return true;
-        }
-        if (useP2P &&
-            FastllmTryTP2P2PAllReduceAdd(
-                middle.cudaData, hiddenStates.cudaData,
-                hiddenStates.Count(0),
-                (int)hiddenStates.dataType, gpuId)) {
-            return true;
-        }
-        if (firstTensorParallelRank) {
-            if (!exactResidual) {
-                FastllmCudaAddTo(hiddenStates, middle, 1.0f);
-            }
-        } else if (!directPartialOutput) {
-            FastllmCudaCopyFromDeviceToDevice(
-                hiddenStates.cudaData, middle.cudaData,
-                hiddenStates.GetBytes());
-        }
-        FastllmNcclAllReduce(
-            hiddenStates.cudaData, hiddenStates.cudaData,
-            hiddenStates.Count(0), hiddenStates.dataType,
-            gpuId);
         return true;
     }
 
@@ -1521,6 +1395,5 @@ namespace fastllm {
 
     }
 
-#endif
 
 }

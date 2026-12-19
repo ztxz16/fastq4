@@ -3,9 +3,6 @@
 // A JIT-compiled image can run on a newer device while retaining an older virtual SM.
 template<auto Kernel, int MinimumSm>
 static bool Qwen4HasKernelImage() {
-#ifdef USE_ROCM
-    return false;
-#else
     static thread_local int lastDevice = -1;
     static thread_local bool supported = false;
     int device = -1;
@@ -18,5 +15,4 @@ static bool Qwen4HasKernelImage() {
         lastDevice = device;
     }
     return supported;
-#endif
 }

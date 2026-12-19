@@ -4,7 +4,6 @@ namespace fastllm {
     // One outstanding layer per forward. The copy never touches shared
     // FlashInfer scratch while the preceding layers are still computing.
     struct Qwen4KvPrefetch {
-#ifdef USE_CUDA
         std::shared_ptr<KvMemCache> owner;
         std::shared_ptr<CudaWorkspace> workspace;
         void *lease = nullptr, *stream = nullptr, *event = nullptr;
@@ -16,11 +15,8 @@ namespace fastllm {
         ~Qwen4KvPrefetch();
         void Start(const Data &key, int rows, const std::shared_ptr<CudaWorkspace> &arena);
         void Wait();
-#endif
     };
-#ifdef USE_CUDA
     int64_t Qwen4KvAvailableBytes(int device);
-#endif
 
     struct Qwen4QsaMirrorCompletion;
     struct Qwen4ExpModel::QsaHostMirrorTransfer {
@@ -29,7 +25,6 @@ namespace fastllm {
 
       public:
         explicit QsaHostMirrorTransfer(bool tiered = false) : tiered(tiered) {}
-#ifdef USE_CUDA
         ~QsaHostMirrorTransfer();
         // Graph outputs stay alive through this scope. Fuse their small host
         // appends into batched mapped writes and one completion per device.
@@ -84,6 +79,5 @@ namespace fastllm {
         int device = -1;
         bool pending = false;
         std::shared_ptr<Qwen4QsaMirrorCompletion> completion;
-#endif
     };
 } // namespace fastllm

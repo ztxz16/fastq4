@@ -2,12 +2,10 @@
 // request state and the ordinary embedding/sampler remain valid fallbacks.
 static thread_local void *qwen4DeferredAsyncProposalEvent = nullptr;
 static inline void Qwen4WaitDeferredAsyncProposalEvent() {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     if (qwen4DeferredAsyncProposalEvent) {
         FastllmCudaCurrentThreadStreamWaitEvent(qwen4DeferredAsyncProposalEvent);
         qwen4DeferredAsyncProposalEvent = nullptr;
     }
-#endif
 }
 
 struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
@@ -95,7 +93,6 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
                 if (deviceProposalRows.size() == 1 && deviceProposalRows[0].startRow == 0 &&
                     int(tokens.size()) == deviceProposalRows[0].slots + 1) {
                     const auto &row = deviceProposalRows[0];
-#if defined(USE_CUDA) && !defined(USE_ROCM)
                     if (allowPeerBcast && row.slots >= 1 && row.slots <= 7) {
                         void *savedEv = qwen4DeferredAsyncProposalEvent;
                         if (tpRank == 0) {
@@ -110,7 +107,6 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
                         }
                         if (tpRank != 0) qwen4DeferredAsyncProposalEvent = savedEv;
                     }
-#endif
                     graph->tokenUpload.Upload(graph->tokenUpload.storage, &row.anchor, sizeof(int32_t));
                     Qwen4WaitDeferredAsyncProposalEvent();
                     AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(

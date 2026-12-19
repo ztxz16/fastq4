@@ -3,13 +3,9 @@
 #include "qwen4_exp_tp.h"
 #include "utils.h"
 #include "executor.h"
-#ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
-#endif
 
-#ifdef USE_CUDA
 bool FastllmCudaFp32HalfMatMulFloat32(const void *input, const void *weight, void *output, int n, int m, int k);
-#endif
 namespace fastllm {
     void Qwen4ExpModel::PrepareMoEExecutionPlans() {
         auto prepare = [&](int layer, const std::string &prefix, std::vector<Data *> &weights,
@@ -55,27 +51,22 @@ namespace fastllm {
     }
     void Qwen4ExpModel::SelectMoEExperts(Data &routerLogits, Data &expertIndex, Data &expertScore) {
         bool selected = false;
-#ifdef USE_CUDA
         if (qwen4::TrySelectExperts(routerLogits, num_experts_per_tok, norm_topk_prob,
                                     routed_scaling_factor, expertIndex, expertScore)) selected = true;
-#endif
         if (!selected) {
             Softmax(routerLogits, routerLogits, -1);
             SelectExpert(routerLogits, expertIndex, expertScore, this->num_experts_per_tok,
                          this->norm_topk_prob, this->routed_scaling_factor, nullptr);
         }
-#ifdef USE_CUDA
         if (hybridEpWorld > 1 && !Qwen4ResidentExperts::Get(this) && expertIndex.dataDevice == DataDevice::CUDA && expertIndex.cudaData) {
             FastllmCudaFilterExpertParallelRoutes(
                 reinterpret_cast<int32_t *>(expertIndex.cudaData),
                 (int)expertIndex.Count(0), hybridEpRank, hybridEpWorld);
         }
-#endif
     }
     void Qwen4ExpModel::RunSharedExpert(const std::string &mlp, Data &flattened, Data &sharedGateUp,
                                         Data &sharedHidden, Data &sharedGate, Data &sharedResult,
                                         bool deferGate) {
-#ifdef USE_CUDA
         if (!deferGate && FastllmCudaQwen4SharedExpert(flattened,
                                          this->weight[mlp + "shared_expert.gateup_proj.weight"],
                                          this->weight[mlp + "shared_expert.down_proj.weight"],
@@ -83,14 +74,12 @@ namespace fastllm {
                                          sharedGateUp, sharedHidden, sharedGate, sharedResult)) {
             return;
         }
-#endif
         Linear(flattened, this->weight[mlp + "shared_expert.gateup_proj.weight"], Data(),
                sharedGateUp);
         Swiglu(sharedGateUp, sharedHidden);
         Linear(sharedHidden, this->weight[mlp + "shared_expert.down_proj.weight"], Data(),
                sharedResult);
         bool gatedFast = false;
-#ifdef USE_CUDA
         auto &gateW = this->weight[mlp + "shared_expert_gate.weight"];
         if (flattened.dataDevice == CUDA && gateW.dataDevice == CUDA &&
             flattened.dataType == FLOAT32 && gateW.dataType == FLOAT16 &&
@@ -107,7 +96,6 @@ namespace fastllm {
                 flattened.cudaData, gateW.cudaData, sharedGate.cudaData,
                 flattened.dims[0], flattened.dims[1], 1);
         }
-#endif
         if (!gatedFast) {
             Linear(flattened, this->weight[mlp + "shared_expert_gate.weight"], Data(), sharedGate);
         }

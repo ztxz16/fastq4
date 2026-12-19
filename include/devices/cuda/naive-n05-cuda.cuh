@@ -695,8 +695,6 @@ bool FastllmCudaNaiveFusedDSAVerify(const fastllm::Data &query, const fastllm::D
                                     int kvHeads, int dim, int valueDim, FastllmNaiveDecodeScratch &scratch,
                                     fastllm::Data &output);
 
-#ifndef USE_ROCM
 std::shared_ptr<void> FastllmCudaCreateDraftMarkovCache(const fastllm::Data &table, const fastllm::Data &projection);
 bool FastllmCudaDraftIndexedBf16Gemv(const fastllm::Data &ids, const fastllm::Data &table,
         const fastllm::Data &weight, fastllm::Data &output, void *cache);
-#endif

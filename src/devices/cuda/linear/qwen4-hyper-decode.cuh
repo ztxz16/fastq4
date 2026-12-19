@@ -487,7 +487,6 @@ void FastllmGemvFp32Fp16HyperProjectMultiRowCpAsyncKernel(
 }
 
 
-#if !defined(USE_ROCM)
 namespace fastllm_hc_tc {
 constexpr int ProjectionSplits = 16;
 __device__ __forceinline__ void mma_m16n8k16(
@@ -950,7 +949,6 @@ void FastllmGemvFp32Fp16HyperProjectTCKernel(
     }
 #endif
 }
-#endif // !USE_ROCM
 
 // SM80+ Tensor Core (m16n8k16 x 2) fused multi-row (9..64) HC up-projection + 4-group mix.
 // 16 rows/CTA with 2x weight reuse, grid.y = (n + 15) / 16.

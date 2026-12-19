@@ -130,9 +130,7 @@ static __device__ void mul_mat_vec_q(
 }
 
 template <ggml_type type, int ncols_y, int nwarps, typename OType, int StoreMode = 0>
-#if !defined(USE_ROCM)
 __launch_bounds__(nwarps * WARP_SIZE, ((type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K) && ncols_y >= 2 && ncols_y <= 4 ? 4 : 1))
-#endif
 static __global__ void mul_mat_vec_q(
     const void * __restrict__ vx, const void * __restrict__ vy, OType * __restrict__ dst, const char * __restrict__ ids_data,
     const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst,
@@ -251,13 +249,11 @@ static void mul_mat_vec_q_cuda_T(
     }
 }
 
-#if !defined(USE_ROCM)
 #include "fastllm-gguf-iq3-gemv.cuh"
 #include "fastllm-gguf-q3-k-gemv.cuh"
 #include "fastllm-gguf-q4-k-gemv.cuh"
 #include "fastllm-gguf-small-mmvq.cuh"
 #include "fastllm-gguf-mmvq-sm75.cuh"
-#endif
 
 // Pack independent outputs into one CTA while retaining the legacy dot-product
 // order. Exact batches use four virtual warp groups; ordinary B5-B8 uses one.
@@ -328,7 +324,6 @@ void mul_mat_vec_q_cuda(
     const int ncols_x, const int nrows_x, const int nrows_y, const int ncols_y, const int nrows_dst,
     const int ne2, const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const int64_t ids_nb0,
     cudaStream_t stream) {
-#if !defined(USE_ROCM)
     if constexpr (StoreMode == 0 && (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
                   (std::is_same_v<OType, half> || std::is_same_v<OType, float>)) {
         // Four tiles amortize activation reads on large Q6_K vocabulary heads.
@@ -461,7 +456,6 @@ void mul_mat_vec_q_cuda(
             return;
         }
     }
-#endif
     // Up to four input rows benefit from four-way K reduction. B5-B8 has
     // twice the live accumulator state after packing two output rows per
     // block, so a single warp preserves occupancy. Batched expert slices
@@ -515,10 +509,6 @@ static void FastllmLaunchSharedMmvq(FastllmGgufSharedMmvqBatch batch,
 template <ggml_type Type, typename Output>
 bool FastllmGgufSharedMmvq(const FastllmGgufSharedMmvqBatch &batch,
         const void *input, int columns, int tokens, cudaStream_t stream) {
-#if defined(USE_ROCM)
-    // Keep the existing HIP layout/reduction dispatch until validated there.
-    return false;
-#else
     if (batch.count < 2 || batch.count > FastllmGgufMaxSharedJobs || tokens < 1 || tokens > 8)
         return false;
     // Large Q5/Q6 projections on Turing retain their specialized kernels.
@@ -540,7 +530,6 @@ bool FastllmGgufSharedMmvq(const FastllmGgufSharedMmvqBatch &batch,
     }
 #undef SHARED_ROWS
     return true;
-#endif
 }
 
 #define FASTLLM_INSTANTIATE_SHARED_MMVQ(TYPE) \

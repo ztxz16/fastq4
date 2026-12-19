@@ -13,7 +13,6 @@ namespace fastllm {
 // Keep score placement, projection rounding and activation quantization distinct.
 enum class HybridMoeMath { Standard, Glm5, DeepSeekV41, Qwen38FlashNext, Hy4Flash };
 
-#ifdef USE_CUDA
 // Own a composition of CUDA segments and optional host-expert mailbox
 // children. The same lifecycle/timing policy serves decode and draft graphs.
 // Child source graphs and their captured tensor storage outlive this object.
@@ -51,7 +50,6 @@ struct HybridMoeRemoteWorkspace {
 void RunRemoteHybridMoe(HybridMoeRemoteWorkspace &workspace,
     const Data &input, const Data &index, const Data &score, Data &output, int device,
     const std::function<void(HybridMoeRemoteWorkspace &)> &compute);
-#endif
 
 // Both placements use the same kernels and cache policy in NUMA-enabled builds.
 bool IsSharedHostMoeDevice(const std::string &device);

@@ -1,4 +1,4 @@
-#include <execinfo.h>
+#include <algorithm>
 #include "memory.h"
 #include <atomic>
 #include <cstdint>
@@ -34,6 +34,7 @@ Storage storage;
 // Only touch the small header next to the user's aligned pointer. The original
 // block boundary is recovered on return, even for over-aligned new.
 void *borrow(size_t n, size_t alignment) noexcept {
+    if (!n) n = 1;
     if (alignment < 16) alignment = 16;
     if (n > storage.capacity || alignment > (1u << 30) || (alignment & (alignment - 1)))
         denied("host request", n);
@@ -89,6 +90,11 @@ void *allocate(size_t n, size_t alignment = 16) {
 }
 }
 namespace q4::memory {
+size_t pooledSize(void *p) noexcept {
+    if (!owned(p)) return 0;
+    const auto *h = static_cast<Header *>(p) - 1;
+    return (size_t(1)<<h->index) - h->extra - sizeof(Header);
+}
 void seal(size_t bytes) {
     if (sealed() || bytes < 1u << 20 || bytes > (size_t(1) << 38))
         throw std::logic_error("invalid or duplicate memory seal");
@@ -108,7 +114,6 @@ Stats stats() noexcept {
     char line[192];
     int len = snprintf(line, sizeof(line), "q4 FATAL allocation after seal: %s (%zu bytes)\n", name, bytes);
     if (len > 0) { auto written = write(STDERR_FILENO, line, std::min<size_t>(len, sizeof(line))); (void)written; }
-    void *trace[40]; int cnt=backtrace(trace,40);backtrace_symbols_fd(trace,cnt,2);
     _exit(86);
 }
 }
@@ -149,6 +154,11 @@ Q4_GUARD(void *, calloc, (size_t k, size_t n), (k,n), k*n)
 Q4_GUARD(void *, realloc, (void *p, size_t n), (p,n), n)
 Q4_GUARD(void *, aligned_alloc, (size_t a, size_t n), (a,n), n)
 Q4_GUARD(int, posix_memalign, (void **p, size_t a, size_t n), (p,a,n), n)
+Q4_GUARD(void *, mmap64, (void *p, size_t n, int r, int f, int d, off64_t o), (p,n,r,f,d,o), n)
+Q4_GUARD(void *, reallocarray, (void *p, size_t k, size_t n), (p,k,n), n)
+Q4_GUARD(void *, memalign, (size_t a, size_t n), (a,n), n)
+Q4_GUARD(void *, valloc, (size_t n), (n), n)
+Q4_GUARD(void *, pvalloc, (size_t n), (n), n)
 Q4_GUARD(void *, mmap, (void *p, size_t n, int r, int f, int d, off_t o), (p,n,r,f,d,o), n)
 Q4_GUARD(void *, numa_alloc_onnode, (size_t n, int node), (n,node), n)
 Q4_GUARD(cudaError_t, cudaMalloc, (void **p, size_t n), (p,n), n)
@@ -173,13 +183,20 @@ struct Chunk {
 };
 std::mutex pinnedLock;
 Chunk *available = nullptr;
+uintptr_t pinnedStart = 0;
+size_t pinnedBytes = 0;
 }
 void pin(size_t bytes) {
     void *ptr = nullptr;
     if (sealed() || available || bytes < 4096 || bytes % 256 ||
         cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable) != cudaSuccess)
         throw std::runtime_error("cannot reserve pinned transfer memory");
+    pinnedStart = uintptr_t(ptr);
+    pinnedBytes = bytes;
     available = new (ptr) Chunk{bytes, nullptr};
+}
+bool staged(const void *ptr) noexcept {
+    return uintptr_t(ptr) - pinnedStart < pinnedBytes;
 }
 void *stage(size_t bytes) {
     std::lock_guard<std::mutex> guard(pinnedLock);

@@ -35,9 +35,7 @@ std::shared_ptr<MoeExchangeLoad> BeginMoeExchangeLoad(const std::vector<std::str
     for (const auto &p : placements) {
         if (p == "cuda" || p == "cuda:" + std::to_string(device)) load->tableIds.push_back(-1);
         else if (p == "cpu") load->tableIds.push_back(load->tables++);
-#ifdef USE_NUMAS
         else if (p == "numa" || p.rfind("numa:", 0) == 0) load->tableIds.push_back(load->tables++);
-#endif
         else return {};
     }
     return load->tables ? load : nullptr;

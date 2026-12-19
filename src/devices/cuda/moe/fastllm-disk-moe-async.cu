@@ -1,4 +1,3 @@
-#ifndef USE_ROCM
 #include "fastllm-cuda-disk-moe-async.h"
 #include "fastllm-cuda.cuh"
 #include "utils.h"
@@ -206,4 +205,3 @@ bool FastllmCudaDiskMoeAsync::Run(int layer,const fastllm::Data &input,const fas
 }
 
 #include "fastllm-disk-v41-graph.cuh"
-#endif

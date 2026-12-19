@@ -22,17 +22,14 @@
 #include <tuple>
 #include <unordered_set>
 
-#ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/cudaworkspace.h"
-#endif
 
 namespace fastllm {
     namespace {
         // Only model-owned, persistent pools can outlive graph capture.
         static std::vector<PagedCacheManager *> ExpertPagePools(basellm &model) {
             std::vector<PagedCacheManager *> pools;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             if (GetMoeCudaCacheBytes() && !model.kvMemConfig.enabled) {
                 std::vector<PagedCacheManager *> additional;
                 model.AppendAuxiliaryKVPagePools(additional);
@@ -45,7 +42,6 @@ namespace fastllm {
                     for (bool key : {true, false})
                         for (auto ref : model.GetPagedKVCacheManagers(layer, key)) add(ref.second);
             }
-#endif
             return pools;
         }
 
@@ -438,9 +434,6 @@ namespace fastllm {
         }
 
         static bool IsPureGpuDeviceSpec(const std::string &device) {
-#ifndef USE_CUDA
-            return false;
-#else
             std::map<int, int> ratios;
             std::vector<int> devices;
             if (device == "cuda") {
@@ -465,7 +458,6 @@ namespace fastllm {
                 }
             }
             return true;
-#endif
         }
 
         static bool IsPureGpuDeviceMap(const std::map<std::string, int> &deviceMap) {
@@ -1299,15 +1291,8 @@ namespace fastllm {
         //printf("lastPrompt = %s\n", lastPrompt.c_str());
         //printf("input = %s\n", input.c_str());
 
-#ifdef USE_CUDA
         FastllmCudaClearBigBuffer();
-#endif
         std::string prompt = input;
-#ifdef PY_API
-        size_t pos = input.rfind("time_stamp:");
-        prompt = (generationConfig.enable_hash_id && pos != -1) ? input.substr(0, pos) : input;
-        size_t hash_id = std::hash<std::string>{}(input);
-#endif
         Data inputIds, attentionMask, positionIds;
 
         Data inputTokenData = this->weight.tokenizer.Encode(prompt);
@@ -1355,19 +1340,7 @@ namespace fastllm {
                     Data(DataType::FLOAT32, {(int) results.size()}, results)).c_str();
             retString += curString;
             if (retCb)
-#ifdef PY_API
-            {
-                if (generationConfig.enable_hash_id) {
-                    std::stringstream ss;
-                    ss << retString << "hash_id:"<<hash_id;
-                    retCb(index, pybind11::bytes(ss.str()));
-                } else {
-                    retCb(index, pybind11::bytes(retString));
-                }
-            }
-#else
                 retCb(index, curString.c_str());
-#endif
             index++;
             fflush(stdout);
             results.clear();
@@ -1382,19 +1355,7 @@ namespace fastllm {
             // printf("len = %d, spend %f s.\n", len, GetSpan(st, std::chrono::system_clock::now()));
         }
         if (retCb)
-#ifdef PY_API
-        {
-            if(generationConfig.enable_hash_id){
-                std::stringstream ss;
-                ss << retString << "hash_id:"<<hash_id;
-                retCb(-1, pybind11::bytes(ss.str()));
-            }else{
-                retCb(-1, pybind11::bytes(retString));
-            }
-        }
-#else
             retCb(-1, retString.c_str());
-#endif
 
         lastPrompt += (input + retString);
         lastPromptTokens = promptLen + index;
@@ -1403,23 +1364,8 @@ namespace fastllm {
 
     void basellm::ResponseBatch(const std::vector<std::string> &inputs, std::vector<std::string> &outputs,
                                 RuntimeResultBatch retCb, const fastllm::GenerationConfig &generationConfig) {
-#ifdef USE_CUDA
         FastllmCudaClearBigBuffer();
-#endif
-#ifdef PY_API
-        std::vector<std::string> prompts;
-        std::vector < size_t > hash_ids;
-        for (auto _input: inputs){
-            size_t hash_id = std::hash<std::string>{}(_input);
-            hash_ids.push_back(hash_id);
-
-            size_t pos = _input.rfind("time_stamp:");
-            std::string prompt = (generationConfig.enable_hash_id && pos != -1) ? _input.substr(0, pos) : _input;
-            prompts.push_back(prompt);
-        }
-#else
         std::vector<std::string> prompts = inputs;
-#endif
         // 1. first
         Data inputIds, attentionMask, positionIds;
 
@@ -1502,29 +1448,7 @@ namespace fastllm {
                 break;
             }
             if (retCb)
-#ifdef PY_API
-            {
-                if (generationConfig.enable_hash_id) {
-                    std::vector<pybind11::bytes> rtnStrings;
-                    for (size_t i=0; i<batch; i++){
-                        std::stringstream ss;
-                        ss << curStrings[i] << "hash_id:" << hash_ids[i];
-                        rtnStrings.push_back(pybind11::bytes(ss.str()));
-                    }
-                    retCb(index, rtnStrings);
-                } else {
-                    std::vector<pybind11::bytes> rtnStrings;
-                    for (size_t i=0; i<batch; i++){
-                        std::stringstream ss;
-                        ss << curStrings[i];
-                        rtnStrings.push_back(pybind11::bytes(ss.str()));
-                    }
-                    retCb(index, rtnStrings);
-                }
-            }
-#else
                 retCb(index, curStrings);
-#endif
             index++;
             params[0]["index"] = index;
             FillLLMInputsBatch(inputTokens, params, inputIds, attentionMask, positionIds);
@@ -1536,29 +1460,7 @@ namespace fastllm {
             }
         }
         if (retCb)
-#ifdef PY_API
-        {
-            if (generationConfig.enable_hash_id) {
-                std::vector<pybind11::bytes> rtnStrings;
-                for (size_t i=0; i<batch; i++){
-                    std::stringstream ss;
-                    ss << outputs[i] << "hash_id:" << hash_ids[i];
-                    rtnStrings.push_back(pybind11::bytes(ss.str()));
-                }
-                retCb(-1, rtnStrings);
-            } else {
-                std::vector<pybind11::bytes> rtnStrings;
-                for (size_t i=0; i<batch; i++){
-                    std::stringstream ss;
-                    ss << outputs[i];
-                    rtnStrings.push_back(pybind11::bytes(ss.str()));
-                }
-                retCb(-1, rtnStrings);
-            }
-        }
-#else
             retCb(-1, outputs);
-#endif
     }
 
     int basellm::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
@@ -2152,11 +2054,8 @@ namespace fastllm {
     }
 
     static PagedCacheManager *RestoreResidentPrefix(basellm *model, ResponseContext *ctx) {
-#ifdef USE_CUDA
         try {
-#endif
             return RestoreResidentPrefixImpl(model, ctx);
-#ifdef USE_CUDA
         } catch (const CudaWorkspaceExhausted &error) {
             // Prefix restoration runs before Forward's allocation guard. Keep
             // partial state owned by this failed request until normal removal;
@@ -2167,7 +2066,6 @@ namespace fastllm {
             model->NotifyResponseReady();
             return nullptr;
         }
-#endif
     }
 
     static void RestoreDeferredHistory(basellm *model, ResponseContext *ctx) {
@@ -3105,9 +3003,7 @@ namespace fastllm {
                 dictLocker.unlock();
                 forwardLocker.lock();
                 if (ids.size() > handles.size()) RelendExpertPages(*model);
-#ifdef USE_CUDA
                 // FastllmCudaClearBigBuffer();
-#endif
                 Data inputIds = Data(DataType::FLOAT32, {1, (int) ids.size()}, ids);
                 std::vector<int> ret;
                 int chunkedPrefillToken = -1;
@@ -3649,7 +3545,6 @@ namespace fastllm {
                     } else {
                 mainLoop = new std::thread([](basellm *model) {
                     long long kvCacheLimit = 16LL << 30;
-#ifdef USE_CUDA
                     auto freeSizes = FastllmCudaGetFreeSizes();
                     auto dmap = GetDeviceMap();
                     std::set <int> deviceIds;
@@ -3673,7 +3568,6 @@ namespace fastllm {
                     if (kvCacheLimit == 0) {
                         kvCacheLimit = 16LL << 30;
                     }
-#endif
                     if (model->kvCacheLimit > 0) {
                         kvCacheLimit = model->kvCacheLimit;
                     }
@@ -4557,13 +4451,11 @@ namespace fastllm {
                             forwardLocker.lock();
                             if (trace) trace->Mark("forward_lock_ms");
                             if (prefillTokens) RelendExpertPages(*model);
-#ifdef USE_CUDA
                             if (model->RetainCudaWorkspace()) {
                                 FastllmCudaTrimBigBuffer();
                             } else {
                                 FastllmCudaClearBigBuffer();
                             }
-#endif
                             Data inputIds = Data(DataType::FLOAT32, {1, (int) ids.size()}, ids);
                             std::vector<int> ret;
                             if (trace) trace->Mark("workspace_input_ms");
@@ -4694,18 +4586,13 @@ namespace fastllm {
                             if (trace) trace->Mark("legacy_forward_log_ms");
                             } catch (const std::exception &error) {
                                 const bool diskReadFailed = dynamic_cast<const DiskEmbeddingReadError *>(&error);
-#ifdef USE_CUDA
                                 if (!diskReadFailed && !dynamic_cast<const CudaWorkspaceExhausted *>(&error)) throw;
-#else
-                                if (!diskReadFailed) throw;
-#endif
                                 if (trace) trace->failed = true;
                                 forwardLocker.unlock();
                                 if (!dictLocker.owns_lock()) dictLocker.lock();
                                 fprintf(stderr, "[Fastllm] %s\n", error.what());
                                 fflush(stderr);
                                 bool retryPages = false;
-#ifdef USE_CUDA
                                 // A peer can reject a grant after prefix COW or snapshot retention.
                                 // Forward may already have touched private state, but has not
                                 // published tokens. Rebuild affected rows from committed history.
@@ -4716,7 +4603,6 @@ namespace fastllm {
                                             return entry.first != handles.front() && !entry.second->isEnding &&
                                                 (!entry.second->NeedsPrefill() || entry.second->prefillOffset);
                                         }));
-#endif
                                 for (int handle : handles) {
                                     auto *context = model->responseContextDict.GetHandle(handle);
                                     if (context) {
@@ -5470,11 +5356,6 @@ namespace fastllm {
             this->model_type != "deepseek_v41" && this->model_type != "qwen4_exp") {
             ErrorInFastLLM("FP4 KV cache requires Qwen3.5, Qwen4-Exp or DeepSeek-V4.1 CUDA attention.");
         }
-#ifndef USE_CUDA
-        if (dataType == DataType::FP8_E4M3 || dataType == DataType::FP4_E2M1) {
-            ErrorInFastLLM("SetKVCacheDataType Error: FP8/FP4 kv cache requires CUDA support.");
-        }
-#endif
         if (dataType == DataType::FLOAT32 ||
             dataType == DataType::FLOAT16 ||
             dataType == DataType::BFLOAT16 ||
@@ -5733,7 +5614,6 @@ namespace fastllm {
                       (minimum[i] > 0) == (minimum[0] > 0) &&
                       (minimum[i] <= 0 || configs[i].stop_token_ids == configs[0].stop_token_ids);
         }
-#ifdef USE_CUDA
         if (logits.dataDevice == DataDevice::CUDA) {
             if (uniform) {
                 FastllmResetLogitsOfEOSAll(batch, &logits, ids);
@@ -5750,7 +5630,6 @@ namespace fastllm {
             }
             return;
         }
-#endif
         for (int b = first; b < batch; ++b) {
             if (!uniform && b > first) {
                 ids.clear();
@@ -5792,15 +5671,11 @@ namespace fastllm {
             ~AutoWarmupFinishGuard() noexcept(false) {
                 const bool unwinding =
                     std::uncaught_exceptions() != uncaughtExceptions;
-#ifdef USE_CUDA
                 auto finishCudaWarmup = []() {
                     // warmup 结束后切回异步集合通信：此时内存池已热，稳态前向基本不再触发真实 cudaMalloc，
                     // 异步发射安全且能恢复通信/计算重叠的吞吐。warmup 及之前(权重加载)保持同步以防死锁。
                     FastllmCudaSetNcclForceSync(false);
                 };
-#else
-                auto finishCudaWarmup = []() {};
-#endif
                 try {
                     model->OnAutoWarmupFinished();
                 } catch (const std::exception &error) {
@@ -5826,13 +5701,11 @@ namespace fastllm {
                 finishCudaWarmup();
                 if (!unwinding) {
                     model->ValidateContextCapacity();
-#if defined(USE_CUDA) && !defined(USE_ROCM)
                     auto pools = ExpertPagePools(*model);
                     if (!pools.empty()) {
                         FastllmCudaShareMoePages(model->weight, pools);
                         model->OnExpertPagesShared();
                     }
-#endif
                     ReportModelLoadProgress("warmup", 1, 1);
                 }
             }
@@ -5897,15 +5770,12 @@ namespace fastllm {
                 len = maxWarmupLen;
             }
         }
-#ifdef USE_CUDA
         const bool userSetMaxBatch = this->maxBatch > 0;
         const int userMaxBatch = this->maxBatch;
-#endif
         int minPages = -1;
         PagedCacheManager *autoWarmupPagedCacheManager = nullptr;
         bool useGPUForwardForWarmup = this->CanUseGPUForward();
 
-#ifdef USE_CUDA
         auto printCudaWarmupPoolStats = [&](const char *stage) {
             if (!this->verbose) {
                 return;
@@ -5913,7 +5783,6 @@ namespace fastllm {
             printf("[Fastllm] AutoWarmup CUDA pool after %s:\n", stage);
             FastllmCudaMemPoolStats();
         };
-#endif
 
         auto runWarmupForward = [&](int batch,
                                     const Data &warmupInputIds,
@@ -5946,7 +5815,6 @@ namespace fastllm {
             fastllm::SetMaxTokens(minPages * pageLen);
         }
 
-#ifdef USE_CUDA
         if (len > 1) {
             // Load long-lived weights before the large prefill warmup creates
             // sequence-length-sized activation blocks in the CUDA pool.
@@ -6000,7 +5868,6 @@ namespace fastllm {
             // gateup 等派生权重；此后即可把剩余 NUMA 专家全部注册。
             WarmupNumaMoeWeights();
         }
-#endif
 
         std::vector <float> ids(len, 1.0f);
         Data inputIds = Data(DataType::FLOAT32, {1, len}, ids);
@@ -6027,9 +5894,7 @@ namespace fastllm {
         // 无 CUDA weight warmup（或模型仍有延迟权重）时在这里兜底，
         // 确保后续 batch/decode warmup 不再触发专家首次注册。
         WarmupNumaMoeWeights();
-#ifdef USE_CUDA
         printCudaWarmupPoolStats("initial prefill");
-#endif
 
         this->kvCacheId = 0;
         elementsInKVCachePerToken = 0;
@@ -6042,7 +5907,6 @@ namespace fastllm {
         const bool boundedCacheUsesTokenGrowingStorage =
             useGPUForwardForWarmup &&
             this->BoundedKVCacheUsesTokenGrowingStorage();
-#ifdef USE_CUDA
         std::map<int, long long> deviceLinearFixedBytes;
         auto accountCudaLinearFixedBytes = [&](const Data &cache) {
             bool accountedLocalShard = false;
@@ -6063,7 +5927,6 @@ namespace fastllm {
                 deviceLinearFixedBytes[id] += cache.GetBytes();
             }
         };
-#endif
         for (int i = 0; i < block_cnt; i++) {
             auto &pastKey = pastKeyValuesStorage[i].first;
             auto &pastValue = pastKeyValuesStorage[i].second;
@@ -6079,10 +5942,8 @@ namespace fastllm {
                 if (!pastValue.dims.empty()) {
                     linearFixedBytes += pastValue.GetBytes();
                 }
-#ifdef USE_CUDA
                 accountCudaLinearFixedBytes(pastKey);
                 accountCudaLinearFixedBytes(pastValue);
-#endif
                 continue;
             }
             if (pastKey.dims.size() < 3 || pastValue.dims.size() < 3) {
@@ -6099,9 +5960,7 @@ namespace fastllm {
                 // hold one complete prefill chunk before reclaiming old pages,
                 // so reserve the larger of those two transient tails.
                 int compactBlock = 64;
-#ifdef USE_CUDA
                 compactBlock = 128;
-#endif
                 int prefillChunk = this->GetChunkedPrefillSize();
                 if (prefillChunk > 0) {
                     compactBlock = std::max(compactBlock, prefillChunk);
@@ -6114,7 +5973,6 @@ namespace fastllm {
                 linearFixedBytes +=
                     GetDataBytes(pastKey.dataType, capacityTokens, keyElements) +
                     GetDataBytes(pastValue.dataType, capacityTokens, valueElements);
-#ifdef USE_CUDA
                 auto accountBoundedCudaCache = [&](const Data &cache) {
                     bool accountedLocal = false;
                     if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
@@ -6145,10 +6003,8 @@ namespace fastllm {
                 };
                 accountBoundedCudaCache(pastKey);
                 accountBoundedCudaCache(pastValue);
-#endif
                 continue;
             }
-#ifdef USE_CUDA
             auto cacheUsesCuda = [](const Data &cache) {
                 if (cache.dataDevice == DataDevice::CUDA) {
                     return true;
@@ -6162,7 +6018,6 @@ namespace fastllm {
             };
             hasCudaTokenGrowingCache = hasCudaTokenGrowingCache ||
                                        cacheUsesCuda(pastKey) || cacheUsesCuda(pastValue);
-#endif
             tokenGrowingLayerCount++;
             if (!foundTokenGrowingCache) {
                 this->kvCacheId = i;
@@ -6184,12 +6039,10 @@ namespace fastllm {
                    tokenGrowingLayerCount, boundedLayerCount, linearLayerCount,
                    linearFixedBytes / 1e6,
                    bytesPerToken / 1024.0, this->kvCacheId);
-#ifdef USE_CUDA
             for (auto &it : deviceLinearFixedBytes) {
                 printf("[Fastllm] AutoWarmup GPU %d: fixedCache=%.2f MB/request.\n",
                        it.first, it.second / 1e6);
             }
-#endif
         }
         captureWarmupPagedCacheManager(pastKeyValuesStorage);
 
@@ -6313,7 +6166,6 @@ namespace fastllm {
 
         if (hasCudaTokenGrowingCache &&
             (autoCalcPages || linearFixedBytes > 0)) {
-#ifdef USE_CUDA
             std::set <int> deviceIds;
 
             long long bytesPerPage = 0;
@@ -7060,7 +6912,6 @@ namespace fastllm {
                     }
                 }
             }
-#endif
         }
         printf("finish.\n");
 

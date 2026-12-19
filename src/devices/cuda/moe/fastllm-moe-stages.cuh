@@ -2,7 +2,6 @@
 #include "fastllm-cuda.cuh"
 #include <cuda_runtime.h>
 
-#ifndef USE_ROCM
 bool FastllmCudaMoeFP8CacheComputeLimited(
     const fastllm::Data &input, fastllm::Data &gateOutput, fastllm::Data &output,
     const FastllmCudaMoeFP8CacheView &view, const int32_t *slots, const float *scores,
@@ -20,4 +19,3 @@ inline bool FastllmMoeWaitDown(const FastllmCudaMoeStageEvents &events) {
     return !events.downStart || cudaEventRecord(static_cast<cudaEvent_t>(events.downStart),
         cudaStreamPerThread) == cudaSuccess;
 }
-#endif

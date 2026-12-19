@@ -2,10 +2,8 @@
 #include <algorithm>
 #include "qwen4_exp.h"
 #include "utils/hybrid_moe.h"
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/host-nvfp4-graph.h"
-#endif
 namespace fastllm {
     // Attention work depends on the live context, never the full reserved KV
     // arena. Coarse geometric widths bound recaptures and temporary memory.
@@ -26,9 +24,7 @@ namespace fastllm {
             void *exec = nullptr;
             std::vector<void*> reservedPointers;
             std::vector<size_t> allocationRequests;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             FastllmCudaSplitKGraphCounters splitKCounters;
-#endif
         };
 
         std::mutex mutex;
@@ -67,17 +63,13 @@ namespace fastllm {
         int32_t *pinnedDecodeMeta = nullptr;
         std::map<int, Segment> segments;
         struct HybridFullGraph {
-#ifdef USE_CUDA
             HybridMoeGraph graph;
-#endif
             bool disabled = false;
         };
         // Each QSA remainder owns a composition of the existing dense graphs
         // and shared-backend MoE children; their source storage stays alive.
         std::map<int, HybridFullGraph> hybridFullGraphs;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         std::unique_ptr<HostNVFP4Graph> hostExperts;
-#endif
 
 
         // Layer 0 has no growing full-attention cache. Keep its TP graph
@@ -103,7 +95,6 @@ namespace fastllm {
 
         ~DecodeCudaGraphState();
     };
-#ifdef USE_CUDA
     struct Qwen4ExpModel::DecodeGraphExecution {
         Qwen4ExpModel &model;
         DecodeCudaGraphState *graphState;
@@ -129,5 +120,4 @@ namespace fastllm {
         void RunHybridDenseBody(int layer);
         void RunHybridFinalBody();
     };
-#endif
 } // namespace fastllm

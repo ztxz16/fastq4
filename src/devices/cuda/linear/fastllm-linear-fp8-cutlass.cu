@@ -3,7 +3,7 @@
 #include "../low_latency/data_layout.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-fp8-fused.h"
-#include "../ernie55/dispatch.h"
+#include "cutlass-dispatch.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>

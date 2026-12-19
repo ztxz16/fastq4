@@ -1,12 +1,9 @@
 #pragma once
 #include <cfloat>
 #include <cstdint>
-#ifndef USE_ROCM
 #include "fastllm-cuda-router-topk.cuh"
-#endif
 
 namespace fastllm::cuda {
-#ifndef USE_ROCM
 // Fixed-shape selection with a legacy-compatible tie fallback.
 // APPLY_SOFTMAX joins the established 256-thread FP32 softmax with
 // selection while reproducing its max/sum/division order exactly. One warp
@@ -77,7 +74,6 @@ __device__ __forceinline__ void SelectExpertFixedRow(
         index, score, hasBias, needNorm, routeScale, scratch);
 }
 
-#endif
 
 // CUDA kernel for SelectExpert
 template <int THREAD_PER_BLOCK, int MAXK, bool Sigmoid = false>

@@ -44,7 +44,6 @@ void Exl3MoeCPUExperts(const float *input, float *output, int rows, Data **weigh
     int topk, float limit, const std::function<void()> &submitGpu = {});
 }
 
-#ifdef USE_CUDA
 void FastllmCudaRestoreExl3Weight(const fastllm::Data &weight, void *destination, void *stream = nullptr);
 bool FastllmCudaExl3Grouped(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output);
 void FastllmCudaReleaseExl3(const fastllm::Data *owner);
@@ -64,5 +63,4 @@ bool FastllmCudaExl3Cache(const fastllm::Data &input, const uint8_t *records,
     int inter, int gateBits, int downBits, const float *scores, int topk,
     float limit, float *perExpert, int workspace = 0,
     const int32_t *routeMap = nullptr, int routeCount = 0, bool preserveMissing = false);
-#endif
 #endif

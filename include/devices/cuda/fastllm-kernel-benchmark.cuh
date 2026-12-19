@@ -214,17 +214,4 @@ inline int SelectCudaOutputs(const Family &family,const Signature &signature,Cud
         throw std::runtime_error(std::string(family.name)+": "+e.what());
     }
 }
-inline std::string TritonSupport(int rows,int limit,const char *opFlag) {
-    const int arch=FastllmCudaRuntimeArch();
-    if(arch!=120&&arch!=121)return "requires SM120 or SM121";
-    if(rows<2||rows>limit)return "row capacity exceeded";
-    for(const char *key:{"FASTLLM_CUDA_TRITON",opFlag}) {
-        const char *value=std::getenv(key);
-        if(value&&value[0]) {
-            std::string s=value;std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){return std::tolower(c);});
-            if(s=="0"||s=="off"||s=="false")return std::string("disabled by ")+key;
-        }
-    }
-    return "";
-}
 }

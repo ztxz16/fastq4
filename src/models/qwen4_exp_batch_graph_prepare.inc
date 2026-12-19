@@ -1,4 +1,3 @@
-#ifdef USE_CUDA
 bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         const std::vector<ForwardState*> &frames, const std::vector<BatchedRequest*> &drafts,
         const std::vector<Data*> &hidden, int firstLayer, int endLayer, const Data *packedHidden,
@@ -15,10 +14,6 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     const bool fullHybridGraph = mode == ExecutionMode::Hybrid &&
         ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights) || localHybridVerify);
     if (mode == ExecutionMode::Hybrid) {
-#ifdef USE_ROCM
-        // Batched hybrid graphs require the CUDA native expert child graph.
-        return false;
-#else
         if (!BatchGraph::HybridGraphEnabled()) return false;
         if (localHybridVerify) {
             if (!hidden.front() || hidden.front()->dims.size() != 3 || hidden.front()->dims[1] <= 0 ||
@@ -37,7 +32,6 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             if (totalRows >= 8 && !weights.empty() && weights[0].size() > 2 && weights[0][2] &&
                 weights[0][2]->dataType == DataType::NVFP4_BLOCK_16_E4M3) return false;
         }
-#endif
     }
     const bool draft = !drafts.empty();
     // KVMem changes QSA addressing only. Keep the GDN kernels and speculative
@@ -1039,4 +1033,3 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
         }
     }
 }
-#endif

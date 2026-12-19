@@ -164,7 +164,6 @@ struct ExpertExchange {
         view.exclusive = int(plan.owners.size());
         if (load && (load->plan.homes != plan.homes || load->plan.owners != plan.owners)) return false;
         payloads.resize(tensors.size());
-#ifdef USE_NUMAS
         if (numa) {
             const int nodes = fastllm::GetNumasMoeShardCount();
             prefillNumaNodes = nodes;
@@ -175,7 +174,6 @@ struct ExpertExchange {
                         nodes > 0 ? home % nodes : -1)) return false;
             }
         }
-#endif
         return true;
     }
 

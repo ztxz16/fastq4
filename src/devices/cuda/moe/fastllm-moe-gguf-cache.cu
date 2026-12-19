@@ -25,13 +25,11 @@ using gguf_cache_q8::ggml_cuda_dp4a;
 #include "fastllm-moe-deepseekv41-cache.cuh"
 #include "fastllm-moe-v41-q8.cuh"
 #include "fastllm-cuda-v41-gguf.h"
-#if !defined(USE_ROCM)
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "fastllm-moe-gguf-soa-sm75.cuh"
 #include "devices/cuda/fastllm-cuda-graph-api.cuh"
 #include "../sm75-weight-layout.cuh"
 #include "../linear/packed-half-weights.h"
-#endif
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -601,7 +599,6 @@ __global__ void Down(const T *gateOutput, T *output, View view,
 
 #include "fastllm-moe-gguf-batch.cuh"
 #include "fastllm-moe-gguf-kbatch.cuh"
-#if !defined(USE_ROCM)
 template <int ROWS>
 __global__ void __launch_bounds__(256, 2) KBatchPrepareSoaSubwarp64Kernel(
     const float *__restrict__ input,
@@ -702,7 +699,6 @@ __global__ void CastF32ToOutKernel(const float *__restrict__ src, OutT *__restri
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = DequantizeCast<OutT>::cast(src[i]);
 }
-#endif
 
 bool GroupedIQType(int type) {
     return type==GGML_TYPE_IQ2_XXS || type==GGML_TYPE_IQ2_XS || type==GGML_TYPE_IQ2_S ||
@@ -1017,12 +1013,10 @@ std::shared_ptr<ResidentLayer> GetResidentLayer(fastllm::Data **weights, int cou
                 return {};
             auto owner = registry.owners.find(weight);
             if (owner != registry.owners.end() && owner->second != key) return {};
-#if !defined(USE_ROCM)
             // Moving just one expert retires the entire pointer table. Its
             // surviving matrices still have their individual packed layouts.
             // Rebuild the table from canonical rows, never a mix of layouts.
             if (!native && FastllmCudaUnpackWeight(*weight, nullptr)) weight->IsRepacked = false;
-#endif
             auto *ptr = static_cast<uint8_t *>(weight->cudaData);
             if ((reinterpret_cast<uintptr_t>(ptr) & 15) != 0) aligned16 = false;
             layer->hostPointers[2*e+part] = ptr;
@@ -1030,7 +1024,6 @@ std::shared_ptr<ResidentLayer> GetResidentLayer(fastllm::Data **weights, int cou
         }
     }
     layer->soaAligned = !native && aligned16;
-#if !defined(USE_ROCM)
     // A local EP shard may have fewer experts than the SM75 queue.
     // Only pad the pointer table, never the weight payload.
     if (layer->soaAligned && layer->experts < fastllm_moe_soa_sm75::kMaxExperts &&
@@ -1038,7 +1031,6 @@ std::shared_ptr<ResidentLayer> GetResidentLayer(fastllm::Data **weights, int cou
         layer->hidden == 2048 && layer->inter == 512) {
         layer->hostPointers.resize(2 * fastllm_moe_soa_sm75::kMaxExperts, nullptr);
     }
-#endif
     const auto &pointers = layer->hostPointers;
     const size_t bytes = pointers.size() * sizeof(pointers[0]);
     if (cudaMalloc(&layer->table, bytes) != cudaSuccess) { cudaGetLastError(); return {}; }
@@ -1689,10 +1681,8 @@ bool FastllmCudaMergeMOEGlm5GGUFResident(
 
 void FastllmCudaReleaseMoeGGUFResident(const fastllm::Data *weight) {
     if (!weight) return;
-#if !defined(USE_ROCM)
     if (weight->cudaData && weight->dataType == fastllm::DATA_GGUF_FORMAT && !weight->isFake)
         fastllm::sm75::ReleaseWeight(weight->cudaData);
-#endif
     auto &registry = ResidentLayers();
     std::shared_ptr<ResidentLayer> retired;
     {
@@ -1709,7 +1699,6 @@ void FastllmCudaReleaseMoeGGUFResident(const fastllm::Data *weight) {
     // cudaFree runs outside the registry lock, on the allocation's own GPU.
 }
 
-#if !defined(USE_ROCM)
 static bool TryEnsureResidentSoa(ResidentLayer &layer, int topk, cudaStream_t stream) {
     if (layer.soaRepacked.load(std::memory_order_acquire)) return topk == 8;
     if (topk != 8 || FastllmCudaRuntimeArch() != 75 ||
@@ -1845,7 +1834,6 @@ static bool RunSoaResidentChunks(const fastllm::Data &input, fastllm::Data &outp
     }
     return cudaGetLastError() == cudaSuccess;
 }
-#endif
 
 // One CTA owns a full Q8_1 block of SwiGLU outputs. Preserve the virtual
 // 32-lane reduction tree used by the separate resident projections.
@@ -1979,12 +1967,10 @@ static bool TryResidentBatch(const fastllm::Data &input, fastllm::Data &output, 
                              int topk, int device, const float *shared = nullptr, int region = -1) {
     using fastllm_gguf_moe::AllocateTensor;
     const int rows = input.dims[0];
-#if !defined(USE_ROCM)
     if (layer.soaRepacked.load(std::memory_order_acquire) ||
         (rows <= 8 && topk == 8 && TryEnsureResidentSoa(layer, topk, cudaStreamPerThread))) {
         return RunSoaResidentChunks(input, output, workspace, layer, indices, scores, topk, device, shared, region);
     }
-#endif
     const bool lowIQ = input.dataType == fastllm::FLOAT32 && rows >= 2 && rows <= 8 && topk == 8 &&
                        layer.experts == 256 && FastllmCudaRuntimeArch() == 75;
     const bool kBatch = kbatch_moe::IsKBatchSupported(layer.gateType, layer.downType, layer.hidden, layer.inter, lowIQ);
@@ -2034,7 +2020,6 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
     }
     auto layer = GetResidentLayer(weights, count, device);
     if (!layer || layer->hidden != 2048 || layer->inter != 512 || layer->experts != 256) return false;
-#if !defined(USE_ROCM)
     if (TryEnsureResidentSoa(*layer, 8, cudaStreamPerThread)) {
         const size_t qBytes = Align16(Q8Bytes(rows, 2048));
         const size_t partialOffset = qBytes + Align16(sizeof(fastllm_moe_soa_sm75::MoeSoaLptGroups));
@@ -2093,7 +2078,6 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
             outF32, rows, stream) &&
             cudaGetLastError() == cudaSuccess;
     }
-#endif
     if (rows == 1) return false;
     const bool paired = gguf_cache_q8::IsIQ2(layer->gateType) && FastllmCudaRuntimeArch() == 120 &&
                         IsResidentIQ(layer->downType);
@@ -2147,11 +2131,9 @@ bool fastllm::TryGgufExpertsWithShared(const Data &input, const Data &index, con
 bool FastllmCudaPrepareResidentGGUF(fastllm::Data **table, int count, int topk) {
     auto layer = GetResidentLayer(table, count, FastllmCudaGetDevice());
     if (!layer) return false;
-#ifndef USE_ROCM
     // Finish any optional in-place packing before a graph can record
     // canonical addresses. Other architectures use their normal layout.
     TryEnsureResidentSoa(*layer, topk, cudaStreamPerThread);
-#endif
     return true;
 }
 
@@ -2171,7 +2153,6 @@ bool FastllmCudaMergeMOEGGUFResidentIndexed(
     if (input.dataDeviceIds != std::vector<int>{device} || input.dims[1] != weights[2]->dims[1]) return false;
     auto layer = GetResidentLayer(weights, weightsBatch, device);
     if (!layer) return false;
-#if !defined(USE_ROCM)
     if (layer->soaRepacked.load(std::memory_order_acquire)) {
         using namespace fastllm_moe_soa_sm75;
         const int rows = input.dims[0];
@@ -2197,7 +2178,6 @@ bool FastllmCudaMergeMOEGGUFResidentIndexed(
         }
         return RunSoaResidentChunks(input, output, workspace, *layer, indices, scores, topk, device);
     }
-#endif
     const int rows = input.dims[0];
     if (rows > 32) {
         int chunkRows = rows;

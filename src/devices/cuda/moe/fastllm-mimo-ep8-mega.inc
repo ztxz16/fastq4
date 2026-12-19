@@ -8,18 +8,6 @@
 #include <map>
 #include <mutex>
 
-#ifdef USE_ROCM
-bool FastllmCudaMxfp4EpGraphSupported(const std::vector<int> &) { return false; }
-bool FastllmCudaMxfp4EpGraphCapturing() { return false; }
-struct FastllmMxfp4EpNativeState {};
-std::shared_ptr<FastllmMxfp4EpNativeState> FastllmCudaCreateMxfp4EpNative(const std::vector<int> &,
-    const std::vector<std::vector<std::vector<uint64_t>>> &) { return {}; }
-void FastllmCudaBindMxfp4EpNativeWeights(FastllmMxfp4EpNativeState &, int) {}
-std::array<void *, 2> FastllmCudaMxfp4EpPackedWeights(const FastllmMxfp4EpNativeState &, int, int) { return {}; }
-std::vector<FastllmMxfp4EpGraph> FastllmCudaPrepareMxfp4EpNative(FastllmMxfp4EpNativeState &, int, int) { return {}; }
-bool FastllmCudaReplayMxfp4EpGraph(const FastllmMxfp4EpGraph &, const void *, const int32_t *,
-    const float *, void *, int, int, int, const int *) { return false; }
-#endif
 
 #ifndef FASTLLM_ENABLE_DSV41_MXFP4_SM120
 bool FastllmGenericEpSupported(const std::vector<int> &) { return false; }

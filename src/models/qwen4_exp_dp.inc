@@ -38,7 +38,6 @@
         return threadTpState && threadTpState->attentionDp2;
     }
 
-#ifdef USE_CUDA
     bool Qwen4ExpModel::AgreeGraph(bool value) {
         return attentionDpRank >= 0 ? attentionDpExpertGroup->AllTrue(attentionDpRank, value)
                                     : ThreadTpAllTrue(value);
@@ -85,10 +84,8 @@
             graph.Seal("peer verify", rows, true);
         }
     }
-#endif
 
     void Qwen4ExpModel::RunDpExperts(int layer, const Data *input, Data &output) {
-#ifdef USE_CUDA
         auto &tp = *attentionDpExpertGroup;
         const int r = attentionDpRank;
         struct Restore {
@@ -146,16 +143,12 @@
             Qwen4BatchView(local, world, r ? tp.dpRows[0] : 0, tp.dpRows[r]);
             output.CopyFrom(local);
         }
-#else
-        ErrorInFastLLM("Qwen4 DP2 requires CUDA.");
-#endif
     }
 
     std::vector<int> Qwen4ExpModel::ForwardDpRequests(const Data &ids, const std::vector<Data*> &masks,
             const std::vector<Data*> &positions, const std::vector<int> &lengths,
             const std::vector<DpCache*> &caches, const std::vector<GenerationConfig> &configs,
             const LastTokensManager &last, std::vector<std::vector<float>*> *logits) {
-#ifdef USE_CUDA
         auto &tp = *threadTpState;
         std::lock_guard<std::mutex> lock(tp.forwardMutex);
         PrepareThreadTp();
@@ -313,8 +306,4 @@
             });
         }
         return result;
-#else
-        ErrorInFastLLM("Qwen4 DP2 requires CUDA.");
-        return {};
-#endif
     }

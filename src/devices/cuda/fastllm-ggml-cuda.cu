@@ -28,14 +28,12 @@
 #include "fastllm-gguf-mmvq-common.cuh"
 #include "fastllm-gguf-mmvq-dispatch.cuh"
 #include "fastllm-gguf-dequant.cuh"
-#if !defined(USE_ROCM)
 #include "fastllm-gguf-iq3-gemv.cuh"
 #include "fastllm-gguf-soa-sm75.cuh"
 #include "sm75-weight-layout.cuh"
 #include "sm75-weight-transfer.cuh"
 #include "models/qwen4-kernel-image.cuh"
 #include "moe/fastllm-moe-gguf-q8.cuh"
-#endif
 
 #define CUDA_QUANTIZE_BLOCK_SIZE     256
 
@@ -400,15 +398,10 @@ struct FastllmGGUFDequantWorkspace {
 // Gate/up fusion reads GGUF rows directly. After a standard Linear has
 // repacked either input, leave the pair to the layout-aware Linear path.
 static bool HasDenseSoaLayout(const fastllm::Data &weight) {
-#if !defined(USE_ROCM)
     return weight.IsRepacked && weight.dataType == fastllm::DATA_GGUF_FORMAT &&
            fastllm::sm75::WeightLayout(weight.cudaData) == fastllm::sm75::Layout::Dense;
-#else
-    return false;
-#endif
 }
 
-#if !defined(USE_ROCM)
 namespace {
 static bool IsDenseSoa32Weight(const fastllm::Data &weight, int m, int k) {
     return weight.dims.size() == 2 && weight.dims[0] == k && weight.dims[1] == m &&
@@ -526,7 +519,6 @@ static bool TryDenseSoa32Project(
     return ok;
 }
 } // namespace
-#endif
 
 bool FastllmCudaGGUFPrefillSupported(fastllm::DataType inputType, int weightType) {
     const auto type = static_cast<ggml_type>(weightType);
@@ -540,7 +532,6 @@ std::size_t FastllmCudaQ8ProjectionScratchBytes(int rows, int columns) {
     return size_t(rows) * (columns / QK8_1) * sizeof(block_q8_1);
 }
 
-#if !defined(USE_ROCM)
 namespace {
 template <ggml_type Type>
 __global__ void indexedExpertGemv(const uint8_t *weights, const float *outer, const int *indices,
@@ -595,7 +586,6 @@ bool FastllmCudaGGUFSingleExpertProjection(int type, const uint8_t *weights, con
         weights, outer, ids, q, output, cols, width, rowBytes, topk);
     return true;
 }
-#endif
 
 void FastllmCudaProjectQ8_0(const float *input, const void *weight, float *output, void *scratch,
                             int rows, int columns, int outputs) {
@@ -633,7 +623,6 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
 
     ggml_type ggufType = (ggml_type)weight.ggmlType;
     cudaStream_t stream = cudaStreamPerThread;
-#if !defined(USE_ROCM)
     if (TryDenseSoa32Project<float, float, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
         if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
@@ -651,7 +640,6 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
     }
-#endif
     const bool allowSmallMmvq = weight.forceGGUFFp32Dequant &&
         FastllmGGUFSmallMmvqShape(ggufType, n, m, k);
     const bool forceFp32Dequant = n != 1 && weight.forceGGUFFp32Dequant &&
@@ -878,22 +866,15 @@ static bool GgufSharedProjectionCanRun(const fastllm::Data &input,
 } // namespace
 
 static bool GgufPlanarProjectionShape(int type, int tokens, int columns, int outputs) {
-#if defined(USE_ROCM)
-    return false;
-#else
     // Use one arithmetic path for plain and fused projections at 1..8 rows.
     // Larger batches keep the established MMQ selection.
     return tokens >= 1 && tokens <= 8 &&
         FastllmGgufPlanarSupported(type, tokens, columns, outputs);
-#endif
 }
 
 static bool GgufTryPlanarProjection(const void *input, const void *weight, void *output,
         int type, int tokens, int columns, int outputs, int mode,
         int keyHeads = 0, int groups = 0, int headDim = 0) {
-#if defined(USE_ROCM)
-    return false;
-#else
     if (!GgufPlanarProjectionShape(type, tokens, columns, outputs)) return false;
     void *workspace = nullptr;
     if (FastllmCudaTryMalloc(&workspace, FastllmGgufPlanarBytes(tokens, columns)) !=
@@ -905,7 +886,6 @@ static bool GgufTryPlanarProjection(const void *input, const void *weight, void 
         workspace, output, tokens, columns, outputs, outputs, stream);
     FastllmCudaFree(workspace);
     return projected;
-#endif
 }
 
 static bool FastllmGGUFLinearAddImpl(const fastllm::Data &input, fastllm::Data &weight,
@@ -920,7 +900,6 @@ static bool FastllmGGUFLinearAddImpl(const fastllm::Data &input, fastllm::Data &
         headDim < 32 || headDim % 32 || int64_t(valueHeads) * headDim != m)) return false;
     const ggml_type type = static_cast<ggml_type>(weight.ggmlType);
     cudaStream_t stream = cudaStreamPerThread;
-#if !defined(USE_ROCM)
     if (permuted) {
         if (TryDenseSoa32Project<half, half, 1, true>(
                 static_cast<const half *>(input.cudaData), weight, static_cast<half *>(output.cudaData),
@@ -931,7 +910,6 @@ static bool FastllmGGUFLinearAddImpl(const fastllm::Data &input, fastllm::Data &
                 n, m, k, stream)) return true;
     }
     if (IsDenseSoa32Weight(weight, m, k)) return false;
-#endif
     switch (type) {
         case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q2_K:
@@ -990,11 +968,7 @@ bool FastllmCudaGGUFLinearAddPermuted(const fastllm::Data &input,
 
 static bool FastllmGGUFPrefillDequant(int rows) {
     const char *flag = std::getenv("FASTLLM_QWEN38_PREFILL_DEQUANT");
-#ifdef USE_ROCM
-    return false;
-#else
     return fastllm::qwen38ForwardActive && rows >= 128 && flag && std::strcmp(flag, "1") == 0;
-#endif
 }
 
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
@@ -1023,7 +997,6 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
 
     const ggml_type ggufType = (ggml_type)weight.ggmlType;
     const bool prefillDequant = FastllmGGUFPrefillDequant(n) && ggml_get_to_fp16_cuda(ggufType);
-#if !defined(USE_ROCM)
     if (TryDenseSoa32Project<half, half, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
         if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
@@ -1041,7 +1014,6 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
     }
-#endif
     const bool allowSmallMmvq = weight.forceGGUFFp32Dequant &&
         FastllmGGUFSmallMmvqShape(ggufType, n, m, k);
     const bool forceDequant = n != 1 && (weight.forceGGUFFp32Dequant || prefillDequant) &&
@@ -1139,9 +1111,7 @@ static __global__ void FastllmGgufHalfSiluMulKernel(
 }
 
 template <ggml_type type, int nwarps>
-#if !defined(USE_ROCM)
 __launch_bounds__(nwarps * WARP_SIZE, 1)
-#endif
 static __global__ void FastllmGgufFusedGateUpMmvqKernel(
         const void * __restrict__ gateWeight,
         const void * __restrict__ upWeight,
@@ -1205,7 +1175,6 @@ static void FastllmLaunchGgufFusedGateUpMmvq(
         const void *gateWeight, const void *upWeight,
         const block_q8_1 *input, half *output,
         int inputColumns, int outputRows, cudaStream_t stream) {
-#if !defined(USE_ROCM)
     if constexpr (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS) {
         if (fastllm_gguf_iq3::Supports(input, inputColumns, outputRows)) {
             fastllm_gguf_iq3::Launch<type, true>(
@@ -1213,7 +1182,6 @@ static void FastllmLaunchGgufFusedGateUpMmvq(
             return;
         }
     }
-#endif
     constexpr int nwarps = 4;
     FastllmGgufFusedGateUpMmvqKernel<type, nwarps><<<
         outputRows, dim3(WARP_SIZE, nwarps, 1), 0, stream>>>(
@@ -1414,7 +1382,6 @@ static bool FastllmGgufQ8DirectSharedEligible(const fastllm::Data &input, int ro
 static bool GgufTryProjectionPair(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count,
         int rows, int columns, const void *planes, const void *packed, cudaStream_t stream) {
-#if !defined(USE_ROCM)
     if (count != 2 || rows < 2 || rows > 8 || columns != 2048 || input.dataType != fastllm::FLOAT16 ||
         weights[0]->ggmlType != weights[1]->ggmlType || FastllmCudaRuntimeArch() != 75) return false;
     const int type = weights[0]->ggmlType;
@@ -1426,11 +1393,9 @@ static bool GgufTryProjectionPair(const fastllm::Data &input,
         return FastllmGgufPlanarPair(type, w0, w1, planes, y0, y1, rows, n0, n1, stream);
     if (packed && !planes && type == GGML_TYPE_Q5_K)
         return FastllmGgufQ5KPair(w0, w1, packed, y0, y1, rows, n0, n1, stream);
-#endif
     return false;
 }
 
-#if !defined(USE_ROCM)
 template<typename T>
 static void ProjectDenseSoaGroup(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count,
@@ -1497,7 +1462,6 @@ static bool TryDenseSoaGroup(const fastllm::Data &input, fastllm::Data *const *w
     }
     return true;
 }
-#endif
 
 bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
@@ -1506,14 +1470,11 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
     if (fastllm::TryBasaltI8Prefill(input, weights, outputs, count)) return true;
 #endif
     const int columns = input.dims.back(), rows = input.Count(0)/columns;
-#if !defined(USE_ROCM)
     if (TryDenseSoaGroup(input, weights, outputs, count, rows, columns)) return true;
-#endif
     if (rows > MMVQ_MAX_BATCH_SIZE ||
         FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count) ||
         FastllmGgufQ8DirectSharedEligible(input, rows, columns, weights, count))
         return FastllmCudaGGUFMMQShared(input, weights, outputs, count);
-#if !defined(USE_ROCM)
     bool planar = input.dataType == fastllm::FLOAT16;
     for (int i = 0; i < count; ++i)
         planar = planar && GgufPlanarProjectionShape(weights[i]->ggmlType, rows, columns, weights[i]->dims[0]);
@@ -1532,7 +1493,6 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
             return true;
         }
     }
-#endif
     block_q8_1 *q8 = nullptr;
     if (FastllmCudaTryMalloc(reinterpret_cast<void **>(&q8),
             size_t(rows)*(columns/QK8_1)*sizeof(block_q8_1)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
@@ -1564,9 +1524,7 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
     }
 #endif
     const int columns = input.dims.back(), rows = input.Count(0) / columns;
-#if !defined(USE_ROCM)
     if (TryDenseSoaGroup(input, weights, outputs, count, rows, columns, hooks)) return true;
-#endif
     if (FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count)) {
         if (FastllmCudaGGUFMMQShared(input, weights, outputs, count, hooks)) return true;
         if (rows <= MMVQ_MAX_BATCH_SIZE && (hooks.prepared || hooks.projected)) return false;
@@ -1642,9 +1600,6 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
 // Share one quantization and one projection launch, including mixed formats.
 static bool GgufTryPlanarGateUp(const void *input, const void *gate, const void *up,
         void *output, int gateType, int upType, int rows, int columns, int outputs) {
-#if defined(USE_ROCM)
-    return false;
-#else
     if (!GgufPlanarProjectionShape(gateType, rows, columns, outputs) ||
         !GgufPlanarProjectionShape(upType, rows, columns, outputs)) return false;
     void *workspace = nullptr;
@@ -1656,7 +1611,6 @@ static bool GgufTryPlanarGateUp(const void *input, const void *gate, const void 
         output, rows, columns, outputs, outputs, stream);
     FastllmCudaFree(workspace);
     return projected;
-#endif
 }
 
 bool FastllmCudaGGUFMixedGateUp(const fastllm::Data &input,
@@ -1908,7 +1862,6 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
     ggml_backend_cuda_context ctx;
 
     const ggml_type ggufType = (ggml_type)weight.ggmlType;
-#if !defined(USE_ROCM)
     if (TryDenseSoa32Project<__nv_bfloat16, __nv_bfloat16, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
         if (cudaBiasData) {
             FastllmCudaBiasKernel <<<n, 256, 0, stream>>>(cudaOutput, cudaBiasData, k);
@@ -1926,7 +1879,6 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
     }
-#endif
     const bool allowSmallMmvq = weight.forceGGUFFp32Dequant &&
         FastllmGGUFSmallMmvqShape(ggufType, n, m, k);
     const bool forceDequant = n != 1 && weight.forceGGUFFp32Dequant &&

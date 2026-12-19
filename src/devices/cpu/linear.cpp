@@ -14,10 +14,6 @@
 #include <algorithm>
 #include <mutex>
 
-#ifdef __aarch64__
-#include <arm_neon.h>
-#include "armMath.h"
-#endif
 
 #include "utils.h"
 #include "computeutils.h"
@@ -420,13 +416,6 @@ namespace fastllm {
             for (int j = st; j < end; j++) {
                 float now = biasData ? biasData[j] : 0.0f;
                 int l = 0;
-#ifdef __aarch64__
-                float32x4_t sum = {0, 0, 0, 0};
-                for (; l + 3 < m; l += 4) {
-                    sum = vaddq_f32(sum, vmulq_f32(vld1q_f32(inputData + i * m + l), vld1q_f32(weightData + j * m + l)));
-                }
-                now += sum[0] + sum[1] + sum[2] + sum[3];
-#else
 #ifdef __AVX2__
                 __m256 vsum = _mm256_setzero_ps();
                 for (; l + 7 < m; l += 8) {
@@ -435,7 +424,6 @@ namespace fastllm {
                     vsum = _mm256_fmadd_ps(vi, vw, vsum);
                 }
                 now += Floatsum(vsum);
-#endif
 #endif
                 for (; l < m; l++) {
                     now += inputData[i * m + l] * weightData[j * m + l];
@@ -616,43 +604,6 @@ namespace fastllm {
             for (int j = st; j < end; j++) {
                 float now = biasData ? biasData[j] : 0.0f;
                 int l = 0;
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-                float16x8_t sum_vec = vdupq_n_f16(0.0f);
-                for (; l + 7 < m; l += 8) {
-                    // 加载 8 个 FP32 输入：分成低 4 和高 4
-                    float32x4_t vin_low = vld1q_f32(inputData + i * m + l);
-                    float32x4_t vin_high = vld1q_f32(inputData + i * m + l + 4);
-                    
-                    // 转换为 FP16
-                    float16x4_t vin16_low = vcvt_f16_f32(vin_low);
-                    float16x4_t vin16_high = vcvt_f16_f32(vin_high);
-                    
-                    // 合并为 FP16x8
-                    float16x8_t vin16 = vcombine_f16(vin16_low, vin16_high);
-                    
-                    // 加载 8 个 FP16 权重
-                    float16x8_t vweight = vld1q_f16((const float16_t*)(weightData + j * m + l));
-                    
-                    // FP16 FMA: sum += vin * vweight
-                    sum_vec = vfmaq_f16(sum_vec, vin16, vweight);
-                }
-                
-                // 将 sum_vec 转换为 FP32 并求和
-                float16x4_t slow = vget_low_f16(sum_vec);
-                float16x4_t shigh = vget_high_f16(sum_vec);
-                float32x4_t flow = vcvt_f32_f16(slow);
-                float32x4_t fhigh = vcvt_f32_f16(shigh);
-                now += vaddvq_f32(flow) + vaddvq_f32(fhigh);
-#else
-#ifdef __aarch64__
-                float32x4_t sum = {0, 0, 0, 0};
-                for (; l + 3 < m; l += 4) {
-                    float32x4_t vcur = {fp16tofp32.dict[weightData[j * m + l]], fp16tofp32.dict[weightData[j * m + l + 1]],
-                                        fp16tofp32.dict[weightData[j * m + l + 2]], fp16tofp32.dict[weightData[j * m + l + 3]]};
-                    sum = vaddq_f32(sum, vmulq_f32(vld1q_f32(inputData + i * m + l), vcur));
-                }
-                now += sum[0] + sum[1] + sum[2] + sum[3];
-#else
 #ifdef __AVX2__
                 __m256 vsum = _mm256_setzero_ps();
                 for (; l + 7 < m; l += 8) {
@@ -661,8 +612,6 @@ namespace fastllm {
                     vsum = _mm256_fmadd_ps(vi, vw, vsum);
                 }
                 now += Floatsum(vsum);
-#endif
-#endif
 #endif
                 for (; l < m; l++) {
                     now += inputData[i * m + l] * fp16tofp32.dict[weightData[j * m + l]];
@@ -1621,26 +1570,6 @@ namespace fastllm {
                 }
 
                 int g = 0;
-#ifdef __aarch64__
-                float32x4_t vSum = vdupq_n_f32(0.0f);
-                float32x4_t vGroupCnt = vdupq_n_f32(groupCnt);
-                for (; g + 3 < realGroup; g += 4) {
-                    int iid = block * group + g;
-                    int gid = i * group + g;
-                    float32x4_t vValue = vld1q_f32(values.data() + g);
-                    float32x4_t vWeightSum = vcvtq_f32_s32(vld1q_s32(weightSums + gid));
-                    float32x4_t vWeightMin = vld1q_f32(weightMins + gid);
-                    float32x4_t vScale = vld1q_f32(scales + gid);
-                    float32x4_t vIzero = vld1q_f32(izeros + iid);
-                    float32x4_t vIscale = vld1q_f32(iscales + iid);
-                    float32x4_t vInputSum = vld1q_f32(inputSums + iid);
-                    float32x4_t vMiddle = vsubq_f32(vInputSum, vmulq_f32(vIzero, vGroupCnt));
-                    vValue = vsubq_f32(vValue, vmulq_f32(vWeightSum, vIzero));
-                    vSum = vaddq_f32(vSum, vmulq_f32(vScale, vmulq_f32(vIscale, vValue)));
-                    vSum = vaddq_f32(vSum, vmulq_f32(vWeightMin, vmulq_f32(vMiddle, vIscale)));
-                }
-                sum += vSum[0] + vSum[1] + vSum[2] + vSum[3];
-#endif
                 // 处理剩余元素（标量处理）
                 for (; g < realGroup; g++) {
                     const int iid = block * group + g;
@@ -2787,14 +2716,6 @@ namespace fastllm {
                                 for (int j = 0; j < block; j++) {
                                     float now = 0.0;
                                     int k = 0;
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-                                    float16x8_t sum = {0, 0, 0, 0, 0, 0, 0, 0};
-                                    for (; k + 7 < block; k += 8) {
-                                        sum = vfmaq_f16(sum, vld1q_f16((float16_t*)a + i * block + k),
-                                                            vld1q_f16((float16_t*)b + j * block + k));
-                                    }
-                                    now += sum[0] + sum[1] + sum[2] + sum[3] + sum[4] + sum[5] + sum[6] + sum[7];
-#endif
                                     for (; k < block; k++) {
                                         now += fp16tofp32.dict[a[i * block + k]] * fp16tofp32.dict[b[j * block + k]];
                                     }
@@ -2805,11 +2726,6 @@ namespace fastllm {
 
                         for (int i = nst; i < nend; i++) {
                             int j = kst;
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-                            for (; j + 7 < kend; j += 8) {
-                                vst1q_f16((float16_t*)outputData + i * k + j, vaddq_f16(vld1q_f16((float16_t*)outputData + i * k + j), vld1q_f16((float16_t*)c + (i - nst) * BK + (j - kst))));
-                            }
-#endif
                             for (; j < kend; j++) {
                                 outputData[i * k + j] = (float_to_half)(fp16tofp32.dict[outputData[i * k + j]] + fp16tofp32.dict[c[(i - nst) * BK + (j - kst)]]);
                             }
@@ -2843,14 +2759,6 @@ namespace fastllm {
                 for (int j = st; j < end; j++) {
                     float now = biasData ? biasData[j] : 0.0f;
                     int l = 0;
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-                    float16x8_t sum = {0, 0, 0, 0, 0, 0, 0, 0};
-                    for (; l + 7 < m; l += 8) {
-                        sum = vfmaq_f16(sum, vld1q_f16((float16_t*)inputData + i * m + l),
-                                            vld1q_f16((float16_t*)weightData + j * m + l));
-                    }
-                    now += sum[0] + sum[1] + sum[2] + sum[3] + sum[4] + sum[5] + sum[6] + sum[7];
-#endif
                     for (; l < m; l++) {
                         now += fp16tofp32.dict[inputData[i * m + l]] * fp16tofp32.dict[weightData[j * m + l]];
                     }
@@ -3062,47 +2970,6 @@ namespace fastllm {
 #endif
     }
 
-#ifdef __ARM_FEATURE_DOTPROD
-        inline static void MatMulInt8Int8RunSomeBlock(uint8_t *weightWalk, uint8_t *inputStart, int32_t *c, 
-                            int curBlock, uint32x4_t *sum, uint8x16_t *vi, 
-                            int block, int k, int m, int kstride) {
-                for (int i = 0; i < k; i++) {
-                    std::vector <int> values = std::vector <int> (curBlock, 0);
-                    uint8_t *inputWalk = inputStart;
-                    int j = 0;
-
-                    for (int j = 0; j < curBlock; j++) {
-                        sum[j][0] = sum[j][1] = sum[j][2] = sum[j][3] = 0;
-                    }
-                    for (; j + 15 < m; j += 16) {
-                        for (int x = 0; x < curBlock; x++) {
-                            vi[x] = vld1q_u8(inputWalk + m * x);
-                        }
-                        uint8x16_t vw = vld1q_u8(weightWalk);
-                        for (int x = 0; x < curBlock; x++) {
-                            sum[x] = vdotq_u32(sum[x], vi[x], vw);
-                        }
-                        inputWalk += 16;
-                        weightWalk += 16;
-                    }
-                    for (int x = 0; x < curBlock; x++) {
-                        values[x] += sum[x][0] + sum[x][1] + sum[x][2] + sum[x][3];
-                    }
-
-                    for (; j < m; j++) {
-                        int curWeight = (int)(*(weightWalk++));
-                        for (int x = 0; x < curBlock; x++) {
-                            values[x] += curWeight * (*(inputWalk + x * m));
-                        }
-                        inputWalk++;
-                    }
-
-                    for (int x = 0; x < curBlock; x++) {
-                        c[(block + x) * kstride + i] = values[x];
-                    }
-                }
-        }
-#endif
 
     void MatMulInt8Int8(uint8_t *a, uint8_t *b, int32_t *c, int n, int m, int k, int kstride) {
 #ifdef __ARM_FEATURE_DOTPROD

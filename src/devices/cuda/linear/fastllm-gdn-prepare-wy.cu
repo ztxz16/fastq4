@@ -33,9 +33,7 @@ bool ExactOrDisjoint(const Data &a, const Data &b) {
 }
 bool BaseCanRun(const Data &v, const Data &k, const Data &g, int &device) {
     const char *enabled = std::getenv("FASTLLM_CUDA_GDN_PREPARE_WY");
-    // The Triton route owns separate cached decay scales; leave its lifecycle
-    // entirely with the existing path instead of reusing stale scale metadata.
-    if ((enabled && !fastllm_native_prefill::ResolvePrefillSwitch(enabled, false)) || GetFastllmEnv().cudaTriton)
+    if (enabled && !fastllm_native_prefill::ResolvePrefillSwitch(enabled, false))
         return false;
     cudaStreamCaptureStatus capture;
     if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||

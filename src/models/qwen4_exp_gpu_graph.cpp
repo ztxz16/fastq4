@@ -3,10 +3,8 @@
 #include "qwen4_exp_execution.h"
 #include "models/qwen4_paged_cache.h"
 #include "utils.h"
-#ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "fastllm-cuda-mtp.cuh"
-#endif
 namespace fastllm {
     Qwen4ExpModel::DecodeGraphPolicy Qwen4ExpModel::GpuDecodeGraphPolicy() const {
         if (Qwen4ResidentExperts::Get(this)) return {false, true};
@@ -25,7 +23,6 @@ namespace fastllm {
         return policy;
     }
 
-#ifdef USE_CUDA
     void Qwen4ExpModel::DecodeGraphExecution::RunGpuSegmentBody(int startLayer, int nextFullLayer,
                                                                 bool firstAttentionReady) {
         Data carriedInput, carriedInjection;
@@ -158,5 +155,4 @@ namespace fastllm {
             }
         }
     }
-#endif
 } // namespace fastllm

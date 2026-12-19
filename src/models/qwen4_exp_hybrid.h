@@ -10,9 +10,7 @@ namespace fastllm {
         std::vector<bool> hostMoeLayers;
         std::vector<std::vector<std::vector<Data *>>> hybridEpWeights;
         std::vector<std::vector<int>> workerCpus;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         std::shared_ptr<FastllmCudaMoeExpertParallel> expertParallel;
-#endif
         void Init(Qwen4ExpModel &model, const std::vector<int> &devices);
         void BindWorker(int rank);
     };

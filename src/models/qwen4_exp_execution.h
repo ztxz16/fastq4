@@ -50,7 +50,6 @@ namespace fastllm {
     bool Qwen4TpDecodeFitsCapacityClass(const GenerationConfig &config, int indexerBudget);
     Data Qwen4BuildCausalMask(int previousLength, int sequence);
     float Qwen4TopProbability(Data &logits, float maxLogit);
-#ifdef USE_CUDA
     bool Qwen4RemoteResidentExpert(const std::vector<Data *> &weights, int device);
     bool Qwen4ReusePrefillWorkspace(int sequence);
     bool Qwen4PrepareDecodeGraphTensor(Data &destination, const Data &source, int device);
@@ -59,7 +58,6 @@ namespace fastllm {
     void Qwen4BorrowCudaStorage(Data &destination, const Data &source);
     bool Qwen4BorrowCudaTensor(const Data &source, Data &destination, bool linear,
                                bool sharePages = true);
-#endif
     // Forward orchestration depends on this interface, not on graph/KV internals.
     struct Qwen4ExpModel::ForwardState {
         enum Action { Skip, Continue, Complete };

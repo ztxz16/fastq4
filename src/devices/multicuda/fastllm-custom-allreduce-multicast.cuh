@@ -1,4 +1,5 @@
 #pragma once
+#include "../../../app/memory.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -84,6 +85,8 @@ private:
         if (bytes > std::numeric_limits<size_t>::max() - (granularity - 1)) return false;
         size = (bytes + granularity - 1) / granularity * granularity;
         prop.size = size;
+        // This group owns both physical allocations and per-device VA reservations.
+        if (::q4::memory::sealed()) ::q4::memory::denied("cuMulticastCreate", size);
         if (api.cuMulticastCreateFn(&group, &prop) != CUDA_SUCCESS) return false;
         // All devices must join before BindMem or Map; these operations can
         // otherwise wait for a missing peer indefinitely.

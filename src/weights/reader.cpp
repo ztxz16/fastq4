@@ -43,13 +43,21 @@ struct Slot {
         if (buffer) cudaFreeHost(buffer);
     }
     void upload(const Block &b, const std::vector<Slice> &parts) {
-        check(cudaStreamSynchronize(stream));
+        // A full CPU window is already at its final address. No staging or CUDA call.
+        const auto &first = parts[b.begin];
+        bool direct = !first.device && b.limit == b.begin + 1;
+        if (!direct) {
+            if (!stream) init();
+            else check(cudaStreamSynchronize(stream));
+        }
+        auto target = direct ? static_cast<char *>(first.destination) : buffer;
         for (uint64_t pos = b.offset; pos < b.end;) {
-            auto size = pread(b.fd, buffer + (pos - b.offset), b.end - pos, pos);
+            auto size = pread(b.fd, target + (pos - b.offset), b.end - pos, pos);
             if (size < 0 && errno == EINTR) continue;
             if (size <= 0) throw std::runtime_error("short read: " + parts[b.begin].path);
             pos += size;
         }
+        if (direct) return;
         for (auto i = b.begin; i < b.limit; ++i) {
             const auto &p = parts[i];
             auto src = buffer + (p.offset - b.offset);
@@ -92,7 +100,7 @@ void read(std::vector<Slice> &parts, int workers, int device) {
         if (end > f.size) throw std::runtime_error("slice exceeds EOF: " + p.path);
         if (!blocks.empty()) {
             Block &b = blocks.back();
-            if (f.fd == b.fd && p.offset <= b.end + 4096 && end - b.offset <= window) {
+            if (f.fd == b.fd && (p.device || parts[b.begin].device) && p.offset <= b.end + 4096 && end - b.offset <= window) {
                 b.end = std::max(b.end, end);
                 ++b.limit;
                 continue;
@@ -100,21 +108,21 @@ void read(std::vector<Slice> &parts, int workers, int device) {
         }
         blocks.push_back({f.fd, p.offset, end, i, i + 1});
     }
+    const bool gpu = std::any_of(parts.begin(), parts.end(), [](const Slice &p) { return p.device; });
     std::atomic<size_t> cursor{0};
     std::mutex errorMutex;
     std::exception_ptr error;
     auto run = [&] {
         try {
-            check(cudaSetDevice(device));
+            if (gpu) check(cudaSetDevice(device));
             Slot slots[2];
-            for (auto &slot : slots) slot.init();
             unsigned cycle = 0;
             for (;;) {
                 auto index = cursor.fetch_add(1);
                 if (index >= blocks.size()) break;
                 slots[cycle++ & 1].upload(blocks[index], parts);
             }
-            for (auto &slot : slots) check(cudaStreamSynchronize(slot.stream));
+            for (auto &slot : slots) if (slot.stream) check(cudaStreamSynchronize(slot.stream));
         } catch (...) {
             cursor.store(blocks.size());
             std::lock_guard<std::mutex> lock(errorMutex);

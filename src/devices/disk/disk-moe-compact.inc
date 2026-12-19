@@ -1,6 +1,5 @@
 // Included by diskdevice.cpp: bounded compact NVFP4 disk/RAM/CUDA hierarchy.
 // Checkpoint metadata is immutable; only leased records contain payloads.
-#ifdef USE_NUMAS
 struct DiskCompactRecord {
     std::unique_ptr<Data> gate, down;
     int device = -1;
@@ -9,14 +8,12 @@ struct DiskCompactRecord {
         // NUMA views borrow the contiguous owner, never separate allocations.
         if (gate) gate->numasData.clear();
         if (down) down->numasData.clear();
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (device >= 0) {
             const int previous = FastllmCudaGetDevice();
             FastllmCudaSetDevice(device);
             gate.reset(); down.reset();
             FastllmCudaSetDevice(previous);
         }
-#endif
     }
 };
 using DiskCompactLease = std::shared_ptr<DiskCompactRecord>;
@@ -45,7 +42,6 @@ static DiskCompactLease PackDiskCompact(std::unique_ptr<DiskCachedExpert> source
     return record;
 }
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 struct DiskCompactDeviceScope {
     const int previous = FastllmCudaGetDevice();
     explicit DiskCompactDeviceScope(int device) { FastllmCudaSetDevice(device); }
@@ -120,7 +116,6 @@ struct DiskCompactGpuJob {
                 output.cpuData + i * hidden * sizeof(float), hidden * sizeof(float));
     }
 };
-#endif
 
 struct DiskCompactTier {
     MoeFrequencyPolicy policy;
@@ -290,7 +285,6 @@ struct DiskCompactGroup {
     void End() {
         if (!stepActive) return;
         stepActive = false;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         struct Promotion {
             DiskCompactTier *tier;
             int device, victim;
@@ -318,11 +312,9 @@ struct DiskCompactGroup {
             RefreshAvailability(p.admission.key);
             if (p.victim >= 0) RefreshAvailability(p.victim);
         }
-#endif
         const auto admissions = ram->policy.EndStep();
         for (auto a : admissions) {
             auto record = FindHost(a.key);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             if (!record && demotions.count(a.key)) {
                 // Release the old host payload before allocating its replacement.
                 if (ram->slots[a.slot]) ++stats.cpuEvictions;
@@ -332,11 +324,9 @@ struct DiskCompactGroup {
                 record = DownloadDiskCompact(demotions.at(a.key));
                 ++stats.cudaDemotions; stats.cudaDemotionBytes += record->Bytes();
             }
-#endif
             AssertInFastLLM(bool(record), "Disk RAM admission lost its available record.\n");
             InstallRam(a, std::move(record));
         }
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         for (const auto &p : promotions) {
             if (p.tier->slots[p.admission.slot]) ++stats.cudaEvictions;
             p.tier->slots[p.admission.slot].reset(); p.tier->owners[p.admission.slot] = -1;
@@ -349,7 +339,6 @@ struct DiskCompactGroup {
             if (p.victim >= 0) RefreshAvailability(p.victim);
             RefreshAvailability(p.admission.key);
         }
-#endif
 #if defined(__linux__) && defined(__GLIBC__)
         malloc_trim(0);
 #endif
@@ -363,7 +352,6 @@ struct DiskCompactGroup {
             tier.policy.Admit(layer, a); InstallRam(a, std::move(r));
             return;
         }
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         const int old = tier.owners[a.slot];
         auto evicted = tier.slots[a.slot];
         if (old >= 0) --gpuReferences[old];
@@ -382,7 +370,6 @@ struct DiskCompactGroup {
             }
             RefreshAvailability(old);
         }
-#endif
     }
 };
 static std::mutex &DiskCompactMutex() { static auto *m = new std::mutex; return *m; }
@@ -429,10 +416,8 @@ static void TrimDiskCompact() {
     malloc_trim(0);
 #endif
 }
-#endif
 
 bool PrepareDiskMoeCache(const std::vector<std::vector<Data*>> &layers) {
-#ifdef USE_NUMAS
     std::vector<std::vector<Data*>> tables;
     for (const auto &table : layers) {
         if (table.size() < 4 || !table[2] || !table[2]->isDiskWeight) continue;
@@ -456,15 +441,9 @@ bool PrepareDiskMoeCache(const std::vector<std::vector<Data*>> &layers) {
     for (size_t i = 0; i < group->layers.size(); ++i)
         r.emplace(group->layers[i][2], std::make_pair(group, int(i)));
     return true;
-#else
-    return false;
-#endif
 }
 
 static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const IntDict &ip) {
-#ifndef USE_NUMAS
-    return false;
-#else
     Data &input = *datas.at("input"), &output = *datas.at("output");
     Data &index = *datas.at("index"), &score = *datas.at("score");
     Data **weights = (Data**)datas.at("weights");
@@ -478,9 +457,7 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
     int layer = entry->second.second, rows = input.dims[0], topk = index.dims[1], hidden = g.hidden;
     AssertInFastLLM(ip.at("weights___batch") == int(g.layers[layer].size()), "Disk expert table changed.\n");
     int device = -1;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     device = FastllmCudaGetDevice();
-#endif
     auto *gpu = g.Gpu(device);
     const bool prefill = rows > 9;
     if (!prefill) g.Begin();
@@ -536,7 +513,6 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
                 else host[e] = g.Host(key);
             }
             queue(i + 1);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             if (gpu) {
                 auto record = residents[e] ? residents[e] : UploadDiskCompact(host[e], device);
                 DiskCompactGpuJob job(input, scores, routes[e], topk, device);
@@ -546,7 +522,6 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
                     ++g.stats.uploads;
                 }
             } else
-#endif
             {
                 Data x(BFLOAT16, {int(routes[e].size()), hidden}); x.Allocate(false);
                 std::vector<int> localIds(routes[e].size(), 0), localGpu(routes[e].size(), -1);
@@ -583,7 +558,6 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
         auto &t = timing[layer];
         int staged = gpu ? t.SelectMisses(misses.size(), hits, reuse.data()) : 0;
         std::vector<int> gpuIndices(rows * topk, -1);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         std::vector<std::unique_ptr<DiskCompactGpuJob>> jobs;
         // Resident work starts before waiting for SSD demand reads.
         for (int e = 0; e < g.experts; ++e) if (residents[e]) {
@@ -591,7 +565,6 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
             job->Run(residents[e], limit); jobs.push_back(std::move(job));
             for (int r : routes[e]) gpuIndices[r] = e;
         }
-#endif
         std::vector<int> demand;
         for (int e : misses) if (!host[e]) demand.push_back(layer * g.experts + e);
         g.StreamHosts(demand, [&](int key, DiskCompactLease record) { host[key % g.experts] = std::move(record); });
@@ -600,7 +573,6 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
         for (int e : misses) { table[2 + 2 * e] = host[e]->gate.get(); table[3 + 2 * e] = host[e]->down.get(); }
         if (!misses.empty() && !table[2]) { table[2] = host[misses[0]]->gate.get(); table[3] = host[misses[0]]->down.get(); }
         auto submit = [&] {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             for (int i = 0; i < staged; ++i) {
                 int e = misses[i]; double start = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
                 auto record = UploadDiskCompact(host[e], device);
@@ -614,7 +586,6 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
                 double end = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
                 t.stagedExpert.Observe((end - copied) / routes[e].size());
             }
-#endif
         };
         int cpuRoutes = std::count(gpuIndices.begin(), gpuIndices.end(), -1);
         auto start = std::chrono::steady_clock::now();
@@ -628,12 +599,10 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
                 ids, gpuIndices.data(), scores, topk, layer, limit, true, 128, submit);
             t.cpuExpert.Observe(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / cpuRoutes);
         } else submit();
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         for (auto &job : jobs) {
             job->Gather(perRoute.data(), hidden);
             t.residentExpert.Observe(FastllmCudaEventElapsedTime(job->start, job->end) * 1000 / job->routes.size());
         }
-#endif
         ++t.calls;
     }
     output.Allocate(false);
@@ -644,5 +613,4 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
     }
     if (!prefill && layer + 1 == int(g.layers.size())) g.End();
     return true;
-#endif
 }

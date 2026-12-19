@@ -95,6 +95,10 @@ FlashInferWorkSpaceManager& getFastllmFlashInferWorkSpace(bool allocateFloat) {
     return *workspace;
 }
 
+void Q4PreparePagedWorkspace() {
+    getFastllmFlashInferWorkSpace(false);
+}
+
 static void *TryGetFlashInferFloatWorkspace(int id, size_t *outSize) {
     if (outSize != nullptr) *outSize = 0;
     auto *entry = FindFlashInferWorkSpace(id, false);

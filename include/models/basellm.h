@@ -16,15 +16,8 @@
 #include <mutex>
 #include <condition_variable>
 
-#ifdef PY_API
-#include "Python.h"
-#include <pybind11/pytypes.h>
-using RuntimeResult = std::function<void(int index, pybind11::bytes content)>;
-using RuntimeResultBatch = std::function<void(int index, std::vector <pybind11::bytes> &contents)>;
-#else
 using RuntimeResult = std::function<void(int index, const char* content)>;
 using RuntimeResultBatch = std::function<void(int index, std::vector <std::string> &contents)>;
-#endif
 
 namespace fastkv { struct Message; struct CacheSnapshot; class BufferPool; }
 

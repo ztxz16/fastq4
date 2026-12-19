@@ -124,15 +124,11 @@ static size_t LinuxExpertAvailableMemory() {
 #endif
 
 #include "fastllm-moe-raw-dma.cuh"
-#ifndef USE_ROCM
 #include "fastllm-moe-nvfp4-mapped.cuh"
-#endif
 
 struct PageableExpertSource {
     OffloadGroup &group;
-#ifndef USE_ROCM
     MappedNVFP4Source compact;
-#endif
     fastllm::cuda::MappedHostBuffer storage;
     PageableExpertRequest *host = nullptr, *mapped = nullptr;
     uint8_t *records = nullptr, *mappedRecords = nullptr, *auxiliary = nullptr, *mappedAuxiliary = nullptr;
@@ -207,53 +203,10 @@ struct PageableExpertSource {
     }
     std::thread worker;
     std::atomic<bool> stopping{false}, invalid{false};
-#ifdef _WIN32
-    // GPU writes to the mapped mailbox cannot notify a condition variable.
-    // Wake ahead of a graph replay, but retain timed polling for other callers.
-    using Clock = std::chrono::steady_clock;
-    std::mutex wakeMutex;
-    std::condition_variable wake;
-    Clock::time_point lastReplay{};
-
-    void WakeForReplay() {
-        {
-            std::lock_guard<std::mutex> lock(wakeMutex);
-            lastReplay = Clock::now();
-        }
-        wake.notify_one();
-    }
-
-    void WaitForWork(unsigned &idle, Clock::time_point &lastActive, Clock::time_point &nextYield) {
-#if defined(_M_X64) || defined(_M_IX86)
-        _mm_pause();
-#elif defined(__x86_64__)
-        __builtin_ia32_pause();
-#endif
-        if (++idle < 64) return;
-        idle = 0;
-        const auto now = Clock::now();
-        // A resident GPU prefix routinely leaves >5 ms between cache refills.
-        // Even a 50 us sleep here can stall the next GPU wait for a Windows tick.
-        if (now - lastActive >= std::chrono::milliseconds(20)) {
-            std::unique_lock<std::mutex> lock(wakeMutex);
-            wake.wait_for(lock, std::chrono::milliseconds(1), [&] {
-                return lastReplay > lastActive || stopping.load(std::memory_order_acquire) ||
-                       fastllm::cuda::LoadHostSignal(&host->published);
-            });
-            lastActive = std::max(lastActive, lastReplay);
-        } else if (now >= nextYield) {
-            nextYield = now + std::chrono::microseconds(50);
-            std::this_thread::yield();
-        }
-    }
-#endif
 
     explicit PageableExpertSource(OffloadGroup &g) : group(g) {}
     ~PageableExpertSource() {
         stopping.store(true, std::memory_order_release);
-#ifdef _WIN32
-        WakeForReplay();
-#endif
         if (worker.joinable()) worker.join();
         rawDma.reset();
         ResetDirect();
@@ -270,7 +223,6 @@ struct PageableExpertSource {
         capacity = std::min(kMaxTopK, group.layout.experts);
         int shards = group.sharedLayout.shards;
         if (!group.compactHostWeights.empty()) {
-#ifndef USE_ROCM
             try {
                 compact.Init(group, device);
             } catch (const std::bad_alloc &) {
@@ -281,7 +233,6 @@ struct PageableExpertSource {
                     == group.compactHostWeights.size() / 2;
             }
             if (compact.mappedExperts == group.compactHostWeights.size() / 2) return true;
-#endif
             shards = 1;
             stride = group.layout.recordStride;
             // The midpoint lies in gate/up. Leave small or irregular records
@@ -305,7 +256,6 @@ struct PageableExpertSource {
         const size_t auxiliaryOffset = dataOffset + capacity * stride;
         const size_t bytes = auxiliaryOffset + capacity * group.sharedLayout.auxiliaryBytes;
         auto status = storage.Allocate(bytes);
-#ifndef USE_ROCM
         // A partial registration must never starve the fallback workspace.
         if (status != cudaSuccess && compact.deviceTable) {
             cudaGetLastError();
@@ -313,7 +263,6 @@ struct PageableExpertSource {
             std::fprintf(stderr, "[Fastllm] NVFP4 mapping released for staging space.\n");
             status = storage.Allocate(bytes);
         }
-#endif
         if (status != cudaSuccess) {
             std::fprintf(stderr, "[Fastllm] Pageable expert graph staging needs %.2f MiB of mapped host memory on cuda:%d: %s.\n",
                 double(bytes) / (1 << 20), device, cudaGetErrorString(status));
@@ -327,26 +276,16 @@ struct PageableExpertSource {
         auxiliary = h + auxiliaryOffset; mappedAuxiliary = d + auxiliaryOffset;
         for (int i = 0; i < kMaxTopK; ++i) host->identity[i] = i;
         std::vector<int> cpus;
-#ifdef USE_NUMAS
         fastllm::HostMoePlacementScope placement(group.tableKeys.empty() ? nullptr : group.tableKeys.front());
         const auto sets = fastllm::GetNumasCudaWorkerCpuSets({device});
         if (sets.size() == 1) cpus = sets.front();
-#endif
         copies = fastllm::cuda::GetHostCopyPool(device, cpus);
         worker = std::thread([this, cpus] {
-#ifdef USE_NUMAS
             fastllm::BindNumasWorkerCpuSet(cpus);
-#endif
             unsigned idle = 0;
             auto lastActive = std::chrono::steady_clock::now();
-#ifdef _WIN32
-            auto nextYield = lastActive + std::chrono::microseconds(50);
-#endif
             while (!stopping.load(std::memory_order_acquire)) {
                 if (!fastllm::cuda::LoadHostSignal(&host->published)) {
-#ifdef _WIN32
-                    WaitForWork(idle, lastActive, nextYield);
-#else
                     if (++idle == 512) {
                         idle = 0;
                         const auto quiet = std::chrono::steady_clock::now() - lastActive;
@@ -357,7 +296,6 @@ struct PageableExpertSource {
                     else __builtin_ia32_pause();
 #else
                     else std::this_thread::yield();
-#endif
 #endif
                     continue;
                 }
@@ -482,7 +420,6 @@ struct PageableExpertSource {
                 l.downOffset, l.recordStride, slotOffsets);
             return cudaGetLastError() == cudaSuccess;
         }
-#ifndef USE_ROCM
         if (group.exchange) {
             const auto &l = group.layout;
             const auto view = group.exchange->view;
@@ -518,7 +455,6 @@ struct PageableExpertSource {
             slots = stage->slots;
             count = &stage->count;
         } else
-#endif
         {
             PublishPageableExperts<<<1, 32, 0, stream>>>(mapped, table, experts, count);
         }

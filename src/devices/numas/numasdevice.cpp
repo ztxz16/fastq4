@@ -46,10 +46,6 @@
 #include <sched.h>
 #endif
 
-#ifdef __aarch64__
-#include <arm_neon.h>
-#include "armMath.h"
-#endif
 
 #include "utils.h"
 #include "computeutils.h"
@@ -58,19 +54,15 @@
 #include "gguf.h"
 #include "ggml-iq-batch.h"
 
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-prefill-workspace.h"
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/multicuda/fastllm-multicuda.cuh"
-#ifndef USE_ROCM
 #include "../cuda/gguf_mmq/fastllm-gguf-moe-glm5.h"
 #include "devices/cuda/fastllm-cuda-v41-gguf.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
-#endif
-#endif
 
 namespace fastllm {
     static thread_local bool hostMoeUnbound = false;
@@ -135,7 +127,6 @@ namespace fastllm {
             return;
         }
 
-#ifdef USE_CUDA
         const Data *cudaSrc = &src;
         int deviceId = src.dataDeviceIds.empty() ? FastllmCudaGetDevice() : src.dataDeviceIds[0];
         if (src.multiDeviceData && !src.multiDeviceDatas.empty()) {
@@ -150,7 +141,6 @@ namespace fastllm {
             FastllmCudaCopyFromDeviceToHost(dst.cpuData, cudaSrc->cudaData, dst.GetBytes());
             return;
         }
-#endif
 
         ErrorInFastLLM(std::string("NumasMergeMOE: tensor ") + name + " has no readable CPU/CUDA data.\n");
     }
@@ -163,7 +153,6 @@ namespace fastllm {
         return &scratch;
     }
 
-#ifdef USE_CUDA
     struct NumasMoeCudaInputReplica {
         int deviceId = -1;
         void *cudaData = nullptr;
@@ -337,7 +326,6 @@ namespace fastllm {
             replicas, GetNumasMoePreferredCudaDevice(input));
         return replicas;
     }
-#endif
 
     class MoeEnvConfig {
     public:
@@ -1996,7 +1984,6 @@ namespace fastllm {
         }
     }
 
-    #ifdef USE_CUDA
     struct FastllmCudaHostFreeDeleter {
         void operator()(void *ptr) const {
             if (ptr != nullptr) {
@@ -2048,7 +2035,6 @@ namespace fastllm {
             }
         }
     };
-    #endif
 
     struct NumasMoeWorkerTiming {
         bool measureTime = false;
@@ -2565,7 +2551,6 @@ namespace fastllm {
             std::vector<MultiThreadDeepSeekV4NumasRoundOutputOp> roundOps;
             std::vector<MultiThreadDeepSeekV4NumasStoreOutputOp> storeOps;
             std::vector<MultiThreadDeepSeekV4NumasReduceOp> reduceOps;
-    #ifdef USE_CUDA
             std::unique_ptr<void, FastllmCudaHostFreeDeleter> pinnedInput {nullptr};
             size_t pinnedInputBytes = 0;
             std::unique_ptr<void, FastllmCudaHostFreeDeleter> pinnedOutput {nullptr};
@@ -2931,7 +2916,6 @@ namespace fastllm {
                 }
                 return routeCopyStream.get();
             }
-    #endif
     };
     // 每层一个 MoE 缓存，避免层间共享导致的数据竞争。缓存中包含 CUDA
     // staging buffers，因此不能依赖跨翻译单元的静态析构顺序：CUDA 内存池可能
@@ -2951,12 +2935,10 @@ namespace fastllm {
     }
 
     void ClearNumasMoeRuntimeCache() {
-#ifdef USE_CUDA
         for (auto &item : GetNumasMoeRuntimeCache()) {
             item.second.SynchronizeDecodeInputPrefetch();
             item.second.SynchronizeDecodeOutputCopy();
         }
-#endif
         GetNumasMoeRuntimeCache().clear();
     }
 
@@ -2977,13 +2959,6 @@ namespace fastllm {
     bool PrefetchNumasMoeDecodeInput(
             const Data &input, const Data &index, const Data &score,
             int layer) {
-#ifndef USE_CUDA
-        (void)input;
-        (void)index;
-        (void)score;
-        (void)layer;
-        return false;
-#else
         auto isDenseMatrix = [](const Data &data) {
             return data.dims.size() == 2 && data.dims[0] > 0 &&
                 data.dims[1] > 0 && data.strides.size() == 2 &&
@@ -3070,7 +3045,6 @@ namespace fastllm {
         pending.indexHost = indexHost;
         pending.scoreHost = scoreHost;
         return true;
-#endif
     }
 
     // CrossSwiglu 重排：将 a[n, m] 重排为 b[n, m]
@@ -3113,9 +3087,7 @@ namespace fastllm {
             ~NumasMoeWeightArena() {
                 for (size_t node = 0; node < nodes.size(); ++node) {
                     if (nodes[node] == nullptr) continue;
-#ifdef USE_CUDA
                     if (pinned[node]) FastllmCudaHostUnregister(nodes[node]);
-#endif
                     // allocate_aligned_numa reserves 63 extra bytes for alignment.
                     if (!mappingBytes) free_aligned_numa(nodes[node], bytes + 63);
                 }
@@ -3263,7 +3235,6 @@ namespace fastllm {
                 if (mbind(arena->nodes[0], bytes, MPOL_BIND, nodes->maskp, nodes->size, 0) != 0)
                     return false;
             }
-#ifdef USE_CUDA
             if (pin) {
                 arena->pinned[0] = FastllmCudaHostRegister(arena->nodes[0], bytes);
                 if (!arena->pinned[0] && count > 1) {
@@ -3285,7 +3256,6 @@ namespace fastllm {
                     }
                 }
             }
-#endif
             auto &owners = GetNumasMoeWeightArenaOwners();
             std::lock_guard<std::mutex> lock(owners.mutex);
             AssertInFastLLM(owners.weights.emplace(&weight, arena).second,
@@ -3322,14 +3292,10 @@ namespace fastllm {
             auto allocFunc = [&](size_t size, int node) -> void* {
                 void *ptr = allocate_aligned_numa(size, node);
                 AssertInFastLLM(ptr != nullptr, "NUMA weight allocation failed.\n");
-#ifdef USE_CUDA
                 if (usePinned) {
                     if (FastllmCudaHostRegister(ptr, size)) registrations.push_back(ptr);
                     else allPinned = false;
                 }
-#else
-                allPinned = false;
-#endif
                 return ptr;
             };
 
@@ -3548,9 +3514,7 @@ namespace fastllm {
             data->expansionBytes = data->GetBytes();
             // A failed registration is ordinary RAM, not a mapped source.
             // Release partial pins so small graph/transfer buffers keep room.
-#ifdef USE_CUDA
             if (!allPinned) for (void *ptr : registrations) FastllmCudaHostUnregister(ptr);
-#endif
             data->isPinned = allPinned;
         }
 
@@ -3641,6 +3605,23 @@ namespace fastllm {
             bool interleave;
             uint8_t *block32Scales;
             std::vector<uint8_t> tileScalesSafe;
+            bool compact;
+        };
+        // Compact CPU experts have one unbound shard. Preserve source row
+        // order until the packer interleaves gate and up directly in the
+        // destination arena. Never materialize an intermediate packed tensor.
+        struct PackCompactRowsOp : MultiThreadBaseOp {
+            const Entry &entry;
+            uint8_t *dst;
+            int first, rows;
+            PackCompactRowsOp(const Entry &e, uint8_t *dst, int first, int rows)
+                : entry(e), dst(dst), first(first), rows(rows) {}
+            void Run() override {
+                auto &w = *entry.weight;
+                PackCompactE4M3NVFP4Block16Rows(w.dims[0], w.dims[1], w.cpuData,
+                    GetNVFP4ScaleData(w), w.scales, w.blockK, w.blockM,
+                    dst, first, rows, entry.interleave, false, true);
+            }
         };
         struct PackBlock32RowsOp : MultiThreadBaseOp {
             const Entry &entry;
@@ -3710,7 +3691,7 @@ namespace fastllm {
                 std::vector<std::vector<MultiThreadBaseOp*>> ops(config->numaCnt);
                 size_t task = 0;
                 for (const Entry &entry : entries) {
-                    if (entry.block32Scales || (interleave && !entry.interleave)) continue;
+                    if (entry.compact || entry.block32Scales || (interleave && !entry.interleave)) continue;
                     storage.emplace_back(entry.weight, interleave);
                     ops[task++ % config->numaCnt].push_back(&storage.back());
                 }
@@ -3724,7 +3705,9 @@ namespace fastllm {
                 arenaBytes = (arenaBytes + 63) & ~(size_t)63;
                 entry.offset = arenaBytes;
                 entry.shardBytes = entry.weight->dataType == EXL3 ? entry.weight->GetBytes() / config->numaCnt :
-                    (entry.weight->dims[0] / config->numaCnt) * GetDataBytes(entry.block32Scales ? NVFP4_BLOCK_32_E8M0 : entry.weight->GetDataType(), 1, entry.weight->dims[1]);
+                    (entry.weight->dims[0] / config->numaCnt) * GetDataBytes(
+                        entry.compact ? NVFP4_BLOCK_16_E4M3_PACKED :
+                        entry.block32Scales ? NVFP4_BLOCK_32_E8M0 : entry.weight->GetDataType(), 1, entry.weight->dims[1]);
                 arenaBytes += entry.shardBytes;
             }
             // Lazy registration can present just one GGUF or EXL3 matrix. Keep
@@ -3769,17 +3752,22 @@ namespace fastllm {
                     std::vector<std::vector<MultiThreadBaseOp*>> copyOps(config->numaCnt);
                     for (size_t i = begin; i < end; ++i) {
                         Entry &entry = entries[i];
-                        if (entry.block32Scales) {
+                        if (entry.compact || entry.block32Scales) {
                             // Unbound host weights have one shard. Tile whole rows so that even
                             // a single tensor can use the decode pool, without a staging buffer.
                             const int rows = entry.weight->dims[0];
                             const size_t rowBytes = entry.shardBytes / rows;
                             const int tileRows = std::max<size_t>(1, (512 * 1024) / rowBytes);
-                            entry.tileScalesSafe.resize((rows + tileRows - 1) / tileRows);
+                            if (!entry.compact) entry.tileScalesSafe.resize((rows + tileRows - 1) / tileRows);
                             uint8_t *dst = arena->nodes[0] + entry.offset;
                             for (int row = 0; row < rows; row += tileRows) {
-                                copyOps[0].push_back(new PackBlock32RowsOp(entry, dst + row * rowBytes,
-                                    row, std::min(tileRows, rows - row), entry.tileScalesSafe[row / tileRows]));
+                                auto *start = dst + row * rowBytes;
+                                int count = std::min(tileRows, rows - row);
+                                if (entry.compact)
+                                    copyOps[0].push_back(new PackCompactRowsOp(entry, start, row, count));
+                                else
+                                    copyOps[0].push_back(new PackBlock32RowsOp(entry, start, row, count,
+                                        entry.tileScalesSafe[row / tileRows]));
                             }
                             continue;
                         }
@@ -3821,13 +3809,11 @@ namespace fastllm {
             }
             arena->FinishPlacement();
             // Populate pages before pinning the complete arena, as before.
-#ifdef USE_CUDA
             if (usePinned) {
                 for (int node = 0; node < config->numaCnt; ++node) {
                     arena->pinned[node] = FastllmCudaHostRegister(arena->nodes[node], arenaBytes);
                 }
             }
-#endif
             auto allPinned = [](const std::shared_ptr<NumasMoeWeightArena> &owner) {
                 return std::all_of(owner->pinned.begin(), owner->pinned.end(),
                                    [](bool value) { return value; });
@@ -3836,7 +3822,6 @@ namespace fastllm {
             std::vector<size_t> entryOffsets;
             entryOffsets.reserve(entries.size());
             for (const Entry &entry : entries) entryOffsets.push_back(entry.offset);
-#ifdef USE_CUDA
             if (usePinned && !allPinned(arena)) {
                 // A large registration can fail even when smaller registrations
                 // succeed. Split at tensor boundaries: an expert must remain in
@@ -3883,7 +3868,6 @@ namespace fastllm {
                 printf("NUMA MoE arena registration retry: %zu/%zu weights recovered.\n",
                        recovered, entries.size());
             }
-#endif
             {
                 auto &owners = GetNumasMoeWeightArenaOwners();
                 std::lock_guard<std::mutex> guard(owners.mutex);
@@ -3897,6 +3881,7 @@ namespace fastllm {
                     for (int node = 0; node < config->numaCnt; ++node) {
                         weight->numasData[node] = owner->nodes[node] + entryOffsets[i];
                     }
+                    if (entry.compact) weight->dataType = NVFP4_BLOCK_16_E4M3_PACKED;
                     if (!entry.tileScalesSafe.empty()) weight->dataType = NVFP4_BLOCK_32_E8M0;
                     weight->numasNVFP4AllScalesFuseMagic = !entry.tileScalesSafe.empty() &&
                         std::find(entry.tileScalesSafe.begin(), entry.tileScalesSafe.end(), 0) ==
@@ -3922,7 +3907,11 @@ namespace fastllm {
                 !weight->isDiskWeight && NumasNvfp4Block32Available()) {
                 block32Scales = GetNVFP4ScaleData(*weight);
             }
-            if ((!block32Scales && weight->dataType != DATA_GGUF_FORMAT && weight->dataType != EXL3) ||
+            const bool compact = HostMoeIsUnbound() && config->numaCnt == 1 &&
+                weight->dataType == NVFP4_BLOCK_16_E4M3 && weight->blockK == 1 && weight->blockM == 16 &&
+                weight->dims.size() == 2 && weight->dims[0] > 0 && weight->dims[1] > 0 &&
+                !weight->isDiskWeight && weight->cpuData && !weight->scales.empty();
+            if ((!compact && !block32Scales && weight->dataType != DATA_GGUF_FORMAT && weight->dataType != EXL3) ||
                 (type != "linearSwiglu" && type != "linearColumn" && type != "linear")) {
                 flush();
                 RegisterNumas(weight, type);
@@ -3941,14 +3930,15 @@ namespace fastllm {
                     weight->dims[1] % (16 * config->numaCnt) == 0,
                     "EXL3 NUMA requires complete trellis tiles in each row shard.");
             }
-            const size_t entryBytes = block32Scales ?
+            const size_t entryBytes = compact ?
+                weight->dims[0] * GetDataBytes(NVFP4_BLOCK_16_E4M3_PACKED, 1, weight->dims[1]) : block32Scales ?
                 weight->dims[0] * GetDataBytes(NVFP4_BLOCK_32_E8M0, 1, weight->dims[1]) : weight->GetBytes();
             if (!entries.empty() && arenaBytes * config->numaCnt + entryBytes > batchBytes) {
                 flush();
                 if (onProgress) onProgress(i);
             }
             arenaBytes = (arenaBytes + 63) & ~(size_t)63;
-            entries.push_back({weight, 0, 0, type == "linearSwiglu" && weight->dataType != EXL3, block32Scales, {}});
+            entries.push_back({weight, 0, 0, type == "linearSwiglu" && weight->dataType != EXL3, block32Scales, {}, compact});
             arenaBytes += entryBytes / config->numaCnt;
         }
         flush();
@@ -4457,11 +4447,9 @@ namespace fastllm {
         if (it == datas.end() || !it->second || count < 4 || count % 2) return false;
         auto **weights = reinterpret_cast<Data **>(it->second);
         if (!weights[2]) return false;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         // The unbound NUMA path repacks and frees CPU payloads on first use.
         // Keep ordinary CPU fallback for tables mounted by the compact cache.
         if (FastllmCudaMoeCacheBorrowsCompactWeights(weights, count)) return false;
-#endif
         auto bias = datas.find("biass");
         if (bias != datas.end() && bias->second &&
             (!params.count("biass___batch") || params.at("biass___batch") != count)) return false;
@@ -5529,9 +5517,6 @@ namespace fastllm {
     }
 
     static bool CanUseCudaMoePrefill(DataType inputType, Data **weights, int weightsBatch) {
-#ifndef USE_CUDA
-        return false;
-#else
         for (int i = 0; i < weightsBatch; i++) {
             if (weights[i] == nullptr) {
                 continue;
@@ -5575,7 +5560,6 @@ namespace fastllm {
             }
         }
         return true;
-#endif
     }
 
     struct NumaWorkStealingOp : MultiThreadBaseOp {
@@ -6382,7 +6366,6 @@ namespace fastllm {
             std::vector<std::vector<MultiThreadKimiK3NumaFusedReduceOp>>
                 reduceTaskStorage;
             std::vector<std::vector<MultiThreadBaseOp*>> taskPointers;
-#ifdef USE_CUDA
             std::unique_ptr<void, FastllmCudaHostFreeDeleter>
                 pinnedInput {nullptr};
             size_t pinnedInputBytes = 0;
@@ -6478,7 +6461,6 @@ namespace fastllm {
             void *EnsureOutputCopyStream(int gpuId) {
                 return EnsureStream(outputCopyStream, gpuId);
             }
-#endif
         };
 
         KimiK3NumaWorkspace &GetKimiK3NumaWorkspace() {
@@ -6899,9 +6881,6 @@ namespace fastllm {
     static bool CanUseCudaKimiK3Prefill(
             DataType inputType, const std::vector<int> &activeExperts,
             Data **w1s, Data **w2s, Data **w3s) {
-#ifndef USE_CUDA
-        return false;
-#else
         for (int expert : activeExperts) {
             Data *weights[] = {w1s[expert], w2s[expert], w3s[expert]};
             for (Data *weight : weights) {
@@ -6923,7 +6902,6 @@ namespace fastllm {
             }
         }
         return true;
-#endif
     }
 
     bool NumasKimiK3RoutedExpertsOp::CanRun(
@@ -7001,7 +6979,6 @@ namespace fastllm {
         const uint16_t *inputData = nullptr;
         bool returnOutputToCuda = false;
         int cudaDeviceId = -1;
-#ifdef USE_CUDA
         void *inputCopyStream = nullptr;
         bool inputCopyPending = false;
         const bool inputOnCuda =
@@ -7074,7 +7051,6 @@ namespace fastllm {
             scoreData = (const float*)scoreHost;
             returnOutputToCuda = inputOnCuda;
         }
-#endif
         if (inputData == nullptr) {
             inputData = (const uint16_t*)input.cpuData;
         }
@@ -7134,7 +7110,6 @@ namespace fastllm {
         }
 
         workspace.activeExperts = routedExperts;
-#ifdef USE_CUDA
         std::unordered_set<int> gpuExperts;
         std::thread gpuThread;
         bool hybridGpuPrefill = false;
@@ -7180,7 +7155,6 @@ namespace fastllm {
         if (inputCopyPending) {
             FastllmCudaStreamSynchronize(inputCopyStream);
         }
-#endif
 
         workspace.expertLineOffsets.assign(expertCount, -1);
         int totalLines = 0;
@@ -7314,12 +7288,10 @@ namespace fastllm {
         }
 
         uint16_t *outputData = nullptr;
-#ifdef USE_CUDA
         if (returnOutputToCuda) {
             outputData = (uint16_t*)workspace.EnsurePinnedOutput(
                 output.GetBytes());
         } else
-#endif
         {
             output.Allocate(false);
             outputData = (uint16_t*)output.cpuData;
@@ -7329,7 +7301,6 @@ namespace fastllm {
             workspace.downOutput.data(), workspace.routedLineOffsets,
             scoreData, tokens, topk, outputDimension, outputData,
             workspace);
-#ifdef USE_CUDA
         if (returnOutputToCuda) {
             if (hybridGpuPrefill) {
                 FastllmCudaSetDevice(cudaDeviceId);
@@ -7363,7 +7334,6 @@ namespace fastllm {
                     "KimiK3 NUMA failed to enqueue a CUDA H2D copy.");
             }
         }
-#endif
     }
 
     extern void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
@@ -7441,7 +7411,6 @@ namespace fastllm {
             const std::vector<std::vector<std::pair<int, float> > > &expertTasks,
             int defaultExpertLimit, int gpuCount
         ) {
-#ifdef USE_CUDA
             if (input.cudaData == nullptr || input.cpuData == nullptr) {
                 return defaultExpertLimit;
             }
@@ -7502,21 +7471,6 @@ namespace fastllm {
             }
             // Explicit FT_EXPERT_LIMIT bypasses this measured search.
             return detail::SelectMoeExpertLimit(expertCosts, defaultExpertLimit, gpuCount);
-#else
-            (void)input;
-            (void)output;
-            (void)w1;
-            (void)w2;
-            (void)w3;
-            (void)weights;
-            (void)biass;
-            (void)weightsBatch;
-            (void)topk;
-            (void)sharedScale;
-            (void)expertTasks;
-            (void)gpuCount;
-            return defaultExpertLimit;
-#endif
         }
 
     private:
@@ -7679,7 +7633,6 @@ namespace fastllm {
                 }
 
                 if (gpuSampleSet.count(k)) {
-#ifdef USE_CUDA
                     Data gpuOutput(output.dataType, {k, outputDim});
                     gpuOutput.Allocate();
                     if (gpuOutput.cudaData == nullptr) {
@@ -7691,9 +7644,7 @@ namespace fastllm {
                             benchInput, gpuOutput, benchIndexK, benchScoreK, w1, w2, w3, weights, biass,
                             sharedScale, true, gpuExperts, true
                         );
-#ifdef USE_CUDA
                         FastllmCudaStreamSynchronize(nullptr);
-#endif
                     }
                     double gpuElapsed = 0.0;
                     for (int i = 0; i < measureRounds; i++) {
@@ -7702,16 +7653,11 @@ namespace fastllm {
                             benchInput, gpuOutput, benchIndexK, benchScoreK, w1, w2, w3, weights, biass,
                             sharedScale, true, gpuExperts, true
                         );
-#ifdef USE_CUDA
                         FastllmCudaStreamSynchronize(nullptr);
-#endif
                         auto ed = std::chrono::steady_clock::now();
                         gpuElapsed += std::chrono::duration<double, std::micro>(ed - st).count();
                     }
                     profile.gpuTimeUs[k] = gpuElapsed / measureRounds;
-#else
-                    profile.gpuTimeUs[k] = profile.cpuTimeUs.count(k) ? profile.cpuTimeUs[k] : 0.0;
-#endif
                 }
             }
 
@@ -7825,9 +7771,7 @@ namespace fastllm {
         float *perRouteOutput, bool fp8EagerMode,
         const std::function<void()> *submitGpu, bool bf16ExpertMode
     ) {
-#ifdef USE_CUDA
         LockNumasMoePipelineCpu();
-#endif
         int bs = input.dims[0];
         int m = weightsBatch / 2 - 1; // num experts
         int32_t *indexData = (int32_t*)index.cpuData;
@@ -9370,14 +9314,12 @@ namespace fastllm {
         if (weight.cpuData != nullptr) {
             return;
         }
-#ifdef USE_CUDA
         if (weight.cudaData != nullptr) {
             weight.ToDevice(DataDevice::CPU);
             if (weight.cpuData != nullptr) {
                 return;
             }
         }
-#endif
         ErrorInFastLLM(std::string("NumasFusedMOE: fused weight ") + name + " has no CPU data.\n");
     }
 
@@ -9755,7 +9697,6 @@ namespace fastllm {
         int layer = intParams.find("layer") != intParams.end() ?
             intParams.find("layer")->second : 0;
         int workspace = layer % 2;
-#ifdef USE_CUDA
         // Registered GGUF records are immutable. Route copies, partitioning and
         // GPU uploads use private stage storage, so only CPU jobs need the pool
         // guard. Other formats retain serialization during lazy registration.
@@ -9778,7 +9719,6 @@ namespace fastllm {
         // Private per-stage storage must outlive the CPU lock: a preceding
         // stage can still be uploading its pinned buffers or reducing on CUDA.
         if (numasMoePipelineWorkspace >= 0) workspace = 2 + numasMoePipelineWorkspace;
-#endif
         FastllmMoeDataManagerNumas &fastllmMoeDataManagerNumas =
             GetNumasMoeRuntimeWorkspace(workspace);
         const NumasMoeAssistConfig &assistConfig = GetNumasMoeAssistConfig();
@@ -9788,7 +9728,6 @@ namespace fastllm {
         Data *inputPtr = nullptr;
         Data *indexPtr = nullptr;
         Data *scorePtr = nullptr;
-#ifdef USE_CUDA
         std::unique_ptr<Data> pinnedInputAlias;
         std::unique_ptr<Data> pinnedIndexAlias;
         std::unique_ptr<Data> pinnedScoreAlias;
@@ -9890,13 +9829,11 @@ namespace fastllm {
                 FastllmCudaEventRecordCurrentThread(sourceReadyEvent);
                 FastllmCudaStreamWaitEvent(inputCopyStream, sourceReadyEvent);
                 FastllmCudaStreamWaitEvent(routeCopyStream, sourceReadyEvent);
-#ifndef USE_ROCM
                 // Concurrent bulk expert H2D and activation D2H can contend
                 // on the host link. Keep routing/GPU submission independent;
                 // only the large CPU input waits on the prefetch stream.
                 if (independentGpuPrep && inputOnCuda)
                     FastllmCudaWaitMoeGGUFHostPrefetch(inputCopyStream);
-#endif
                 if (inputOnCuda) {
                     assistSourceEvent = sourceReadyEvent;
                     assistHostReadyEvent = fastllmMoeDataManagerNumas.
@@ -9958,7 +9895,6 @@ namespace fastllm {
                     "FASTLLM_NUMAS_MOE_DISABLE_ASYNC_DECODE_OUTPUT") ==
                     nullptr;
         }
-#endif
         if (inputPtr == nullptr) {
             inputPtr = GetCpuTensor(rawInput, cpuInput, "input");
         }
@@ -9972,13 +9908,11 @@ namespace fastllm {
         Data &score = *scorePtr;
         Data &input = *inputPtr;
         auto waitForCpuInput = [&]() {
-#ifdef USE_CUDA
             if (inputCopyPending) {
                 if (deferHostInput) enqueueHostInput();
                 FastllmCudaStreamSynchronize(inputCopyStream);
                 inputCopyPending = false;
             }
-#endif
         };
         auto ensureCpuOutput = [&]() {
             if (output.dataDevice != DataDevice::CPU ||
@@ -10079,7 +10013,6 @@ namespace fastllm {
                 break;
             }
         }
-#ifdef USE_CUDA
         if (profileDetail) {
             std::vector<NumasMoeCudaInputReplica> traceReplicas =
                 GetNumasMoeCudaInputReplicas(rawInput);
@@ -10094,7 +10027,6 @@ namespace fastllm {
                 traceReplicas.size(), mixedActiveTypes);
             fflush(stdout);
         }
-#endif
         const bool fp8EagerMode = intParams.count("fp8EagerMode") && intParams.at("fp8EagerMode");
         if (mixedActiveTypes || fp8EagerMode) {
             std::unordered_set<int> activeExperts(
@@ -10120,7 +10052,6 @@ namespace fastllm {
         if (input.dims[0] < kNumasMoeGpuPrefillMinRows) {
             waitForCpuInput();
             Data *cpuOutput = &output;
-#ifdef USE_CUDA
             std::unique_ptr<Data> pinnedDecodeOutputAlias;
             if (returnDecodeOutputToCuda) {
                 uint8_t *pinnedOutput =
@@ -10132,7 +10063,6 @@ namespace fastllm {
                 pinnedDecodeOutputAlias->strides = output.strides;
                 cpuOutput = pinnedDecodeOutputAlias.get();
             } else
-#endif
             {
                 ensureCpuOutput();
             }
@@ -10868,7 +10798,6 @@ namespace fastllm {
                 }
             }
             }
-#ifdef USE_CUDA
             if (returnDecodeOutputToCuda) {
                 output.ToDevice(
                     DataDevice::CUDA,
@@ -10884,7 +10813,6 @@ namespace fastllm {
                 fastllmMoeDataManagerNumas.RecordDecodeOutputCopy(
                     cudaDeviceId);
             }
-#endif
         } else {
             int bs = input.dims[0];
             int m = weightsBatch / 2 - 1; // num experts
@@ -10905,7 +10833,6 @@ namespace fastllm {
             int expertLimit = moeConfig.GetExpertLimit();
             bool hasExpertLimitOverride = moeConfig.HasExpertLimitOverride();
             bool gpuPrefill = moeConfig.GetGpuPrefill();
-#ifdef USE_CUDA
             std::vector<NumasMoeCudaInputReplica> cudaInputReplicas =
                 GetNumasMoeCudaInputReplicas(rawInput);
             // 输入延迟搬运的目标卡；worker 线程负责把数据搬上去。
@@ -10965,9 +10892,6 @@ namespace fastllm {
             if (cudaInputReplicas.empty()) {
                 gpuPrefill = false;
             }
-#else
-            gpuPrefill = false;
-#endif
             if (gpuPrefill && !CanUseCudaMoePrefill(input.dataType, weights, weightsBatch)) {
                 gpuPrefill = false;
             }
@@ -10978,11 +10902,7 @@ namespace fastllm {
                     "[Fastllm] NUMA MoE decision layer=%d gpu_prefill=%d "
                     "replicas=%zu\n",
                     layer, gpuPrefill,
-#ifdef USE_CUDA
                     cudaInputReplicas.size()
-#else
-                    (size_t)0
-#endif
                 );
                 fflush(stdout);
             }
@@ -11004,7 +10924,6 @@ namespace fastllm {
             }
             std::vector<bool> residentExperts(m+1, false);
             bool allCacheOwners = false;
-#ifdef USE_CUDA
             std::vector<std::vector<uint8_t>> residentByDevice(
                 cudaInputReplicas.size(), std::vector<uint8_t>(m+1, 0));
             std::vector<int> cacheOwnerRanks(cudaInputReplicas.size(), 0);
@@ -11023,14 +10942,12 @@ namespace fastllm {
                     if (!view.sharedWeights) {
                         bool groupedSupported = false;
                         if (view.weightType == DATA_GGUF_FORMAT) {
-#ifndef USE_ROCM
                             if (nativeGlm) groupedSupported = fastllm_gguf_mmq::Glm5GroupedWorkspaceBytes(
                                 view.gateType, view.downType, bs, view.hidden, view.inter, m, topk) != 0;
                             else if (deepSeekV4Mode && activationQuantBlock == 32)
                                 groupedSupported = FastllmCudaV41GGUFStreamedSupported(
                                     view.gateType, view.downType, bs, view.hidden, view.inter, m, topk);
                             else
-#endif
                             groupedSupported = FastllmCudaMoeGGUFGroupedWorkspaceBytes(view.gateType,
                                 view.downType, bs, view.hidden, view.inter, m, topk) != 0;
                         }
@@ -11055,7 +10972,6 @@ namespace fastllm {
                     std::set<int>(cacheOwnerRanks.begin(), cacheOwnerRanks.end()).size() == cudaInputReplicas.size();
             }
             const bool groupedFp8 = deferHostInput && allCacheOwners;
-#endif
             // Feed back whole parallel calls, keyed by the actual weight formats
             // and CPU geometry. Mixed GGUF layers must not share a synthetic
             // single-expert curve simply because their matrix sizes match.
@@ -11089,7 +11005,6 @@ namespace fastllm {
             // Respect an explicit FT_EXPERT_LIMIT override and skip the dynamic
             // CPU/GPU expert split benchmark in that case.
             if (gpuPrefill && !hasExpertLimitOverride) {
-#ifdef USE_CUDA
                 // Prefer actual parallel-call timings. Native formats retain
                 // synthetic calibration until full calls provide CPU samples:
                 // their fixed output-preparation cost dominates a tiny probe.
@@ -11147,7 +11062,6 @@ namespace fastllm {
                             (int)cudaInputReplicas.size()
                         );
                 }
-#endif
             }
             phaseLap(phaseLimitMs);
             // 根据 expertLimit 阈值生成 cpuExperts / gpuExperts 集合
@@ -11167,7 +11081,6 @@ namespace fastllm {
                 gpuExperts.erase(e);
                 cpuExperts.insert(e);
             }
-#ifdef USE_CUDA
             // A tiny CPU partition still transfers two entire activations.
             // Compare against the busiest owner, as the GPUs stage their
             // cold weights concurrently on independent copy streams.
@@ -11182,7 +11095,6 @@ namespace fastllm {
                     cpuExperts.clear();
                 }
             }
-#endif
             // Keep device/CPU partial sums in FP32. Casting each partition to
             // BF16 makes the numerical result depend on the adaptive split.
             // The native V4.1 path already rounds each expert before reduction.
@@ -11198,7 +11110,6 @@ namespace fastllm {
                 partialOutput.Resize(output.dims);
             }
             uint8_t *cpuOutputPinned = nullptr;
-#ifdef USE_CUDA
             int gpuId = -1;
             std::vector<std::unordered_set<int> > gpuExpertSets;
             std::vector<size_t> gpuExpertLoads;
@@ -11493,21 +11404,16 @@ namespace fastllm {
                 }
             }
             phaseLap(phasePrepMs);
-#endif
             auto runCpuPrefill = [&] {
-#ifdef USE_CUDA
                 if (!deferHostInput || !cpuExperts.empty())
-#endif
                 waitForCpuInput();
                 if (!gpuPrefill || gpuExperts.empty()) {
                     ensureCpuOutput();
                 }
                 if (!cpuExperts.empty()) {
-#ifdef USE_CUDA
                     if (gpuPrefill && !gpuExperts.empty()) {
                         cpuOutputPinned = fastllmMoeDataManagerNumas.EnsurePinnedOutput(partialOutput.GetBytes());
                     }
-#endif
                     const auto cpuExpertStart = speedTracker
                         ? std::chrono::steady_clock::now()
                         : std::chrono::steady_clock::time_point{};
@@ -11527,7 +11433,6 @@ namespace fastllm {
                                 std::chrono::steady_clock::now() -
                                 cpuExpertStart).count());
                     }
-#ifdef USE_CUDA
                     // CPU partial 直接写入 pinned buffer，再异步搬到复用的 GPU staging buffer。
                     if (gpuPrefill && !gpuExperts.empty() && cpuOutputPinned != nullptr) {
                         FastllmCudaSetDevice(gpuId);
@@ -11538,11 +11443,9 @@ namespace fastllm {
                             cpuOutputStaging, cpuOutputPinned, outputBytes, cpuOutputCopyStream
                         );
                     }
-#endif
                 }
                 phaseLap(phaseCpuMs);
             };
-#ifdef USE_CUDA
             if (!prefillGpuTasks.empty()) {
                 // Keep the NUMA pool and its placement context on the caller.
                 // GPU workers retain their per-thread CUDA streams across layers.
@@ -11568,9 +11471,7 @@ namespace fastllm {
                     std::rethrow_exception(error);
                 }
             } else
-#endif
             runCpuPrefill();
-#ifdef USE_CUDA
             if (gpuPrefill && !gpuExperts.empty()) {
                 // CPU jobs have joined, and the remaining operations use only
                 // this stage's private staging and its exclusively owned GPU.
@@ -11639,7 +11540,6 @@ namespace fastllm {
                 // the persistent FP32 scratch, including an all-GPU split.
                 fastllmMoeDataManagerNumas.RecordDecodeOutputCopy(gpuId);
             }
-#endif
             phaseLap(phaseReduceMs);
             if (profileDetail) {
                 printf(

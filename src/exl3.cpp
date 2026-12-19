@@ -1,9 +1,7 @@
 #include "exl3.h"
 #include "devices/cpu/computeutils.h"
 #include "utils.h"
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
 #include <array>
 #include <cmath>
 #include <cstring>

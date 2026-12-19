@@ -6,9 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#ifndef _WIN32
 #include <dlfcn.h>
-#endif
 
 namespace fastllm {
     // Fixed eight-lane, four-way cascade reduction, following PyTorch's CPU
@@ -86,7 +84,6 @@ namespace fastllm {
 #endif
         void (*sqrt)(int, const float *, float *, int64_t) = nullptr;
         V41ReferenceCPUMath() {
-#ifndef _WIN32
             const char *path = std::getenv("FASTLLM_DEEPSEEK_V41_BLAS_LIBRARY");
             if (!path || !*path)
                 return;
@@ -101,7 +98,6 @@ namespace fastllm {
             log1p = reinterpret_cast<Unary>(dlsym(handle, "Sleef_log1pf8_u10avx2"));
 #endif
             sqrt = reinterpret_cast<decltype(sqrt)>(dlsym(handle, "vmsSqrt"));
-#endif
         }
         float Exp(float value) const {
 #if (defined(__AVX512F__) || defined(__AVX2__)) && !defined(_WIN32)

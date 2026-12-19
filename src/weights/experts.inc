@@ -1,8 +1,8 @@
 // Included beside the checkpoint metadata and placement policy in model.cpp.
 // Each source must be a unique writer, already in the requested on-device type.
-// Other formats, TP, adapters and CPU experts keep their original import path.
+// Other formats, TP, adapters and NUMA experts keep their original import path.
 template<class Mapping>
-static void LoadResidentExperts(basellm &model, SafeTensors &files, const Mapping &mapping,
+static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mapping &mapping,
                                 std::vector<std::string> &names, int workers) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
@@ -10,17 +10,47 @@ static void LoadResidentExperts(basellm &model, SafeTensors &files, const Mappin
     std::unordered_set<std::string> consumed;
     std::vector<q4::io::Slice> slices;
     uint64_t total = 0;
+    std::vector<Data *> toPack;
+    std::vector<std::string> staged;
+    const bool single = model.deviceMap.size() == 1 && !IsThreadTensorParallelLoadEnabled();
+    size_t pendingBytes = 0;
+    auto publish = [&] {
+        q4::io::read(slices, workers, 0);
+        slices.clear();
+        // The hybrid expert cache may take ownership of the final CPU slab.
+        // Publish complete matrices only after the read barrier.
+        for (const auto &key : staged) model.OnWeightLoaded(key, {});
+        staged.clear();
+        pendingBytes = 0;
+    };
+    FastllmCudaSetDevice(0);
+    const bool tiled = FastllmCudaRuntimeArch() == 120;
     const bool compact = FastllmCudaNVFP4E4M3GroupedMoeSupported(0);
     auto push = [&](const SafeTensorItem &item, void *dst, bool gpu) {
         slices.push_back({item.fileName, item.data_offsets[0], item.bytes, dst, gpu});
         total += item.bytes;
+        pendingBytes += item.bytes;
     };
     auto find = [&](const std::string &key) -> const SafeTensorItem * {
         auto it = files.itmeDict.find(key);
         return it == files.itmeDict.end() ? nullptr : &it->second;
     };
-    FastllmCudaSetDevice(0);
     for (const auto &name : names) {
+        if (model.ngramDevice != "disk" && model.ngramWeights.count(name)) {
+            const auto *src = find(name);
+            const auto it = mapping.find(name);
+            if (!src || !weights.count(name) || it == mapping.end() ||
+                it->second.size() != 1 || it->second.front().first != name) continue;
+            auto &w = weights.at(name);
+            if (w.dataDevice != DataDevice::CPU || w.dims != src->intShape ||
+                w.GetBytes() != src->bytes ||
+                !((src->dtype == "F8_E4M3" && w.dataType == FP8_E4M3) ||
+                  (src->dtype == "BF16" && w.dataType == BFLOAT16))) continue;
+            w.Allocate(false);
+            push(*src, w.cpuData, false);
+            consumed.insert(name);
+            continue;
+        }
         if (name.find(".mlp.experts.") == std::string::npos || name.rfind("mtp.", 0) == 0)
             continue;
         const bool merge = StringEndWith(name, ".gate_proj.weight");
@@ -28,13 +58,14 @@ static void LoadResidentExperts(basellm &model, SafeTensors &files, const Mappin
         const std::string base = name.substr(0, name.size() - strlen("gate_proj.weight"));
         const std::string output = merge ? base + "gateup_proj.weight" : name;
         auto destination = GetSpecialWeightSelectedDevice(&model, output);
-        if ((destination != "cuda:0" && destination != "cuda") ||
-            model.ShouldDelaySpecialWeightCudaMove(output)) continue;
+        const bool host = destination == "cpu" && single;
+        if (!host && ((destination != "cuda:0" && destination != "cuda") ||
+                      model.ShouldDelaySpecialWeightCudaMove(output))) continue;
         if (merge && (weights.count(output) || mapping.count(output))) continue;
         if (!weights.count(name)) continue;
         auto &w = weights.at(name);
         const auto type = w.dataType;
-        const bool fp4 = type == NVFP4_BLOCK_16_E4M3 && compact;
+        const bool fp4 = type == NVFP4_BLOCK_16_E4M3 && (host || (compact && tiled));
         const bool fp8 = type == FP8_E4M3;
         if (!fp4 && !fp8 && type != BFLOAT16 && type != FLOAT16) continue;
         if (w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] <= 0) continue;
@@ -87,28 +118,51 @@ static void LoadResidentExperts(basellm &model, SafeTensors &files, const Mappin
             out.blockM = fp4 ? 16 : 128;
             out.scales.resize(floats * count);
         }
-        out.dataDevice = DataDevice::CUDA;
-        out.dataDeviceIds = {0};
-        out.cudaRepackSource = fp4;
+        if (!host) {
+            out.dataDevice = DataDevice::CUDA;
+            out.dataDeviceIds = {0};
+        } else {
+            out.dataDevice = DataDevice::CPU;
+            staged.push_back(output);
+        }
+        if (fp4 && !host) {
+            // The final allocation also holds one FP32 multiplier per tile.
+            out.dataType = NVFP4_BLOCK_16_S884_E4M3;
+            out.UpdateUnitSize();
+            toPack.push_back(&out);
+        }
         out.Allocate(false);
-        auto *dst = static_cast<unsigned char *>(out.cudaData);
+        auto *dst = host ? out.cpuData : static_cast<unsigned char *>(out.cudaData);
         for (int i = 0; i < count; ++i) {
             const auto &p = part[i];
-            push(*p.data, dst + i * raw, true);
-            if (p.scale) push(*p.scale, dst + count * raw + i * scales, true);
+            push(*p.data, dst + i * raw, !host);
+            if (p.scale) push(*p.scale, dst + count * raw + i * scales, !host);
             if (p.factor) push(*p.factor, out.scales.data() + i * floats, false);
             consumed.insert(keys[i]);
             if (merge) weights.erase(keys[i]);
         }
+        // Bound temporary host residency when the exchange cache consumes
+        // and retires matrices. Keep the single-GPU path in one sorted plan.
+        if (host && pendingBytes >= (size_t(4) << 30)) publish();
     }
-    if (slices.empty()) return;
-    const auto t1 = Clock::now();
-    q4::io::read(slices, workers, 0);
+    if (!total) return;
+    publish();
+    std::vector<q4::io::Planar> jobs;
+    for (auto *w : toPack)
+        jobs.push_back({static_cast<uint8_t *>(w->cudaData), w->dims[0], w->dims[1],
+                        w->scales.front(), w->scales.back()});
+    if (q4::io::packExperts(jobs)) {
+        for (auto *w : toPack) w->scales.clear();
+    } else {
+        for (auto *w : toPack) {
+            w->dataType = NVFP4_BLOCK_16_E4M3;
+            w->UpdateUnitSize();
+        }
+    }
     const auto t2 = Clock::now();
     names.erase(std::remove_if(names.begin(), names.end(), [&](const auto &n) {
         return consumed.count(n) || IsSafeTensorQuantAuxTensorName(files, n);
     }), names.end());
-    fprintf(stderr, "q4 expert import tensors=%zu MiB=%.1f workers=%d plan=%.3f transfer=%.3f\n",
-            consumed.size(), total / 1048576., workers, std::chrono::duration<double>(t1-t0).count(),
-            std::chrono::duration<double>(t2-t1).count());
+    fprintf(stderr, "q4 direct import tensors=%zu MiB=%.1f workers=%d seconds=%.3f\n",
+            consumed.size(), total / 1048576., workers, std::chrono::duration<double>(t2-t0).count());
 }

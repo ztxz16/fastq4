@@ -1,4 +1,4 @@
-#include "../ernie55/dispatch.h"
+#include "cutlass-dispatch.h"
 #include "devices/cuda/fastllm-cuda-launch.cuh"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
 #include "devices/cuda/fastllm-kernel-benchmark.cuh"
@@ -35,7 +35,6 @@
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "../fastllm-hybrid-prefill.cuh"
 #include "../fastllm-gguf-dequant.cuh"
-#ifndef USE_ROCM
 #include "../fastllm-mxfp4-math.cuh"
 #include "fastllm-nvfp4-s884.cuh"
 #ifndef CUDA_NO_TENSOR_CORE
@@ -43,7 +42,6 @@
 #endif
 #include "fastllm-fp8-block-sm70.cuh"
 #include "qwen4-projection-sm70.cuh"
-#endif
 
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
@@ -126,13 +124,11 @@ __global__ void FastllmQuantizeLinearWeightFP8E4M3Block128Kernel(
 
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
         const fastllm::Data &input, fastllm::Data &output) {
-#ifndef USE_ROCM
     if (input.cudaHeadStorage && fastllm::qwen4::IsCompactHead(input)) {
         if (&input == &output || FastllmCudaGraphIsCapturingFast()) return false;
         fastllm::Data dense(input);
         return FastllmCudaQuantizeLinearWeightFP8E4M3Block128(dense, output);
     }
-#endif
     if (input.dataDevice != fastllm::DataDevice::CUDA ||
         input.cudaData == nullptr || input.dims.size() != 2 ||
         input.dims[0] <= 0 || input.dims[1] <= 0 ||
@@ -462,13 +458,11 @@ static cudaError_t FastllmQuantizeGgufDraftHead(const fastllm::Data &input,
 bool FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(
         const fastllm::Data &input, fastllm::Data &output,
         const std::vector<int> &selectedRows) {
-#ifndef USE_ROCM
     if (input.cudaHeadStorage && fastllm::qwen4::IsCompactHead(input)) {
         if (&input == &output || FastllmCudaGraphIsCapturingFast()) return false;
         fastllm::Data dense(input);
         return FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(dense, output, selectedRows);
     }
-#endif
     const bool int4Input = input.dataType == fastllm::DataType::INT4 ||
         input.dataType == fastllm::DataType::INT4_NOZERO ||
         input.dataType == fastllm::DataType::INT4_GROUP;
@@ -913,7 +907,6 @@ __device__ __forceinline__ void FastllmDequantFp8E4M3x16(uint4 bw, half2 Bv[8]) 
     FastllmDequantFp8E4M3x4(bw.w, Bv[6], Bv[7]);
 }
 
-#ifndef USE_ROCM
 // SM70 projection tiles are contiguous in groups of 8 (input) or 32
 // (output) channels. Conversion, transfer and prefill use the same map.
 namespace fastllm::qwen4 {
@@ -976,7 +969,6 @@ static __global__ void ProjectionPanel(const uint4 *codes, const float *scales, 
 template void ReorderProjection<true>(const void *, void *, size_t, int, cudaStream_t);
 template void ReorderProjection<false>(const void *, void *, size_t, int, cudaStream_t);
 } // namespace fastllm::qwen4
-#endif
 
 // Warp MultiRow GEMV: each warp owns ROWS consecutive output channels and
 // reuses the same activation tile across those rows (cuts A traffic ~ROWS×).
@@ -1163,7 +1155,6 @@ FastllmGemvHalfFP8E4M3KernelWarpMultiRowBlock128(const half * __restrict__ A, co
     }
 }
 
-#ifndef USE_ROCM
 // Two warps keep the original FP32 reduction order. Exchange the first
 // pair of partials in shared memory, then finish inside a single warp.
 template<int Rows>
@@ -1228,10 +1219,8 @@ void Sm70Fp8HeadKernel(const float *input, const uint8_t *weights,
             output[(r % Rows) * cols + col + r / Rows] = sums[r] * 0x1p120f + (bias ? bias[col + r / Rows] : 0.f);
     }
 }
-#endif
 
 void LaunchFastllmGemmFp32FP8E4M3(float *input, uint8_t *weight, float *output, float *bias, float *scales, int n, int m, int k, int blockM, int blockK) {
-#ifndef USE_ROCM
     if (m == 2048 && k >= 32768 && k % 256 == 0 && blockM == 128 && blockK == 128 &&
         uintptr_t(input) % alignof(float4) == 0 && uintptr_t(weight) % alignof(uint32_t) == 0 &&
         FastllmCudaRuntimeArch() == 70) {
@@ -1242,7 +1231,6 @@ void LaunchFastllmGemmFp32FP8E4M3(float *input, uint8_t *weight, float *output, 
             case 8: Sm70Fp8HeadKernel<8><<<k / 8, 128>>>(input, weight, output, bias, scales, k); return;
         }
     }
-#endif
     if (n == 1) {
         FastllmGemvFP8E4M3Kernel1MultiRow<64, 1> <<< k, 64 >>>(input, weight, output, bias, scales, m, k, blockM, blockK);
     } else if (n == 2) {
@@ -2137,15 +2125,10 @@ static void FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(fastllm::Data &weight, cons
 // A tiled graph weight carries the original FP32 scales. It must not enter
 // TurboMind's in-place path, which expects a different layout and FP16 scales.
 bool FastllmCudaIsTiledProjection(const fastllm::Data &w) {
-#ifndef USE_ROCM
     return w.IsRepacked && w.dataType == fastllm::FP8_E4M3 &&
            fastllm::sm75::StoredLayout(w.cudaData) == fastllm::sm75::Layout::Fp8Projection;
-#else
-    return false;
-#endif
 }
 
-#ifndef USE_ROCM
 // Only owning weights with the standard FP32 scale/bias slots are tiled.
 // Their auxiliary pointers belong to the old device and cannot follow a move.
 void FastllmCudaReleaseTiledProjection(fastllm::Data &w, bool restore) {
@@ -2158,7 +2141,6 @@ void FastllmCudaReleaseTiledProjection(fastllm::Data &w, bool restore) {
     w.extraCudaData.clear();
     w.extraCudaHalfData.clear();
 }
-#endif
 
 namespace {
 
@@ -2179,7 +2161,6 @@ struct ProjectionCodes {
     ~ProjectionCodes() { if (scratch) FastllmCudaFree(scratch); }
 
     void *get(const fastllm::Data &w) {
-#ifndef USE_ROCM
         if (FastllmCudaIsTiledProjection(w)) {
             scratch = FastllmCudaMalloc(w.GetBytes());
             if (!scratch) throw std::runtime_error("SM70 FP8 projection scratch unavailable");
@@ -2189,7 +2170,6 @@ struct ProjectionCodes {
             if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
             return scratch;
         }
-#endif
         return w.cudaData;
     }
 };
@@ -2560,7 +2540,6 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
         for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
             int kc = std::min(maxRowsPerChunk, k - kOff);
             auto *codes = static_cast<uint8_t *>(weight.cudaData) + size_t(kOff) * m;
-#ifndef USE_ROCM
             if (FastllmCudaIsTiledProjection(weight)) {
                 const int blocks = kc * m / 4096;
                 const auto *src = reinterpret_cast<const uint4 *>(codes);
@@ -2576,7 +2555,6 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data
                     fastllm::qwen4::ProjectionPanel<1024><<<blocks, 256, 0, cudaStreamPerThread>>>(
                         src, scales, cudaFp16Weight, multiplier);
             } else
-#endif
             if (voltaBlockGemm) {
                 FastllmUnpackScaledFp8Half<true><<<kc, 256>>>(
                     reinterpret_cast<const uint32_t *>(codes), cudaScales + size_t(kOff / 128) * ms,
@@ -2918,7 +2896,6 @@ __device__ __forceinline__ float GemvCompensatedReduce64(float sum, float other,
     return sum;
 }
 
-#ifndef USE_ROCM
 // Decode two weights using the same sign/exponent placement and power-of-two
 // scaling as RegisterRows, including its handling of reserved byte patterns.
 __device__ __forceinline__ float2 GemvBlock32DecodePair(uint16_t codes) {
@@ -2969,7 +2946,6 @@ __global__ void FastllmGemvBf16Block32SplitLoad(const __nv_bfloat16 *__restrict_
         }
     }
 }
-#endif
 
 // Group output channels without serializing their two 32-thread partials.
 // The input traversal, FMA order and compensated 64-thread reduction match
@@ -3116,21 +3092,6 @@ static void LaunchFastllmGemmBF16FP8E4M3SmallBatch(
         blockK > 0 && (blockK & (blockK - 1)) == 0 &&
         CanVectorizeBf16Fp8Rows(input, weight, m, blockM);
     if (alignedPowerOfTwoBlocks) {
-        if constexpr (PART == 4) {
-            // Overlap consecutive loads on the SM120 block-128 projections
-            // without changing any dot product or compensated reduction.
-            if (fastllm::ernie55::ScopedDispatch::Active() && FastllmCudaRuntimeArch() == 120) {
-                if (blockM == 128 && blockK == 128 &&
-                    (m == 2048 || m == 4096) && (k == 2048 || k == 4096)) {
-                    FastllmGemvBF16FP8E4M3KernelRegisterRows<2, PART, true, float, 4, true>
-                        <<<k / 2, 128>>>(input, weight, output, bias, scales, m, k, blockM, blockK);
-                } else {
-                    FastllmGemvBF16FP8E4M3KernelRegisterRows<2, PART, true, float, 1, true>
-                        <<<(k + 1) / 2, 128>>>(input, weight, output, bias, scales, m, k, blockM, blockK);
-                }
-                return;
-            }
-        }
         if constexpr (PART == 2 || PART == 3) {
             // Short batches benefit from parallel input traversal with the
             // existing per-channel block layout.
@@ -3254,7 +3215,6 @@ void LaunchFastllmGemmBF16FP8E4M3(__nv_bfloat16 *input, uint8_t *weight, __nv_bf
         return;
     }
 
-#ifndef USE_ROCM
     if (n == 1 && m == 4096 && blockM == 32 && blockK == 1 && k >= 512 && k <= 4096 &&
             k % 2 == 0 && reinterpret_cast<uintptr_t>(input) % alignof(uint4) == 0 &&
             reinterpret_cast<uintptr_t>(weight) % alignof(uint2) == 0) {
@@ -3264,7 +3224,6 @@ void LaunchFastllmGemmBF16FP8E4M3(__nv_bfloat16 *input, uint8_t *weight, __nv_bf
             return;
         }
     }
-#endif
 
     const bool exactBatch = n > 1 && n < fastllm::FastllmCudaGetLinearExactBatchThreshold();
     // The aligned MXFP8 small-row kernels reuse each weight across tokens
@@ -3500,16 +3459,6 @@ extern "C" bool FastllmCudaBFloat16FP8ReplicatedRowSlice(
 
 static thread_local const FastllmCudaNvfp4Scope *nvfp4Scope = nullptr;
 
-namespace {
-const fastllm::kernels::Family fp8ProjectionFamily{1,"linear.fp8.bf16",__DATE__ " " __TIME__,{
-    {"cuda.projection.native",json11::Json::object{{"backend","cuda"},{"description","Existing FP8 CUDA implementation"},{"format","FP8_E4M3 block32 -> BF16"},{"graph",true}}},
-    {"cuda.projection.triton",json11::Json::object{{"backend","triton"},{"sm",json11::Json::array{120,121}},{"rows",json11::Json::array{2,16}},
-        {"description","Small FP8 projection"},{"parameters",json11::Json::object{{"warps",4},{"stages",3},{"block_n","32 or 64 by specialization"}}},{"graph",true}}},
-    {"cuda.projection.triton.batch32",json11::Json::object{{"backend","triton"},{"sm",json11::Json::array{120,121}},{"description","Row-tiled FP8/BF16 projection; arbitrary logical rows"},{"parameters",json11::Json::object{{"block_m",32},{"warps",4},{"stages",3}}},{"graph",true}}},
-    {"cuda.projection.triton.batch64",json11::Json::object{{"backend","triton"},{"sm",json11::Json::array{120,121}},{"description","Row-tiled FP8/BF16 projection; arbitrary logical rows"},{"parameters",json11::Json::object{{"block_m",64},{"warps",4},{"stages",3}}},{"graph",true}}}
-}};
-const bool fp8ProjectionRegistered=[] {fastllm::kernels::Register(&fp8ProjectionFamily);return true;}();
-}
 
 // Each warp computes a small panel of outputs. A 128-bit load supplies
 // eight consecutive BF16 activations, following the single-row K reduction.
@@ -3829,32 +3778,6 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
     }
 #endif
 
-    if (fastllm::kernels::Enabled() && bias.dims.empty() && weight.blockM == 32 && weight.blockK == 32 &&
-            input.cudaData == cudaInput && output.cudaData == cudaOutput && !weight.IsRepacked) {
-        struct Context { const fastllm::Data &input; fastllm::Data &weight; const fastllm::Data &bias;
-            fastllm::Data &output; int rows,inner,columns;
-            static bool Run(void *p,int impl) {
-                auto &c=*static_cast<Context *>(p);
-                if(impl>0)return fastllm::TryCudaTritonSmallProjectionCandidate(c.input,c.weight,c.output,1,true,impl==1?0:impl==2?32:64);
-                return FastllmCudaBFloat16MatMulFP8E4M3(c.input,c.weight,c.bias,c.output,c.rows,c.inner,c.columns);
-            }
-            static std::string Unsupported(void *p,int impl) {
-                auto &c=*static_cast<Context *>(p);
-                if(!impl)return "";
-                if(c.inner%32||c.columns%32)return "requires complete 32-element blocks";
-                return fastllm::kernels::TritonSupport(c.rows,impl==1?16:INT_MAX,"FASTLLM_CUDA_TRITON_SMALL_PROJECTION");
-            }
-        } context{input,weight,bias,output,n,m,k};
-        fastllm::kernels::Signature signature{{1,FastllmCudaGetDevice(),FastllmCudaRuntimeArch(),n,k,m,1,32,32,0,0,0}};
-        fastllm::kernels::CudaCase benchmark{&context,Context::Run,Context::Unsupported,cudaOutput,size_t(n)*k,true};
-        const int selected=fastllm::kernels::SelectCuda(fp8ProjectionFamily,signature,benchmark);
-        if(selected>=0) {
-            fastllm::kernels::Bypass bypass;
-            const bool ok=fastllm::kernels::LaunchCuda(fp8ProjectionFamily,benchmark,selected);
-            FastllmCudaFinishInput(input,cudaInput);FastllmCudaFinishOutput(output,cudaOutput);
-            return ok;
-        }
-    }
 
     // Reuse a block-32 layout only when an explicit backend prepared it.
     // Generic linear must not create a permanent Marlin copy on the first
@@ -3867,11 +3790,6 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
         return true;
     }
 
-    if (!FastllmCudaIsTiledProjection(weight) && bias.dims.empty() && fastllm::TryCudaTritonSmallProjection(input, weight, output)) {
-        FastllmCudaFinishInput(input, cudaInput);
-        FastllmCudaFinishOutput(output, cudaOutput);
-        return true;
-    }
 
     // See the FP32 adapter above: this path is only needed if a caller reuses
     // an FP16-repacked weight with BF16 activations later in its lifetime.
@@ -5806,7 +5724,6 @@ __global__ void FastllmCudaNVFP4Block162BFloat16Kernel(uint8_t *a, __nv_bfloat16
     }
 }
 
-#ifndef USE_ROCM
 __device__ __forceinline__ float2 FastllmNvfp4ByteToFloat2(unsigned q) {
     const unsigned lut = __byte_perm(0x3e3c3800u, 0x46444240u, q & 0x77u);
     const unsigned halves = __byte_perm(lut, 0u, 0x1404u) |
@@ -5859,7 +5776,6 @@ __global__ void FastllmCompactPrefillUnpack(const uint8_t *__restrict__ input,
         *reinterpret_cast<uint4 *>(output + size_t(row) * width + col) = decoded.vector;
     }
 }
-#endif
 
 // E2M1 times an E4M3 block scale fits exactly in BF16. Apply the remaining
 // per-row tensor scale to the FP32 dot product before its only BF16 rounding.
@@ -5948,7 +5864,6 @@ static bool FastllmCudaEnsureNVFP4Sm70TurboMindLayout(
     return true;
 }
 
-#ifndef USE_ROCM
 // Packed stripes interleave 32 output channels. Transpose one stripe in
 // shared memory for coalesced stores into the standard [channels, K] panel.
 static __global__ void FastllmSm70UnpackNvfp4PrefillPanel(
@@ -5999,7 +5914,6 @@ static bool FastllmSm70Nvfp4Prefill(const uint32_t *codes, const half *input, ha
     FastllmReleaseDequantScratch(panel, owned);
     return true;
 }
-#endif
 
 static bool FastllmCudaTryNVFP4Sm70TurboMind(
         const fastllm::Data &input, fastllm::Data &weight,
@@ -6016,7 +5930,6 @@ static bool FastllmCudaTryNVFP4Sm70TurboMind(
     half *cudaInput = static_cast<half *>(FastllmCudaPrepareInput(input));
     half *cudaOutput = static_cast<half *>(FastllmCudaPrepareOutput(output));
     bool launched = false;
-#ifndef USE_ROCM
     // TurboMind still wins for plain projections that fit its small-row tile.
     if (n > 16 && fastllm::s884gate::UseTiledS884(n, m, k) && reinterpret_cast<uintptr_t>(cudaInput) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(weight.cudaData) % alignof(uint32_t) == 0) {
@@ -6030,7 +5943,6 @@ static bool FastllmCudaTryNVFP4Sm70TurboMind(
         launched = FastllmSm70Nvfp4Prefill(static_cast<const uint32_t *>(weight.cudaData),
                                            cudaInput, cudaOutput, n, m, k);
     }
-#endif
     if (!launched && !fastllm::awq_sm70::GemmNvfp4(
             static_cast<const uint8_t *>(weight.cudaData), cudaInput,
             cudaOutput, n, m, k, cudaStreamPerThread)) {
@@ -6211,7 +6123,6 @@ bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm:
     return true;
 }
 
-#ifndef USE_ROCM
 // Small expert buckets reuse the decoded weight across four input rows. Each
 // warp retains the two partials of the 64-thread GEMV until its first tree sum.
 template<int Width>
@@ -6253,7 +6164,6 @@ static __global__ void PascalBlock16ExpertGemv(const half *input, const uint8_t 
             __float2half_rn(sum + (bias ? __half2float(bias[channel]) : 0.f));
     }
 }
-#endif
 
 static bool HalfMatMulCanonicalNVFP4Block16(const fastllm::Data &input, const fastllm::Data &weight,
         half *cudaBiasData, fastllm::Data &output, int n, int m, int k) {
@@ -6269,7 +6179,6 @@ static bool HalfMatMulCanonicalNVFP4Block16(const fastllm::Data &input, const fa
     const bool voltaBlockGemm = arch == 70 && n > 8 && m >= 1024 && k >= 128;
     // GP100 uses the same vector unpack. Keep its GEMV cutoff and GEMM accumulator.
     const bool vectorUnpack = voltaBlockGemm || (arch == 60 && !FastllmCudaNVFP4UseGemv(n));
-#ifndef USE_ROCM
     if (arch == 60 && FastllmCudaNVFP4UseGemv(n) && (m == 512 || m == 2048) &&
         reinterpret_cast<uintptr_t>(cudaInput) % alignof(uint2) == 0) {
         const dim3 grid((size_t(k) + 3) / 4, (n + 3) / 4);
@@ -6282,7 +6191,6 @@ static bool HalfMatMulCanonicalNVFP4Block16(const fastllm::Data &input, const fa
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
     }
-#endif
     if (FastllmCudaNVFP4UseGemv(n) && !voltaBlockGemm) {
         LaunchFastllmGemmNVFP4Block16Layout(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
             cudaBiasData, n, m, k, (int)packedBytesPerRow, planar, compactScales);
@@ -6313,13 +6221,11 @@ static bool HalfMatMulCanonicalNVFP4Block16(const fastllm::Data &input, const fa
 
     for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
         int kc = std::min(maxRowsPerChunk, k - kOff);
-#ifndef USE_ROCM
         if (vectorUnpack) {
             const auto *codes = static_cast<const uint8_t *>(weight.cudaData) + size_t(kOff) * packedBytesPerRow;
             FastllmUnpackBlock16Fp4Half<<<kc, 256>>>(reinterpret_cast<const uint32_t *>(codes),
                 reinterpret_cast<FastllmHalf4 *>(cudaFp16Weight), m);
         } else
-#endif
         {
             FastllmCudaNVFP4Block162HalfKernel<<<kc, dequantThreads>>>(
                 (uint8_t*)weight.cudaData, cudaFp16Weight, m, packedBytesPerRow, kOff, planar, compactScales);
@@ -6546,7 +6452,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
         return true;
     }
     bool useGemv = FastllmCudaNVFP4UseGemv(n);
-#ifndef USE_ROCM
     // On SM120, vectorized NVFP4->BF16 dequant + BF16 cuBLAS beats multi-row GEMV starting at n >= 8
     // (eliminating the linear GEMV spike at C=1..3 for fixed-7 draft down projections).
     if (useGemv && !compactScales && n >= 8 && (m & 15) == 0 && k >= 1024 && FastllmCudaRuntimeArch() >= 120)
@@ -6555,7 +6460,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     // Before Ampere, cuBLAS cannot run the BF16 GEMM used for larger batches.
     if (!useGemv && weight.dataType == fastllm::NVFP4_BLOCK_16 && FastllmCudaRuntimeArch() < 80)
         useGemv = true;
-#endif
     if (useGemv) {
         LaunchFastllmGemmNVFP4Block16Layout(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
             cudaBiasData, n, m, k, (int)packedBytesPerRow, planar, compactScales);
@@ -6573,7 +6477,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     const int promptRows = compactScales && nvfp4Scope && nvfp4Scope->promptRows > 0 && n % nvfp4Scope->promptRows == 0
         ? nvfp4Scope->promptRows : n;
     int panelRows = k;
-#ifndef USE_ROCM
     if (compactScales && promptRows >= 128 && promptRows <= 512 && promptRows % 64 == 0 && FastllmCudaRuntimeArch() == 120) {
         if (m == 4096 && (k == 12288 || k == 24576)) {
             panelRows = promptRows >= 256 ? 4096 : (k == 12288 ? 6144 : 8192);
@@ -6583,7 +6486,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
             panelRows = 2048;
         }
     }
-#endif
     const bool lateScale = compactScales && nvfp4Scope != nullptr;
     const FastllmNvfp4ScaleRuns *runs = nullptr;
     if (lateScale) {
@@ -6629,7 +6531,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
             h_alpha = run.scale;
             if (kOff + kc == run.endRow) ++runIndex;
         }
-#ifndef USE_ROCM
         // Four consecutive nine-byte blocks keep row headers and vector reads aligned.
         if (compactScales && m % 64 == 0) {
             if (lateScale) {
@@ -6640,7 +6541,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
                     cudaBF16Weight, m, packedBytesPerRow, kOff, nullptr);
             }
         } else
-#endif
         {
             FastllmCudaNVFP4Block162BFloat16Kernel <<< kc, dequantThreads >>>(
                 (uint8_t*)weight.cudaData,
@@ -6680,7 +6580,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     return true;
 }
 
-#ifndef USE_ROCM
 // Tile rows internally without changing dot/reduction order. This also
 // shares weight decoding across rows; request/verification size is unrestricted.
 template<int tileRows>
@@ -6717,10 +6616,8 @@ static __global__ void FastllmMxfp4BFloat16LinearSmall(
     }
 }
 
-#endif
 
 bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-#ifndef USE_ROCM
     // Ordinary CUDA weights keep their existing dispatch. Cache-owned weights
     // are repacked only after their actual (post-quantization) input is checked.
     if (weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0 &&
@@ -6731,7 +6628,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastl
             FastllmCudaSetDiskMxfp4MarlinLayout(weight, false);
         }
     }
-#endif
     FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
 
     __nv_bfloat16 *cudaBiasData = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *) weight.extraCudaHalfData[0];
@@ -6743,7 +6639,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastl
     const size_t packedBytesPerRow =
         FastllmCudaNVFP4Block16E8M0BytesPerRow(m, block32);
     if (FastllmCudaNVFP4UseGemv(n)) {
-#ifndef USE_ROCM
         if (block32 && m % 32 == 0) {
             // Use the smallest power-of-two row tile that is useful. Every
             // specialization handles arbitrary counts, including the last tile.
@@ -6755,7 +6650,6 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastl
             else { FASTLLM_MXFP4_LINEAR_TILE(4); }
 #undef FASTLLM_MXFP4_LINEAR_TILE
         } else
-#endif
         if (block32) {
             LaunchFastllmGemmNVFP4Block16<true, true>(
                 cudaInput, (uint8_t*)weight.cudaData, cudaOutput,

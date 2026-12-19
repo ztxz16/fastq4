@@ -7,9 +7,7 @@
 #include "models/qwen4_paged_cache.h"
 #include "executor.h"
 #include "utils.h"
-#ifdef USE_CUDA
 #include "fastllm-multicuda.cuh"
-#endif
 namespace fastllm {
     bool Qwen4ExpModel::TryForwardChunkedPrefill(const Data &inputIds, const Data &attentionMask,
                                                  const Data &positionIds,
@@ -17,7 +15,6 @@ namespace fastllm {
                                                  const GenerationConfig &generationConfig,
                                                  const LastTokensManager &lastTokens,
                                                  std::vector<float> *logits, int &outputToken) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         const int chunkSize = GetChunkedPrefillSize();
         if (threadTpState || threadTpRank >= 0 ||
             generationConfig.output_logits ||
@@ -207,9 +204,6 @@ namespace fastllm {
             }
             return true;
         });
-#else
-        return false;
-#endif
     }
 
 } // namespace fastllm

@@ -1,4 +1,5 @@
 #pragma once
+#include "image.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -10,10 +11,14 @@ struct Plan {
     std::string model, tokenizer, draft, mtp_file, vision, min_p = "0";
     std::string moe = "cuda:0", ngram = "disk", projection = "auto", precision = "auto";
     std::string kv = "fp16", activation = "fp16";
-    int threads = 16, chunk = 4096, context = 32768, batch = 1, tp = 1, dp = 1, mtp = 0, block = 0;
-    int resident = 0, layers = -1;
-    uint64_t experts = 0;
-    bool graph = true, prefix = false;
+    int threads = 16, chunk = 4096, context = 32768, batch = 1, tp = 1, pp = 1, ep = 1, dp = 1, mtp = 0, block = 0;
+    int patches = 0, resident = 0, layers = -1;
+    uint64_t experts = 0, target = 0;
+    std::string tune, policy, profile;
+    float gpuRatio = 0.9f;
+    uint64_t kvBytes = 0;
+    bool strictThinking = true;
+    bool graph = true, prefix = false, automatic = false;
 };
 struct Sample {
     int limit = 128, top_k = 1;
@@ -25,7 +30,7 @@ public:
     explicit Engine(const Plan &);
     ~Engine();
     void warm();
-    int launch(const std::vector<int> &, const Sample &);
+    int launch(const std::vector<int> &, const Sample &, const Images & = {});
     int fetch(int handle, int *tokens, int capacity, int *stats);
     void cancel(int handle);
 private:

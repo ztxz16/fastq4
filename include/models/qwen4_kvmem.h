@@ -4,7 +4,6 @@
 #include "kvmem.h"
 
 namespace fastllm {
-#ifdef USE_CUDA
 namespace cuda { class MappedHostBuffer; }
 // One rank of one request. Each layer keeps its own reference to the
 // allocation so prefix snapshots can outlive the request or its allocator.
@@ -106,5 +105,4 @@ private:
 inline Qwen4KvMem *Qwen4GetKvMem(const Data &cache) {
     return cache.kvMemCache ? dynamic_cast<Qwen4KvMem *>(cache.kvMemCache.get()) : nullptr;
 }
-#endif
 }

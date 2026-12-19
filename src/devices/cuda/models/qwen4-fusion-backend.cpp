@@ -32,9 +32,7 @@
 #include "utils.h"
 #include <climits>
 
-#ifndef USE_ROCM
 bool FastllmCudaQwen4FusedRouter256Top8(const void *, const void *, void *, void *, int, int, float);
-#endif
 
 namespace fastllm::qwen4 {
 bool SupportsBFloat16Reduction() { return FastllmCudaRuntimeArch() >= 80; }
@@ -97,10 +95,8 @@ bool CanFuseHyperPrefill(const Data &input, int groups) {
     if (CanUseSm120HcPrefill(input.dims[1], input.dims[2], groups, input.dataDeviceIds.front()))
         return true;
 #endif
-#ifndef USE_ROCM
     if (CanUseSm89HcPrefill(input.dims[1], input.dims[2], groups, input.dataDeviceIds.front()))
         return true;
-#endif
     return false;
 }
 
@@ -113,11 +109,9 @@ bool TryFusedHyperPrefill(const Data &input, const Data *block, const Data *prev
                           groups, eps, residual, mixed, injection, mixedHalf))
         return true;
 #endif
-#ifndef USE_ROCM
     if (TrySm89HcPrefill(input, block, previous, norm, down, up, inject,
                          groups, eps, residual, mixed, injection, mixedHalf))
         return true;
-#endif
     return false;
 }
 
@@ -157,12 +151,8 @@ bool TryFusedGdnPrefill(const Data &qkv, const Data &conv, Data &history, const 
 }
 
 DecodeFusion DecodeFusion::Current() {
-#ifdef USE_ROCM
-    return DecodeFusion(0);
-#else
     const int arch = FastllmCudaRuntimeArch();
     return DecodeFusion((arch == 75 || arch == 89) && !hasNativeFusionKernels(arch) ? 0 : arch);
-#endif
 }
 
 bool DecodeFusion::NeedsHalfProjections(const std::vector<int> &devices, DataType format) {
@@ -175,14 +165,9 @@ bool DecodeFusion::NeedsHalfProjections(const std::vector<int> &devices, DataTyp
 }
 
 bool DecodeFusion::boundedHead() const {
-#ifdef USE_ROCM
-    return false;
-#else
     return hasLocalKernels() && IsBoundedHeadEnabled();
-#endif
 }
 
-#ifndef USE_ROCM
 bool TryDecodeExpertsWithShared(const Data &input, const Data &index, const Data &score,
                                 const Data &shared, Data &output, Data &gateUp, Data &middle, Data &metadata,
                                 std::vector<Data *> &weights, int layer, bool halfReduction) {
@@ -194,19 +179,15 @@ bool TryDecodeExpertsWithShared(const Data &input, const Data &index, const Data
            FastllmCudaTrySm70DecodeAddShared(
                 input, index, score, shared, output, gateUp, middle, metadata, weights.data(), count, layer, halfReduction);
 }
-#endif
 
 void PrepareTpExpert(Data &weight, const std::string &name, const std::vector<int> &devices,
                      bool expertParallel, bool directMemory) {
-#ifndef USE_ROCM
     // Pack before splitting output tiles and scales. EP keeps complete experts.
     if (!expertParallel) FastllmCudaPackSm70Nvfp4Expert(weight, "qwen4_exp", name, devices);
-#endif
     if (!directMemory && weight.dataType == NVFP4_BLOCK_16_E4M3)
         weight.cudaRepackSource = true;
 }
 
-#ifndef USE_ROCM
 PleSharding SelectPleSharding(const Data &key, const Data &value, const Data &residual,
                                int device, int rows, int embedding) {
     auto matrix = [&](const Data &w, int width) {
@@ -348,7 +329,6 @@ bool TryGdnQkMask(Data &attention, const Data &mask) {
     CudaDeviceScope guard(devices);
     return FastllmCudaMulToCausalMask(attention, mask, 1.f, 1, 0.f);
 }
-#endif
 
 bool DenseOn(const Data &tensor, const std::vector<int> &devices) {
     if (tensor.dataDevice != CUDA || !tensor.cudaData || tensor.multiDeviceData ||
@@ -417,7 +397,6 @@ static bool TrySharedQuantizedProjections(const Data &input, Data *const *weight
         return true;
     };
     if (allFp8) {
-#ifndef USE_ROCM
         const int m = input.dims.back();
         if (m <= 0) return false;
         const uint64_t n64 = input.Count(0) / m;
@@ -443,9 +422,6 @@ static bool TrySharedQuantizedProjections(const Data &input, Data *const *weight
             if (hooks.prepared) hooks.prepared();
         };
         return FastllmCudaCutlassLinearFP8E4M3Block128Multi(input, weights, outputs, count, afterQuant, hooks.projected);
-#else
-        return false;
-#endif
     }
     if (!prepareOutputs()) return false;
     return FastllmCudaGGUFLinearShared(input, weights, outputs, count, hooks);
@@ -467,13 +443,11 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
     const uint64_t inputCount = input.Count(0);
     if (inputCount / columns > INT_MAX) return false;
     const int rows = (int)(inputCount / columns);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     if (!isBf16 && count == 4 && rows > 0 && rows <= 8 && weights[0] && weights[0]->dataType == FP8_E4M3) {
         CudaDeviceScope guard(input.dataDeviceIds);
         return DecodeFusion::Current().fusedFp8Projections() &&
                TryFusedDecodeProjections(input, weights, outputs, count);
     }
-#endif
     if (rows < 1 ||
         inputCount != (uint64_t)rows * columns) {
         return false;
@@ -496,11 +470,9 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
     }
 
     CudaDeviceScope deviceGuard(input.dataDeviceIds);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     if (!isBf16 && TryFusedDecodeProjections(input, weights, outputs, count)) {
         return true;
     }
-#endif
     for (int i = 0; i < count; i++) {
         std::vector<int> dims = input.dims;
         dims.back() = weights[i]->dims[0];
@@ -556,7 +528,6 @@ void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, D
         if (qkvReady) qkvReady();
         return;
     }
-#ifndef USE_ROCM
     if (input.dataDevice == CUDA && input.dataType == FLOAT16 && !input.dims.empty() &&
         qkvWeight.dataType == FP8_E4M3 && zWeight.dataType == FP8_E4M3 &&
         betaWeight.dataType == FP8_E4M3 && alphaWeight.dataType == FP8_E4M3) {
@@ -605,14 +576,11 @@ void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, D
             }
         }
     }
-#endif
     auto projectGates = [&] {
 #ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
         if (TrySm120Fp8GdnProjAb(input, betaWeight, alphaWeight, beta, alpha, aLog, dtBias, fusedGatesDone)) return;
 #endif
-#ifndef USE_ROCM
         if (TryFastllmCudaFp8GdnProjAb(input, betaWeight, alphaWeight, beta, alpha, aLog, dtBias, fusedGatesDone)) return;
-#endif
         const Data *weights[] = {&betaWeight, &alphaWeight};
         Data *outputs[] = {&beta, &alpha};
         if (!TryMultiLinear(input, weights, outputs, 2, true)) {
@@ -712,17 +680,11 @@ bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int 
 #endif
 }
 
-#ifdef USE_ROCM
-bool TryHyperMix(bool, const Data &, const Data *, Data &, Data &, Data &, int, DataType, Data &, Data &) {
-    return false;
-}
-#endif
 
 bool TryHyperRead(const Data &input, const Data *block, const Data *previousInjection,
                   Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
                   Data *injection, DataType mixedType, int groups, float eps, bool referenceMode,
                   const std::function<void()> &reference) {
-#if !defined(USE_ROCM)
 #ifndef CUDA_NO_TENSOR_CORE
     // GGUF and FP8 output projections stay packed and run before this call. Reuse
     // the local HC epilogue on the materialized block without packing any
@@ -784,7 +746,6 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
             return true;
         }
     }
-#endif
     if (kernels::Enabled() && groups > 0 && input.dataDevice == CUDA && input.dataType == FLOAT32 &&
         !input.dims.empty() && input.dims.back() > 0 && input.dims.back() % groups == 0 && down.dataType == FLOAT16 && up.dataType == FLOAT16 &&
         down.dims.size() == 2 && norm.dataType == FLOAT32 &&
@@ -810,10 +771,7 @@ bool SupportsGdnDimensions(int keyDim, int valueDim) {
 }
 GdnPrefill SelectGdnPrefill(const Data &qkv, int keyDim, int valueDim, int chunkSize) {
     if (qkv.dataDevice != CUDA || qkv.dims.size() < 2 || chunkSize <= 0) return GdnPrefill::Chunk;
-    const int batch = qkv.dims[0], sequence = qkv.dims[1];
-    if (qkv.dataType == FLOAT16 && FastllmCudaCanUseTritonChunkGdnPrefill(batch,
-            (sequence + chunkSize - 1) / chunkSize, chunkSize, keyDim, valueDim, true))
-        return GdnPrefill::MixedChunk;
+    const int sequence = qkv.dims[1];
     if (sequence >= 64 && SupportsGdnDimensions(keyDim, valueDim)) return GdnPrefill::Recurrent;
     return GdnPrefill::Chunk;
 }
@@ -983,7 +941,6 @@ bool TryProjectGdnFusedConvSeq(Data &input, Data &qkvWeight, Data &zWeight,
     if (convWeight.dataDevice != CUDA || convWeight.dataType != FLOAT32 || !convWeight.cudaData) return false;
     CudaDeviceScope guard(devices);
     const int arch = FastllmCudaRuntimeArch();
-#ifndef USE_ROCM
     if (allFp16 && (arch == 75 || arch == 89) && deviceSpec && rows.size() == 1 &&
         rows[0].startRow == 0 && rows[0].seqLen == 8 && input.dims[1] == 8 && input.dims[2] == 2048) {
         Data *outputs[4] = {&convolved, &z, &beta, &alpha};
@@ -991,7 +948,6 @@ bool TryProjectGdnFusedConvSeq(Data &input, Data &qkvWeight, Data &zWeight,
             TryFusedDecodeProjections(input, weights, outputs, 4, deviceSpec,
                                       static_cast<const float *>(convWeight.cudaData), 8);
     }
-#endif
     if (allFp16 && arch < 120) return false;
     if (allFp8 && arch < 75) return false;
     int endRow = 0;
@@ -1001,7 +957,6 @@ bool TryProjectGdnFusedConvSeq(Data &input, Data &qkvWeight, Data &zWeight,
     }
     if (endRow != input.dims[1]) return false;
     const int totalRows = input.dims[1];
-#if !defined(USE_ROCM)
     // The narrow FP8 projection+conv kernel handles four M8 tiles.
     // Wider batches still benefit from the batched register recurrence:
     // project jointly, then apply the indirect convolution in a single pass.
@@ -1022,9 +977,6 @@ bool TryProjectGdnFusedConvSeq(Data &input, Data &qkvWeight, Data &zWeight,
         if (TryFusedDecodeProjections(input, weights, outs, 4, deviceSpec,
                 static_cast<const float *>(convWeight.cudaData), 8)) return true;
     }
-#else
-    constexpr bool wide = false;
-#endif
     if (!wide && totalRows > (allFp16 ? 8 : 32)) return false;
     const int device = FastllmCudaGetDevice();
     auto prep = [&](Data &out, DataType dt, int width) {
@@ -1064,12 +1016,8 @@ bool TryProjectGdnFusedConvSeq(Data &input, Data &qkvWeight, Data &zWeight,
             return true;
         }
 #endif
-#ifndef USE_ROCM
         return TryFastllmCudaFp8GdnFusedConvSeq(
             input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()));
-#else
-        return false;
-#endif
     }
     return FastllmCudaHalfMultiLinearFusedConv1DSeq(
         input, weights, outputs, 4, convWeight, items, convolved, deviceSpec, int(rows.size()));

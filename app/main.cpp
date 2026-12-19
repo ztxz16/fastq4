@@ -10,8 +10,11 @@
 #include <stdexcept>
 #include <unistd.h>
 
+size_t q4ExternalBorrows();
 namespace q4 {
 namespace {
+FILE *output = nullptr;
+
 double seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -19,10 +22,16 @@ double seconds() {
 void help() {
     std::puts(R"(q4 MODEL [--prompt TEXT | --file PATH | --ids PATH | --serve PORT] [options]
     MODEL                  Qwen4 HF directory or GGUF file
-    --tokenizer DIR        tiktoken.model and tokenizer_config.json (defaults to MODEL)
+    --tokenizer DIR        Qwen4 tokenizer directory (defaults to MODEL for HF)
+    --image FILE           JPEG, PNG or PPM, repeat for multiple images
+    --image-patches N      preallocate vision workspace (required for HTTP images)
     --raw                  ordinary text, no chat template
     --system TEXT          system message
-    --effort MODE          off | low | high (default) | xhigh
+    --effort MODE          auto (model default) | off | low | medium | high | xhigh
+    --no-strict-thinking   allow EOS and tools while reasoning
+    --kernel-tune MODE     off | quick | cache
+    --kernel-policy FILE   kernel selection options (JSON)
+    --kernel-profile FILE  read measured results, refresh after quick tuning
     --encode-only          print token IDs without loading weights
     --output-ids           print generated IDs instead of text
     --bench N              force N decoding tokens, report latency and throughput
@@ -34,16 +43,23 @@ void help() {
     --mtp N                0..8 drafts (default 0)
     --draft-min-p P        0..1 | auto
     --dflash DIR --block N external draft and block size
-    --tp N --dp N          tensor and attention parallelism
+    --tp N --ep N --dp N   tensor, expert and attention parallelism
+    --pp N                 even split across N GPUs (separate from TP)
     --projection TYPE      auto | fp8 | fp4
-    --precision TYPE       auto | w4a4 | w4a8 | fp8 | fp16 | bf16
+    --precision TYPE       auto | fp4 (ordered) | w4a4 | w4a8 | fp8 | fp16 | bf16
     --activation TYPE      fp16 | bf16
     --kv TYPE              fp16 | bf16 | fp8
     --ngram DEVICE         disk | cpu | cuda:0
-    --moe DEVICE           cuda:0 | cpu | numas | disk
-    --layers N --expert-mib N --resident N
+    --moe DEVICE           auto | cuda:0 | cpu | numa | disk (single GPU defaults to auto)
+    --auto                 estimate expert placement from available GPU memory
+    --gpu-mib N            target memory for single-GPU auto planning (estimate)
+    --layers N             last N expert layers on --moe device, rest on GPU
+    --expert-mib N         GPU expert cache size
+    --resident N           token capacity of resident KV
+    --kv-mib N --gpu-ratio F   KV budget and fraction of total GPU memory
     --mtp-file PATH --vision PATH    GGUF companion files
     --serve PORT           OpenAI text HTTP on 127.0.0.1
+    --model-name ID        served model ID (default qwen4)
     --bind ADDRESS         explicit IPv4 listen address)");
 }
 
@@ -57,7 +73,8 @@ Options parse(int argc, char **argv) {
     Plan &p = o.plan;
     Sample &s = o.sample;
     p.model = argv[1];
-    bool sampling = false, explicitK = false;
+    std::vector<std::string> pictures;
+    bool sampling = false, explicitK = false, explicitMoe = false;
     for (int i = 2; i < argc; ++i) {
         std::string k = argv[i];
         auto value = [&]() -> std::string {
@@ -82,17 +99,20 @@ Options parse(int argc, char **argv) {
         else if (k == "--file") o.prompt = fileContents(value());
         else if (k == "--system") o.system = value();
         else if (k == "--ids") o.ids = value();
+        else if (k == "--image") pictures.push_back(value());
+        else if (k == "--image-patches") p.patches = integer(256,65536);
         else if (k == "--raw") o.raw = true;
         else if (k == "--encode-only") o.encodeOnly = true;
         else if (k == "--output-ids") o.outputIds = true;
         else if (k == "--effort") o.effort = value();
         else if (k == "--serve") o.port = integer(1, 65535);
+        else if (k == "--model-name") o.modelName = value();
         else if (k == "--bind") o.bind = value();
         else if (k == "--bench") { o.benchmark = s.force = true; s.limit = integer(); }
         else if (k == "--runs") o.runs = integer();
         else if (k == "--parallel") o.parallel = integer(1, 512);
         else if (k == "--max-tokens") s.limit = integer();
-        else if (k == "--top-k") { s.top_k = integer(0); explicitK = sampling = true; }
+        else if (k == "--top-k") { s.top_k = integer(0,248320); explicitK = sampling = true; }
         else if (k == "--temperature") { s.temperature = real(); sampling = true; }
         else if (k == "--top-p") { s.top_p = real(); sampling = true; }
         else if (k == "--repeat-penalty") s.repetition = real();
@@ -103,11 +123,20 @@ Options parse(int argc, char **argv) {
         else if (k == "--no-graph") p.graph = false;
         else if (k == "--prefix") p.prefix = true;
         else if (k == "--tp") p.tp = integer(1, 64);
+        else if (k == "--pp") p.pp = integer(1, 8);
+        else if (k == "--ep") p.ep = integer(1, 2);
         else if (k == "--dp") p.dp = integer(1, 2);
         else if (k == "--projection") p.projection = value();
         else if (k == "--precision") p.precision = value();
         else if (k == "--activation") p.activation = value();
         else if (k == "--kv") p.kv = value();
+        else if (k == "--kernel-tune") p.tune = value();
+        else if (k == "--kernel-policy") p.policy = value();
+        else if (k == "--kernel-profile") p.profile = value();
+        else if (k == "--kv-mib") p.kvBytes = uint64_t(integer()) << 20;
+        else if (k == "--gpu-ratio") p.gpuRatio = real();
+        else if (k == "--no-strict-thinking") p.strictThinking = false;
+        else if (k == "--enable-strict-thinking") p.strictThinking = true;
         else if (k == "--mtp") p.mtp = integer(0, 8);
         else if (k == "--draft-min-p") p.min_p = value();
         else if (k == "--dflash") p.draft = value();
@@ -116,18 +145,53 @@ Options parse(int argc, char **argv) {
         else if (k == "--vision") p.vision = value();
         else if (k == "--tokenizer") p.tokenizer = value();
         else if (k == "--ngram") p.ngram = value();
-        else if (k == "--moe") p.moe = value();
+        else if (k == "--moe") { p.moe = value(); explicitMoe = true; }
+        else if (k == "--auto") p.automatic = true;
+        else if (k == "--gpu-mib") p.target = uint64_t(integer()) << 20;
         else if (k == "--layers") p.layers = integer(0, 4096);
         else if (k == "--expert-mib") p.experts = uint64_t(integer(0)) << 20;
         else if (k == "--resident") p.resident = integer();
         else throw std::invalid_argument("unknown option " + k);
     }
+    auto choice = [](const char *key, const std::string &value, std::initializer_list<const char *> allowed) {
+        if (std::find(allowed.begin(), allowed.end(), value) == allowed.end())
+            throw std::invalid_argument(std::string("invalid ") + key + " " + value);
+    };
+    choice("--precision", p.precision, {"auto","fp4","w4a4","w4a8","fp8","fp16","bf16"});
+    choice("--kv", p.kv, {"fp16","bf16","fp8"});
+    choice("--projection", p.projection, {"auto","fp8","fp4"});
+    choice("--activation", p.activation, {"fp16","bf16"});
+    choice("--effort", o.effort, {"auto","off","low","medium","high","xhigh"});
+    choice("--kernel-tune", p.tune, {"","quick","off","cache"});
+    if (!(p.gpuRatio > 0 && p.gpuRatio <= 1)) throw std::invalid_argument("invalid GPU memory fraction");
+    if (p.kvBytes && p.resident) throw std::invalid_argument("--kv-mib and --resident are separate KV strategies");
+    if ((o.port && (o.encodeOnly || o.benchmark || !o.ids.empty() || !o.prompt.empty())) ||
+        (!o.ids.empty() && (!o.prompt.empty() || o.raw || !o.system.empty())))
+        throw std::invalid_argument("choose one input mode");
+    if (p.block && p.draft.empty()) throw std::invalid_argument("--block requires --dflash");
     if (s.temperature < 0 || s.top_p <= 0 || s.top_p > 1 || s.repetition <= 0)
         throw std::invalid_argument("invalid sampling parameters");
     if (!explicitK && (sampling || (o.port && !o.benchmark))) s.top_k = 20;
     if (!s.top_k) s.top_k = 248320;
     if (s.temperature == 0) s.top_k = 1;
     if (!p.draft.empty() && p.mtp) throw std::invalid_argument("choose MTP or DFlash2");
+    if (p.ngram == "cuda:0") p.ngram = "cuda";
+    if (p.ngram != "cuda" && p.ngram != "cpu" && p.ngram != "disk")
+        throw std::invalid_argument("invalid --ngram device");
+    if (p.moe == "numas") p.moe = "numa";
+    if (p.moe == "auto") { p.moe = "cuda:0"; p.automatic = true; }
+    if (p.moe != "cuda:0" && p.moe != "cpu" && p.moe != "numa" && p.moe != "disk")
+        throw std::invalid_argument("invalid --moe device");
+    if (p.moe == "cuda:0" && (p.experts || p.layers >= 0))
+        throw std::invalid_argument("--layers and --expert-mib require host or disk experts");
+    if ((!explicitMoe && p.tp == 1 && p.pp == 1) || p.target) p.automatic = true;
+    if (p.automatic && (p.tp > 1 || p.pp > 1 || p.moe != "cuda:0"))
+        throw std::invalid_argument("automatic placement requires a single GPU without manual expert placement");
+    if (p.dp == 2) p.ep = 2;
+    if ((p.ep == 2 && p.tp != 2) || (p.tp > 1 && p.pp > 1))
+        throw std::invalid_argument("EP2 and DP2 require TP2, PP and TP cannot be combined");
+    if (p.dp > 1 && (!pictures.empty() || p.mtp || p.resident || p.prefix || p.patches || p.moe != "cuda:0"))
+        throw std::invalid_argument("DP2 needs GPU experts, local KV and text-only ordinary or DFlash decoding");
     if (p.dp > p.tp || p.resident > p.context) throw std::invalid_argument("invalid parallel or KV layout");
     if (p.min_p != "auto") {
         size_t end;
@@ -140,7 +204,15 @@ Options parse(int argc, char **argv) {
     if (o.parallel > 1 && !o.benchmark) throw std::invalid_argument("--parallel requires --bench");
     p.batch = std::max(p.batch, o.parallel);
     p.chunk = std::min(p.chunk, p.context - 8);
-    if (!o.port && o.prompt.empty() && o.ids.empty()) throw std::invalid_argument("supply a prompt or --serve");
+    if (!pictures.empty()) {
+        if (o.port || !o.ids.empty() || o.raw) throw std::invalid_argument("--image requires chat CLI");
+        const int budget = p.patches ? p.patches : 65536;
+        for (auto &path : pictures) {
+            o.images.emplace_back(decodeImage(fileContents(path), budget));
+            p.patches = std::max(p.patches, o.images.back().patches());
+        }
+    }
+    if (!o.port && pictures.empty() && o.prompt.empty() && o.ids.empty()) throw std::invalid_argument("supply a prompt or --serve");
     return o;
 }
 std::vector<int> encode(const Options &o, const Tokenizer *tokenizer) {
@@ -161,6 +233,7 @@ std::vector<int> encode(const Options &o, const Tokenizer *tokenizer) {
     std::vector<Message> messages;
     if (!o.system.empty()) messages.push_back({"system", o.system, ""});
     messages.push_back({"user", o.prompt, ""});
+    for (auto &image : o.images) messages.back().pictures.push_back({0, image.patches()/4});
     return tokenizer->chat(messages, o.effort);
 }
 struct Run {
@@ -173,7 +246,7 @@ void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vect
     int pending = o.parallel;
     double t = seconds(), first = 0, end = 0;
     for (auto &s : active) {
-        s.handle = engine.launch(ids, o.sample);
+        s.handle = engine.launch(ids, o.sample, o.images);
         if (s.handle < 0) throw std::runtime_error("request rejected");
     }
     int total = 0;
@@ -197,17 +270,17 @@ void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vect
             ++s.steps;
             if (o.outputIds || !o.benchmark) {
                 for (int i = 0; i < got; ++i) {
-                    if (o.outputIds) std::printf("%d ", s.ids[i]);
+                    if (o.outputIds) std::fprintf(output, "%d ", s.ids[i]);
                     else {
                         auto piece = tok->decode(s.ids[i]);
-                        std::fwrite(piece.data(), 1, piece.size(), stdout);
+                        std::fwrite(piece.data(), 1, piece.size(), output);
                     }
                 }
-                std::fflush(stdout);
+                std::fflush(output);
             }
         }
     }
-    if (o.outputIds || !o.benchmark) { std::puts(""); std::fflush(stdout); }
+    if (o.outputIds || !o.benchmark) { std::fputc(10, output); std::fflush(output); }
     const auto &s = active.front();
     const double elapsed = seconds() - t;
     std::fprintf(stderr, "q4 run=%d batch=%d input=%zu cached=%d output=%d ttft_ms=%.3f "
@@ -218,11 +291,17 @@ void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vect
 }
 void reportMemory() {
     auto s = memory::stats();
-    std::fprintf(stderr, "q4 sealed=%d arena_peak=%zu arena_cursor=%zu pool_requests=%zu denied=%zu\n",
-                 int(memory::sealed()), s.peak, s.committed, s.borrows, s.denied);
+    std::fprintf(stderr, "q4 sealed=%d arena_peak=%zu arena_cursor=%zu pool_requests=%zu external=%zu denied=%zu\n",
+                 int(memory::sealed()), s.peak, s.committed, s.borrows, q4ExternalBorrows(), s.denied);
 }
 int start(int argc, char **argv) {
     if (argc < 2 || std::string_view(argv[1]) == "--help") { help(); return argc < 2; }
+    // Keep the result stream separate from inherited backend diagnostics.
+    std::fflush(stdout);
+    int fd = dup(STDOUT_FILENO);
+    if (fd < 0 || !(output = fdopen(fd, "w")) || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
+        throw std::runtime_error("cannot create output stream");
+    std::setvbuf(output, nullptr, _IONBF, 0);
     const auto o = parse(argc, argv);
     double start = seconds();
     std::unique_ptr<Tokenizer> tokenizer;
@@ -230,8 +309,8 @@ int start(int argc, char **argv) {
         tokenizer.reset(new Tokenizer(o.plan.tokenizer));
     auto input = o.port ? std::vector<int>() : encode(o, tokenizer.get());
     if (o.encodeOnly) {
-        for (int id : input) std::printf("%d ", id);
-        std::puts("");
+        for (int id : input) std::fprintf(output, "%d ", id);
+        std::fputc(10, output);
         return 0;
     }
     if (!o.port && (input.empty() || input.size() + o.sample.limit > size_t(o.plan.context)))
@@ -241,12 +320,18 @@ int start(int argc, char **argv) {
     // _exit after flushing output, without racing CUDA and worker TLS destructors.
     auto *engine = new Engine(o.plan);
     double loaded = seconds();
-    engine->warm();
-    double ready = seconds();
-    std::fprintf(stderr, "q4 tokenizer=%.3f load=%.3f warm=%.3f ready=%.3f\n",
-                 parsed - start, loaded - parsed, ready - loaded, ready - start);
-    if (o.port) serve(o, *engine, *tokenizer);
-    else for (int i = 1; i <= o.runs; ++i) run(o, *engine, tokenizer.get(), input, i);
+    auto warm = [&] {
+        engine->warm();
+        double ready = seconds();
+        std::fprintf(stderr, "q4 tokenizer=%.3f load=%.3f warm=%.3f ready=%.3f\n",
+                     parsed - start, loaded - parsed, ready - loaded, ready - start);
+    };
+    if (o.port) {
+        serve(o, *engine, *tokenizer, warm);
+        return 0;
+    }
+    warm();
+    for (int i = 1; i <= o.runs; ++i) run(o, *engine, tokenizer.get(), input, i);
     reportMemory();
     return 0;
 }

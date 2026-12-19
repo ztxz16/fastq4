@@ -110,7 +110,6 @@ struct OrdinaryPrefillWorkspace {
 
 } // namespace
 
-#ifdef USE_NUMAS
 static OrdinaryPrefillWorkspace *GetOrdinaryPrefillWorkspace(DeviceCache &cache) {
     if (!cache.ordinaryPrefill) {
         auto ptr = std::make_shared<OrdinaryPrefillWorkspace>();
@@ -314,14 +313,12 @@ static bool RunSm70CachedPrefill(OffloadGroup &group, DeviceCache &cache, int ta
     }
     return true;
 }
-#endif
 
 static bool RunOrdinaryNVFP4Prefill(OffloadGroup &group, DeviceCache &cache, int table,
                                     const fastllm::Data &input, const fastllm::Data &index,
                                     const fastllm::Data &score, fastllm::Data &output,
                                     fastllm::Data **weights, int weightsBatch,
                                     const std::function<void()> &launchParallel) {
-#if defined(USE_NUMAS) && !defined(USE_ROCM)
     if (group.exchange) return false;
     const bool isVerify = routePhase == FastllmMoeRoutePhase::Verify;
     if (routePhase == FastllmMoeRoutePhase::Draft) return false;
@@ -872,7 +869,4 @@ static bool RunOrdinaryNVFP4Prefill(OffloadGroup &group, DeviceCache &cache, int
     ws.pendingStageUnits = double(numColdGpu) + kGpuStageRouteWeight * coldGpuRoutes;
 
     return true;
-#else
-    return false;
-#endif
 }

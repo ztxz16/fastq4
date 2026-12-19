@@ -1,3 +1,4 @@
+#include "qwen4-mma-sm75.cuh"
 // Each CTA multiplies 64 tokens by four 32-channel stripes of the prepacked
 // HC up projection. Keep logits in registers through normalization and mixing.
 namespace qwen4_sm75 {

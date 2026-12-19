@@ -8,9 +8,7 @@
 #include "moe_cache_config.h"
 #include "utils/hybrid_moe_routes.h"
 #include <stdexcept>
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
 
 namespace fastllm {
 namespace {
@@ -151,7 +149,6 @@ struct HybridMoeBF16::Impl {
 };
 HybridMoeBF16::HybridMoeBF16(const std::vector<std::pair<Data *, Data *>> &layers, int device)
         : impl(new Impl(device)) {
-#ifdef USE_NUMAS
     CheckBF16(!layers.empty(), "missing layers");
     impl->owned.resize(layers.size()); impl->tables.resize(layers.size());
     impl->sources = layers; impl->timings.resize(layers.size());
@@ -204,16 +201,12 @@ HybridMoeBF16::HybridMoeBF16(const std::vector<std::pair<Data *, Data *>> &layer
             std::vector<uint64_t>(layers.size() * w.experts, w.recordBytes));
     }
 
-#else
-    throw std::runtime_error("BF16 hybrid MoE requires a NUMA-enabled build");
-#endif
 }
 HybridMoeBF16::~HybridMoeBF16() = default;
 HybridMoeBF16::Stats HybridMoeBF16::GetStats() const { return impl->stats; }
 void HybridMoeBF16::SetPrefill(bool prefill) { impl->prefill = prefill; }
 void HybridMoeBF16::Run(const Data &input, const Data &index, const Data &score,
                         Data &output, int layer, const std::function<void()> &launchParallel) {
-#ifdef USE_NUMAS
     auto &w = *impl;
     CheckBF16(layer >= 0 && layer < int(w.tables.size()) && !w.tables[layer].empty(), "invalid layer");
     CheckBF16(input.dataDevice == DataDevice::CUDA && input.dataType == BFLOAT16 && input.dims.size() == 2 &&
@@ -341,8 +334,5 @@ void HybridMoeBF16::Run(const Data &input, const Data &index, const Data &score,
         }
     }
 
-#else
-    throw std::runtime_error("BF16 hybrid MoE requires a NUMA-enabled build");
-#endif
 }
 }

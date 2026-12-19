@@ -6,16 +6,12 @@
 #include "devices/cuda/fastllm-cuda-pdl.cuh"
 #include "fastllm-cuda.cuh"
 #include "fastllm-linear-bias.cuh"
-#ifndef USE_ROCM
 #include "../sm75-weight-layout.cuh"
-#endif
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
 #include "devices/cuda/fastllm-cuda-decode-dense.h"
 #include "fastllm-bf16-lt.cuh"
-#ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-launch.cuh"
-#endif
 #include <stdexcept>
 #include "../fastllm-hybrid-prefill.cuh"
 
@@ -121,9 +117,7 @@ __global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat
         }
         fastllm::cuda_pdl::Wait();
     }
-#ifndef USE_ROCM
     if constexpr (Pdl && PART == 1) fastllm::cuda_launch::DependencyStart();
-#endif
     if (m % 8 == 0) {
 #pragma unroll
         for (int i = tid * 8; i < m; i += THREAD_PER_BLOCK * 8) {
@@ -222,11 +216,9 @@ __global__ void FastllmGemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat
     __syncthreads();
 }
 
-#ifndef USE_ROCM
 void *FastllmCudaV41IndexHeadGemvKernel() {
     return (void *)FastllmGemvBf16Bf16Kernel2MultiRow<256, 6>;
 }
-#endif
 
 // Selected during model initialization, outside CUDA graph capture.
 template<class Output>
@@ -287,9 +279,7 @@ __device__ __forceinline__ void FastllmBf16ExactTile(const __nv_bfloat16 *__rest
     const int lane = threadIdx.x % 64, group = threadIdx.x / 64;
     const int column = firstColumn + group;
     const __nv_bfloat16 *row = weight + size_t(column) * width;
-#ifndef USE_ROCM
     if constexpr (Pdl && batch == 1) fastllm::cuda_launch::DependencyStart();
-#endif
     uint4 firstWeight;
     if constexpr (Pdl && batch != 1) {
         if (lane * 8 < width) firstWeight = fastllm::cuda_pdl::ReadWeight(row + lane * 8);
@@ -1915,7 +1905,6 @@ __global__ void Bf16ToHalfTransposeKernel(const __nv_bfloat16 *src, half *dst, i
     dst[idx] = __float2half_rn(__bfloat162float(src[col + row * k]));
 }
 
-#ifndef USE_ROCM
 // SM75 exact FP16 input x BF16 weight -> FP32 accumulate -> FP16 output (no BF16->FP16 truncation).
 // 4 warps/CTA = 4 output rows/CTA, 128B-coalesced __ldcs weight reads, exact BF16->FP32 bit unpack.
 template <int ROWS>
@@ -1970,7 +1959,6 @@ void FastllmSm75F16Bf16M2048Kernel(
         if (lane == 0) output[size_t(r) * size_t(k) + outRow] = __float2half_rn(v);
     }
 }
-#endif
 
 void LaunchFastllmGemmFp16Bf16(half *input, __nv_bfloat16 *weight, half *output, half *bias, int n, int m, int k) {
     if (n > 1 &&
@@ -1982,7 +1970,6 @@ void LaunchFastllmGemmFp16Bf16(half *input, __nv_bfloat16 *weight, half *output,
         }
         return;
     }
-#ifndef USE_ROCM
     if (bias == nullptr && n >= 1 && n <= 8 && m == 2048 && k >= 128 && (k % 4) == 0 &&
         ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
         fastllm::FastllmCudaGetLinearExactBatchThreshold() == 0 &&
@@ -2000,7 +1987,6 @@ void LaunchFastllmGemmFp16Bf16(half *input, __nv_bfloat16 *weight, half *output,
             }
         }
     }
-#endif
     if (n == 1) {
         FastllmGemvFp16Bf16Kernel2MultiRow<256, 1> <<<k, 256>>>(input, weight, output, bias, m, k);
     } else if (n == 2) {

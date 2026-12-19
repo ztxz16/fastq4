@@ -6,6 +6,7 @@
 #ifndef FASTLLM_UTILS_H
 #define FASTLLM_UTILS_H
 
+#include <stdexcept>
 #include <cmath>
 #include <algorithm>
 #include <map>
@@ -53,7 +54,6 @@
 #endif
 #endif
 
-#ifndef __aarch64__
 // Intrinsics for CPUID
 #if defined(_MSC_VER)
     #include <intrin.h> // For __cpuid, __cpuidex, _xgetbv
@@ -70,7 +70,6 @@
 #else
     #warning "CPUID detection not implemented for this compiler."
 #endif
-#endif // ifndef __aarch64__
 
 namespace fastllm {
     static bool StringEndWith(const std::string &s, const std::string &end) {
@@ -86,10 +85,7 @@ namespace fastllm {
     }
 
     static void ErrorInFastLLM(const std::string &error) {
-        std::fprintf(stderr, "FastLLM Error: %s\nPress any key to exit...\n", error.c_str());
-        std::fflush(stderr);
-        getchar();
-        exit(0);
+        throw std::runtime_error(error);
     }
 
     static void AssertInFastLLM(bool condition, const std::string &error) {
@@ -135,7 +131,6 @@ namespace fastllm {
         bool hasAMX = false; // New flag for AMX
 
         CPUInstructInfo() {
-#ifndef __aarch64__
 #if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
             std::array<int, 4> regs; // For EAX, EBX, ECX, EDX
             
@@ -225,15 +220,6 @@ namespace fastllm {
                 }
             }
 #endif             
-            std::string x[2] = {"OFF", "ON"};
-            printf("CPU Instruction Info: ");
-            printf("[AVX2: %s] ", x[hasAVX2].c_str());
-            printf("[AVX512F: %s] ", x[hasAVX512F].c_str());
-            printf("[AVX512_VNNI: %s] ", x[hasAVX512VNNI].c_str());
-            printf("[AVX512_BF16: %s] ", x[hasAVX512BF16].c_str());
-            printf("[AMX: %s] ", x[hasAMX].c_str()); // Print AMX status
-            printf("\n");
-#endif 
         }
     };
 

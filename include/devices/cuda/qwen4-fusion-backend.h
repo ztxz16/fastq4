@@ -69,7 +69,6 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
 int HyperProjectTcMaxN();
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows,
                                bool independent = true);
-#if !defined(USE_ROCM)
 bool TryVerifyHead(const Data &input, Data &weight, Data &output, bool adaptiveWidth);
 bool TryBlockFp8Projection(const Data &input, Data &weight, Data &output, bool fullDraftHead = false);
 bool TryTopExperts(const Data &input, const Data &weight, int top, bool normalize,
@@ -151,7 +150,6 @@ bool TryFactoredMix(const Data &residual, const Data &scales, const Data &weight
                     Data &up, int groups, Data &mixed);
 bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &weight,
                        const Data &logits, int groups, Data &mixed);
-#endif
 bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int groups, Data &mixed);
 
 bool DenseOn(const Data &tensor, const std::vector<int> &devices);
@@ -285,7 +283,6 @@ bool TryBatchPle(Data &residual, const Data &keyWeight, const Data &valueWeight,
                  int kernel, int dilation, float eps, const std::function<void(Data &, Data &, Data &)> &project);
 }
 
-#if !defined(USE_ROCM)
 enum FastllmQwen4PleFormat : int {
     FASTLLM_QWEN4_PLE_FP8_E4M3 = 0,
     FASTLLM_QWEN4_PLE_Q8_0     = 1,
@@ -311,4 +308,3 @@ bool FastllmCudaQwen4WaitPinnedPleAsync(void *opaque);
 void FastllmCudaQwen4SyncPinnedPleAsync(void *opaque);
 bool FastllmCudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTokens, int32_t p1, int32_t p2,
                                              void *outputDevice, int rows);
-#endif

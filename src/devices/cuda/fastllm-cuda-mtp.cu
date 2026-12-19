@@ -15,10 +15,19 @@
 #include <memory>
 #include <random>
 #include <vector>
+#include "fastllm-cuda.cuh"
 
 namespace {
 constexpr int Threads = 256, Tile = 1024;
 struct Partial { float max, sum, best; int token; };
+// The scheduler can enter sampling on its first non-greedy request after
+// graph warmup. Device allocations use the checked CUDA reservation above.
+template<class T>
+static cudaError_t PinnedScratch(T **p, size_t bytes) {
+    *p = static_cast<T *>(FastllmCudaTryHostMalloc(bytes));
+    return *p ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
 struct Workspace {
     unsigned long long verifyRound = 0;
     int device = 0;
@@ -37,7 +46,7 @@ struct Workspace {
         int previous = device;
         cudaGetDevice(&previous); cudaSetDevice(device);
         if (resultReady) cudaEventDestroy(resultReady);
-        cudaFree(partials); cudaFree(results); cudaFreeHost(hostResults);
+        cudaFree(partials); cudaFree(results); FastllmCudaHostFreeSafe(hostResults);
         cudaFree(temperatures); cudaFree(counter); cudaFree(descriptors);
         cudaSetDevice(previous);
     }
@@ -55,10 +64,10 @@ struct Workspace {
             partialCapacity = partialCount;
         }
         if (resultCount > resultCapacity) {
-            cudaFree(results); if (hostResults) cudaFreeHost(hostResults);
+            cudaFree(results); if (hostResults) FastllmCudaHostFreeSafe(hostResults);
             results = nullptr; hostResults = nullptr; resultCapacity = 0;
             if (cudaMalloc(&results, resultCount * sizeof(int)) != cudaSuccess ||
-                cudaMallocHost(&hostResults, resultCount * sizeof(int)) != cudaSuccess) return false;
+                PinnedScratch(&hostResults, resultCount * sizeof(int)) != cudaSuccess) return false;
             resultCapacity = resultCount;
         }
         return true;
@@ -735,7 +744,6 @@ bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int cou
     return false;
 }
 
-#ifndef USE_ROCM
 namespace {
 constexpr int MassTiles = 32;
 static_assert(FastllmCudaLogitsTopKCapacity >= 32, "MTP needs one warp of sorted candidates");
@@ -907,7 +915,6 @@ bool FastllmCudaMtpVerifyShards(const FastllmMtpVerifyShard *shards, int count,
     return true;
 }
 
-#endif
 
 bool FastllmCudaMtpReserveSmallRejection(int vocab) {
     const size_t blocks = (size_t(vocab) + Tile - 1) / Tile;
@@ -1495,7 +1502,7 @@ struct VerifierState {
         if (pending) cudaEventSynchronize(done);
         ResetGraph();
         if (done) cudaEventDestroy(done);
-        cudaFreeHost(pinnedProposals);
+        FastllmCudaHostFreeSafe(pinnedProposals);
         cudaFree(fastMeta);
         cudaFree(fastCands);
         FastllmCudaMtpDestroyTargetDistribution(distribution);
@@ -1528,7 +1535,7 @@ struct VerifierState {
         if (!ws.Prepare(size_t(shape.batch) * blocks,
                 size_t(shape.batch) * (shape.drafts + 2))) return false;
         if (!done && cudaEventCreateWithFlags(&done, cudaEventDisableTiming) != cudaSuccess) return false;
-        if (!pinnedProposals && cudaMallocHost(&pinnedProposals, descriptorBytes) != cudaSuccess) return false;
+        if (!pinnedProposals && PinnedScratch(&pinnedProposals, descriptorBytes) != cudaSuccess) return false;
         if (!ws.descriptors && cudaMalloc(&ws.descriptors, descriptorBytes) != cudaSuccess) return false;
         ws.descriptorCapacity = descriptorBytes;
         bool changed = !descriptorsReady;
@@ -1763,13 +1770,13 @@ bool FastllmCudaMtpReadDraftIdsAsync(const float *ids, size_t count, float *&hos
     if (!ids || !count || count > SIZE_MAX / sizeof(float) || bool(host) != bool(ready)) return false;
     if (!host) {
         float *buffer = nullptr;
-        if (cudaMallocHost(&buffer, count * sizeof(float)) != cudaSuccess) {
+        if (PinnedScratch(&buffer, count * sizeof(float)) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
         cudaEvent_t event = nullptr;
         if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess) {
-            cudaFreeHost(buffer);
+            FastllmCudaHostFreeSafe(buffer);
             cudaGetLastError();
             return false;
         }

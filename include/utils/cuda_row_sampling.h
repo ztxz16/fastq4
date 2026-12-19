@@ -1,6 +1,5 @@
 #pragma once
 
-#ifdef USE_CUDA
 namespace fastllm {
 class Data;
 struct GenerationConfig;
@@ -11,4 +10,3 @@ struct LastTokensUnit;
 void SampleCudaLogitsRows(Data &logits, const GenerationConfig *configs, int rows,
                          const LastTokensUnit *histories, int historyCount, int *tokens);
 }
-#endif

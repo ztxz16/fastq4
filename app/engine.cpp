@@ -1,15 +1,31 @@
 #include "memory.h"
+#include <cuda_runtime.h>
 #include "engine.h"
+#include "../src/weights/placement.h"
 #include "model.h"
+#include "fastllm-cuda.cuh"
+#include "cudaworkspace.h"
 #include "qwen4_exp.h"
 #include <cstdlib>
 #include <stdexcept>
 #include <filesystem>
+#include <fstream>
+#include <unistd.h>
+#include "kernel_registry.h"
+#include "json11.hpp"
+
+// Defined beside the paged attention workspace so no FlashInfer headers
+// enter the frontend build.
+void Q4PreparePagedWorkspace();
 
 namespace q4 {
 using namespace fastllm;
 struct Engine::State {
-    int chunk;
+    int chunk, devices;
+    std::string profileOut;
+    size_t reserve = 0;
+    size_t hostBytes = 512ull << 20;
+    std::vector<std::unique_ptr<CudaMemoryReservation>> budgets;
     std::unique_ptr<basellm> model;
 };
 static DataType type(const std::string &s) {
@@ -26,15 +42,75 @@ static void env(const char *name, const std::string &value) {
     else if (setenv(name, value.c_str(), 1)) throw std::runtime_error(name);
 }
 
+namespace {
+json11::Json readObject(const std::string &file) {
+    std::ifstream in(file);
+    if (!in) throw std::invalid_argument("cannot open " + file);
+    std::string data((std::istreambuf_iterator<char>(in)), {}), err;
+    auto root = json11::Json::parse(data, err);
+    if (!err.empty() || !root.is_object()) throw std::invalid_argument("expected JSON object in " + file);
+    return root;
+}
+std::string configureKernels(const Plan &p) {
+    if (p.tune.empty() && p.policy.empty() && p.profile.empty()) return {};
+    auto options = p.policy.empty() ? json11::Json::object{} : readObject(p.policy).object_items();
+    if (!p.tune.empty()) options["mode"] = p.tune;
+    if (!options.count("mode")) options["mode"] = "quick";
+    if (!p.profile.empty() && std::filesystem::exists(p.profile)) {
+        auto previous = readObject(p.profile);
+        if (!previous["records"].is_array()) throw std::invalid_argument("not a Q4 kernel profile");
+        options["profile"] = previous;
+    }
+    std::string error;
+    if (!kernels::Configure(json11::Json(options).dump(), error)) throw std::invalid_argument(error);
+    return options["mode"] == "quick" ? p.profile : "";
+}
+}
+
+void configureExpertPlacement(const Plan &p, const std::map<std::string, int> &pipeline, const std::string &tp) {
+    SetDeviceMap(pipeline);
+    const bool gpu = p.moe == "cuda:0";
+    // A layer count describes the tail on the requested expert device.
+    // The leading layers stay with the GPU backbone (including TP / PP).
+    if (!gpu && p.layers < 0) SetMoeDeviceMap({{p.moe, 1}});
+    else if (tp.empty()) SetMoeDeviceMap(pipeline);
+    else SetMoeDeviceMap({{tp, 1}});
+    if (p.layers >= 0) {
+        SetLayeredMoeDeviceMap({{p.moe, 1}});
+    } else SetLayeredMoeDeviceMap({});
+    SetMoeDeviceLayers(p.layers);
+}
+
 Engine::Engine(const Plan &p) : state(new State) {
+    state->profileOut = configureKernels(p);
+    SetGpuMemRatio(p.gpuRatio);
     state->chunk = p.chunk;
+    if (p.patches) state->hostBytes += (1ull << 30) * std::min(p.batch, 8);
+    state->devices = std::max(p.tp,p.pp);
+    // Larger verification batches may need a half-precision output head.
+    // KVMem indices grow as a request crosses compressed-page boundaries.
+    if (p.batch >= 8) state->reserve += (p.batch > 16 ? 2560ull : 1280ull) << 20;
+    if (p.mtp || !p.draft.empty()) {
+        // Per-shape sampling state and the two dense FP32 vocabulary planes.
+        size_t rows = size_t(p.batch) * (p.mtp ? p.mtp + 1 : p.block ? p.block : 16);
+        state->reserve += (32ull << 20) + rows * 248320 * 2 * sizeof(float);
+    }
+    if (p.pp > 1 || p.dp > 1) state->reserve += 512ull << 20;
+    if (p.patches) state->reserve += std::max<size_t>(384ull << 20, size_t(p.chunk) * 131072);
+    if (p.resident) state->reserve += std::max<size_t>(128ull << 20, size_t(p.context) * 1024);
+
     memory::pin(std::max<size_t>(64ull << 20, (size_t(p.chunk) * 8192 + 4096) * (p.tp + 1)));
     std::string tp;
     if (p.tp > 1) {
         tp = "cuda:0";
         for (int i = 1; i < p.tp; ++i) tp += "," + std::to_string(i);
     }
+    int visible = 0;
+    if (cudaGetDeviceCount(&visible) != cudaSuccess || state->devices > visible)
+        throw std::runtime_error("insufficient visible CUDA devices");
     env("FASTLLM_TP", tp);
+    env("FASTLLM_EP", std::to_string(p.ep));
+    env("FASTLLM_QWEN35_MM_MAX_PATCHES", std::to_string(p.patches));
     env("FASTLLM_QWEN4_ENABLE_MTP", std::to_string(p.mtp));
     env("FASTLLM_QWEN4_MTP_MIN_P", p.min_p);
     env("FASTLLM_DFLASH_MODEL_PATH", p.draft);
@@ -43,13 +119,11 @@ Engine::Engine(const Plan &p) : state(new State) {
     env("FASTLLM_CUDA_SERVING_WARMUP", "1");
     env("FASTLLM_CUDA_GRAPH", p.graph ? "1" : "0");
     SetThreads(p.threads);
-    SetDeviceMap({{"cuda:0", 1}});
+    std::map<std::string,int> pipeline;
+    for (int device=0; device<p.pp; ++device)
+        pipeline.emplace("cuda:" + std::to_string(device),1);
     const bool gpu = p.moe == "cuda:0";
-    SetMoeDeviceMap({{gpu && !tp.empty() ? tp : p.moe, 1}});
-    if (p.layers >= 0) {
-        SetLayeredMoeDeviceMap({{tp.empty() ? "cuda:0" : tp, 1}});
-        SetMoeDeviceLayers(p.layers);
-    }
+    configureExpertPlacement(p, pipeline, tp);
     SetMoeCudaCacheBytes(p.experts);
     SetNgramDevice(p.ngram);
     SetCudaSharedExpert(true);
@@ -59,19 +133,43 @@ Engine::Engine(const Plan &p) : state(new State) {
     SetCudaGraph(p.graph);
     ContextOptions context;
     context.maxLength = p.context;
+    Placement layout;
+    layout.automatic = p.automatic;
+    layout.onDeviceTable = p.ngram == "cuda";
+    layout.tokens = p.resident ? p.resident : p.context;
+    layout.batch = p.batch;
+    layout.chunk = p.chunk;
+    layout.patches = p.patches;
+    layout.ceiling = p.target;
     auto &m = state->model;
     if (std::filesystem::is_directory(p.model)) {
         auto proj = p.projection == "fp4" ? NVFP4_BLOCK_16 : type(p.projection);
         m = CreateLLMModelFromHF(p.model, DATA_AUTO_SOURCE, 128, true, "", "", false,
-                                  false, FLOAT32, 128, "", context, false, proj);
+                                  false, FLOAT32, 128, "", context, false, proj, &layout);
     } else {
-        m = CreateLLMModelFromGGUFFile(p.model, p.tokenizer, p.mtp_file, p.vision, context);
+        m = CreateLLMModelFromGGUFFile(p.model, p.tokenizer, p.mtp_file, p.vision, context, &layout);
     }
     if (!m || m->model_struct != "qwen4_exp") throw std::runtime_error("only Qwen4 is supported");
+    // The native frontend owns BPE. The scheduler only needs special tokens
+    // for the reasoning mask. Copy IDs from the selected companion tokenizer.
+    auto cfg = std::filesystem::path(p.tokenizer) / "tokenizer_config.json";
+    if (p.strictThinking && !p.tokenizer.empty() && std::filesystem::is_regular_file(cfg)) {
+        auto config = readObject(cfg);
+        m->weight.tokenizer.tokenizerConfig = json11::Json::object{
+            {"added_tokens_decoder", config["added_tokens_decoder"]}};
+        if (config["added_tokens_decoder"].object_items().empty())
+            throw std::runtime_error("missing Qwen4 special tokens");
+    }
+    m->strictThinking = p.strictThinking;
+    if (p.kvBytes) m->kvCacheLimit = p.kvBytes;
+    if (!gpu || layout.hybrid)
+        state->reserve += std::max<size_t>(256ull << 20, size_t(p.chunk) * 131072);
     m->SetDataType(type(p.activation));
     if (p.precision == "w4a4" || p.precision == "w4a8")
         static_cast<Qwen4ExpModel *>(m.get())->SetNvfp4PrefillMode(
             p.precision == "w4a4" ? Nvfp4PrefillMode::Fast : Nvfp4PrefillMode::W4A8);
+    else if (p.precision == "auto" && layout.nvfp4 && FastllmCudaRuntimeArch() == 120)
+        static_cast<Qwen4ExpModel *>(m.get())->SetNvfp4PrefillMode(Nvfp4PrefillMode::Ordered);
     else m->SetMoeAtype(type(p.precision));
     m->SetKVCacheDataType(type(p.kv));
     if (p.dp > 1) static_cast<Qwen4ExpModel *>(m.get())->ConfigureAttentionParallel(p.dp);
@@ -91,6 +189,13 @@ Engine::Engine(const Plan &p) : state(new State) {
 }
 Engine::~Engine() = default;
 void Engine::warm() {
+    // Short hybrid requests may select paged attention even if the long
+    // warmup prompt used a sparse kernel. Prime its per-device host page.
+    for (int device = 0; device < state->devices; ++device) {
+        FastllmCudaSetDevice(device);
+        Q4PreparePagedWorkspace();
+    }
+    FastllmCudaSetDevice(0);
     state->model->AutoWarmup();
     Sample s;
     s.force = true;
@@ -101,9 +206,22 @@ void Engine::warm() {
     int ids[32], info[3], rc = 0;
     while ((rc = fetch(handle, ids, 32, info)) >= 0) {}
     if (rc != -1) throw std::runtime_error("worker warmup failed");
-    memory::seal(512ull << 20);
+    for (int device = 0; state->reserve && device < state->devices; ++device) {
+        if (!HasCudaReservation(device))
+            state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, state->reserve));
+    }
+    kernels::Freeze();
+    if (!state->profileOut.empty()) {
+        const auto temp = state->profileOut + ".tmp." + std::to_string(getpid());
+        std::ofstream out(temp);
+        out << kernels::Report() << std::endl;
+        out.close();
+        if (!out) throw std::runtime_error("cannot write kernel profile");
+        std::filesystem::rename(temp, state->profileOut);
+    }
+    memory::seal(state->hostBytes);
 }
-int Engine::launch(const std::vector<int> &tokens, const Sample &s) {
+int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images &images) {
     GenerationConfig cfg;
     cfg.input_token_length = int(tokens.size());
     cfg.output_token_limit = s.limit;
@@ -113,7 +231,24 @@ int Engine::launch(const std::vector<int> &tokens, const Sample &s) {
     cfg.temperature = s.temperature;
     cfg.repeat_penalty = s.repetition;
     cfg.do_sample = s.top_k != 1 && s.temperature > 0;
-    return state->model->LaunchResponseTokens(tokens, cfg);
+    if (images.empty()) return state->model->LaunchResponseTokens(tokens, cfg);
+    std::map<std::string, std::vector<Data *>> inputs;
+    std::vector<std::unique_ptr<Data>> holders;
+    std::vector<float> grids;
+    for (auto &image : images) {
+        std::vector<int> shape{image.height, image.width, 3};
+        auto rgb = std::make_unique<Data>(FLOAT32, shape);
+        rgb->Allocate();
+        std::copy(image.rgb.begin(), image.rgb.end(), reinterpret_cast<float *>(rgb->cpuData));
+        inputs["image_frames"].push_back(rgb.get());
+        holders.push_back(std::move(rgb));
+        grids.insert(grids.end(), {1.f, float(image.gridH), float(image.gridW)});
+    }
+    holders.emplace_back(new Data(FLOAT32, {int(images.size()), 3}, grids));
+    inputs["image_grid_thw"] = {holders.back().get()};
+    int id = state->model->LaunchResponseTokens(tokens, cfg, inputs);
+    if (id >= 0) for (auto &ptr : holders) ptr.release(); // owned by ResponseContext
+    return id;
 }
 int Engine::fetch(int h, int *ids, int size, int *stats) {
     return state->model->FetchResponseTokensBatch(h, ids, size, stats);

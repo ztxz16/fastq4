@@ -1,4 +1,4 @@
-// Included from qwen4-kernels.cu to share the validated sigmoid table and gate.
+// Included from qwen4-hyper.cu to share the validated sigmoid table and gate.
 // Keep FP16 normalized tiles in L2, accumulate the down projection in FP32,
 // then consume the up projection directly in the residual mix.
 #pragma once

@@ -5,9 +5,7 @@
 
 #include "fastllm-cuda.cuh"
 #include "fastllm-linear-bias.cuh"
-#ifndef USE_ROCM
 #include "../sm75-weight-layout.cuh"
-#endif
 #include "../models/qwen4-kernel-image.cuh"
 #include "packed-half-weights.h"
 #include "devices/cuda/cudaworkspace.h"
@@ -3637,7 +3635,6 @@ bool FastllmCudaQwen4FusedRouter256Top8(
         ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) != 0) {
         return false;
     }
-#if !defined(USE_ROCM)
     if (n == 1 && m == 2048 && FastllmCudaRuntimeArch() >= 120 &&
         Qwen4HasKernelImage<Qwen4FusedRouter256Top8V8Row1Sm120Kernel<false>, 120>() &&
         (reinterpret_cast<uintptr_t>(weight) & 31) == 0) {
@@ -3708,7 +3705,6 @@ bool FastllmCudaQwen4FusedRouter256Top8(
             else { if (launchStream(std::integral_constant<int, 8>{})) return true; }
         }
     }
-#endif
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (n > 8 && FastllmCudaRuntimeArch() >= 120 && m >= 512 && (m % 512) == 0) {
         auto launchTC = [&](auto rtTag) -> bool {
@@ -4082,10 +4078,8 @@ bool FastllmCudaCoalesceHalfWeights(fastllm::Data *const *weights, int count) {
 #include "basalt-i8.h"
 #endif
 void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
-#ifndef USE_ROCM
     fastllm::qwen4::ReleaseSm70DecodeTiles(weight);
     fastllm::sm75::ReleaseWeight(weight->cudaData);
-#endif
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
     if (weight->isBasaltWeight) fastllm::ReleaseBasaltI8DeviceCopies(*weight);
 #endif
@@ -5704,7 +5698,6 @@ void FastllmGemvFp32Fp16SubwarpKernel(
     }
 }
 
-#ifndef USE_ROCM
 // SM75 exact FP32xFP16->FP32 kernel for m == 256, k % 32 == 0, rows = 1..8 (e.g. HC mixer 8192x256).
 // 32 subwarps of 8 threads per CTA (32 output rows/CTA), 128B-coalesced __ldcs weight reads.
 template <int PART>
@@ -5859,13 +5852,11 @@ void FastllmSm75SharedGateUpSwiglu1Kernel(
         hidden[ch] = (accG / (1.0f + expf(-accG))) * accU;
     }
 }
-#endif
 
 // Share skinny/fixed-width projections across all small GEMV batches.
 template <int PART, bool GATED = false>
 static void LaunchFastllmGemmFp32Fp16SmallRows(
         float *input, half *weight, float *output, float *bias, int m, int k, const float *gate = nullptr) {
-#if !defined(USE_ROCM)
     if (PART >= 2 && PART <= 8 && FastllmCudaRuntimeArch() == 120 &&
         m >= 256 && (m % 256) == 0 && k >= 128 &&
         ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0) {
@@ -5886,14 +5877,12 @@ static void LaunchFastllmGemmFp32Fp16SmallRows(
         }
         return;
     }
-#endif
     if (m == 320) {
         FastllmGemvFp32Fp16M320MultiRowWarpRowsKernel<PART, 8, GATED>
             <<<(k + 7) / 8, 256>>>(input, weight, output, bias, k, gate);
     } else if (m == 640) {
         FastllmGemvFp32Fp16WarpRowsKernel<640, PART, 8, GATED>
             <<<(k + 7) / 8, 256>>>(input, weight, output, bias, k, gate);
-#ifndef USE_ROCM
     } else if (!GATED && m == 256 && k >= 1024 && (k % 32) == 0 &&
                ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
                fastllm::FastllmCudaGetLinearExactBatchThreshold() == 0 &&
@@ -5918,7 +5907,6 @@ static void LaunchFastllmGemmFp32Fp16SmallRows(
     } else if (GATED && PART > 1 && PART <= 4 && m == 512 && FastllmCudaRuntimeArch() == 75) {
         FastllmGemvFp32Fp16WarpRowsKernel<512, PART, 8, GATED>
             <<<(k + 7) / 8, 256>>>(input, weight, output, bias, k, gate);
-#endif
     } else if (PART == 1 && m == 2560 && k >= 1024 && k <= 2560) {
         FastllmGemvFp32Fp16M2560WarpRowsKernel<false, GATED>
             <<<(k + 3) / 4, 128>>>(input, weight, output, bias, k, nullptr, nullptr, gate);
@@ -5961,7 +5949,6 @@ bool FastllmCudaFp32Fp16IndependentRows(const fastllm::Data &input, const fastll
     if (m <= 512 || m == 640 || k <= 0 || input.Count(0)/m > INT_MAX) return false;
     const int rows = input.Count(0) / m;
     if (rows < 1 || output.Count(0) != size_t(rows)*k) return false;
-#if !defined(USE_ROCM)
     if (rows >= 2 && rows <= 8 && FastllmCudaRuntimeArch() == 75 && m >= 1024 && (m % 128) == 0 &&
         k >= 256 && (k % 8) == 0 &&
         FastllmCudaGetLinearExactBatchThreshold() == 0 &&
@@ -6008,7 +5995,6 @@ bool FastllmCudaFp32Fp16IndependentRows(const fastllm::Data &input, const fastll
             case 8: return launchLm(std::integral_constant<int, 8>{});
         }
     }
-#endif
     for (int first = 0; first < rows;) {
         const int tileRows = rows-first >= 4 ? 4 : 1;
         const int blocks = std::min((rows-first) / tileRows, 65535);
@@ -6933,7 +6919,6 @@ bool FastllmCudaQwen4SharedExpert(
     }
 #endif
     if (rows > 8) return false;
-#if !defined(USE_ROCM)
     if (rows == 1 && FastllmCudaRuntimeArch() == 75 && inputWidth == 2048 && intermediate == 512 &&
         fastllm::FastllmCudaGetLinearExactBatchThreshold() == 0 &&
         ((uintptr_t(input.cudaData) | uintptr_t(gateUpWeight.cudaData) | uintptr_t(gateWeight.cudaData) |
@@ -6982,7 +6967,6 @@ bool FastllmCudaQwen4SharedExpert(
             case 8: return launchSe(std::integral_constant<int, 8>{});
         }
     }
-#endif
     if (rows > 7) return false;
     if (singleSwiGlu) {
         FastllmGemvFp32Fp16Kernel2MultiRow<256, 2, 2048, true, false, false, true>
@@ -7041,7 +7025,6 @@ bool FastllmCudaQwen4SharedExpert(
     return true;
 }
 
-#ifndef USE_ROCM
 #ifndef CUDA_NO_TENSOR_CORE
 namespace {
 __global__ __launch_bounds__(128)
@@ -7312,9 +7295,7 @@ bool fastllm::qwen4::TryRouterSharedPrefill(const Data &input, Data &router, Dat
     return true;
 #endif
 }
-#endif
 
-#ifndef USE_ROCM
 template <bool FullTile2048>
 __global__ __launch_bounds__(128)
 static void FastllmGemvFp32Fp16Row8VocabKernel(
@@ -7460,7 +7441,6 @@ bool fastllm::qwen4::TryVerifyHead(const Data &input, Data &weight, Data &output
     AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "Qwen4 verifier output projection failed.");
     return true;
 }
-#endif
 
 bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     fastllm::CudaLinearBias linearBias;
@@ -7470,11 +7450,9 @@ bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight,
 
     if (n < 8) {
         LaunchFastllmGemmFp32Fp16(cudaInput, (half*)weight.cudaData, cudaOutput, cudaBiasData, n, m, k);
-#ifndef USE_ROCM
     } else if (n == 8 && CanUseVocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), m, k)) {
         LaunchVocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), cudaOutput,
                          cudaBiasData, m, k);
-#endif
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     } else if (n <= 32 &&
                n >= fastllm::FastllmCudaGetLinearExactBatchThreshold() &&
@@ -7686,11 +7664,9 @@ static bool FastllmCudaMatMulFloat16PairSharedInput(
         const half alpha = __float2half_rn(1.0f);
         const half beta = __float2half_rn(0.0f);
         bool sharded = false;
-#ifndef USE_ROCM
         HyperScratch scratch(nullptr, FastllmCudaFree);
         if (m == 8192) sharded = TryShardedHyperProjection(cudaFp16Input, weight.cudaData, cudaFp16Output,
             n, k, true, cudaStreamPerThread, scratch);
-#endif
         const cublasStatus_t status = sharded ? CUBLAS_STATUS_SUCCESS : cublasGemmEx(
             handle, CUBLAS_OP_T, CUBLAS_OP_N, k, n, m,
             &alpha, (half*)weight.cudaData, CUDA_R_16F, m,
@@ -7803,7 +7779,6 @@ __global__ void FastllmQwen4HyperMixDecodeKernel(
 }
 
 #include "qwen4-hyper-decode.cuh"
-#if !defined(USE_ROCM)
 // A warp owns eight adjacent channels across all four HC groups. Keep
 // the logits in registers through the sigmoid and residual reduction.
 template<class OutT, bool Factored = false>
@@ -7865,7 +7840,6 @@ __global__ __launch_bounds__(128) void Qwen4MixWarpKernel(
     }
 #endif
 }
-#endif
 
 #include "../models/qwen4-hc-repack-sm75.cuh"
 static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Data *weight,
@@ -7934,7 +7908,6 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         if (output.cudaData == nullptr) {
             return false;
         }
-#if !defined(USE_ROCM)
         if (FastllmCudaRuntimeArch() >= 120 &&
             Qwen4HasKernelImage<FastllmQwen4HyperMixV8DecodeSm120Kernel<half, false>, 120>() &&
             m == 256 && groups == 4 && (channels % 4) == 0 &&
@@ -7970,7 +7943,6 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
             }
             if (cudaGetLastError() == cudaSuccess) return true;
         }
-#endif
         constexpr int WARPS = 8;
         const int blocks = (channels + WARPS - 1) / WARPS;
         bool launchedPdl = false;
@@ -8007,7 +7979,6 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
     }
     // The SIMT small-row kernel handles up to eight rows. Larger tiles
     // require the SM80 tensor-core kernel; otherwise use the GEMM below.
-#if !defined(USE_ROCM)
     const int arch = FastllmCudaRuntimeArch();
     const bool mixTc = (m & 7) == 0 && arch >= 75;
     const bool wideMix = arch == 120 && n > 32 && n <= 256 && m == 256 && k == 8192 && groups == 4 &&
@@ -8016,10 +7987,6 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
           uintptr_t(scales ? weight->cudaData : nullptr)) & 7) == 0 &&
         Qwen4HasKernelImage<Qwen4MixWarpKernel<float>, 80>();
     const int mixTcMaxN = mixTc ? (wideMix ? 256 : 64) : (arch == 70 ? 7 : 8);
-#else
-    constexpr bool mixTc = false, wideMix = false;
-    constexpr int mixTcMaxN = 8;
-#endif
     const bool lrIsHalf = (lowRank.dataType == fastllm::FLOAT16);
     if (n >= 2 && n <= mixTcMaxN &&
         (!lrIsHalf || mixTc) && (!scales || wideMix) &&
@@ -8036,7 +8003,6 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         if (output.cudaData == nullptr) {
             return false;
         }
-#if !defined(USE_ROCM)
         if (arch >= 120 && lrIsHalf && n >= 2 && n <= 8 &&
             Qwen4HasKernelImage<FastllmQwen4HyperMixDirectTcV8Sm120Kernel<half, false>, 120>() &&
             m == 256 && groups == 4 && (channels % 4) == 0 &&
@@ -8241,7 +8207,6 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
                 return launchMulti(std::integral_constant<int, 64>{});
             }
         }
-#endif
         if (n > 8) return false;
         constexpr int WARPS = 8;
         const int grid = (channels + WARPS - 1) / WARPS;
@@ -8344,9 +8309,7 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         return false;
     }
     output.Allocate(false);
-#ifndef USE_ROCM
     if (scales) return fastllm::qwen4::FinishFactoredMix(normalized, *scales, *weight, projected, groups, output);
-#endif
     return FastllmCudaQwen4HyperMixPromotedFloatLogits(normalized, projected, output, groups);
 #endif
 }
@@ -8356,7 +8319,6 @@ bool FastllmCudaQwen4HyperMixProjected(const fastllm::Data &normalized, const fa
     return Qwen4RunProjectedMix(nullptr, nullptr, normalized, lowRank, upWeight, output, groups);
 }
 
-#ifndef USE_ROCM
 bool fastllm::qwen4::TryFactoredMix(const Data &residual, const Data &scales, const Data &weight,
                                    const Data &lowRank, Data &up, int groups, Data &mixed) {
     if (groups != 4 || !residual.cudaData || residual.dims.empty() || residual.dims.back() % 16 ||
@@ -8373,7 +8335,6 @@ bool fastllm::qwen4::TryFactoredMix(const Data &residual, const Data &scales, co
     return PrepareOutput(mixed, FLOAT32, dims, FastllmCudaGetDevice()) &&
            Qwen4RunProjectedMix(&scales, &weight, residual, lowRank, up, mixed, groups);
 }
-#endif
 
 static bool Qwen4HyperProjectReference(
         const fastllm::Data &input, fastllm::Data &downWeight,
@@ -8473,7 +8434,6 @@ static bool Qwen4HyperProjectReference(
             m, downRows, injectionRows, groups)
     cudaError_t launchStatus = cudaSuccess;
     const int tcMTiles = (downRows + 15) / 16 + (injectionRows > 0 ? (injectionRows + 15) / 16 : 0);
-#if !defined(USE_ROCM)
     {
         if (projArch == 75) {
             static std::atomic<uint64_t> hcCarveoutMask{0};
@@ -8702,7 +8662,6 @@ static bool Qwen4HyperProjectReference(
         if (n <= 16) launchProjMulti(std::integral_constant<int, 16>{});
         else launchProjMulti(std::integral_constant<int, 32>{});
     } else
-#endif
     if (!inputIsHalf && !actIsHalf && n >= 2 && n <= 8 && (m & 7) == 0 && m <= 8192 &&
         ((uintptr_t(cudaInput) | uintptr_t(downWeight.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15) == 0) {
         auto launchMulti = [&](auto staticRows) {
@@ -8761,7 +8720,6 @@ static bool Qwen4HyperProjectReference(
         case 1:
             if (m == 10240) {
                 FASTLLM_QWEN4_HYPER_PROJECT_FIXED_LAUNCH(1);
-#if !defined(USE_ROCM)
             } else if (FastllmCudaRuntimeArch() >= 120 && m == 8192 &&
                        Qwen4HasKernelImage<FastllmGemvFp32Fp16HyperProjectV8Sm120Kernel<false>, 120>() &&
                        ((uintptr_t(cudaInput) & 15) == 0) &&
@@ -8788,7 +8746,6 @@ static bool Qwen4HyperProjectReference(
                         cudaInput, (const half*)downWeight.cudaData, (const half*)injectionWeight.cudaData,
                         cudaActivated, cudaInjection, downBias, injectionBias, downRows, injectionRows, groups);
                 }
-#endif
             } else if ((m & 7) == 0 && m <= 8192 &&
                        ((uintptr_t(cudaInput) | uintptr_t(downWeight.cudaData) | uintptr_t(injectionWeight.cudaData)) & 15) == 0) {
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
@@ -9271,7 +9228,6 @@ static bool TryFastllmCudaHopperFp16Head(half *input, half *weight, half *output
     return false;
 }
 
-#ifndef USE_ROCM
 // SM75 zero-SMEM 4-warp/CTA FP16xFP16->FP32->FP16 kernel for m == 2048, k % 4 == 0, n = 1..8.
 // Uses 160 CTAs for k=640 (vs 40 CTAs in TC), 128B-coalesced __ldcs weight reads, exact FP32 accumulation.
 template <int ROWS>
@@ -9322,7 +9278,6 @@ void FastllmSm75F16F16M2048WarpKernel(
         if (lane == 0) output[size_t(r) * size_t(k) + outRow] = __float2half_rn(v);
     }
 }
-#endif
 
 void LaunchFastllmGemmFp16Fp16(half *input, half *weight, half *output, half *bias,
                                int n, int m, int k, bool addTo,
@@ -9365,7 +9320,6 @@ void LaunchFastllmGemmFp16Fp16(half *input, half *weight, half *output, half *bi
         FastllmGemvFp16Fp16WarpRowsKernel<256, 4>
             <<< (k + 3) / 4, 128 >>>(
                 input, weight, output, bias, k, addTo);
-#ifndef USE_ROCM
     } else if (!addTo && bias == nullptr && n >= 1 && n <= 8 &&
                m == 2048 && k >= 128 && (k % 4) == 0 &&
                ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
@@ -9393,7 +9347,6 @@ void LaunchFastllmGemmFp16Fp16(half *input, half *weight, half *output, half *bi
             case 7: FastllmGemvFp16Fp16Kernel2MultiRow<256, 7, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
             case 8: FastllmGemvFp16Fp16Kernel2MultiRow<256, 8, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
         }
-#endif
     } else if (n == 1) {
         FastllmGemvFp16Fp16Kernel2MultiRow<256, 1, false>
             <<<k, 256>>>(input, weight, output, bias, m, k, addTo,

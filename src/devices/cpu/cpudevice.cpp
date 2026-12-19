@@ -7,9 +7,7 @@
 #include "exl3.h"
 #include "devices/cpu/deepseekv41-reference-math.h"
 #include "executor.h"
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
 #include "devices/cpu/computeutils.h"
 #include "devices/cpu/kimi_k3_ops.h"
 
@@ -23,18 +21,12 @@
 #include <atomic>
 #include <set>
 
-#ifdef __aarch64__
-#include <arm_neon.h>
-#include "armMath.h"
-#endif
 
 #ifdef __AVX2__
 #include "avxMath.h"
 #endif
 
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
-#endif
 
 #include "utils.h"
 #include "gguf.h"
@@ -506,12 +498,10 @@ namespace fastllm {
     }
 
     static void InvalidateCudaMirror(Data &data) {
-#ifdef USE_CUDA
         if (data.cudaData != nullptr) {
             FastllmCudaFree(data.cudaData);
             data.cudaData = nullptr;
         }
-#endif
     }
 
     CpuDevice::CpuDevice() {
@@ -695,12 +685,6 @@ namespace fastllm {
         return table[v & 0xF];
     }
 
-#ifdef __aarch64__
-    alignas(16) static constexpr int8_t kNVFP4E2M1Twice[16] = {
-         0,  1,  2,  3,  4,  6,  8, 12,
-         0, -1, -2, -3, -4, -6, -8, -12
-    };
-#endif
 
     static inline uint16_t FloatToBFloat16Trunc(float v) {
         uint32_t bits;
@@ -870,11 +854,6 @@ namespace fastllm {
         const uint16_t *inputBF16 = reinterpret_cast<const uint16_t*>(inputBase);
         const int blocks = (m - 1) / 16 + 1;
         float now[COLS] = {};
-#ifdef __aarch64__
-        const uint8x16_t nvfp4Table = vreinterpretq_u8_s8(
-            vld1q_s8(kNVFP4E2M1Twice));
-        const uint8x8_t lowMask = vdup_n_u8(0x0f);
-#endif
 
         const int packedBlockBytes = 8 + ((SCALE_E8M0 || COMPACT) ? (int)sizeof(uint8_t) : (int)sizeof(float));
         for (int block = 0; block < blocks; block++) {
@@ -1009,15 +988,6 @@ namespace fastllm {
 
     void Float16ToFloat32(uint16_t *float16, float *float32, int len) {
         int i = 0;
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-        for (; i + 7 < len; i += 8) {
-            float16x8_t input_vec = vld1q_f16((float16_t*)float16 + i);
-            float32x4_t output_vec1 = vcvt_f32_f16(vget_low_f16(input_vec));
-            float32x4_t output_vec2 = vcvt_f32_f16(vget_high_f16(input_vec));
-            vst1q_f32(float32 + i, output_vec1);
-            vst1q_f32(float32 + i + 4, output_vec2);
-        }
-#endif
         for (; i < len; i++) {
             float32[i] = fp16tofp32.dict[float16[i]];
         }
@@ -1025,13 +995,6 @@ namespace fastllm {
 
     void Float32ToFloat16(float *float32, uint16_t *float16, int len) {
         int i = 0;
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-        for (; i + 3 < len; i += 4) {
-            float32x4_t input_vec = vld1q_f32(float32 + i);
-            float16x4_t output_vec = vcvt_f16_f32(input_vec);
-            vst1_f16((float16_t*)float16 + i, output_vec);
-        }
-#endif
 #if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
         for (; i + 7 < len; i += 8) {
             __m256 input_vec = _mm256_loadu_ps(float32 + i);  // 加载 8 个 float32
@@ -1047,28 +1010,6 @@ namespace fastllm {
     void Float32ToBFloat16(float *float32, uint16_t *bfloat16, int len) {
         int i = 0;
         
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-        for (; i + 3 < len; i += 4) {
-            // Load 4 float32 values
-            float32x4_t f32x4 = vld1q_f32(&float32[i]);
-            
-            // Reinterpret as uint32 to access bits
-            uint32x4_t u32x4 = vreinterpretq_u32_f32(f32x4);
-            
-            // IEEE bfloat16 conversion uses round-to-nearest-even.  A plain
-            // shift truncates half of the values differently from PyTorch and
-            // makes every BF16 boundary in a model observably inaccurate.
-            uint32x4_t lsb = vandq_u32(vshrq_n_u32(u32x4, 16), vdupq_n_u32(1));
-            uint32x4_t rounded = vaddq_u32(u32x4, vaddq_u32(vdupq_n_u32(0x7FFFu), lsb));
-            uint32x4_t shifted = vshrq_n_u32(rounded, 16);
-            
-            // Narrow to 16-bit (takes bottom 16 bits from each 32-bit element)
-            uint16x4_t bf16x4 = vmovn_u32(shifted);
-            
-            // Store 4 bfloat16 values
-            vst1_u16(&bfloat16[i], bf16x4);
-        }
-#endif
     
 #ifdef __AVX2__
         for (; i + 7 < len; i += 8) {
@@ -1393,12 +1334,6 @@ namespace fastllm {
                 }
 
                 int j = 0;
-#ifdef __aarch64__
-                float32x4_t vmax = vdupq_n_f32(maxValue);
-                for (; j + 3 < k1; j += 4) {
-                    vst1q_f32(temp + j, exp_ps(vsubq_f32(vld1q_f32(qk + j), vmax)));
-                }
-#endif
                 for (; j < k1; j++) {
                     temp[j] = expf(qk[j] - maxValue);
                 }
@@ -1618,16 +1553,6 @@ namespace fastllm {
                 float *cur = (float*)input + o * inputStride;
                 float *out = (float*)output + o * outputStride;
                 int i = 0;
-    #ifdef __aarch64__
-                float32x4_t c1 = vdupq_n_f32(1.0f);
-                for (; i + 3 < len; i += 4) {
-                    float32x4_t vx = vld1q_f32(cur + i);
-                    float32x4_t vy = vld1q_f32(cur + i + mid);
-                    vx = vdivq_f32(vx, vaddq_f32(c1, exp_ps(vnegq_f32(vx))));
-                    vy = vmulq_f32(vx, vy);
-                    vst1q_f32(out + i, vy);
-                }
-    #endif
     #ifdef __AVX2__
                 for (; i + 7 < len; i += 8) {  // Process 8 elements at a time
                     // Load x values (inputData[i..i+7]) and y values (inputData[i+mid..i+mid+7])
@@ -1669,18 +1594,6 @@ namespace fastllm {
                 float *cur = (float*)input + o * inputStride;
                 float *out = (float*)output + o * outputStride;
                 int i = 0;
-    #ifdef __aarch64__
-                float32x4_t c1 = vdupq_n_f32(1.0f);
-                for (; i + 3 < len; i += 4) {
-                    // 交错加载：x[0::2] 和 x[1::2]
-                    float32x4x2_t xy = vld2q_f32(cur + i * 2);
-                    float32x4_t vx = xy.val[0]; // 偶数位 (gate)
-                    float32x4_t vy = xy.val[1]; // 奇数位 (up)
-                    vx = vdivq_f32(vx, vaddq_f32(c1, exp_ps(vnegq_f32(vx))));
-                    vy = vmulq_f32(vx, vy);
-                    vst1q_f32(out + i, vy);
-                }
-    #endif
     #ifdef __AVX2__
                 __m256i deinterleave_idx = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
                 for (; i + 7 < len; i += 8) {
@@ -1804,61 +1717,7 @@ namespace fastllm {
                       a(a), b(b), c(c), n(n), m(m), k(k), kstride(kstride), 
                       weightSums(weightSums), weightMins(weightMins), scales(scales), bias(bias), config(config), inputSums(inputSums) {}
 
-#ifdef __ARM_FEATURE_DOTPROD
-        inline static void RunSomeBlock(uint8_t *weightWalk, uint8_t *inputStart, int32_t *c, 
-                            int curBlock, uint32x2_t *sum, uint8x8x2_t *vi, 
-                            int block, int k, int m, int kstride) {
-                uint8x8_t maskHigh = vdup_n_u8(0xF0);
-                uint8x8_t maskLow = vdup_n_u8(0xF);
-                for (int i = 0; i < k; i++) {
-                    std::vector <int> values = std::vector <int> (curBlock, 0);
-                    uint8_t *inputWalk = inputStart;
-                    int j = 0;
-
-                    for (int j = 0; j < curBlock; j++) {
-                        sum[j][0] = sum[j][1] = 0;
-                    }
-                    for (; j + 15 < m; j += 16) {
-                        for (int x = 0; x < curBlock; x++) {
-                            vi[x] = vld2_u8(inputWalk + j + m * x);
-                        }
-                        uint8x8_t ori = vld1_u8(weightWalk + (i * m + j) / 2);
-                        uint8x8_t va = vand_u8(ori, maskLow);
-                        uint8x8_t vb = vshr_n_u8(vand_u8(ori, maskHigh), 4);
-                        for (int x = 0; x < curBlock; x++) {
-                            sum[x] = vdot_u32(sum[x], va, vi[x].val[1]);
-                            sum[x] = vdot_u32(sum[x], vb, vi[x].val[0]);
-                        }
-                    }
-                    for (int x = 0; x < curBlock; x++) {
-                        values[x] += sum[x][0] + sum[x][1];
-                    }
-
-                    for (; j + 1 < m; j += 2) {
-                        int id = (i * m + j) / 2;
-                        for (int x = 0; x < curBlock; x++) {
-                            values[x] += (weightWalk[id] >> 4) * inputWalk[j + x * m];
-                            values[x] += (weightWalk[id] & 0xF) * inputWalk[j + 1 + x * m];
-                        }
-                    }
-                    
-                    for (int x = 0; x < curBlock; x++) {
-                        c[(block + x) * kstride + i] = values[x];
-                    }
-                }
-        }
-#endif
         void Run() {
-#ifdef __ARM_FEATURE_DOTPROD
-#define RUNBLOCK(x) for (; block + (x - 1) < n; block += (x)) RunSomeBlock(b, a + block * m, c, (x), sum, vi, block, k, m, kstride);
-            int block = 0;
-            uint32x2_t sum[16];
-            uint8x8x2_t vi[16];
-            RUNBLOCK(16);
-            RUNBLOCK(8);RUNBLOCK(7);RUNBLOCK(6);RUNBLOCK(5);
-            RUNBLOCK(4);RUNBLOCK(3);RUNBLOCK(2);RUNBLOCK(1);
-#undef RUNBLOCK
-#else
             int block = 0;
 
             for (; block < n; block++) {
@@ -1911,7 +1770,6 @@ namespace fastllm {
                     c[block * kstride + i] = value;
                 }
             }
-#endif
             for (int block = 0; block < n; block++) {
                 for (int i = 0; i < k; i++) {
                     int value = c[block * kstride + i];
@@ -2509,16 +2367,6 @@ namespace fastllm {
     static inline void CrossSwigluFloat32Chunk(
             const float *input, int len, float *output) {
         int i = 0;
-#ifdef __aarch64__
-        float32x4_t c1 = vdupq_n_f32(1.0f);
-        for (; i + 3 < len; i += 4) {
-            float32x4x2_t xy = vld2q_f32(input + i * 2);
-            float32x4_t vx = xy.val[0];
-            float32x4_t vy = xy.val[1];
-            vx = vdivq_f32(vx, vaddq_f32(c1, exp_ps(vnegq_f32(vx))));
-            vst1q_f32(output + i, vmulq_f32(vx, vy));
-        }
-#endif
 #ifdef __AVX2__
         const __m256i deinterleaveIdx =
             _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
@@ -3452,7 +3300,6 @@ namespace fastllm {
                 floatParams.count("swigluLimit") ? floatParams.at("swigluLimit") : 0.0f);
             return;
         }
-#ifdef USE_NUMAS
         if (CanRunHostMoe(datas, intParams)) {
             RegisterUnboundHostMoe(reinterpret_cast<Data **>(datas.at("weights")),
                                   intParams.at("weights___batch"));
@@ -3460,7 +3307,6 @@ namespace fastllm {
             shared.Run(opType, datas, floatParams, intParams);
             return;
         }
-#endif
         fastllm::BaseOperator *op = (fastllm::BaseOperator*)(new CpuLinearOp());
  // auto ttt = std::chrono::system_clock::now();
  // std::vector <std::pair <std::string, float> > record;
@@ -6092,17 +5938,6 @@ ops += (long long)lines * inputDim * interDim * 2;
             for (int i = 0; i < outer; i++) {
                 float mean = 0.f, s2 = 0.f, var = 0.f;
                 int j = 0;
-#ifdef __aarch64__
-                float32x4_t sums = vdupq_n_f32(0.0);
-                    float32x4_t sums2 = vdupq_n_f32(0.0);
-                    for (; j + 3 < channels; j += 4) {
-                        float32x4_t vi = vld1q_f32(inputData + j);
-                        sums = vaddq_f32(sums, vi);
-                        sums2 = vaddq_f32(sums2, vmulq_f32(vi, vi));
-                    }
-                    mean = sums[0] + sums[1] + sums[2] + sums[3];
-                    s2 = sums2[0] + sums2[1] + sums2[2] + sums2[3];
-#endif
 #ifdef __AVX2__
                 __m256 sum_vec = _mm256_setzero_ps();
                 __m256 squared_sum_vec = _mm256_setzero_ps();
@@ -6134,16 +5969,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                 mean /= channels;
                 var = sqrt(s2 / channels - mean*mean + 1e-10);
                 j = 0;
-#ifdef __aarch64__
-                float32x4_t means = vdupq_n_f32(mean);
-                    float32x4_t vars = vdupq_n_f32(1.0 / var);
-                    for (; j + 3 < channels; j += 4) {
-                        float32x4_t va = vld1q_f32(gammaData + j), vb = vld1q_f32(betaData + j);
-                        float32x4_t vi = vld1q_f32(inputData + j);
-                        float32x4_t vo = vaddq_f32(vmulq_f32(vmulq_f32(vsubq_f32(vi, means), vars), va), vb);
-                        vst1q_f32(outputData + j, vo);
-                    }
-#endif
                 for (; j < channels; j++) {
                     float a = gammaData[j], b = betaData[j];
                     outputData[j] = (inputData[j] - mean) / var * a + b;
@@ -6206,27 +6031,11 @@ ops += (long long)lines * inputDim * interDim * 2;
             for (int i = 0; i < outer; i++) {
                 float mean = 0.f;
                 int j = 0;
-#ifdef __aarch64__
-                float32x4_t sums = vdupq_n_f32(0.0);
-                for (; j + 3 < channels; j += 4) {
-                    float32x4_t vi = vld1q_f32(input + j);
-                    sums = vaddq_f32(sums, vmulq_f32(vi, vi));
-                }
-                mean = sums[0] + sums[1] + sums[2] + sums[3];
-#endif
                 for (; j < channels; j++) {
                     mean += input[j] * input[j];
                 }
                 float scale = 1.0 / sqrt(mean / channels + eps);
                 j = 0;
-#ifdef __aarch64__
-                float32x4_t vscale = vdupq_n_f32(scale);
-                for (; j + 3 < channels; j += 4) {
-                    float32x4_t vi = vld1q_f32(input + j);
-                    float32x4_t vw = vld1q_f32(weight + j);
-                    vst1q_f32(output + j, vmulq_f32(vmulq_f32(vi, vscale), vw));
-                }
-#endif
                 for (; j < channels; j++) {
                     output[j] = input[j] * scale * weight[j];
                 }
@@ -6774,28 +6583,6 @@ ops += (long long)lines * inputDim * interDim * 2;
             for (int j = st; j < end; j++) {
                 float now = biasData ? biasData[j] : 0.0f;
                 int l = 0;
-#ifdef __aarch64__
-                float32x4_t scales = vdupq_n_f32(configs[j].scale);
-                uint8x8_t zeros = vdup_n_u8(configs[j].zeroPoint);
-                float32x4_t sum0 = {0, 0, 0, 0};
-                float32x4_t sum1 = {0, 0, 0, 0};
-                for (; l + 7 < m; l += 8) {
-                    uint8x8_t a = vld1_u8(weightData + j * m + l);
-                    uint16x8_t result = vsubl_u8(a, zeros);
-                    int16x8_t sresult = vreinterpretq_s16_u16(result);
-                    int16x4_t result1 = vget_low_s16(sresult);
-                    int16x4_t result2 = vget_high_s16(sresult);
-                    int32x4_t result3 = vmovl_s16(result1);
-                    int32x4_t result4 = vmovl_s16(result2);
-                    float32x4_t f1 = vmulq_f32(scales, vcvtq_f32_s32(result3));
-                    float32x4_t f2 = vmulq_f32(scales, vcvtq_f32_s32(result4));
-
-                    sum0 = vaddq_f32(sum0, vmulq_f32(vld1q_f32(inputData + i * m + l + 0), f1));
-                    sum1 = vaddq_f32(sum1, vmulq_f32(vld1q_f32(inputData + i * m + l + 4), f2));
-                }
-                now += sum0[0] + sum0[1] + sum0[2] + sum0[3];
-                now += sum1[0] + sum1[1] + sum1[2] + sum1[3];
-#endif
 
                 for (; l < m; l++) {
                     now += inputData[i * m + l] * configs[j].invQuantization(weightData[j * m + l]);
@@ -6817,46 +6604,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                     int gst = g * groupCnt;
                     int gend = std::min((g + 1) * groupCnt, m);
                     int l = gst;
-#ifdef __aarch64__
-                    float32x4_t scales = vdupq_n_f32(configs[j * group + g].scale);
-                    uint8x8_t zeros = vdup_n_u8(configs[j * group + g].zeroPoint);
-                    uint8x8_t maskHigh = vdup_n_u8(0xF0);
-                    uint8x8_t maskLow = vdup_n_u8(0xF);
-                    float32x4_t sum0 = {0, 0, 0, 0};
-                    float32x4_t sum1 = {0, 0, 0, 0};
-
-                    for (; l + 15 < gend; l += 16) {
-                        uint8x8_t ori = vld1_u8(weightData + (j * m + l) / 2);
-                        float32x4x2_t in0 = vld2q_f32(inputData + i * m + l + 0);
-                        float32x4x2_t in1 = vld2q_f32(inputData + i * m + l + 8);
-                        uint8x8_t a = vand_u8(ori, maskLow);
-                        uint16x8_t result = vsubl_u8(a, zeros);
-                        int16x8_t sresult = vreinterpretq_s16_u16(result);
-                        int16x4_t result1 = vget_low_s16(sresult);
-                        int16x4_t result2 = vget_high_s16(sresult);
-                        int32x4_t result3 = vmovl_s16(result1);
-                        int32x4_t result4 = vmovl_s16(result2);
-                        float32x4_t f1 = vmulq_f32(scales, vcvtq_f32_s32(result3));
-                        float32x4_t f2 = vmulq_f32(scales, vcvtq_f32_s32(result4));
-                        sum0 = vaddq_f32(sum0, vmulq_f32(in0.val[1], f1));
-                        sum1 = vaddq_f32(sum1, vmulq_f32(in1.val[1], f2));
-
-                        a = vshr_n_u8(vand_u8(ori, maskHigh), 4);
-                        result = vsubl_u8(a, zeros);
-                        sresult = vreinterpretq_s16_u16(result);
-                        result1 = vget_low_s16(sresult);
-                        result2 = vget_high_s16(sresult);
-                        result3 = vmovl_s16(result1);
-                        result4 = vmovl_s16(result2);
-                        f1 = vmulq_f32(scales, vcvtq_f32_s32(result3));
-                        f2 = vmulq_f32(scales, vcvtq_f32_s32(result4));
-
-                        sum0 = vaddq_f32(sum0, vmulq_f32(in0.val[0], f1));
-                        sum1 = vaddq_f32(sum1, vmulq_f32(in1.val[0], f2));
-                    }
-                    now += sum0[0] + sum0[1] + sum0[2] + sum0[3];
-                    now += sum1[0] + sum1[1] + sum1[2] + sum1[3];
-#endif
                     for (; l < gend; l++) {
                         int id = (j * m + l) / 2;
                         float weight = 0.0f;
@@ -7094,19 +6841,6 @@ ops += (long long)lines * inputDim * interDim * 2;
         int j = 0;
         minValue = 1e100;
         maxValue = -1e100;
-#ifdef __aarch64__
-        float32x4_t mins = vdupq_n_f32(1e100);
-        float32x4_t maxs = vdupq_n_f32(-1e100);
-        for (; j + 3 < len; j += 4) {
-            float32x4_t v = vld1q_f32(a + j);
-            mins = vminq_f32(mins, v);
-            maxs = vmaxq_f32(maxs, v);
-        }
-        for (int l = 0; l < 4; l++) {
-            minValue = std::min(minValue, mins[l]);
-            maxValue = std::max(maxValue, maxs[l]);
-        }
-#endif
 #ifdef __AVX2__
         __m256 mins = _mm256_set1_ps(1e100);
         __m256 maxs = _mm256_set1_ps(-1e100);
@@ -7134,27 +6868,6 @@ ops += (long long)lines * inputDim * interDim * 2;
         float scale = config->scale;
         float zeroPoint = config->zeroPoint;
         int j = 0;
-#ifdef __aarch64__
-        float32x4_t scales = vdupq_n_f32(scale);
-        float32x4_t zeros = vdupq_n_f32(zeroPoint + 0.5);
-        int32x4_t maxds = vcombine_s32(vcreate_s32(0x000000ff000000ff), vcreate_s32(0x000000ff000000ff));
-        int32x4_t minds = vcombine_s32(vcreate_s32(0x0000000000000000), vcreate_s32(0x0000000000000000));
-        for (; j + 7 < len; j += 8) {
-            float32x4_t fin1 = vld1q_f32(fValue + j);
-            float32x4_t fin2 = vld1q_f32(fValue + j + 4);
-            fin1 = vaddq_f32(vdivq_f32(fin1, scales), zeros);
-            fin2 = vaddq_f32(vdivq_f32(fin2, scales), zeros);
-            int32x4_t out1 = vcvtq_s32_f32(fin1);
-            int32x4_t out2 = vcvtq_s32_f32(fin2);
-            out1 = vmaxq_s32(out1, minds);
-            out1 = vminq_s32(out1, maxds);
-            out2 = vmaxq_s32(out2, minds);
-            out2 = vminq_s32(out2, maxds);
-            uint16x8_t out3 = vpaddq_u16(vreinterpretq_u16_s32(out1), vreinterpretq_u16_s32(out2));
-            uint8x8_t out = vmovn_u16(out3);
-            vst1_u8(uValue + j, out);
-        }
-#endif
 #ifdef __AVX2__
         __m256 vScale = _mm256_set1_ps(scale);
         __m256 vZeroPoint = _mm256_set1_ps(zeroPoint);
@@ -8581,26 +8294,11 @@ ops += (long long)lines * inputDim * interDim * 2;
             for (int i = 0; i < outer; i++) {
                 float maxValue = 0;
                 int j = 0;
-#ifdef __aarch64__
-                float32x4_t vmax = vdupq_n_f32(-1e9);
-                for (; j + 3 < channels; j += 4) {
-                    vmax = vmaxq_f32(vmax, vld1q_f32(inputData + j));
-                }
-                for (int k = 0; k < 4; k++) {
-                    maxValue = std::max(maxValue, vmax[k]);
-                }
-#endif
                 for (; j < channels; j++) {
                     maxValue = std::max(maxValue, inputData[j]);
                 }
 
                 j = 0;
-#ifdef __aarch64__
-                vmax = vdupq_n_f32(maxValue);
-                for (; j + 3 < channels; j += 4) {
-                    vst1q_f32(outputData + j, exp_ps(vsubq_f32(vld1q_f32(inputData + j), vmax)));
-                }
-#endif
                 for (; j < channels; j++) {
                     outputData[j] = exp(inputData[j] - maxValue);
                 }
@@ -8613,12 +8311,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                     sum = 0.1;
                 }
                 j = 0;
-#ifdef __aarch64__
-                float32x4_t fsum = vdupq_n_f32(sum);
-                for (j = 0; j + 3 < channels; j += 4) {
-                    vst1q_f32(outputData + j, vdivq_f32(vld1q_f32(outputData + j), fsum));
-                }
-#endif
                 for (; j < channels; j++) {
                     outputData[j] = outputData[j] / sum;
                 }
@@ -8718,15 +8410,6 @@ ops += (long long)lines * inputDim * interDim * 2;
             float *inputData = (float*)input.cpuData;
             float *outputData = (float*)output.cpuData;
             int i = 0;
-    #ifdef __aarch64__
-            float32x4_t c1 = vdupq_n_f32(1.0f);
-            for (; i + 3 < len; i += 4) {
-                float32x4_t vx = vld1q_f32(inputData + i);
-                float32x4_t vdiv = vaddq_f32(c1, exp_ps(vnegq_f32(vx)));
-                vx = vdivq_f32(vx, vdiv);
-                vst1q_f32(outputData + i, vx);
-            }
-    #endif
             for (; i < len; i++) {
                 float x = inputData[i];
                 outputData[i] = x / (1.0 + expf(-x));
@@ -8990,23 +8673,6 @@ ops += (long long)lines * inputDim * interDim * 2;
         float *outputData = (float*)output.cpuData;
         int len = input.Count(0);
         int i = 0;
-#ifdef __aarch64__
-        float32x4_t c0 = vdupq_n_f32(0.044715f);
-        float32x4_t c1 = vdupq_n_f32(1.0f);
-        float32x4_t c2 = vdupq_n_f32(0.7978845608028654f);
-        float32x4_t c3 = vdupq_n_f32(0.5f);
-
-        for (; i + 3 < len; i += 4) {
-            float32x4_t vx = vld1q_f32(inputData + i);
-            float32x4_t v1 = vaddq_f32(c1, vmulq_f32(vmulq_f32(c0, vx), vx));
-            float32x4_t v2 = vmulq_f32(vmulq_f32(c2, vx), v1);
-            float32x4_t vex = exp_ps(v2);
-            float32x4_t venegx = exp_ps(vnegq_f32(v2));
-            float32x4_t vtan = vdivq_f32(vsubq_f32(vex, venegx), vaddq_f32(vex, venegx));
-            float32x4_t vout = vmulq_f32(vmulq_f32(c3, vx), vaddq_f32(c1, vtan));
-            vst1q_f32(outputData + i, vout);
-        }
-#endif
 #ifdef __AVX2__
         auto var1 = _mm256_set1_ps(0.044715f);
         auto var2 = _mm256_set1_ps(0.7978845608028654f);
@@ -10318,37 +9984,11 @@ ops += (long long)lines * inputDim * interDim * 2;
             return;
         }
 
-#ifdef __aarch64__
-        float32x4x2_t q01 = vtrnq_f32(vld1q_f32(pSrc), vld1q_f32(pSrc + srcStride));
-        float32x4x2_t q23 = vtrnq_f32(vld1q_f32(pSrc + 2 * srcStride), vld1q_f32(pSrc + 3 * srcStride));
-
-        float32x4_t qq0 = q01.val[0];
-        float32x2_t d00 = vget_low_f32(qq0);
-        float32x2_t d01 = vget_high_f32(qq0);
-
-        float32x4_t qq1 = q01.val[1];
-        float32x2_t d10 = vget_low_f32(qq1);
-        float32x2_t d11 = vget_high_f32(qq1);
-
-        float32x4_t qq2 = q23.val[0];
-        float32x2_t d20 = vget_low_f32(qq2);
-        float32x2_t d21 = vget_high_f32(qq2);
-
-        float32x4_t qq3 = q23.val[1];
-        float32x2_t d30 = vget_low_f32(qq3);
-        float32x2_t d31 = vget_high_f32(qq3);
-
-        vst1q_f32(pDst, vcombine_f32(d00, d20));
-        vst1q_f32(pDst + 1 * dstStride, vcombine_f32(d10, d30));
-        vst1q_f32(pDst + 2 * dstStride, vcombine_f32(d01, d21));
-        vst1q_f32(pDst + 3 * dstStride, vcombine_f32(d11, d31));
-#else
         for (int i = 0; i < n; i++) {
             for (int j = 0; j < m; j++) {
                 pDst[j * dstStride + i] = pSrc[i * srcStride + j];
             }
         }
-#endif
     }
 
     void Transpose(float *pDst, float *pSrc, int dstStride, int srcStride, int n, int m) {
@@ -11779,15 +11419,6 @@ ops += (long long)lines * inputDim * interDim * 2;
             float *out = (float *) output + o * outputStride;
 
             int i = 0;
-#ifdef __aarch64__
-            float32x4_t c1 = vdupq_n_f32(1.0f);
-            for (; i + 3 < len; i += 4) {
-                float32x4_t vx = vld1q_f32(cur + i);
-                float32x4_t vdiv = vaddq_f32(c1, exp_ps(vnegq_f32(vx)));
-                vx = vdivq_f32(vx, vdiv);
-                vst1q_f32(out + i, vx);
-            }
-#endif
             for (; i < len; i++) {
                 float x = cur[i];
                 out[i] = x / (1.0 + expf(-x));
@@ -11818,14 +11449,6 @@ ops += (long long)lines * inputDim * interDim * 2;
 
                 float now = 0.0f;
                 int l = 0;
-#ifdef __aarch64__
-                float32x4_t sum = {0, 0, 0, 0};
-                for (; l + 3 < qdim; l += 4) {
-                    sum = vaddq_f32(sum, vmulq_f32(vld1q_f32(qd + i * qdim + l),
-                                                   vld1q_f32(kd + j * qdim + l)));
-                }
-                now += sum[0] + sum[1] + sum[2] + sum[3];
-#endif
                 for (; l < qdim; l++) {
                     now += qd[i * qdim + l] * kd[j * qdim + l];
                 }
@@ -11834,12 +11457,6 @@ ops += (long long)lines * inputDim * interDim * 2;
             }
 
             int j = 0;
-#ifdef __aarch64__
-            float32x4_t vmax = vdupq_n_f32(maxValue);
-            for (; j + 3 < klen; j += 4) {
-                vst1q_f32(temp + j, exp_ps(vsubq_f32(vld1q_f32(qk + j), vmax)));
-            }
-#endif
             for (; j < klen; j++) {
                 temp[j] = expf(qk[j] - maxValue);
             }
@@ -12094,12 +11711,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                 }
 
                 int j = 0;
-#ifdef __aarch64__
-                float32x4_t vmax = vdupq_n_f32(maxValue);
-                for (; j + 3 < k1; j += 4) {
-                    vst1q_f32(temp + j, exp_ps(vsubq_f32(vld1q_f32(qk + j), vmax)));
-                }
-#endif
                 for (; j < k1; j++) {
                     temp[j] = expf(qk[j] - maxValue);
                 }
@@ -12241,12 +11852,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                 }
 
                 int j = 0;
-#ifdef __aarch64__
-                float32x4_t vmax = vdupq_n_f32(maxValue);
-                for (; j + 3 < k1; j += 4) {
-                    vst1q_f32(temp + j, exp_ps(vsubq_f32(vld1q_f32(qk + j), vmax)));
-                }
-#endif
                 for (; j < k1; j++) {
                     temp[j] = expf(qk[j] - maxValue);
                 }
@@ -12398,12 +12003,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                 }
 
                 int j = 0;
-#ifdef __aarch64__
-                float32x4_t vmax = vdupq_n_f32(maxValue);
-                for (; j + 3 < k1; j += 4) {
-                    vst1q_f32(temp + j, exp_ps(vsubq_f32(vld1q_f32(qk + j), vmax)));
-                }
-#endif
                 for (; j < k1; j++) {
                     temp[j] = expf(qk[j] - maxValue);
                 }

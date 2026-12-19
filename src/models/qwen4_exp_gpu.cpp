@@ -4,7 +4,6 @@
 #include "utils.h"
 #include "utils/hybrid_moe.h"
 #include <limits>
-#ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
@@ -12,8 +11,6 @@
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
 #include "qwen4_exp_tp.h"
-#endif
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 bool FastllmCudaFp32HalfMatMulFloat32(const void *input, const void *weight, void *output, int n, int m, int k);
 bool FastllmCudaCanTryNvfp4MoeAddShared(
         const fastllm::Data &input, fastllm::Data **weights, int count);
@@ -29,7 +26,6 @@ bool FastllmCudaTryNvfp4MarlinAddGatedSharedHalf(
     fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, int parallelJoinLayer);
 bool FastllmCudaQwen4MoeJoinFloat16(
         const float *routed, const float *shared, void *output, int count);
-#endif
 
 namespace fastllm {
     // GPU-only MoE orchestration. No NUMA locks, cache admission, host prefetch
@@ -40,9 +36,7 @@ namespace fastllm {
             PrefillStageContext *, MoEPrepared *prepared,
             const std::function<void()> &sharedGraph,
             const Data *precomputedHalfInput) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         fastllm::cuda::nvfp4_tma_moe::PrefillModeScope prefillModeScope(nvfp4Prefill);
-#endif
         const int deviceLayer = plan.deviceLayer;
         const std::string &mlp = plan.mlpPrefix;
         const auto *resident = Qwen4ResidentExperts::Get(this);
@@ -62,7 +56,6 @@ namespace fastllm {
         Data &index = prepared ? prepared->index : localIndex;
         Data &score = prepared ? prepared->score : localScore;
         Data &sharedOutput = prepared ? prepared->result.sharedOutput : localShared;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool distributed = threadTpRank >= 0 && resident && &moeWeights != plan.weights;
         const bool gpuPrefill = !prepared && !qwen4MtpDecodeEquivalentTarget &&
             gpuExecution && flattened.dims.front() > 1;
@@ -172,12 +165,7 @@ namespace fastllm {
                 }
             }
         }
-#else
-        constexpr bool bf16Reduction = false;
-        constexpr bool fp16Reduction = false;
-#endif
         bool projectedShared = false;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool localHalfOutput = allowHalfOutput && !reduceOutput && threadTpRank < 0;
         if (!distributed && !prepared && gpuExecution &&
             (fp16Reduction || localHalfOutput || (!bf16Reduction && !tpReduceBf16)) &&
@@ -312,12 +300,10 @@ namespace fastllm {
                 weight[mlp + "shared_expert_gate.weight"], moeWeights, num_experts_per_tok, gpuPrefill,
                 routerLogits, sharedOutput, halfView, preinitSharedOut);
         }
-#endif
         bool fusedRouted = false;
         if (prepared) {
             prepared->result.Reset();
         } else if (!projectedShared) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             auto &gateW = weight[mlp + "gate.weight"];
             fusedRouted = qwen4::TryTopExperts(flattened, gateW, num_experts_per_tok,
                 norm_topk_prob, routed_scaling_factor, index, score);
@@ -350,24 +336,13 @@ namespace fastllm {
                     }
                 }
             }
-#else
-            Linear(flattened, weight[mlp + "gate.weight"], Data(), routerLogits);
-            ToDataType(routerLogits, DataType::FLOAT32);
-#endif
         }
-#ifdef USE_CUDA
         FastllmCudaGraphMarkParallelFork(deviceLayer);
-#endif
         Data sharedGateUp, sharedHidden, sharedGate;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool deferSharedGate = !prepared && !projectedShared && threadTpRank < 0 &&
             gpuExecution && flattened.dataType == FLOAT16 && flattened.dims[0] >= 128;
-#else
-        constexpr bool deferSharedGate = false;
-#endif
         if (prepared) sharedGraph();
         else if (!projectedShared) RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedOutput, deferSharedGate);
-#ifdef USE_CUDA
         FastllmCudaGraphMarkParallelFirstDone(deviceLayer);
         FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
         const bool expert1Empty = moeWeights.size() < 6 || !moeWeights[4] || !moeWeights[5] ||
@@ -385,9 +360,7 @@ namespace fastllm {
             if (reduceOutput) ThreadTpAllReduce(output);
             return;
         }
-#endif
         if (!prepared && !fusedRouted) SelectMoEExperts(routerLogits, index, score);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         // Shared experts and MTP stay tensor-parallel. Only the borrowed
         // target tables are striped by global expert ID.
         if (distributed) {
@@ -399,13 +372,11 @@ namespace fastllm {
                 FastllmCudaLocalizeExpertRoutes(index, score, threadTpRank, ThreadTpWorldSize());
             }
         }
-#endif
         const auto moeDevice = expertDevice();
         const auto outputDevice = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
         // Resident expert layers use the GPU plan even in a hybrid backbone.
         // Keep prepared routing tensors on the dense GPU: migrating them in
         // the ordinary eager path invalidates the next dense graph capture.
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (prepared && threadTpRank < 0 && flattened.dataDevice == CUDA &&
             flattened.dataDeviceIds.size() == 1 && Qwen4RemoteResidentExpert(moeWeights, flattened.dataDeviceIds[0])) {
             if (!prepared->remote) prepared->remote = std::make_shared<HybridMoeRemoteWorkspace>();
@@ -426,7 +397,6 @@ namespace fastllm {
             if (reduceOutput) ThreadTpAllReduce(output);
             return;
         }
-#endif
         const bool direct = moeDevice == outputDevice;
         Data transferredInput;
         Data &expertInput = !gpuExecution && !direct ? transferredInput : flattened;
@@ -443,7 +413,6 @@ namespace fastllm {
         Data accumulator;
         Data &localOutput = (bf16Reduction || fp16Reduction) ? accumulator : output;
         Data &routedOutput = direct ? localOutput : routed;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (deferSharedGate && direct &&
             FastllmCudaTryNvfp4MarlinAddGatedSharedHalf(expertInput, index, score, sharedOutput, sharedGate,
                                                         routedOutput, w1, w2, moeWeights.data(),
@@ -512,17 +481,12 @@ namespace fastllm {
             plan.weights != draftMoePlan.weights &&
             CanUseLocalFp8Swiglu(expertInput, index, score, moeWeights, FastllmCudaGetDevice()) &&
             RunCudaResidentFp8Swiglu(expertInput, index, score, w1, routedOutput, moeWeights.data(), moeWeights.size());
-#else
-        constexpr bool indexedDraft = false, indexedLocal = false;
-#endif
         if (!indexedDraft && !indexedLocal) {
             MergeMOE(expertInput, index, score, moeWeights, moeBiass, w1, w2, w3,
                      temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer, gpuExecution
                          ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve);
         }
-#ifdef USE_CUDA
         FastllmCudaGraphMarkParallelJoin(deviceLayer);
-#endif
         routedOutput.Reshape(input.dims);
         sharedOutput.Reshape(input.dims);
         if (direct) {
@@ -533,7 +497,6 @@ namespace fastllm {
             ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
             localOutput.CopyFrom(copy);
         }
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (bf16Reduction) {
             if (localOutput.dataType == FLOAT32 && sharedOutput.dataType == FLOAT32) {
                 const int device = threadTpOwner->devices[threadTpRank];
@@ -566,7 +529,6 @@ namespace fastllm {
             ThreadTpAllReduce(output);
             return;
         }
-#endif
         if (sharedOutput.dataType != output.dataType) ToDataType(sharedOutput, output.dataType);
         AddTo(output, sharedOutput);
         if (reduceOutput) ThreadTpAllReduce(output);

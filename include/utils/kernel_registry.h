@@ -46,7 +46,7 @@ struct Call {
 extern std::atomic<bool> enabled;
 extern thread_local int bypassDepth;
 inline bool Enabled() { return enabled.load(std::memory_order_relaxed) && bypassDepth == 0; }
-// Avoid recursively dispatching a reference implementation or its legacy Triton branch.
+// Avoid recursively dispatching a reference implementation.
 struct Bypass { Bypass() { ++bypassDepth; } ~Bypass() { --bypassDepth; } };
 void Register(const Family *family);
 // Returns -1 for the original path; otherwise a validated or trusted fallback index.

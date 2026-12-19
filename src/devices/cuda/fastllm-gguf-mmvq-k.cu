@@ -1,14 +1,5 @@
 #include "fastllm-gguf-mmvq-kernels.cuh"
 
-FASTLLM_INSTANTIATE_MMVQ_OUTPUTS(GGML_TYPE_Q2_K)
-FASTLLM_INSTANTIATE_MMVQ_OUTPUTS(GGML_TYPE_Q3_K)
-FASTLLM_INSTANTIATE_MMVQ_OUTPUTS(GGML_TYPE_Q4_K)
-FASTLLM_INSTANTIATE_MMVQ_OUTPUTS(GGML_TYPE_Q5_K)
-FASTLLM_INSTANTIATE_MMVQ_OUTPUTS(GGML_TYPE_Q6_K)
-
-FASTLLM_INSTANTIATE_MMVQ_STORES(GGML_TYPE_Q2_K)
-FASTLLM_INSTANTIATE_MMVQ_STORES(GGML_TYPE_Q4_K)
-
 // Each CTA handles one group and a bounded token tile. The dot-product
 // implementation and reduction order are shared with ordinary MMVQ.
 template <typename Output, int Warps>
@@ -62,7 +53,6 @@ void FastllmGgufQ5KGroupedGemv(const void *weights, const void *input,
 #undef GROUPED
 }
 
-#if !defined(USE_ROCM)
 // Use the same reduction as the corresponding single projection. The two
 // matrices may have different heights and need not be adjacent in memory.
 template<int T>
@@ -99,8 +89,4 @@ bool FastllmGgufQ5KPair(const void *w0, const void *w1, const void *input, void 
     }
     return true;
 }
-#endif
 
-// Shared-input projections reuse this translation unit's GGUF primitives.
-FASTLLM_INSTANTIATE_SHARED_MMVQ(GGML_TYPE_Q5_K)
-FASTLLM_INSTANTIATE_SHARED_MMVQ(GGML_TYPE_Q6_K)

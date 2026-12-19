@@ -9,9 +9,7 @@
 #include "utils/autotune.h"
 #include "devices/moe_frequency_policy.h"
 #include "devices/moe_decode_scheduler.h"
-#ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -40,18 +38,11 @@
 #include <malloc.h>
 #endif
 
-#ifdef __aarch64__
-#include <arm_neon.h>
-#endif
 
-#ifdef USE_CUDA
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/fastllm-cuda.cuh"
-#ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-v41-gguf.h"
 #include "disk-moe-handoff.h"
-#endif
-#endif
 
 namespace fastllm {
     static thread_local std::vector<int> diskMoeCudaDevices;
@@ -60,12 +51,9 @@ namespace fastllm {
     DiskMoeCudaDeviceScope::~DiskMoeCudaDeviceScope() {
         diskMoeCudaDevices = std::move(previous);
     }
-#ifdef USE_NUMAS
     static void ReleaseDiskCompact(const Data *weight);
     static void AddDiskCompactStats(DiskMoeCacheStats &stats);
     static void TrimDiskCompact();
-#endif
-#ifdef USE_CUDA
     extern void DoCudaMergeMOEFromCPU(Data &input, Data &output, Data &index, Data &score,
                                       Data &w1, Data &w2, Data &w3,
                                       Data **weights, Data **biass, float sharedScale,
@@ -75,7 +63,6 @@ namespace fastllm {
                                       float swigluLimit = 0.0f,
                                       int activationQuantBlock = 128, bool quantizeSharedExpert = false,
                                       bool cacheAdmission = true);
-#endif
 
     DiskDevice::DiskDevice() {
         this->deviceType = "disk";
@@ -565,18 +552,6 @@ namespace fastllm {
             if (srcType == DataType::BFLOAT16) {
                 const uint16_t *in = (const uint16_t*)src;
                 size_t i = 0;
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-                for (; i + 7 < count; i += 8) {
-                    uint16x8_t bf16 = vld1q_u16(in + i);
-                    float32x4_t low = vreinterpretq_f32_u32(
-                        vshll_n_u16(vget_low_u16(bf16), 16));
-                    float32x4_t high = vreinterpretq_f32_u32(
-                        vshll_n_u16(vget_high_u16(bf16), 16));
-                    float16x8_t fp16 = vcombine_f16(vcvt_f16_f32(low),
-                                                   vcvt_f16_f32(high));
-                    vst1q_u16(out + i, vreinterpretq_u16_f16(fp16));
-                }
-#endif
                 for (; i < count; i++) {
                     out[i] = float_to_half(BF16ToFloat(in[i]));
                 }
@@ -1915,15 +1890,6 @@ namespace fastllm {
                                   const std::vector<int> &loadIndices,
                                   const std::set<int> &selectedExperts,
                                   MoeGateType gateType) {
-#ifndef USE_CUDA
-        (void)input;
-        (void)weights;
-        (void)weightsBatch;
-        (void)loadIndices;
-        (void)selectedExperts;
-        (void)gateType;
-        return false;
-#else
         if (!DiskMoeGpuPrefillEnabled() || input.cudaData == nullptr ||
             input.dims.size() < 2 || input.dims[0] < DiskMoeGpuPrefillMinTokens()) {
             return false;
@@ -1955,7 +1921,6 @@ namespace fastllm {
             }
         }
         return true;
-#endif
     }
 
     static void CrossSwigluReorderRows(const uint8_t *src, int rows, size_t bytesPerRow,
@@ -2114,7 +2079,6 @@ namespace fastllm {
         }
     }
 
-#ifdef USE_CUDA
     static void ReleaseDiskTempWeightCudaExtras(Data *weight) {
         if (weight == nullptr) {
             return;
@@ -2133,9 +2097,7 @@ namespace fastllm {
         weight->extraCudaData.clear();
         weight->extraCudaHalfData.clear();
     }
-#endif
 
-#ifdef USE_CUDA
     // Ordinary GGUF experts are smaller than CUDA's allocation granularity.
     // Pack them into disk-private blocks; independently reusable holes avoid
     // pinning dead records after promotion/demotion. Last ownership frees a block.
@@ -2251,7 +2213,6 @@ namespace fastllm {
         blocks.push_back(block);
         return own(block, block->Take(bytes));
     }
-#endif
 
     // Own the two projections together: a half-resident expert cannot run.
     struct DiskCachedExpert {
@@ -2263,9 +2224,7 @@ namespace fastllm {
         // A planar FP8 host source can be restored losslessly from its packed
         // CUDA blocks, including the gate/up row permutation used at upload.
         bool restoreFp8 = false, interleavedGate = false;
-#ifdef USE_CUDA
         std::shared_ptr<uint8_t> cudaAllocation;
-#endif
         uint64_t Bytes() const {
             uint64_t bytes = gateStorage.paddingBytes + downStorage.paddingBytes;
             for (const Data *w : {gate.get(), down.get()}) {
@@ -2301,7 +2260,6 @@ namespace fastllm {
             // Data owns ordinary new[] buffers; these two views are owned by
             // the cache allocations instead.
             RecycleCpuStorage();
-#ifdef USE_CUDA
             if (device >= 0) {
                 int previous = FastllmCudaGetDevice();
                 FastllmCudaSetDevice(device);
@@ -2312,7 +2270,6 @@ namespace fastllm {
                 cudaAllocation.reset();
                 FastllmCudaSetDevice(previous);
             }
-#endif
         }
     };
 
@@ -2445,11 +2402,8 @@ namespace fastllm {
         }
     };
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     class DiskMxfp4Upload;
-#endif
 
-#ifdef USE_CUDA
     static bool CanDemoteDiskExpert(const DiskCachedExpert &expert) {
         if (expert.device < 0) return false;
         if (expert.restoreFp8) return expert.gate->cudaData && expert.down->cudaData;
@@ -2543,9 +2497,7 @@ namespace fastllm {
         result->down = copy(*source.down, result->downStorage);
         return result;
     }
-#endif
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     // Serialized by the disk cache lock; every batch drains before reuse.
     // Single-token metadata and activations share one pinned upload.
     struct DiskGGUFDecodeWorkspace {
@@ -2576,7 +2528,6 @@ namespace fastllm {
         }
         ~DiskGGUFReadAhead() { Release(); }
     };
-#endif
 
     struct DiskMoeAsyncRuntime;
     static void ReleaseDiskMoeAsync(const Data *weight);
@@ -2620,9 +2571,7 @@ namespace fastllm {
             const auto record = [&](DiskExpertEntry *entry) {
                 auto *slot = entry->Cuda(device);
                 bool download = false;
-#ifdef USE_CUDA
                 download = !entry->cpu && CanDemoteDiskExpert(*slot) && bool(GetMoeCpuCacheBytes());
-#endif
                 return DiskMoeReplacementCost::Record{slot->Bytes(), entry->Heat(Epoch()), download};
             };
             // Price H2D and D2H separately using actual bytes and this disk
@@ -2696,13 +2645,11 @@ namespace fastllm {
             }
             ++stats.asyncMaintenance;
         }
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         std::map<int, std::shared_ptr<DiskMxfp4Upload>> uploads;
         std::map<int, std::unique_ptr<FastllmCudaV41DiskStaging>> ggufStaging;
         std::map<int, Data> ggufWorkspace;
         std::map<int, std::unique_ptr<DiskGGUFDecodeWorkspace>> ggufDecodeWorkspace;
         DiskGGUFReadAhead ggufReadAhead;
-#endif
         std::vector<DiskExpertEntry*> cpuHeap;
         uint64_t cpuHeapEpoch = 0;
         std::map<int, std::vector<DiskExpertEntry *>> cudaHeaps;
@@ -2845,7 +2792,6 @@ namespace fastllm {
             else slot.reset();
         }
         void DemoteExpert(DiskExpertEntry &victim, int device) {
-#ifdef USE_CUDA
             auto &slot = Slot(victim, device);
             if (device < 0 || !slot || victim.cpu || !CanDemoteDiskExpert(*slot) ||
                 !GetMoeCpuCacheBytes() || !MakeRoom(&victim, -1,
@@ -2860,7 +2806,6 @@ namespace fastllm {
             AdmitCpu(victim, std::move(host));
             ++stats.cudaDemotions;
             stats.cudaDemotionBytes += moved;
-#endif
         }
         bool MakeRoom(DiskExpertEntry *candidate, int device, uint64_t bytes, uint64_t budget,
                       std::unique_ptr<DiskCachedExpert> *recycled = nullptr, bool apply = true) {
@@ -2910,7 +2855,6 @@ namespace fastllm {
             return true;
         }
         void TrimPackedCuda(int device, uint64_t budget) {
-#ifdef USE_CUDA
             // Logical eviction can leave a few records pinning many 64-MiB
             // blocks. A changed budget must reclaim physical allocations too.
             // The cache lock has drained readers and deferred uploads here.
@@ -2961,12 +2905,9 @@ namespace fastllm {
                 reserved -= block.storage->bytes;
                 block.storage.reset();
             }
-#endif
         }
         void Trim() {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             if (!GetMoeCudaCacheBytes()) uploads.clear();
-#endif
             MakeRoom(nullptr, -1, 0, GetMoeCpuCacheBytes());
             retiredCpuBytes += GetDiskWeightBufferPool().Trim();
             const uint64_t budget = GetMoeCudaCacheBytes();
@@ -3100,7 +3041,6 @@ namespace fastllm {
         auto result = cache.stats;
         result.cpuBytes = cache.cpuBytes;
         GetDiskWeightBufferPool().Stats(result);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         result.decodeHandoffD2HCopies = DiskMoeHandoffCounters::downloads.load(std::memory_order_relaxed);
         result.decodeHandoffD2HBytes = DiskMoeHandoffCounters::downloadBytes.load(std::memory_order_relaxed);
         result.decodeHandoffWaitUs = DiskMoeHandoffCounters::waitUs.load(std::memory_order_relaxed);
@@ -3109,11 +3049,8 @@ namespace fastllm {
         result.residentReadbackCopies = DiskMoeHandoffCounters::readbacks.load(std::memory_order_relaxed);
         result.residentReadbackBytes = DiskMoeHandoffCounters::readbackBytes.load(std::memory_order_relaxed);
         result.residentReadbackWaitUs = DiskMoeHandoffCounters::readbackWaitUs.load(std::memory_order_relaxed);
-#endif
         for (const auto &item : cache.cudaBytes) result.cudaBytes += item.second;
-#ifdef USE_NUMAS
         AddDiskCompactStats(result);
-#endif
         return result;
     }
 
@@ -3122,20 +3059,14 @@ namespace fastllm {
         auto guard = cache.Lock();
         cache.Trim();
         cache.ReclaimCpu(true);
-#ifdef USE_NUMAS
         TrimDiskCompact();
-#endif
     }
 
     void ReleaseDiskMoeCache(const Data *weight) {
-#ifdef USE_NUMAS
         ReleaseDiskCompact(weight);
-#endif
         auto &cache = GetDiskExpertCache();
         auto guard = cache.Lock();
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (cache.ggufReadAhead.items.count(weight)) cache.ggufReadAhead.Clear();
-#endif
         ReleaseDiskMoeAsync(weight);
         auto it = cache.entries.find(weight);
         if (it == cache.entries.end()) return;
@@ -3149,23 +3080,18 @@ namespace fastllm {
             cache.replacementVictims.clear();
             cache.replacementCosts.clear();
             cache.retiredCpuBytes += GetDiskWeightBufferPool().Clear();
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             cache.uploads.clear();
             cache.ggufStaging.clear();
             cache.ggufWorkspace.clear();
             cache.ggufDecodeWorkspace.clear();
             cache.ggufReadAhead.Release();
-#endif
         }
         cache.ReclaimCpu(cache.entries.empty());
     }
 
-#ifdef USE_CUDA
     static bool DiskV41GGUFPair(const Data &gate, const Data &down);
-#endif
 
     void PrefetchDiskMoeV41(const std::vector<Data *> &weights, int rows) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (rows <= 32 || weights.size() < 4 || !weights[2] ||
             !weights[2]->isDiskWeight || weights[2]->dataType != DATA_GGUF_FORMAT ||
             !DiskMoeGpuPrefillEnabled() || rows < DiskMoeGpuPrefillMinTokens()) return;
@@ -3213,17 +3139,13 @@ namespace fastllm {
             for (const auto &p : weight->diskWeightParts) cache.stats.diskBytes += p.bytes;
             offset += capacity;
         }
-#endif
     }
 
-#ifdef USE_CUDA
     static DataType DiskCudaWeightType(const Data &source) {
-#ifndef USE_ROCM
         if (source.dataType == DataType::DATA_GGUF_FORMAT && !source.IsRepacked &&
             source.dims.size() == 2 &&
             FastllmCudaMoeGGUFCacheSupported(source.ggmlType, source.dims[1]))
             return DataType::DATA_GGUF_FORMAT;
-#endif
         if (source.dataType == DataType::NVFP4 && source.scales.empty() &&
             source.blockK == 1 && source.blockM == 32 && source.dims[1] % 32 == 0)
             return DataType::NVFP4_BLOCK_32_E8M0;
@@ -3416,34 +3338,23 @@ namespace fastllm {
     }
 
     static bool DiskOrdinaryGGUFPair(const Data &gate, const Data &down) {
-#ifdef USE_ROCM
-        return false;
-#else
         return gate.dataType == DATA_GGUF_FORMAT && down.dataType == DATA_GGUF_FORMAT &&
             !gate.IsRepacked && !down.IsRepacked && gate.dims.size() == 2 && down.dims.size() == 2 &&
             gate.dims[0] == 2 * down.dims[1] && gate.dims[1] == down.dims[0] &&
             FastllmCudaMoeGGUFCacheSupported(gate.ggmlType, gate.dims[1]) &&
             FastllmCudaMoeGGUFCacheSupported(down.ggmlType, down.dims[1]);
-#endif
     }
 
     static bool DiskGlmGGUFPair(const Data &gate, const Data &down) {
-#ifdef USE_ROCM
-        return false;
-#else
         return gate.dataType == DataType::DATA_GGUF_FORMAT &&
             down.dataType == DataType::DATA_GGUF_FORMAT &&
             gate.dims.size() == 2 && down.dims.size() == 2 &&
             gate.dims[0] == 2 * down.dims[1] && gate.dims[1] == down.dims[0] &&
             FastllmCudaMoeGlm5GGUFCacheSupported(gate.ggmlType, down.ggmlType,
                 gate.dims[1], down.dims[1]);
-#endif
     }
 
     static bool DiskV41GGUFPair(const Data &gate, const Data &down) {
-#ifdef USE_ROCM
-        return false;
-#else
         return gate.dataType == DATA_GGUF_FORMAT && down.dataType == DATA_GGUF_FORMAT &&
             !gate.IsRepacked && !down.IsRepacked && gate.dims.size() == 2 && down.dims.size() == 2 &&
             // Q2_K's existing disk contract uses Q8_K rather than native
@@ -3453,10 +3364,8 @@ namespace fastllm {
             gate.dims[1] <= 24576 && down.dims[1] <= 24576 &&
             FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(gate.dims[1], down.dims[1]) &&
             FastllmCudaV41GGUFSupported(gate.ggmlType, down.ggmlType);
-#endif
     }
 
-#ifndef USE_ROCM
     // Bounded staging. Decode reuses one uploader per cache device under the
     // cache mutex; prefill owns its uploader for the invocation. The RAM cache
     // retains its canonical layout without a model-sized pinned copy.
@@ -3642,14 +3551,12 @@ namespace fastllm {
             FastllmCudaCopyFromDeviceToHost(destination.data(), sum.cudaData, sum.GetBytes());
         }
     };
-#endif
 
     // Ordinary (Qwen) records retain canonical gate/up row order. The ordinary
     // cache kernel returns unweighted per-expert values; apply routing once,
     // after down projection, as on the CPU path.
     static void RunDiskOrdinaryGGUFExpert(Data &input, Data &output, Data &scores,
                                          const DiskCachedExpert &expert) {
-#ifndef USE_ROCM
         const int rows = input.dims[0], hidden = input.dims[1], inter = expert.down->dims[1];
         if (rows >= 9) {
             // A prefill can send many rows to one expert. Reuse the existing
@@ -3693,14 +3600,12 @@ namespace fastllm {
             reinterpret_cast<float *>(output.cpuData)[size_t(row) * hidden + col] =
                 reinterpret_cast<const float *>(values.cpuData)[size_t(row) * hidden + col] *
                 reinterpret_cast<const float *>(scores.cpuData)[row];
-#endif
     }
 
     // Reuse GLM's existing Q8_K/BF16 arithmetic with canonical GGUF records.
     // Batched kernels retain each row's independent quantization boundaries.
     static void RunDiskGlmGGUFExpert(Data &input, Data &output, Data &scores,
                                      const DiskCachedExpert &expert, float limit) {
-#ifndef USE_ROCM
         const int rows = input.dims[0], hidden = input.dims[1], inter = expert.down->dims[1];
         Data slots(DataType::INT32, {rows}), workspace(DataType::FLOAT32, {rows, hidden + inter});
         Data values(DataType::FLOAT32, {rows, hidden}), activation;
@@ -3721,7 +3626,6 @@ namespace fastllm {
         values.ToDevice(DataDevice::CPU);
         output.dataType = DataType::FLOAT32; output.UpdateUnitSize(); output.Allocate(false);
         memcpy(output.cpuData, values.cpuData, values.GetBytes());
-#endif
     }
 
     // Stream one canonical expert without a persistent pointer table. The
@@ -3729,7 +3633,6 @@ namespace fastllm {
     // uses grouped MMQ when enough rows reach this expert during prefill.
     static void RunDiskV41GGUFExpert(Data &input, Data &output, Data &scores,
                                     const DiskCachedExpert &expert, float limit) {
-#ifndef USE_ROCM
         const int rows = input.dims[0], hidden = input.dims[1], inter = expert.down->dims[1];
         Data pointers(INT8, {int(2 * sizeof(void *))}), ids(INT32, {rows, 1});
         pointers.Allocate(false);
@@ -3755,7 +3658,6 @@ namespace fastllm {
         values.ToDevice(CPU);
         output.dataType = FLOAT32; output.UpdateUnitSize(); output.Allocate(false);
         memcpy(output.cpuData, values.cpuData, values.GetBytes());
-#endif
     }
 
     // V4.1 decode keeps one BF16 output per route, including the shared
@@ -3832,9 +3734,7 @@ namespace fastllm {
         bool v41, ordinary;
         bool queued = false;
         bool readbackQueued = false;
-#ifndef USE_ROCM
         DiskGGUFDecodeWorkspace *reuse = nullptr;
-#endif
         FastllmCudaMoeGGUFCacheView view{};
 
         DiskGGUFResidentBatch(const Data &x, const Data &s, const Data &ids,
@@ -3844,7 +3744,6 @@ namespace fastllm {
             auto *first = *std::find_if(experts.begin(), experts.end(),
                 [](auto *e) { return e != nullptr; });
             inter = first->down->dims[1];
-#ifndef USE_ROCM
             if (ordinary) hostScores.assign(reinterpret_cast<const float *>(s.cpuData),
                 reinterpret_cast<const float *>(s.cpuData) + size_t(rows) * topk);
             if ((v41 || ordinary) && rows == 1 && topk <= maxTileTopK &&
@@ -3911,7 +3810,6 @@ namespace fastllm {
                 queued = true;
                 return;
             }
-#endif
             input.CopyFrom(x); input.ToDevice(CUDA, {device}, true);
             scores.CopyFrom(s); scores.ToDevice(CUDA, {device}, true);
             slots.dataType = INT32; slots.Resize({rows, topk}); slots.Allocate(false);
@@ -3931,7 +3829,6 @@ namespace fastllm {
             // Keep batched scratch bounded independently of the prompt length.
             const int tileRows = topk <= maxTileTopK ? std::min(v41 ? 8 : maxTileRows, rows) : 1;
             workspace.dataType = FLOAT32; workspace.Resize({tileRows, hidden + maxTileTopK * inter});
-#ifndef USE_ROCM
             if (v41) {
                 workspace.dataType = INT8;
                 workspace.Resize({int(FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(hidden, inter))});
@@ -3945,7 +3842,6 @@ namespace fastllm {
                 activation.Resize({tileRows, std::min(topk, maxTileTopK), inter});
                 activation.ToDevice(CUDA, {device}, false); activation.Allocate(false);
             }
-#endif
             workspace.ToDevice(CUDA, {device}, false); workspace.Allocate(false);
             values.dataType = FLOAT32; values.Resize({rows, topk, hidden});
             values.ToDevice(CUDA, {device}, false); values.Allocate(false);
@@ -3964,7 +3860,6 @@ namespace fastllm {
             }
         }
         void Launch(float limit) {
-#ifndef USE_ROCM
             FastllmCudaSetDevice(device);
             queued = true;
             // Multiple rows are contiguous only when a tile covers all routes.
@@ -4007,12 +3902,10 @@ namespace fastllm {
                 DiskMoeHandoffCounters::readbacks.fetch_add(1, std::memory_order_relaxed);
                 DiskMoeHandoffCounters::readbackBytes.fetch_add(values.GetBytes(), std::memory_order_relaxed);
             }
-#endif
         }
         void Gather() {
             FastllmCudaSetDevice(device);
             const float *result;
-#ifndef USE_ROCM
             if (reuse) {
                 // Keep device storage resident. CPU contributions already in
                 // perRoute must survive the sparse GPU result gather.
@@ -4026,7 +3919,6 @@ namespace fastllm {
                 }
                 result = reinterpret_cast<const float *>(static_cast<uint8_t *>(reuse->host) + reuse->resultOffset);
             } else
-#endif
             {
                 values.ToDevice(CPU);
                 result = reinterpret_cast<const float *>(values.cpuData);
@@ -4039,7 +3931,6 @@ namespace fastllm {
             }
         }
     };
-#endif
 
 } // namespace fastllm
 #include "disk-moe-async.inc"
@@ -4407,17 +4298,12 @@ namespace fastllm {
 
     bool StageDiskMoeV41Inputs(const Data &input, const Data &index, const Data &score,
                                Data &hostInput, Data &hostIndex, Data &hostScore) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         return DiskMoeHandoffWorkspace::Get(FastllmCudaGetDevice()).Stage(
             input, index, score, hostInput, hostIndex, hostScore);
-#else
-        return false;
-#endif
     }
 
     bool DiskMergeMOE::RunGpuDecode(Data &input, Data &index, Data &score, Data &output,
                                    std::vector<Data *> &weights, float swigluLimit) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (input.dataType != BFLOAT16 || input.dims.size() != 2 || input.dims[0] != 1 ||
                 input.multiDeviceData || index.multiDeviceData || score.multiDeviceData ||
                 output.isFake || output.cudaDataBorrowed || output.multiDeviceData ||
@@ -4454,15 +4340,11 @@ namespace fastllm {
                 {"deepSeekV4Mode", 1}, {"activationQuantBlock", 32}}, CachedMode::GpuDecode)) return false;
         handoff.Upload(handoff.cpuOutput, output);
         return true;
-#else
-        return false;
-#endif
     }
 
     bool DiskMergeMOE::RunGpuGGUFDecode(Data &input, Data &index, Data &score, Data &output,
                                         std::vector<Data *> &weights,
                                         const std::function<void()> &sharedExpert) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (!GetMoeCudaCacheBytes() ||
             (input.dataType != FLOAT32 && input.dataType != FLOAT16 && input.dataType != BFLOAT16) ||
             input.dims.size() != 2 || input.dims[0] != 1 || input.multiDeviceData ||
@@ -4497,14 +4379,10 @@ namespace fastllm {
             "Disk ordinary GGUF decode failed.\n");
         handoff.Upload(result, output);
         return true;
-#else
-        return false;
-#endif
     }
 
     bool DiskMergeMOE::RunGpuPrefill(Data &input, Data &index, Data &score, Data &output,
                                      std::vector<Data *> &weights, float swigluLimit) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (input.dataType != BFLOAT16 || input.dataDevice != CUDA || !input.cudaData ||
             input.multiDeviceData || input.dims.size() != 2 ||
             input.dims[0] <= 32 ||
@@ -4529,9 +4407,6 @@ namespace fastllm {
             {"output", &output}, {"weights", reinterpret_cast<Data *>(weights.data())}},
             {{"swigluLimit", swigluLimit}}, {{"weights___batch", int(weights.size())},
              {"deepSeekV4Mode", 1}, {"activationQuantBlock", 32}}, CachedMode::GpuPrefill);
-#else
-        return false;
-#endif
     }
 
     bool DiskMergeMOE::RunCached(const DataDict &datas, const FloatDict &floatParams,
@@ -4552,7 +4427,6 @@ namespace fastllm {
         MoeGateType gateType = intParams.count("gateType") ? (MoeGateType)intParams.at("gateType") : MoeGateSwiglu;
         float sharedScale = floatParams.count("sharedScale") ? floatParams.at("sharedScale") : 1.0f;
         float limit = floatParams.count("swigluLimit") ? floatParams.at("swigluLimit") : 0.0f;
-#ifdef USE_CUDA
         auto ordinaryGGUF = [&](const Data *gate, const Data *down) {
             return GetMoeCudaCacheBytes() && !v4 && limit == 0 && gateType == MoeGateSwiglu &&
                 (input.dataType == FLOAT16 || input.dataType == BFLOAT16 || input.dataType == FLOAT32) &&
@@ -4562,16 +4436,11 @@ namespace fastllm {
             return v4 && quantBlock == 128 && gateType == MoeGateSwiglu &&
                 input.dataType == DataType::BFLOAT16 && DiskGlmGGUFPair(*gate, *down);
         };
-#endif
         auto v41GGUF = [&](const Data *gate, const Data *down) {
-#ifdef USE_CUDA
             // Shared experts have different quantization/score placement.
             return gate != weights[0] && v4 && quantBlock == 32 && gateType == MoeGateSwiglu &&
                 (input.cudaData || GetMoeCudaCacheBytes() || mode == CachedMode::GpuDecode) &&
                 input.dataType == BFLOAT16 && DiskV41GGUFPair(*gate, *down);
-#else
-            return false;
-#endif
         };
         auto repackCpu = [&](const Data *gate, const Data *down) {
             return v4 && quantBlock == 32 && gateType == MoeGateSwiglu && !v41GGUF(gate, down) &&
@@ -4592,7 +4461,6 @@ namespace fastllm {
         std::vector<float> sum(gpuPrefillOnly ? 0 : (size_t)tokens * hidden, 0.0f);
         bool nativeGlm = false, nativeV41GGUF = false, nativeOrdinaryGGUF = false;
         bool routedV41GGUF = topk > 0;
-#ifdef USE_CUDA
         nativeOrdinaryGGUF = routes[0].empty() && topk > 0;
         for (int e = 1; e <= count && nativeOrdinaryGGUF; ++e) if (!routes[e].empty()) {
             nativeOrdinaryGGUF = weights[2 * e] && weights[2 * e + 1] &&
@@ -4606,7 +4474,6 @@ namespace fastllm {
                 glmGGUF(weights[2 * e], weights[2 * e + 1]);
         }
 
-#endif
         for (int e = 1; e <= count && routedV41GGUF; ++e) if (!routes[e].empty()) {
             routedV41GGUF = weights[2 * e] && weights[2 * e + 1] &&
                 weights[2 * e]->isDiskWeight && weights[2 * e + 1]->isDiskWeight &&
@@ -4660,7 +4527,6 @@ namespace fastllm {
             ~WaitPending() { for (auto &read : reads) if (read.second.valid()) read.second.wait(); }
         } waitPending{pendingReads};
         int device = -1;
-#ifdef USE_CUDA
         if (GetMoeCudaCacheBytes() || mode == CachedMode::GpuDecode) device = FastllmCudaGetDevice();
         if (input.cudaData) {
             device = GetPointerDeviceId(input.cudaData);
@@ -4672,15 +4538,11 @@ namespace fastllm {
         } restoreDevice{device};
         std::vector<int> cudaDevices{device};
         if (nativeGlm && !diskMoeCudaDevices.empty()) cudaDevices = diskMoeCudaDevices;
-#endif
         int cudaCandidate = -1;
         auto cudaHit = [&](const DiskExpertEntry &entry) -> DiskCachedExpert * {
-#ifdef USE_CUDA
             for (int d : cudaDevices) if (auto *hit = entry.Cuda(d)) return hit;
-#endif
             return nullptr;
         };
-#ifdef USE_CUDA
         auto promotionDevice = [&](uint64_t bytes) {
             int target = device;
             uint64_t least = std::numeric_limits<uint64_t>::max();
@@ -4700,13 +4562,11 @@ namespace fastllm {
             }
             return target;
         };
-#endif
         for (int expert = 0; expert <= count; ++expert) {
             Data *gate = weights[expert * 2], *down = weights[expert * 2 + 1];
             if (routes[expert].empty() || !gate || !down || !gate->isDiskWeight || !down->isDiskWeight) continue;
             auto &entry = cache.entries[gate];
             cache.Touch(entry, routes[expert].size(), tokens);
-#ifdef USE_CUDA
             unsigned candidateHeat = cudaCandidate < 0 ? 0 :
                 cache.entries.at(weights[cudaCandidate * 2]).Heat(cache.Epoch());
             if (device >= 0 && GetMoeCudaCacheBytes() && entry.visits >= 2 &&
@@ -4718,7 +4578,6 @@ namespace fastllm {
                 entry.Heat(cache.Epoch()) > candidateHeat) {
                 cudaCandidate = expert;
             }
-#endif
         }
         auto prefetch = [&](int firstOrder) {
             uint64_t queuedBytes = 0;
@@ -4744,7 +4603,6 @@ namespace fastllm {
         };
         // Streamed prefill reads directly into pinned slots below. Do not
         // also queue anonymous expert records for the same misses.
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool ordinaryStream = nativeOrdinaryGGUF && input.dataType == FLOAT32;
         const bool v41Stream = nativeV41GGUF && device >= 0 &&
             FastllmCudaV41GGUFStreamedSupported(weights[2]->ggmlType, weights[3]->ggmlType,
@@ -4932,10 +4790,8 @@ namespace fastllm {
                 return true;
             }
         }
-#endif
         if (gpuPrefillOnly) return false;
         prefetch(1);
-#ifdef USE_CUDA
         std::unique_ptr<DiskV41ResidentBatch> v41Resident;
         std::vector<bool> v41Queued(count + 1, false);
         if (device >= 0 && tokens <= 8 && topk <= 16 && v4 && quantBlock == 32 &&
@@ -4951,12 +4807,10 @@ namespace fastllm {
                 auto *hit = cudaHit(found->second);
                 if (!hit || hit->device != device ||
                     hit->gate->dataType != NVFP4_BLOCK_32_E8M0 || hit->down->dataType != NVFP4_BLOCK_32_E8M0) continue;
-#ifndef USE_ROCM
                 // Resident decode reads native 17-byte blocks. Restore once
                 // when a prefill-prepared expert first enters this batch.
                 FastllmCudaSetDiskMxfp4MarlinLayout(*hit->gate, false);
                 FastllmCudaSetDiskMxfp4MarlinLayout(*hit->down, false);
-#endif
                 batch->experts.push_back({hit, int(rows.size()), int(routes[e].size()), e == 0});
                 v41Queued[e] = true;
                 for (const auto &task : routes[e]) {
@@ -4975,7 +4829,6 @@ namespace fastllm {
                 v41Resident->Launch(limit, quantShared);
             }
         }
-#endif
         // Complete independent RAM-resident routes while disk misses load.
         // Each synthetic row keeps one route's score and BF16 boundary, while
         // the row index selects its expert. This avoids one full CpuMergeMOE
@@ -5028,15 +4881,12 @@ namespace fastllm {
             }
         }
 
-#ifdef USE_CUDA
         std::unique_ptr<DiskGGUFResidentBatch> resident;
         std::vector<std::unique_ptr<DiskGGUFResidentBatch>> assistResidents;
         std::set<int> residentDevices;
         std::unique_ptr<DiskCachedExpert> deferredPromotion;
         DiskExpertEntry *deferredEntry = nullptr;
-#ifndef USE_ROCM
         DiskMxfp4Upload *deferredUpload = nullptr; // Owned by cache under its mutex.
-#endif
         // Bound per-route result staging independently of prompt length. Large
         // chunks retain the streaming path; decode/verify batch all GPU hits.
         if ((nativeOrdinaryGGUF || nativeGlm || routedV41GGUF) && device >= 0 &&
@@ -5067,7 +4917,6 @@ namespace fastllm {
             }
             FastllmCudaSetDevice(device);
         }
-#endif
         if (nativeOrdinaryGGUF && tokens == 1 && topk <= 16) {
             std::vector<Data *> table{nullptr, nullptr};
             std::vector<int32_t> ids;
@@ -5104,7 +4953,6 @@ namespace fastllm {
                 if (bytes) cache.canonicalCpuUsPerByte.Observe(us / bytes);
             }
         }
-#ifdef USE_NUMAS
         if (routedV41GGUF && tokens <= 32 && !V41ReferenceMathEnabled() &&
                 uint64_t(tokens) * topk * hidden * sizeof(float) <= (64ULL << 20)) {
             cpuBatchOutput.dataType = FLOAT32; cpuBatchOutput.UpdateUnitSize();
@@ -5186,24 +5034,19 @@ namespace fastllm {
                 waiting.swap(remaining);
             }
         }
-#endif
         float *routeResults = nullptr;
-#ifdef USE_CUDA
         if (v41Resident) routeResults = v41Resident->perRoute.data();
         else if (resident) routeResults = resident->perRoute.data();
-#endif
         auto routeOutput = [&](const Route &task) {
             const size_t slot = task.slot < 0 ? tokens * topk + task.token : task.slot;
             return routeResults ? routeResults + slot * hidden : sum.data() + size_t(task.token) * hidden;
         };
-#ifdef USE_CUDA
         // A streamed expert has finished before the next upload. Reuse its
         // record within this invocation, without adding persistent residency.
         std::unique_ptr<DiskCachedExpert> reusableGpu;
         const bool nativeGpuPrefill = device >= 0 && v4 && quantBlock == 32 &&
             gateType == MoeGateSwiglu && DiskMoeGpuPrefillEnabled() &&
             tokens >= std::max(128, DiskMoeGpuPrefillMinTokens());
-#ifndef USE_ROCM
         std::unique_ptr<DiskMxfp4Prefill> streamedPrefill;
         bool batchPrefill = nativeGpuPrefill && input.dataType == BFLOAT16 && !routeResults &&
             uint64_t(tokens) * hidden * 6 <= (128ULL << 20);
@@ -5254,8 +5097,6 @@ namespace fastllm {
             }
         } streamedRecords(device);
         DiskMxfp4Upload uploader(device);
-#endif
-#endif
         // V4 reduces routed experts by ID, with the shared expert last. Keep
         // the FP32 sum across tiers; never add separately rounded tier totals.
         for (int order = 1; order <= count + 1; ++order) {
@@ -5273,7 +5114,6 @@ namespace fastllm {
             DiskExpertEntry *entry = disk ? &cache.entries[gate] : nullptr;
             DiskCachedExpert *host = nullptr, *gpu = nullptr;
             std::unique_ptr<DiskCachedExpert> loaded, transientGpu;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
             // Local weights are destroyed before the outer streaming state
             // on an exception. Drain their users first in that case.
             struct DrainOnError {
@@ -5284,7 +5124,6 @@ namespace fastllm {
                         FastllmCudaSyncCurrentThreadStream();
                 }
             } drainOnError{streamedPrefill != nullptr};
-#endif
             if (entry) {
                 gpu = cudaHit(*entry);
                 host = entry->cpu.get();
@@ -5320,7 +5159,6 @@ namespace fastllm {
             // Keep cold and RAM-cached V4.1 experts on the same GPU prefill
             // path. A large chunk can route only a few rows to each expert;
             // testing expert reuse would move most cache hits back to CPU.
-#ifdef USE_CUDA
             const bool v41Canonical = v41GGUF(gate, down);
             const bool ordinaryCanonical = ordinaryGGUF(gate, down);
             const bool canonicalGGUF = ordinaryCanonical || glmGGUF(gate, down) || v41Canonical;
@@ -5335,10 +5173,8 @@ namespace fastllm {
                 tokens >= DiskMoeGpuPrefillMinTokens() && (loaded || offloadRam) &&
                 (gate->dataType != DataType::DATA_GGUF_FORMAT || canonicalGGUF) &&
                 !(v4 && quantBlock == 32 && DiskV41CpuExpert(*gate, *down) && !v41Canonical)) {
-#ifndef USE_ROCM
                 if (streamedPrefill) reusableGpu = streamedRecords.Take();
                 if (offloadRam && mxfp4) transientGpu = uploader.Upload(*host, reusableGpu);
-#endif
                 if (!transientGpu) {
                     transientGpu = DiskCudaExpert(*host, gateType, canonicalGGUF, entry && entry->standardFp8);
                     if (transientGpu) {
@@ -5359,25 +5195,20 @@ namespace fastllm {
                     }
                 }
             }
-#endif
             Data *activeGate = gpu ? gpu->gate.get() : host ? host->gate.get() : gate;
             Data *activeDown = gpu ? gpu->down.get() : host ? host->down.get() : down;
             // Bound activation staging as well as weight staging for large chunks.
             bool queuedResident = false;
-#ifdef USE_CUDA
             queuedResident = v41Queued[expert] ||
                 (expert > 0 && gpu && gpu != transientGpu.get() && residentDevices.count(gpu->device));
-#endif
             for (size_t first = 0; !cpuBatched && !queuedResident && first < tasks.size(); first += 256) {
                 int batch = std::min<size_t>(256, tasks.size() - first);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
                 if (streamedPrefill) {
                     AssertInFastLLM(gpu != nullptr, "Disk prefill GPU expert is missing.\n");
                     streamedPrefill->Run(*gpu, streamedPrefill->offsets[expert] + first, batch,
                         expert == 0, limit, quantShared);
                     continue;
                 }
-#endif
                 Data x(input.dataType, {batch, hidden}), y(v4 ? input.dataType : DataType::FLOAT32, {batch, hidden});
                 Data ids(DataType::INT32PARAM, {batch, 1}), scales(DataType::FLOAT32, {batch, 1});
                 x.Allocate(false); ids.Allocate(false); scales.Allocate(false);
@@ -5396,19 +5227,16 @@ namespace fastllm {
                     ids.Resize({batch, 0}); scales.Resize({batch, 0});
                 }
                 Data a, b, c;
-#ifdef USE_CUDA
                 if (gpu) {
                     y.dataType = input.dataType;
                     y.UpdateUnitSize();
                     FastllmCudaSetDevice(gpu->device);
                     x.ToDevice(DataDevice::CUDA, std::vector<int>{gpu->device}, true);
-#ifndef USE_ROCM
                     FastllmCudaDiskMxfp4Scope marlinScope(activeGate, activeDown);
                     if (input.dataType != DataType::BFLOAT16) {
                         FastllmCudaSetDiskMxfp4MarlinLayout(*activeGate, false);
                         FastllmCudaSetDiskMxfp4MarlinLayout(*activeDown, false);
                     }
-#endif
                     if (ordinaryCanonical) {
                         RunDiskOrdinaryGGUFExpert(x, y, scales, *gpu);
                     } else if (v41Canonical) {
@@ -5423,15 +5251,12 @@ namespace fastllm {
                         y.ToDevice(DataDevice::CPU);
                     }
                 } else
-#endif
                 {
-#ifdef USE_CUDA
                     const auto cpuStarted = ordinaryCanonical && tokens == 1 ?
                         std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (canonicalGGUF && !v41Canonical && !ordinaryCanonical) {
                         RunDiskGlmGGUFCpuExpert(x, y, *activeGate, *activeDown, scales, limit);
                     } else
-#endif
                     if (v4 && quantBlock == 32 && gateType == MoeGateSwiglu &&
                         DiskV41CpuExpert(*activeGate, *activeDown)) {
                         y.dataType = DataType::FLOAT32;
@@ -5451,14 +5276,12 @@ namespace fastllm {
                         }
                         CpuMergeMOE::Run("MergeMOE", cpuDatas, floatParams, params);
                     }
-#ifdef USE_CUDA
                     if (ordinaryCanonical && tokens == 1) {
                         const uint64_t bytes = gate->GetBytes() + down->GetBytes();
                         const double us = std::chrono::duration<double, std::micro>(
                             std::chrono::steady_clock::now() - cpuStarted).count();
                         if (bytes) cache.canonicalCpuUsPerByte.Observe(us / bytes);
                     }
-#endif
                 }
                 for (int row = 0; row < batch; ++row) {
                     float *dst = routeOutput(tasks[first + row]);
@@ -5467,7 +5290,6 @@ namespace fastllm {
                 }
             }
             bool retainCpu = true;
-#ifdef USE_CUDA
             auto preparePromotion = [&]() -> std::unique_ptr<DiskCachedExpert> {
                 if (transientGpu) return std::move(transientGpu);
                 if (canonicalGGUF) {
@@ -5498,11 +5320,9 @@ namespace fastllm {
                 !cache.CanonicalReplacementPays(*entry, device, gate->GetBytes() + down->GetBytes()))
                 cudaCandidate = -1;
             if (expert == cudaCandidate) {
-#ifndef USE_ROCM
                 // An admitted record can evict a previous GPU hit. Complete
                 // its users before the cache is allowed to release storage.
                 if (streamedPrefill) FastllmCudaSyncCurrentThreadStream();
-#endif
                 uint64_t bytes = transientGpu ? transientGpu->Bytes() : DiskCudaExpertBytes(*host);
                 if ((resident || v41Resident) && bytes && bytes <= GetMoeCudaCacheBytes()) {
                     // Retain only the one candidate's upload buffer. Borrowed
@@ -5511,7 +5331,6 @@ namespace fastllm {
                     // much more than the metadata decision itself.
                     const int target = transientGpu ? transientGpu->device : promotionDevice(bytes);
                     if (cache.MakeRoom(entry, target, bytes, GetMoeCudaCacheBytes(), nullptr, false)) {
-#ifndef USE_ROCM
                         if (!transientGpu && gateType == MoeGateSwiglu &&
                             DiskCudaWeightType(*host->gate) == NVFP4_BLOCK_32_E8M0 &&
                             DiskCudaWeightType(*host->down) == NVFP4_BLOCK_32_E8M0) {
@@ -5523,7 +5342,6 @@ namespace fastllm {
                             if (upload->Prepare(*host)) deferredUpload = upload.get();
                         }
                         if (!deferredUpload)
-#endif
                         deferredPromotion = preparePromotion();
                         deferredEntry = entry;
                         // The packed promotion owns its staging. Admitting a
@@ -5548,7 +5366,6 @@ namespace fastllm {
                     }
                 }
             }
-#endif
             if (retainCpu && entry && loaded && !cudaHit(*entry) &&
                 cache.MakeRoom(entry, -1, loaded->Bytes(), GetMoeCpuCacheBytes())) {
                 cache.AdmitCpu(*entry, std::move(loaded));
@@ -5557,20 +5374,13 @@ namespace fastllm {
                 const uint64_t bytes = loaded->Bytes();
                 cache.retiredCpuBytes += bytes - loaded->RecycleCpuStorage();
             }
-#ifdef USE_CUDA
             if (transientGpu) {
-#ifndef USE_ROCM
                 if (streamedPrefill) streamedRecords.Retain(std::move(transientGpu));
                 else
-#endif
                 reusableGpu = std::move(transientGpu);
             }
-#endif
         }
-#ifdef USE_CUDA
-#ifndef USE_ROCM
         if (streamedPrefill) streamedPrefill->Gather(sum);
-#endif
         if (v41Resident) v41Resident->Gather();
         if (resident) {
             resident->Gather();
@@ -5595,12 +5405,10 @@ namespace fastllm {
             deferredPromotion->gate->dataType == DATA_GGUF_FORMAT)
             promotionBytes = deferredPromotion->gate->GetBytes() + deferredPromotion->down->GetBytes();
         int promotionTarget = deferredPromotion ? deferredPromotion->device : -1;
-#ifndef USE_ROCM
         if (deferredUpload) {
             promotionBytes = deferredUpload->Bytes();
             promotionTarget = deferredUpload->Device();
         }
-#endif
         if (promotionBytes) {
             const int target = promotionTarget < 0 ? promotionDevice(promotionBytes) : promotionTarget;
             const uint64_t hostBytes = deferredPromotion ? deferredPromotion->Bytes() : 0;
@@ -5639,14 +5447,12 @@ namespace fastllm {
                 std::unique_ptr<DiskCachedExpert> recycled;
                 if (cache.MakeRoom(deferredEntry, target, promotionBytes, GetMoeCudaCacheBytes(),
                                    deferredPromotion && deferredPromotion->device >= 0 ? nullptr : &recycled)) {
-#ifndef USE_ROCM
                     if (deferredUpload) {
                         deferredPromotion = deferredUpload->Finish(recycled);
                         // Another request may use a different CUDA stream after
                         // the cache lock is released. Publish only ready weights.
                         deferredUpload->Wait();
                     }
-#endif
                     bool uploaded = deferredPromotion->device >= 0;
                     if (!uploaded)
                         cache.retiredCpuBytes += UploadDiskExpert(*deferredPromotion, target, uploaded, std::move(recycled), deferredEntry);
@@ -5654,7 +5460,6 @@ namespace fastllm {
                 }
             }
         }
-#endif
         if (!cache.maintenance.valid() && cache.NeedsReclaimCpu())
             cache.Defer([&cache] { cache.ReclaimCpu(); });
         output.Allocate(false);
@@ -5668,7 +5473,6 @@ namespace fastllm {
 
     void DiskMergeMOE::Run(const std::string &opType, const DataDict &datas,
                            const FloatDict &floatParams, const IntDict &intParams) {
-#ifdef USE_CUDA
         const Data &source = *datas.at("input");
         if (!source.cpuData && source.cudaData && source.Count(0) > 0) {
             // Borrowed CUDA views have no allocation capacity. Executor's
@@ -5694,17 +5498,14 @@ namespace fastllm {
             Run(opType, mirrored, floatParams, intParams);
             return;
         }
-#endif
         if (RunDiskCompact(datas, floatParams, intParams)) return;
         bool glmGGUF = false;
-#ifdef USE_CUDA
         if (intParams.count("deepSeekV4Mode") && intParams.at("deepSeekV4Mode") &&
             (!intParams.count("activationQuantBlock") || intParams.at("activationQuantBlock") == 128) &&
             intParams.at("weights___batch") >= 4) {
             auto weights = reinterpret_cast<Data **>(datas.at("weights"));
             glmGGUF = weights[2] && weights[3] && DiskGlmGGUFPair(*weights[2], *weights[3]);
         }
-#endif
         if (glmGGUF || GetMoeCpuCacheBytes() || GetMoeCudaCacheBytes() ||
             (intParams.count("deepSeekV4Mode") && intParams.at("deepSeekV4Mode") &&
              intParams.count("activationQuantBlock") && intParams.at("activationQuantBlock") == 32)) {
@@ -5768,9 +5569,7 @@ namespace fastllm {
             std::set<Data*> releasedWeights;
             for (auto *weight : ownedWeights) {
                 if (releasedWeights.insert(weight).second) {
-#ifdef USE_CUDA
                     ReleaseDiskTempWeightCudaExtras(weight);
-#endif
                     delete weight;
                 }
             }
@@ -5798,7 +5597,6 @@ namespace fastllm {
             ErrorInFastLLM("Disk MoE failed to load representative expert weight.\n");
         }
 
-#ifdef USE_CUDA
         if (CanUseCudaDiskMoe(input, tempWeights.data(), weightsBatch, loadIndices, selectedExperts, gateType)) {
             PrepareDiskWeightsForCuda(loadIndices, tempWeights, gateType);
             std::unordered_set<int> cudaExperts(selectedExperts.begin(), selectedExperts.end());
@@ -5812,7 +5610,6 @@ namespace fastllm {
             releaseOwnedWeights();
             return;
         }
-#endif
 
         DataDict diskDatas = datas;
         diskDatas["weights"] = (Data*)tempWeights.data();

@@ -1,5 +1,4 @@
 // Included by fastllm-linear-fp16.cu to share its projection and conversion primitives.
-#if !defined(USE_ROCM)
 namespace fastllm::qwen4 {
 namespace {
 static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data &down,
@@ -161,4 +160,3 @@ bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Dat
     return RunHyperMix(residual, &projection, *dPtr, inject, up, groups, mixedType, mixed, injection, &scales, &affine);
 }
 }
-#endif

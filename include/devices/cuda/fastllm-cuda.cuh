@@ -44,11 +44,7 @@ struct FastllmCudaV41AttentionRequest {
 #define checkCudaErrors(message, val) showError(val, message, __FILE__, __LINE__)
 void showError(cudaError_t result, char const* const message, const char* const file, int const line);
 
-#ifdef USE_ROCM
-#include "fastllm-hip.h"
-#endif
 
-#if !defined(USE_ROCM)
 // CUDA 13 adds edge metadata to the capture dependency APIs. These callers
 // use ordinary full dependencies, so no edge metadata is needed.
 #if CUDART_VERSION >= 11030
@@ -75,7 +71,6 @@ inline cudaError_t FastllmCudaStreamUpdateCaptureDependencies(cudaStream_t strea
 #endif
 
 #include "fastllm-cuda-graph-api.cuh"
-#endif
 
 #define CUDA_MAX(a, b) ((a) > (b) ? (a) : (b))
 
@@ -1265,15 +1260,12 @@ bool FastllmCudaDeepSeekV4FusedQKVRopeCacheGraph(
                                             int quantDim, int quantBlockSize,
                                             int windowSize, fastllm::Data &windowKV);
 bool FastllmCudaDeepSeekV4RouteScoreTransform(fastllm::Data &logits, int scoreFuncMode);
-// Fused DeepSeek-V4 sqrt-softplus router for the production 256-expert,
-// top-6 shape. The built-in CUDA kernel is architecture-generic; when
-// allowTriton is true an eligible SM120 device may use the faster Triton path.
 bool FastllmCudaDeepSeekV4SqrtSoftplusRouter(const fastllm::Data &logits,
                                              const fastllm::Data &gateBias,
                                              float routeScale,
                                              fastllm::Data &expertIndex,
                                              fastllm::Data &expertScore,
-                                             bool allowTriton = true);
+                                             bool = true);
 bool FastllmCudaDeepSeekV4HashRouteScore(const fastllm::Data &logits, fastllm::Data &tid2eid,
                                          const int *inputIds, int tokens, int topk,
                                          int scoreFuncMode, float routeScale,
@@ -1501,7 +1493,7 @@ bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
                                                       int ropeDim, float ropeBase, int originalSeqLen,
                                                       float ropeFactor, int betaFast, int betaSlow,
                                                       float softmaxScale, fastllm::Data &output,
-                                                      bool allowTriton = true);
+                                                      bool = true);
 // SM120-only optimized path. The two cache tensors use FlashInfer's packed
 // DSv4 ABI (64-token pages, 584 logical bytes/token). These helpers return
 // false on unsupported devices/layouts so callers retain the generic kernel.
@@ -1642,7 +1634,7 @@ bool FastllmCudaDeepSeekV41CompactWoA(const fastllm::Data &input, const fastllm:
                                      int groups, int rank, fastllm::Data &output);
 bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::Data &woA,
                               int groups, int oRank, fastllm::Data &output,
-                              bool allowTriton = true);
+                              bool = true);
 bool FastllmCudaDeepSeekV4PrepareMoeDownInput(
                               const fastllm::Data &gateUp,
                               fastllm::Data &downInput,
@@ -1663,8 +1655,6 @@ namespace fastllm {
 // compared with a numerical tolerance, not bitwise equality.
 int FastllmCudaGetLinearExactBatchThreshold();
 void FastllmCudaSetLinearExactBatchThreshold(int threshold);
-bool FastllmCudaTryTritonDeepSeekV4WoA(const Data &o, Data &woA,
-                                       int groups, int oRank, Data &output);
 bool FastllmCudaTryCombinedBaSigmoidMambaSoftplus(
         const Data &input, const Data &aLog, const Data &dtBias,
         int batch, int seqLen, int inputChannels,
@@ -1685,20 +1675,6 @@ bool FastllmCudaTryCombinedGdnOutputGate(
         int batch, int seqLen,
         int gateOffset, int gateHeads,
         Data &output, float eps);
-bool FastllmCudaCanUseTritonChunkGdnPrefill(
-        int batch, int chunks, int chunkSize,
-        int kDim, int vDim, bool floatState);
-bool FastllmCudaTryTritonChunkGdnPostConv(
-        const Data &qkvInput, const Data &normWeight,
-        const Data &gInput, const Data &betaInput,
-        int batch, int seqLen, int keyHeads, int valueHeads,
-        int kDim, int vDim, float normEps, float qScale,
-        Data &normalizedQ, Data &normalizedK,
-        Data &q, Data &k, Data &v, Data &g, Data &beta,
-        Data &kBeta, Data &vBeta);
-bool FastllmCudaTryTritonQwen4SparseAttention(
-        const Data &query, const Data &key, const Data &value,
-        const Data &indices, int group, float scale, Data &output);
 bool FastllmCudaTryChunkGdnRaggedPostConv(
         const Data &qkvInput, const Data &normWeight,
         const Data &combinedBaInput, const Data &aLog,
@@ -1711,29 +1687,11 @@ bool FastllmCudaTryChunkGdnRaggedPostConv(
 bool FastllmCudaMappedGdnKkt(
         const Data &kBeta, const Data &k,
         int headGroup, Data &output);
-bool FastllmCudaTryTritonChunkGdnRecompute(
-        const Data &attn, const Data &vBeta,
-        const Data &kBeta, const Data &gExp, const Data &g,
-        Data &vOutput, Data &kOutput);
 bool FastllmCudaChunkGatedDeltaRuleVarlenPrefill(
         Data &q, Data &k, Data &v, Data &g, Data &attn,
         Data &decayMask, Data &kCumdecay, Data &lastRecurrentState,
         bool fuseDecayMask, bool directOutputQk,
         const std::vector<int> &seqLens, Data &coreAttnOut);
-// Runs only the optional Triton implementation. Unlike the availability-first
-// wrapper above, this returns false without entering the native CUDA fallback.
-bool FastllmCudaTryTritonChunkGdnVarlenPrefill(
-        Data &q, Data &k, Data &v, Data &g, Data &attn,
-        Data &decayMask, Data &kCumdecay, Data &lastRecurrentState,
-        bool fuseDecayMask, bool directOutputQk,
-        const std::vector<int> &seqLens, Data &coreAttnOut);
-bool FastllmCudaTryTritonDeepSeekV4SparseAttentionDecodeGraph(
-        const Data &q, const Data &windowKV, const Data &compressedKV,
-        const Data &attnSink, int windowSize, int compressRatio,
-        const int32_t *decodeMeta, float softmaxScale, float *output);
-bool FastllmCudaTryTritonDeepSeekV4SqrtSoftplusRouter(
-        const Data &logits, const Data &gateBias,
-        float routeScale, Data &expertIndex, Data &expertScore);
 }
 bool FastllmCudaDeepSeekV4HcPost(const fastllm::Data &x, const fastllm::Data &residual, const float *post,
                                  const float *comb, int bsz, int seqlen, int hcMult, int dim,
@@ -2360,7 +2318,6 @@ bool FastllmCudaMergeMOENVFP4E4M3MarlinRows(
         int batch, int topk);
 bool FastllmCudaSwigluClamped(
         const fastllm::Data &input, float limit, fastllm::Data &output);
-#ifndef USE_ROCM
 // Model-facing interface for the opt-in GPU expert cache. Preparation validates
 // compact GGUF, NVFP4 or FP8 SwiGLU weights behind this format-independent interface.
 struct FastllmCudaMoeCacheLayer {
@@ -2671,7 +2628,6 @@ bool FastllmCudaMoeFP8CacheComputeStaged(
         fastllm::Data &output, const FastllmCudaMoeFP8CacheView &view,
         const int32_t *slots, const float *scores, int topk, float *perExpert,
         const FastllmCudaMoeStageEvents &events);
-#endif
 bool FastllmCudaNVFP4E4M3GroupedMoeSupported(int device);
 bool FastllmCudaHalfMatMulFloatInt4Group128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 bool FastllmCudaHalfMatMulFloatInt4NoZero(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
@@ -2866,11 +2822,7 @@ bool FastllmCudaV41MarlinExpertParallelShared(
         float swigluLimit,
         const fastllm::Data *prequantizedInput,
         const fastllm::Data &sharedPartial, fastllm::Data &joinedOutput, int parallelJoinLayer);
-#ifdef USE_ROCM
-inline int FastllmCudaNvfp4ExpertShardAlignment(const std::vector<int> &) { return 128; }
-#else
 int FastllmCudaNvfp4ExpertShardAlignment(const std::vector<int> &devices);
-#endif
 bool FastllmCudaPrepareNVFP4E4M3Moe(fastllm::Data **weights, int weightsBatch);
 void FastllmCudaReleaseMergeMOEVllmMarlinCache(const fastllm::Data *layerKey);
 // Read-only readiness check: no repacking or allocation during graph capture.
@@ -2946,137 +2898,6 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
 bool FastllmCudaBFloat16MergeMOEGGUFBatch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
                                            fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
                                            bool scoresOnCuda, int topk, int hidden, int inter);
-
-bool FastllmCudaTritonLinearFP8E4M3Block128(
-    const char *quantCubitPath, const char *quantKernelName, int quantNumWarps, int quantShared,
-    const char *matmulCubitPath, const char *matmulKernelName, int matmulNumWarps, int matmulShared,
-    int blockM, int blockN, int blockK, int groupSizeM, bool packedWeight, bool stridedMatmul,
-    const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output,
-    int n, int m, int k);
-
-bool FastllmCudaTritonLinearFP8E4M3Block128FromSwiglu(
-    const char *quantCubitPath, const char *quantKernelName, int quantNumWarps, int quantShared,
-    const char *matmulCubitPath, const char *matmulKernelName, int matmulNumWarps, int matmulShared,
-    int blockM, int blockN, int blockK, int groupSizeM, bool packedWeight, bool stridedMatmul,
-    const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output,
-    int n, int m, int k);
-
-bool FastllmCudaTritonDeepSeekV4WoA(
-    const char *cubinPath, const char *kernelName, int numWarps, int shared,
-    int blockTokens, int blockOut, int blockHidden,
-    const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output,
-    int numTokens, int groups, int outRank, int hiddenSize);
-
-bool FastllmCudaTritonDeepSeekV4SparseAttentionDecodeGraph(
-    const char *splitCubinPath, const char *splitKernelName,
-    int splitNumWarps, int splitShared,
-    const char *mergeCubinPath, const char *mergeKernelName,
-    int mergeNumWarps, int mergeShared,
-    int compressedCapacity, int numSplits, int splitSize,
-    int splitHeadBlock, int blockD, int mergeBlockD, const fastllm::Data &q,
-    const fastllm::Data &windowKV, const fastllm::Data &compressedKV,
-    const fastllm::Data &attnSink, int windowSize, int compressRatio,
-    const int32_t *decodeMeta, float softmaxScale, float *output);
-
-bool FastllmCudaTritonDeepSeekV4SqrtSoftplusRouter(
-    const char *cubinPath, const char *kernelName,
-    int numWarps, int shared, int numExperts, int topk, int blockN,
-    const fastllm::Data &logits, const fastllm::Data &gateBias,
-    float routeScale, fastllm::Data &expertIndex,
-    fastllm::Data &expertScore);
-
-bool FastllmCudaTritonChunkGatedDeltaRulePrefill(
-    const char *hCubinPath, const char *hKernelName, int hNumWarps, int hShared,
-    const char *oCubinPath, const char *oKernelName, int oNumWarps, int oShared,
-    const char *oFusedDecayCubinPath,
-    const char *oFusedDecayKernelName,
-    int oFusedDecayNumWarps, int oFusedDecayShared,
-    const char *hPrecomputedScaleCubinPath,
-    const char *hPrecomputedScaleKernelName,
-    int hPrecomputedScaleNumWarps, int hPrecomputedScaleShared,
-    bool precomputeScale, bool fuseDecayMask,
-    int chunks, int chunkSize, int kDim, int vDim,
-    int hBlockV, int oBlockV,
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &g, fastllm::Data &attn,
-    fastllm::Data &decayMask, fastllm::Data &kCumdecay,
-    fastllm::Data &lastRecurrentState, fastllm::Data &coreAttnOut);
-
-bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
-    const char *hCubinPath, const char *hKernelName,
-    int hNumWarps, int hShared,
-    const char *oCubinPath, const char *oKernelName,
-    int oNumWarps, int oShared,
-    const char *oFusedDecayCubinPath,
-    const char *oFusedDecayKernelName,
-    int oFusedDecayNumWarps, int oFusedDecayShared,
-    const char *hPrecomputedScaleCubinPath,
-    const char *hPrecomputedScaleKernelName,
-    int hPrecomputedScaleNumWarps, int hPrecomputedScaleShared,
-    const char *oDirectQkCubinPath,
-    const char *oDirectQkKernelName,
-    int oDirectQkNumWarps, int oDirectQkShared,
-    bool precomputeScale, bool fuseDecayMask, bool directOutputQk,
-    int maxChunks, int chunkSize, int kDim, int vDim,
-    int hBlockV, int oBlockV, const std::vector<int> &seqLens,
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &g, fastllm::Data &attn,
-    fastllm::Data &decayMask, fastllm::Data &kCumdecay,
-    fastllm::Data &lastRecurrentState,
-    fastllm::Data &coreAttnOut);
-
-bool FastllmCudaTritonChunkGdnKkt(
-    const char *cubinPath, const char *kernelName,
-    int numWarps, int shared,
-    const fastllm::Data &kBeta, const fastllm::Data &k,
-    int headGroup, fastllm::Data &output);
-
-bool FastllmCudaTritonChunkGdnPostConv(
-    const char *cubinPath, const char *kernelName,
-    int numWarps, int shared, int blockT,
-    const fastllm::Data &qInput, const fastllm::Data &kInput,
-    const fastllm::Data &qkvInput, const fastllm::Data &gInput,
-    const fastllm::Data &betaInput,
-    int batch, int seqLen, int keyHeads, int valueHeads,
-    int kDim, int vDim, float qScale,
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &g, fastllm::Data &beta,
-    fastllm::Data &kBeta, fastllm::Data &vBeta);
-
-bool FastllmCudaTritonQwen4SparseAttention(
-    const char *cubinPath, const char *kernelName,
-    int numWarps, int shared,
-    const fastllm::Data &query, const fastllm::Data &key,
-    const fastllm::Data &value, const fastllm::Data &indices,
-    int group, float scale, fastllm::Data &output);
-
-bool FastllmCudaTritonChunkGdnRecompute(
-    const char *cubinPath, const char *kernelName,
-    int numWarps, int shared,
-    bool precomputeScale, bool internalExp, int blockD,
-    const fastllm::Data &attn, const fastllm::Data &vBeta,
-    const fastllm::Data &kBeta, const fastllm::Data &gExp,
-    const fastllm::Data &g,
-    fastllm::Data &vOutput, fastllm::Data &kOutput);
-
-bool FastllmCudaTritonMergeMOEFP8E4M3Indexed(
-    const char *const *cubinPaths, const char *const *kernelNames,
-    const int *numWarps, const int *shared,
-    int routeBlockT, int maxExperts, int groupBlockM, int groupBlockN, int groupBlockK, int groupSizeM,
-    const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-    fastllm::Data **weights, int weightsBatch, const int32_t *indices, const float *scores,
-    int batch, int topk, int hidden, int inter);
-bool FastllmCudaTritonMergeMOEFP8E4M3IndexedIsPacked(
-    fastllm::Data **weights, int weightsBatch, int hidden, int inter);
-
-bool FastllmCudaTritonFusedMOEFP8E4M3(
-    const char *const *cubinPaths, const char *const *kernelNames,
-    const int *numWarps, const int *shared,
-    int routeBlockT, int maxExperts, int groupBlockM, int groupBlockN, int groupBlockK, int groupSizeM,
-    const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &up, fastllm::Data &down,
-    const fastllm::Data &index, const fastllm::Data &score,
-    fastllm::Data &w1, fastllm::Data &output,
-    int batch, int topk, int hidden, int inter, int experts);
 
 bool FastllmCudaHalfMatMulFloat16Swiglu(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
 
@@ -3324,38 +3145,6 @@ struct FastllmCudaDiskMxfp4Scope {
     FastllmCudaDiskMxfp4Scope &operator=(const FastllmCudaDiskMxfp4Scope &) = delete;
 };
 
-
-namespace fastllm {
-bool TryCudaTritonSmallProjection(const Data &input, Data &weight, Data &output, int groups = 1);
-bool TryCudaTritonSmallProjectionCandidate(const Data &input, Data &weight, Data &output, int groups, bool tuningCandidate, int blockRows = 0);
-}
-extern "C" bool FastllmCudaTritonSmallProjection(const char *cubin, const char *name, int shared,
-    const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output,
-    int rows, int groups, int columns, int blockN, int blockRows = 0);
-
-// Sorted original MXFP4 expert slots, at most eight routes per slot.
-namespace fastllm {
-// The independent planar batch kernel is bounded by CUDA grid.y.
-constexpr int kCudaTritonMxfp4GroupedMaxRoutes = 65535;
-bool CudaTritonMxfp4GroupedEnabled();
-bool TryCudaTritonMxfp4Grouped(const Data &input, Data &activation,
-    const unsigned char *records, const int *slots, const int *routes,
-    const float *scores, float *output, void *scratch, int count,
-    int hidden, int inter, int topk, size_t stride, size_t down, float limit, bool planar = false);
-bool TryCudaTritonMxfp4GroupedCandidate(const Data &input, Data &activation,
-    const unsigned char *records, const int *slots, const int *routes,
-    const float *scores, float *output, void *scratch, int count,
-    int hidden, int inter, int topk, size_t stride, size_t down, float limit, bool planar, bool tuningCandidate);
-bool TryCudaTritonMxfp4GroupedBatchCandidate(const Data &input, Data &activation,
-    const unsigned char *records, const int *slots, const int *routes,
-    const float *scores, float *output, void *scratch, int count,
-    int hidden, int inter, int topk, size_t stride, size_t down, float limit, bool planar, bool tuningCandidate);
-}
-extern "C" bool FastllmCudaTritonMxfp4Grouped(
-    const char *const *cubins, const char *const *names, const int *shared,
-    const fastllm::Data &input, fastllm::Data &activation,
-    const unsigned char *records, const int *slots, const int *routes,
-    const float *scores, float *output, void *scratch, int count, bool planar = false);
 
 // Return the owning cache only when a complete layer can use a native child
 // at the requested row count. Equal non-null owners can share one launch.

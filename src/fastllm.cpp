@@ -5,20 +5,14 @@
 #include "utils.h"
 
 #include "fastllm.h"
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/linear/packed-half-weights.h"
-#endif
 #include "utils/inference_trace.h"
 #include "exl3.h"
 #include "kvmem.h"
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
-#endif
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "devices/cuda/cudaworkspace.h"
-#endif
 #include "contextconfig.h"
 #include "moe_cache_config.h"
 #include "devices/disk/diskdevice.h"
@@ -43,38 +37,25 @@
 #include <sys/stat.h>
 #endif
 
-#ifdef __aarch64__
-#include <arm_neon.h>
-#include "armMath.h"
-#endif
 
 #ifdef __AVX__
 #include "immintrin.h"
 #endif
 
-#ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-sampling.h"
 #include "fastllm-multicuda.cuh"
-#endif
 
-#ifdef PY_API
-#include <pybind11/embed.h>
-namespace py = pybind11;
-#endif
 
 #include <mutex>
 
 #include "gguf.h"
 #include "basalt-i8.h"
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #include "devices/cuda/qwen4-fusion-kernels.h"
 #include "devices/cuda/qwen4-compact-head.h"
-#endif
 
 namespace fastllm {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
     static inline void ReleaseCudaWeightLayout(Data &tensor) {
         if (!tensor.isModelWeight || !tensor.cudaData || tensor.isFake || tensor.cudaDataBorrowed) return;
         if (tensor.dataType == FLOAT16 || tensor.dataType == DATA_GGUF_FORMAT) {
@@ -83,23 +64,17 @@ namespace fastllm {
             FastllmCudaReleaseTiledProjection(tensor, false);
         }
     }
-#endif
 
     static inline void RestoreCudaWeight(Data &tensor) {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (tensor.cudaHeadStorage && !tensor.isFake) qwen4::RestoreCompactHead(tensor);
         if (tensor.dataType == FP8_E4M3 && tensor.IsRepacked && !tensor.isFake && !tensor.cudaDataBorrowed)
             FastllmCudaReleaseTiledProjection(tensor, true);
-#endif
     }
 
-#ifdef USE_NUMAS
     void ReleaseNumasMoeWeightArena(Data *weight);
-#endif
     extern BF16ToFP32Manager bf16tofp32;
 
     namespace {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         void ReleaseCudaMoeWeightCaches(Data &weight) {
             if (weight.dataType == DATA_GGUF_FORMAT || weight.dataType == NVFP4) {
                 FastllmCudaReleaseMoeGGUFResident(&weight);
@@ -107,7 +82,6 @@ namespace fastllm {
                 ReleaseCudaPackedNvfp4Slots(weight);
             }
         }
-#endif
 
         bool IsEnvValueTrueIgnoreCase(const char *env) {
             if (env == nullptr) {
@@ -161,7 +135,6 @@ namespace fastllm {
             }
         }
 
-#ifdef USE_CUDA
         static void *CudaMallocForData(const Data &data, uint64_t bytes) {
             if (data.cudaWorkspace) {
                 AssertInFastLLM(!data.isModelWeight && !data.isKVCache &&
@@ -223,7 +196,6 @@ namespace fastllm {
                 FastllmCudaFree(ptr);
             }
         }
-#endif
 
         static void PrintRangesInline(const std::vector <std::pair <int, int> > &ranges) {
             if (ranges.empty()) {
@@ -432,7 +404,6 @@ namespace fastllm {
         this->skipWarmup = IsEnvValueTrueIgnoreCase(std::getenv("FASTLLM_SKIP_WARMUP"));
         this->cudaGraph = IsEnvValueTrueIgnoreCase(std::getenv("FASTLLM_CUDA_GRAPH"));
         this->cudaMemCheck = IsEnvValueEnabledUnlessFalseIgnoreCase(std::getenv("FASTLLM_CUDA_MEM_CHECK"));
-        this->cudaTriton = IsEnvValueTrueIgnoreCase(std::getenv("FASTLLM_CUDA_TRITON"));
 
         const char *useFusedTransferAttnEnv = std::getenv("FASTLLM_USE_FUSED_TRANSFER_ATTN");
         if (useFusedTransferAttnEnv != nullptr && std::strcmp(useFusedTransferAttnEnv, "0") == 0) {
@@ -460,15 +431,6 @@ namespace fastllm {
 #endif
 #ifdef __AVX2__
         avx2 = "ON";
-#endif
-#ifdef __aarch64__
-        aarch64 = "ON";
-#endif
-#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
-        neonFp16 = "ON";
-#endif
-#ifdef __ARM_FEATURE_DOTPROD
-        neonDot = "ON";
 #endif
         printf("AVX: %s\n", avx.c_str());
         printf("AVX2: %s\n", avx2.c_str());
@@ -498,9 +460,7 @@ namespace fastllm {
 
     void SetCudaSlabMB(int mb) {
         cudaSlabMB = std::max(0, mb);
-#ifdef USE_CUDA
         FastllmCudaSetWeightSlabBytes((size_t)cudaSlabMB * 1024ULL * 1024ULL);
-#endif
     }
 
     int GetCudaSlabMB() {
@@ -588,9 +548,6 @@ namespace fastllm {
     }
 
     void SetAliveThreads(int t) {
-#ifdef PY_API
-        py::gil_scoped_release release;
-#endif
         std::lock_guard<std::mutex> lock(globalLocker);
         t = std::max(1, t);
         if (fastllmAliveThreadPool != nullptr) {
@@ -1190,12 +1147,8 @@ namespace fastllm {
         if (device == DataDevice::CPU) {
             this->cpuData = (uint8_t*)ptr;
         } else if (this->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
             this->cudaData = ptr;
             this->dataDeviceIds = {0}; // todo 支持多卡
-#else
-            ErrorInFastLLM("Error: cuda is not supported.\n");
-#endif
         }
     }
 
@@ -1243,13 +1196,11 @@ namespace fastllm {
             throw std::runtime_error("KVMem cache views require an explicit backend implementation");
         }
         AssertInFastLLM(!ori.cudaNativeNvfp4Layout, "Native NVFP4 weight views require restoring the source layout first.");
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         AssertInFastLLM(!ori.IsRepacked || !FastllmCudaIsTiledProjection(ori),
                         "Packed FP8 projection views require a canonical copy.");
         this->cudaHeadStorage.reset();
         if (ori.cudaHeadStorage || (ori.isModelWeight && ori.dataType == FLOAT16 && ori.dataDevice == CUDA))
             qwen4::ShareHeadStorage(ori, *this);
-#endif
         this->cudaNativeNvfp4Layout = false;
         this->dataType = ori.dataType;
         this->kvCacheFp8Indexer = ori.kvCacheFp8Indexer;
@@ -1268,7 +1219,6 @@ namespace fastllm {
         if (this->dataDevice == DataDevice::CPU) {
             this->cpuData = ori.cpuData + offset;
         } else if (this->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
             this->cudaData = (void*)((uint8_t*)ori.cudaData + offset);
             if (mappedHostEmbedding) {
                 // The draft may use CPU lookup while the target reads the
@@ -1276,15 +1226,11 @@ namespace fastllm {
                 this->cpuData = ori.cpuData + offset;
                 this->cudaDataBorrowed = true;
             }
-#else
-            ErrorInFastLLM("Error: cuda is not supported.\n");
-#endif
         }
     }
 
     void Data::CopyFrom(const Data &ori) {
         if (this == &ori) return;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         this->cudaHeadStorage.reset();
         if (dataType == NVFP4_BLOCK_16_E4M3_PACKED && !isFake) ReleaseCudaPackedNvfp4Slots(*this);
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
@@ -1294,20 +1240,16 @@ namespace fastllm {
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
         RetireCudaNvfp4ExpertTable(*this);
-#endif
 
         if (ori.kvMemConfig || kvMemConfig || ori.kvStorageOwner || kvStorageOwner) {
             throw std::runtime_error("KVMem cache snapshots require an explicit backend implementation");
         }
-#ifdef USE_CUDA
         struct RestoreCopyDevice {
             int device = -1;
             ~RestoreCopyDevice() { if (device >= 0) FastllmCudaSetDevice(device); }
         } restoreDevice;
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
-#if !defined(USE_ROCM)
         if (dataType == DATA_GGUF_FORMAT && !isFake) FastllmCudaReleaseMoeGGUFResident(this);
-#endif
         if (this->dataDevice == DataDevice::CPU && ori.dataDevice == DataDevice::CPU &&
             this->cudaData == nullptr && !this->multiDeviceData) {
             this->dataDeviceIds = ori.dataDeviceIds;
@@ -1331,10 +1273,6 @@ namespace fastllm {
                 this->dataDeviceIds = ori.dataDeviceIds;
             }
         }
-#else
-        this->ToDevice(ori.dataDevice);
-        this->dataDeviceIds = ori.dataDeviceIds;
-#endif
         this->name = ori.name;
         this->isKVCache = ori.isKVCache;
         this->kvCacheFp8Indexer = ori.kvCacheFp8Indexer;
@@ -1367,9 +1305,7 @@ namespace fastllm {
         if (this->dataDevice == DataDevice::CPU) {
             hasStorage = this->cpuData != nullptr;
         } else if (this->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
             hasStorage = this->cudaData != nullptr;
-#endif
         }
         if (needRebuildGGUFTensor ||
             ori.expansionDims != this->expansionDims || ori.dims != this->dims ||
@@ -1383,13 +1319,11 @@ namespace fastllm {
                     delete[] this->cpuData;
                     this->cpuData = nullptr;
                 } else if (this->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
                     if (!this->cudaDataBorrowed) {
                         FastllmCudaFree(this->cudaData);
                     }
                     this->cudaData = nullptr;
                     this->cudaDataBorrowed = false;
-#endif
                 }
                 return;
             }
@@ -1411,8 +1345,6 @@ namespace fastllm {
             if (ori.dataType == EXL3 && !ori.cpuData && !ori.numasData.empty()) Exl3CopyCanonical(ori, this->cpuData);
             else std::memcpy(this->cpuData, ori.cpuData, this->GetBytes());
         } else if (this->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
-#ifndef USE_ROCM
             if (ori.cudaHeadStorage && qwen4::IsCompactHead(ori)) {
                 qwen4::CopyCompactHead(ori, this->cudaData);
             } else if ((ori.dataType == DATA_GGUF_FORMAT || (ori.dataType == FLOAT16 && ori.isModelWeight) ||
@@ -1427,11 +1359,9 @@ namespace fastllm {
                 this->cudaNativeNvfp4Layout = false;
                 return;
             } else
-#endif
             {
                 FastllmCudaCopyFromDeviceToDevice(this->cudaData, ori.cudaData, this->GetBytes());
             }
-#endif
         }
         this->cudaNativeNvfp4Layout = ori.cudaNativeNvfp4Layout;
         this->IsRepacked = ori.IsRepacked;
@@ -2096,7 +2026,7 @@ namespace fastllm {
             auto from_float = ggml_type_from_float_ref((ggml_type)data.ggmlType);
             if (from_float == nullptr) {
                 printf("Failed to find convert function for %s\n", ggml_type_name((ggml_type)data.ggmlType));
-                exit(0);
+                throw std::runtime_error("Unsupported GGUF conversion");
             }
             from_float (
                 b, a, len
@@ -2211,9 +2141,7 @@ namespace fastllm {
 
     void Data::Resize(const std::vector<int> &dims) {
         if ((cudaHeadStorage || IsRepacked) && this->dims != dims) RestoreCudaWeight(*this);
-#ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout && this->dims != dims) FastllmCudaRestoreNativeNvfp4(*this);
-#endif
         std::vector <int> oldDims = this->dims;
         uint64_t oldCount = 1, newCount = 1;
         for (int v : oldDims) {
@@ -2286,9 +2214,7 @@ namespace fastllm {
         if (this->dims == dims) {
             return;
         }
-#ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
-#endif
         std::vector <int> oldDims = this->dims;
         std::vector <int> outputDims = dims;
         uint64_t old = 1;
@@ -2482,7 +2408,6 @@ namespace fastllm {
                 memset(this->cpuData, 0, this->expansionBytes*sizeof(uint8_t));
             }
         } else if (this->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
             this->cudaData = CudaMallocForData(*this, this->expansionBytes);
             this->cudaDataBorrowed = false;
             bool allocated = CheckCudaMallocForData(
@@ -2506,9 +2431,6 @@ namespace fastllm {
             if (zero) {
                 FastllmCudaMemset0(this->cudaData, this->expansionBytes);
             }
-#else
-            ErrorInFastLLM("Error: cuda is not supported.\n");
-#endif
         }
     }
 
@@ -2516,7 +2438,6 @@ namespace fastllm {
         if (isFake)
             return;
         this->cudaHeadStorage.reset();
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
@@ -2524,11 +2445,8 @@ namespace fastllm {
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
         RetireCudaNvfp4ExpertTable(*this);
-#endif
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         ReleaseCudaMoeWeightCaches(*this);
-#endif
         if (this->cudaNativeNvfp4Layout) { this->cudaNativeNvfp4Layout = false; this->IsRepacked = false; }
         this->expansionSize = 0;
         this->expansionBytes = 0;
@@ -2541,7 +2459,6 @@ namespace fastllm {
 #endif
             this->cpuData = nullptr;
         }
-#ifdef USE_CUDA
         if (this->cudaData != nullptr) {
             if (!this->cudaDataBorrowed) {
                 if (this->directMemory) {
@@ -2554,7 +2471,6 @@ namespace fastllm {
             this->cudaDataBorrowed = false;
             this->mappedHostEmbedding = false;
         }
-#endif
     }
 
     void Data::Allocate() {
@@ -2590,7 +2506,6 @@ namespace fastllm {
                 std::fill(h, h + Count(0), bf16v);
             }
         } if (this->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
             // IEEE float32/float16/bfloat16 all represent zero with all bits
             // cleared.  Initializing large CUDA caches through a pageable host
             // vector turns one logical memset into a synchronous H2D copy for
@@ -2613,7 +2528,6 @@ namespace fastllm {
                 std::vector <uint16_t> f = std::vector <uint16_t> (Count(0), bf16v);
                 FastllmCudaCopyFromHostToDevice(cudaData, f.data(), Count(0) * sizeof(uint16_t));
             }
-#endif
         } else {
             // TODO: 别的设备上的初始化
         }
@@ -2621,9 +2535,7 @@ namespace fastllm {
 
     void Data::Expansion(const std::vector<int> &dims) {
         RestoreCudaWeight(*this);
-#ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
-#endif
         if (this->dims.size() == 0) {
             this->directMemory = true;
             this->strides.resize(dims.size(), 1);
@@ -2680,7 +2592,6 @@ namespace fastllm {
                 }
                 delete[] old;
             } else if (this->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
                 uint8_t *old = (uint8_t*)this->cudaData;
                 bool oldBorrowed = this->cudaDataBorrowed;
                 MallocSpace(this->strides[0] * std::max(this->dims[0], dims[0]));
@@ -2696,9 +2607,6 @@ namespace fastllm {
                 // by the next operators. Bound idle storage; allocation
                 // pressure can still reclaim it through the pool's OOM retry.
                 FastllmCudaTrimBigBuffer();
-#else
-                ErrorInFastLLM("Error: cuda is not supported.\n");
-#endif
             }
         } else {
             MallocSpace(this->strides[0] * std::max(this->dims[0], dims[0]));
@@ -2710,16 +2618,11 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
         if (isBasaltWeight) ForgetBasaltI8Projection(*this);
 #endif
-#ifdef USE_CUDA
         if (this->dataType == DataType::EXL3 && !this->isFake) FastllmCudaReleaseExl3(this);
-#endif
         if (this->isDiskWeight) {
             ReleaseDiskMoeCache(this);
         }
-#ifdef USE_CUDA
-#ifndef USE_ROCM
         ReleaseCudaMoeWeightCaches(*this);
-#endif
         // Hash-route tables keep per-device CUDA replicas while the owning
         // Data is alive. Retire them before either this object or its CPU
         // allocation can be reused by a subsequently loaded model.
@@ -2743,11 +2646,9 @@ namespace fastllm {
                    this->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
             FastllmCudaReleaseMergeMOEVllmMarlinCache(this);
         }
-#endif
         if (isFake) {
             return;
         }
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
@@ -2755,7 +2656,6 @@ namespace fastllm {
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
         RetireCudaNvfp4ExpertTable(*this);
-#endif
         if (!this->kvMemCache && this->isPagedKVCache && !this->pageIndex.empty()) {
             this->pagedKVCacheData->ReleasePageIndices(this->pageIndex);
         }
@@ -2771,7 +2671,6 @@ namespace fastllm {
 #else
            delete[] this->cpuData;
 #endif
-#ifdef USE_CUDA
         if (this->cudaData != nullptr) {
             if (!this->cudaDataBorrowed) {
                 if (this->directMemory) {
@@ -2781,10 +2680,7 @@ namespace fastllm {
                 }
             }
         }
-#endif
-#ifdef USE_NUMAS
         ReleaseNumasMoeWeightArena(this);
-#endif
     }
 
     bool Data::IsTensorParallel() const {
@@ -2937,15 +2833,6 @@ namespace fastllm {
                 }
                 weightSum[i] += I32sum(acc);
 #endif
-#ifdef __aarch64__
-                uint32x4_t sum0 = {0, 0, 0, 0};
-                for (; j + 7 < m; j += 8) {
-                    uint8x8_t ori = vld1_u8(cpuData + (i * m + j));
-                    uint16x4_t sa = vpaddl_u8 (ori);
-                    sum0 = vaddw_u16(sum0, sa);
-                }
-                weightSum[i] += sum0[0] + sum0[1] + sum0[2] + sum0[3];
-#endif
                 for (; j < m; j++) {
                     weightSum[i] += cpuData[i * m + j];
                 }
@@ -2954,23 +2841,6 @@ namespace fastllm {
             weightSum.resize(n);
             for (int i = 0; i < n; i++) {
                 int j = 0;
-#ifdef __aarch64__
-                uint8x8_t maskHigh = vdup_n_u8(0xF0);
-                uint8x8_t maskLow = vdup_n_u8(0xF);
-                uint32x4_t sum0 = {0, 0, 0, 0};
-
-                for (; j + 15 < m; j += 16) {
-                    uint8x8_t ori = vld1_u8(cpuData + (i * m + j) / 2);
-                    uint8x8_t va = vand_u8(ori, maskLow);
-                    uint8x8_t vb = vshr_n_u8(vand_u8(ori, maskHigh), 4);
-
-                    uint16x4_t sa = vpaddl_u8 (va);
-                    uint16x4_t sb = vpaddl_u8 (vb);
-
-                    sum0 = vaddw_u16(sum0, vadd_u16(sa, sb));
-                }
-                weightSum[i] += sum0[0] + sum0[1] + sum0[2] + sum0[3];
-#endif
 #ifdef __AVX2__
 	            __m256i acc = _mm256_setzero_si256();
 	            const __m256i lowMask = _mm256_set1_epi8(0xf);
@@ -3009,23 +2879,6 @@ namespace fastllm {
                     int st = g * this->groupCnt;
                     int end = std::min(m, (g + 1) * this->groupCnt);
                     int j = st;
-#ifdef __aarch64__
-                    uint8x8_t maskHigh = vdup_n_u8(0xF0);
-                    uint8x8_t maskLow = vdup_n_u8(0xF);
-                    uint32x4_t sum0 = {0, 0, 0, 0};
-
-                    for (; j + 15 < end; j += 16) {
-                        uint8x8_t ori = vld1_u8(cpuData + (i * m + j) / 2);
-                        uint8x8_t va = vand_u8(ori, maskLow);
-                        uint8x8_t vb = vshr_n_u8(vand_u8(ori, maskHigh), 4);
-
-                        uint16x4_t sa = vpaddl_u8 (va);
-                        uint16x4_t sb = vpaddl_u8 (vb);
-
-                        sum0 = vaddw_u16(sum0, vadd_u16(sa, sb));
-                    }
-                    weightSum[gid] += sum0[0] + sum0[1] + sum0[2] + sum0[3];
-#endif
 #ifdef __AVX2__
                     __m256i acc = _mm256_setzero_si256();
                     const __m256i lowMask = _mm256_set1_epi8(0xf);
@@ -3086,11 +2939,7 @@ namespace fastllm {
         if (device == DataDevice::CUDA) {
             ToDevice(device, curExecutor->GetDeviceIds("cuda"), copyData);
         } else {
-#ifdef USE_CUDA
             ToDevice(device, {FastllmCudaGetDevice()}, copyData);
-#else
-            ToDevice(device, {0}, copyData);
-#endif
         }
     }
 
@@ -3101,16 +2950,11 @@ namespace fastllm {
         if (this->dataType == DataType::INT32PARAM) {
             return;
         }
-#ifndef USE_CUDA
-        // TODO: 这里先直接跳过了
-        return;
-#endif
         // Host-registered embedding views have both CPU and device addresses.
         // They are immutable: never migrate or free the backing table on lookup.
         if (IsMappedCudaEmbedding() && (device == CPU || device == CUDA)) return;
         bool alreadyOnTarget = this->dataDevice == device &&
             (this->dataDevice == DataDevice::CPU || deviceIds.size() == 0 || this->dataDeviceIds == deviceIds);
-#ifdef USE_CUDA
         if (alreadyOnTarget && this->dataDevice == DataDevice::CUDA &&
             this->cudaData != nullptr && deviceIds.size() > 0 &&
             !FastllmCudaGraphIsCapturingFast()) {
@@ -3125,11 +2969,9 @@ namespace fastllm {
                 alreadyOnTarget = false;
             }
         }
-#endif
         if (alreadyOnTarget) {
             return;
         }
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         // Restore canonical bytes before retiring address-keyed backend state.
         if (dataDevice == CUDA && cudaData && !isFake && !cudaDataBorrowed &&
             (dataType == DATA_GGUF_FORMAT || (dataType == FLOAT16 && isModelWeight)) &&
@@ -3143,14 +2985,10 @@ namespace fastllm {
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
         this->cudaHeadStorage.reset();
         RetireCudaNvfp4ExpertTable(*this);
-#endif
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         ReleaseCudaMoeWeightCaches(*this);
-#endif
 
         if (this->expansionBytes != 0) {
-#ifdef USE_CUDA
             // Reused scratch tensors can shrink after prefill. Keep their
             // allocation, but transfer only the current tensor, not the
             // largest batch ever allocated. Explicitly expanded storage and
@@ -3283,14 +3121,9 @@ namespace fastllm {
                     }
                 }
             }
-#endif
         }
         if (deviceIds.size() == 0) {
-#ifdef USE_CUDA
             this->dataDeviceIds = {FastllmCudaGetDevice()};
-#else
-            this->dataDeviceIds = {0};
-#endif
         } else {
             this->dataDeviceIds = deviceIds;
         };
@@ -3299,7 +3132,6 @@ namespace fastllm {
 
     // 临时移动到cuda 
     void Data::ToCudaTemporary(const std::vector <int> &deviceIds, bool copyData, void *stream) { 
-#ifdef USE_CUDA
         AssertInFastLLM(deviceIds.size() <= 0, "ToCudaTemporary Error: can't set deviceids\n");
         RestoreCudaWeight(*this);
         this->dataDevice = DataDevice::CUDA;
@@ -3362,14 +3194,10 @@ namespace fastllm {
                 }
             }
         }
-#else
-        ErrorInFastLLM("ToCudaTemporary Error: don't support.");
-#endif
     }
 
     // 销毁临时移动到cuda的数据
     void Data::FreeCudaTemporary(const std::vector <int> &deviceIds, bool copyData) {
-#ifdef USE_CUDA
         AssertInFastLLM(deviceIds.size() <= 0, "ToCudaTemporary Error: can't set deviceids\n");
         RestoreCudaWeight(*this);
         this->dataDevice = DataDevice::CPU;
@@ -3386,9 +3214,6 @@ namespace fastllm {
             this->cudaData = nullptr;
             this->cudaDataBorrowed = false;
         }
-#else
-        ErrorInFastLLM("FreeCudaTemporary Error: don't support.");
-#endif
     }
 
     void Data::Repack() {
@@ -3727,14 +3552,12 @@ namespace fastllm {
             (uint64_t)(row + 1) * vocab <= logits.Count(0) &&
             config.tool_call_token_mask->size() >= (size_t)(vocab + 31) / 32,
             "Invalid tool grammar logits mask.");
-#ifdef USE_CUDA
         if (logits.dataDevice == DataDevice::CUDA) {
             FastllmCudaSetDevice(logits.dataDeviceIds.at(0));
             FastllmCudaApplyTokenMask((float *)logits.cudaData + (size_t)row * vocab,
                 config.tool_call_token_mask->data(), vocab);
             return;
         }
-#endif
         float *values = (float *)logits.cpuData + (size_t)row * vocab;
         for (int token = 0; token < vocab; ++token)
             if (!config.AllowsToolToken(token)) values[token] = -INFINITY;
@@ -3753,16 +3576,13 @@ namespace fastllm {
             masks[row] = configs[row].tool_call_token_mask->data(); masked = true;
         }
         if (!masked) return;
-#ifdef USE_CUDA
         if (logits.dataDevice == DataDevice::CUDA) {
             FastllmCudaSetDevice(logits.dataDeviceIds.at(0));
             if (FastllmCudaApplyTokenMasks((float *)logits.cudaData, masks.data(), configs.size(), vocab)) return;
         }
-#endif
         for (size_t row = 0; row < configs.size(); ++row) ApplyToolTokenMask(logits, row, configs[row]);
     }
 
-#ifdef USE_CUDA
     // Keep the existing top-p arithmetic and RNG on the host. Only selection
     // moves to the GPU, so ordinary sampling reads back at most 64 candidates.
     static bool CudaSamplingCandidates(Data &logits, int offset,
@@ -3800,7 +3620,6 @@ namespace fastllm {
         for (int i=0;i<k;++i) values.emplace_back(selected[i].score,selected[i].token);
         return true;
     }
-#endif
 
     int LLMSampling(Data &logits, int outerOffset,
                     const GenerationConfig &config, const LastTokensUnit &tokens) {
@@ -3809,9 +3628,7 @@ namespace fastllm {
         std::vector<std::pair<float,int>> v;
         const bool hasToolMask = config.tool_call_token_mask || !config.tool_call_allowed_token_ids.empty();
         bool selected = false;
-#ifdef USE_CUDA
         selected = CudaSamplingCandidates(logits, outerOffset, config, v);
-#endif
         if (!selected) {
             logits.ToDevice(DataDevice::CPU);
             float *base = ((float*)logits.cpuData) + outerOffset * vocabSize;
@@ -4617,9 +4434,7 @@ namespace fastllm {
         for (auto &w : this->weight) {
             w.second.FreeSpace();
         }
-#ifdef USE_CUDA
         FastllmCudaClearBigBuffer();
-#endif
     }
 
     Data &WeightMap::operator[](const std::string &key) {
@@ -5975,13 +5790,9 @@ namespace fastllm {
     }
 
     static bool IsMultiCudaShardedPagedCacheDesc(const Data &cacheData) {
-#ifdef USE_CUDA
         return cacheData.dataDevice == DataDevice::CUDA &&
                cacheData.dataDeviceIds.size() > 1 &&
                cacheData.IsTensorParallelSharded();
-#else
-        return false;
-#endif
     }
 
     PagedCacheManager* AllocatePagedCacheManager(int layerIndex, 
@@ -5991,7 +5802,6 @@ namespace fastllm {
         int maxPages) {
         int oriDevice = -1;
         int targetDevice = -1;
-#ifdef USE_CUDA
         if (cacheData.dataDevice == DataDevice::CUDA && !cacheData.dataDeviceIds.empty()) {
             oriDevice = FastllmCudaGetDevice();
             targetDevice = cacheData.dataDeviceIds[0];
@@ -5999,7 +5809,6 @@ namespace fastllm {
                 FastllmCudaSetDevice(targetDevice);
             }
         }
-#endif
         if (pageLen <= 0) {
             pageLen = GetPageLen();
         }
@@ -6009,7 +5818,6 @@ namespace fastllm {
             auto it = layerPagedCacheManagers.find(layerIndex);
             if (it != layerPagedCacheManagers.end()) {
                 PagedCacheManager *manager = it->second;
-#ifdef USE_CUDA
                 if (targetDevice >= 0 && manager->cudaData != nullptr && !metadataOnlyMultiCudaRoot) {
                     int ptrDevice = GetPointerDeviceId(manager->cudaData);
                     if (ptrDevice >= 0 && ptrDevice != targetDevice) {
@@ -6019,7 +5827,6 @@ namespace fastllm {
                 if (oriDevice >= 0 && oriDevice != targetDevice) {
                     FastllmCudaSetDevice(oriDevice);
                 }
-#endif
                 return manager;
             }
         }
@@ -6040,12 +5847,8 @@ namespace fastllm {
         if (dataType == DataType::FP4_E2M1) {
             AssertInFastLLM(headDim == 128 || headDim == 256,
                             "FP4 KV cache requires head_dim 128 or 256.\n");
-#ifdef USE_CUDA
             AssertInFastLLM(cacheData.dataDevice == DataDevice::CUDA,
                             "FP4 KV cache requires CUDA.\n");
-#else
-            ErrorInFastLLM("FP4 KV cache requires CUDA.\n");
-#endif
         }
 
         // 设置 Data 的基本属性（PagedCacheManager 继承自 Data）
@@ -6084,21 +5887,17 @@ namespace fastllm {
                 PagedCacheManager *existing = it->second;
                 manager->FreeSpace();
                 delete manager;
-#ifdef USE_CUDA
                 if (oriDevice >= 0 && oriDevice != targetDevice) {
                     FastllmCudaSetDevice(oriDevice);
                 }
-#endif
                 return existing;
             }
             layerPagedCacheManagers[layerIndex] = manager;
         }
 
-#ifdef USE_CUDA
         if (oriDevice >= 0 && oriDevice != targetDevice) {
             FastllmCudaSetDevice(oriDevice);
         }
-#endif
 
         return manager;
     }
@@ -6361,10 +6160,8 @@ namespace fastllm {
     }
 
     void PagedCacheManager::AllocatePages() {
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         if (!cudaData && dataDevice == CUDA && directMemory && !isLinearAttention &&
             GetMoeCudaCacheBytes() && FastllmCudaAllocateMoePages(*this)) return;
-#endif
         Allocate();
     }
 

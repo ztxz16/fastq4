@@ -3,11 +3,9 @@
 #include "qwen4_tp_sampling.h"
 #include "qwen4_exp_hybrid.h"
 #include "utils/persistent_worker_group.h"
-#ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-cuda-sampling.h"
-#endif
 namespace fastllm {
     struct Qwen4ExpModel::ThreadTpState {
         // The prefix snapshot can leave an odd number of prompt rows. Keep
@@ -59,7 +57,6 @@ namespace fastllm {
         bool sharedSplitPeerDraftReady = false;
         std::atomic<uint64_t> draftLaunchEpoch{0};
         uint64_t rankDraftEpoch[16] = {};
-#ifdef USE_CUDA
         static int64_t MtpLogitBytes(int vocab, int world, int rank, int64_t slots, int drafts) {
             if (vocab <= 0 || drafts <= 0) return 0;
             const auto shard = qwen4_tp::VocabRange(vocab, world, rank);
@@ -77,9 +74,7 @@ namespace fastllm {
 
         std::vector<const FastllmCudaTopKCandidate *> verifyTopKHostPtrs;
         std::vector<int> verifyTopKBaseOffsets;
-#endif
         std::atomic<bool> rankFailed{false};
-#ifdef USE_CUDA
         // Per-rank graph references are borrowed only for a synchronous draft chain.
         std::vector<BatchGraph *> draftGraphs;
         std::vector<FastllmMtpDraftShard> draftShards;
@@ -104,7 +99,6 @@ namespace fastllm {
                            BatchGraph &first, int count);
         void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {},
                           const std::function<bool()> &tryConsumeShards = {});
-#endif
         int BroadcastToken(int rank, int token);
         void ShareVerification(int rank, std::vector<int> &tokens, std::vector<unsigned char> &accepted);
         bool TrySampleLogits(int rank, Data &logits,
@@ -165,12 +159,10 @@ namespace fastllm {
         bool parallelPrefill = false;
         bool fusedMtp = false;
         bool peerMtp = false;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
         struct VisionRank {
             std::unordered_map<std::string, Data> weights;
             std::shared_ptr<CudaWorkspace> workspace;
         };
         std::vector<VisionRank> visionRanks;
-#endif
     };
 } // namespace fastllm

@@ -19,8 +19,6 @@ namespace fastllm {
     void DoCudaSwigluReshape(Data &input, Data &output);
     void DoCudaSwiglu(Data &input, Data &output);
     bool CanUseCudaCutlassSwigluLinear(int rows, bool tensorParallel = false);
-    bool CanUseCudaTritonSwigluLinear(int rows = 0, bool hasBias = false, bool packedWeight = false);
-    bool DoCudaTritonSwigluLinear(Data &input, Data &weight, const Data &bias, Data &output);
     void DoCudaGegluReshape(Data &input, Data &output);
     void DoCudaGeglu(Data &input, Data &output);
     void DoCudaSplitReshape(Data &input, int axis, int start, int end, Data &output);
@@ -36,8 +34,7 @@ namespace fastllm {
         Data **weights, int weightsBatch, float sharedScale, float swigluLimit);
     void DoCudaFusedMOE(Data &input, Data &output, Data &index, Data &score,
         Data &gate, Data &up, Data &down, Data &w1,
-        MoeGateType gateType = MoeGateSwiglu, float swigluLimit = 0.0f,
-        bool allowTriton = true);
+        MoeGateType gateType = MoeGateSwiglu, float swigluLimit = 0.0f);
     void FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
     bool FastllmCudaMergeMOEUsedGraphUnsafeFallback();
     void DoCudaAttentionPaged(Data &q, Data &k, Data &v, Data &output, int group, float scale, bool inited = false);

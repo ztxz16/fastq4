@@ -14,9 +14,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
-#ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
-#endif
 
 namespace fastllm {
 namespace {
@@ -158,7 +156,6 @@ PDRowMessage::PDRowMessage(const fastkv::Message &wire) {
     header.End();
 }
 void PDRowMessage::Scatter(const std::map<std::string, PDRowDestination> &targets, int device) const {
-#ifdef USE_CUDA
     std::map<std::string, std::vector<fastkv::Shard>> sources;
     for (const auto &s : shards) {
         auto it = targets.find(s.component);
@@ -211,9 +208,6 @@ void PDRowMessage::Scatter(const std::map<std::string, PDRowDestination> &target
     ok = ok && !FastllmCudaGetThreadError();
     FastllmCudaSetDevice(previous);
     Check(ok, "GPU row shard transfer failed");
-#else
-    throw std::runtime_error("PD row scatter requires CUDA");
-#endif
 }
 
 struct PDStateWriter::Allocations {
@@ -320,10 +314,8 @@ void PDStateWriter::Tensor(const Data &root) {
         return;
     Check(data.dataDevice == CPU || data.dataDevice == CUDA, "unsupported tensor memory");
     int device = -1;
-#ifdef USE_CUDA
     if (data.dataDevice == CUDA)
         device = data.dataDeviceIds.empty() ? FastllmCudaGetDevice() : data.dataDeviceIds.front();
-#endif
     auto output = Allocate(bytes, device);
     auto sourceLease = std::shared_ptr<void>(const_cast<Data *>(&data), [](void *) {});
     auto input = fastkv::Buffer::Borrow(
@@ -426,13 +418,11 @@ void PDStateReader::Tensor(Data &tensor, bool borrowGpu) {
                 tensor.cudaData = const_cast<void *>(buffer.Data()); tensor.cudaDataBorrowed = true;
                 tensor.expansionDims = dims; tensor.expansionBytes = bytes;
             } else {
-#ifdef USE_CUDA
                 struct DeviceScope {
                     int previous = FastllmCudaGetDevice();
                     explicit DeviceScope(int device) { FastllmCudaSetDevice(device); }
                     ~DeviceScope() { FastllmCudaSetDevice(previous); }
                 } scope(buffer.Device());
-#endif
                 tensor.Allocate();
                 auto owner = std::shared_ptr<void>(&tensor, [](void *) {});
                 auto dst = fastkv::Buffer::Borrow(tensor.cudaData, bytes, fastkv::MemoryKind::Cuda,
@@ -1158,7 +1148,6 @@ void PDRuntime::RunPrefill(basellm &model) {
             std::chrono::steady_clock::now() - begin).count();
     };
     auto exportLegacy = [&](const Request &request) {
-#ifdef USE_CUDA
         // Legacy adapters do not expose producer streams. Join previously submitted writes
         // before packing, then join any async packing before the cache or NIC sees the reply.
         auto devices = model.PDRequestDevices(*request->context);
@@ -1185,9 +1174,6 @@ void PDRuntime::RunPrefill(basellm &model) {
         }
         waitForDevices();
         return reply;
-#else
-        return model.ExportPDState(*request->context);
-#endif
     };
     auto complete = [&](const Request &request, fastkv::Message *restored) {
         const auto exportBegin = std::chrono::steady_clock::now();
@@ -2115,11 +2101,7 @@ void basellm::ImportPDState(ResponseContext &, const fastkv::Message &) {
 }
 
 std::vector<int> basellm::PDDevices() const {
-#ifdef USE_CUDA
     return {FastllmCudaGetDevice()};
-#else
-    return {};
-#endif
 }
 fastkv::BufferPool *basellm::PDExportPool() const {
     return pdRuntime ? pdRuntime->exportPool.get() : nullptr;
@@ -2219,9 +2201,7 @@ void basellm::ConfigurePD(const json11::Json &config) {
     for (const auto &device : config["rdma_devices"].array_items())
         options.rdmaDevices.push_back(device.string_value());
     auto devices = PDDevices();
-#ifdef USE_CUDA
     if (devices.empty()) devices.push_back(FastllmCudaGetDevice());
-#endif
     options.receivePlacement = [devices](const fastkv::Bytes &metadata, const std::vector<size_t> &sizes) {
         return PDReceivePlacement(metadata, sizes.size(), devices);
     };
@@ -2236,7 +2216,6 @@ void basellm::ConfigurePD(const json11::Json &config) {
         Check(limit >= (1 << 20) && limit <= double(size_t(1) << 40), "invalid payload byte limit");
         options.maxPayloadBytes = size_t(limit);
     }
-#ifdef USE_CUDA
     options.allocateBuffer = [](size_t bytes, int device) {
         if (device < 0) return fastkv::Buffer::Allocate(bytes, device);
         struct RestoreDevice {
@@ -2272,11 +2251,9 @@ void basellm::ConfigurePD(const json11::Json &config) {
     // Direct KVMem receive uses its reserved host pages; only SWA staging is GPU-backed.
     if (stagingCapacity && !kvMemConfig.enabled)
         options.maxInflightBytes = std::min(options.maxInflightBytes, stagingCapacity);
-#endif
     runtime->service.reset(new fastkv::Service(options));
     runtime->exportPool.reset(new fastkv::BufferPool(options.maxInflightBytes,
         options.deviceBufferBytes, options.allocateBuffer));
-#ifdef USE_CUDA
     if (groups > 1 && groups == int(devices.size()) && options.transport == fastkv::Transport::Rdma &&
         (runtime->role == "prefill" || (runtime->role == "decode" && !kvMemConfig.enabled))) {
         // DP decode receives its SWA window on the destination GPU. Reserve
@@ -2284,7 +2261,6 @@ void basellm::ConfigurePD(const json11::Json &config) {
         const bool peerExport = runtime->role == "prefill" && fastkv::EnableCudaPeerAccess(devices);
         runtime->exportPool->Preallocate(devices, peerExport);
     }
-#endif
     runtime->residentPrefix = HasPDResidentPrefixCache();
     for (const auto &peer : config["prefill"].array_items()) {
         Check(peer.is_string() && !peer.string_value().empty(), "invalid prefill endpoint");

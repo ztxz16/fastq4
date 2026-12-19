@@ -6,9 +6,7 @@
 #include "fastllm-moe-stages.cuh"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "fastllm-cuda.cuh"
-#ifndef USE_ROCM
 #include "devices/cuda/fastllm-awq-sm70.cuh"
-#endif
 #include "fastllm.h"
 
 #include <algorithm>
@@ -2306,7 +2304,6 @@ __device__ __forceinline__ float FastllmMoeNVFP4OrderedWarpReduce(float value) {
     return value;
 }
 
-#ifndef USE_ROCM
 // A warp owns the two virtual halves of the original 64-lane dot product.
 // Folding them before the shuffles preserves its FP32 tree and FP16 rounding.
 namespace pascal_block16 {
@@ -2388,7 +2385,6 @@ bool launch(T *input, T *middle, T *output, const int32_t *ids, const float *sco
     return false;
 }
 } // namespace pascal_block16
-#endif
 
 __global__ void FastllmGemvBFloat16NVFP4PackedTopKSwigluIndexedKernel(
         __nv_bfloat16 *input, const int32_t *indices, uint8_t **weights,
@@ -5002,21 +4998,17 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         return true;
     }
 
-#ifndef USE_ROCM
     // The host arrays used to initialize the table do not live as long as a captured graph.
     if (FastllmCudaGraphIsCapturingFast()) return false;
-#endif
     // Scaling finite E4M3 by 2^e is exact in FP16 for -15 <= e <= 7.
     // These endpoints cover both the smallest subnormal and the largest finite value.
     // Check host scales once at registration, never on graph replay.
     bool exactHalf = false;
     bool blockMarlinScales = false;
     uintptr_t addresses = 0;
-#ifndef USE_ROCM
     const int arch = FastllmCudaRuntimeArch();
     exactHalf = arch == 60 || arch == 70;
     blockMarlinScales = arch == 75;
-#endif
     // Only select W8A16 when scaling even the largest finite E4M3 value
     // cannot overflow FP16, and the smallest nonzero value can survive.
     auto fitsMarlin = [](const fastllm::Data &w) {
@@ -5329,7 +5321,6 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
     cached.members = std::move(members);
     cached.gateWeights = static_cast<uint8_t **>(devicePointers.release());
     cached.downWeights = cached.gateWeights + experts;
-#ifndef USE_ROCM
     if (s884 && weightType == fastllm::NVFP4_BLOCK_16_S884) {
         const size_t opBytes = fastllm::awq_sm70::ResidentNvfp4WorkspaceBytes(experts);
         void *ops = FastllmCudaMalloc(opBytes * 2);
@@ -5346,7 +5337,6 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
             }
         }
     }
-#endif
     cached.weightType = weightType;
     cached.experts = experts;
     cached.hidden = hidden;
@@ -5392,13 +5382,11 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1Indexed(const fastllm::Data &inpu
     T *cudaW1 = (T*)FastllmCudaPrepareOutput(w1);
     T *cudaOutput = (T*)FastllmCudaPrepareOutput(output);
 
-#ifndef USE_ROCM
     if (pascal_block16::launch(cudaInput, cudaW1, cudaOutput, indices, scores, table->gateWeights,
                                table->downWeights, table->weightType, 1, topk, hidden, inter)) {
         FastllmCudaFinishInput(input, cudaInput);
         return true;
     }
-#endif
 
     auto launchBlock16 = [&](auto format) {
         constexpr auto layout = decltype(format)::value;
@@ -5624,13 +5612,11 @@ static bool FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed(const fastllm::Data &
     T *cudaW1 = (T*)FastllmCudaPrepareOutput(w1);
     T *cudaOutput = (T*)FastllmCudaPrepareOutput(output);
 
-#ifndef USE_ROCM
     if (pascal_block16::launch(cudaInput, cudaW1, cudaOutput, indices, scores, table->gateWeights,
                                table->downWeights, table->weightType, batch, topk, hidden, inter)) {
         FastllmCudaFinishInput(input, cudaInput);
         return true;
     }
-#endif
 
     if (table->weightType == fastllm::NVFP4) {
         LaunchFastllmGemmTypedNVFP4CompactSmallBatchTopKSwigluIndexed(cudaInput, indices, table->gateWeights, cudaW1,
@@ -5820,7 +5806,6 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &in
     return true;
 }
 
-#ifndef USE_ROCM
 // One warp per output channel, with all selected routes in the same grid.
 // Keep the two halves of the original 64-thread reduction independent until
 // their first addition. Missing routes are never consumed by the mailbox join.
@@ -5899,7 +5884,6 @@ static bool LaunchMoeFP8Cache(const fastllm::Data &inputData, fastllm::Data &gat
     const int hidden = inputData.dims[1], inter = gateData.dims[1];
     // Reuse the resident FP8 warp reduction for a split batch. The route
     // dimension is independent of top-k, including an all-CPU layer.
-#ifndef USE_ROCM
     if constexpr (SeparateExperts && !Clip && std::is_same_v<T, float>) {
         if (view.weightType == fastllm::FP8_E4M3 && hidden == 2048 && (inter == 256 || inter == 512) &&
             view.gateBlockM == 128 && view.gateBlockK == 128 &&
@@ -5919,7 +5903,6 @@ static bool LaunchMoeFP8Cache(const fastllm::Data &inputData, fastllm::Data &gat
                                   launch(std::integral_constant<int, 512>{});
         }
     }
-#endif
     const dim3 grid(inter, topk);
     const dim3 downGrid(hidden, SeparateExperts ? topk : 1);
     if (view.weightType == fastllm::DataType::FP8_E4M3_BLOCK_128) {
@@ -6072,7 +6055,6 @@ bool FastllmCudaMoeFP8CacheCompute(
     return FastllmCudaMoeFP8CacheComputeStaged(input, gateOutput, output, view,
         slots, scores, topk, perExpert, {});
 }
-#endif
 
 bool FastllmCudaHalfMergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
                                                  fastllm::Data **weights, int weightsBatch, const int32_t *indices,
@@ -6684,14 +6666,12 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, f
     return FastllmCudaTypedMatMulFP8E4M3Block128AddTo<__nv_bfloat16>(input, weight, output, alpha, overwrite, n, m, k);
 }
 
-#ifndef USE_ROCM
 #include "fastllm-moe-legacy-experts.cuh"
 #include "fastllm-moe-s884.cuh"
 #include "fastllm-moe-legacy-decode-common.cuh"
 #include "fastllm-moe-pascal-decode.cuh"
 #if !defined(FASTLLM_CUDA_LEGACY_ONLY) && !defined(CUDA_NO_TENSOR_CORE)
 #include "fastllm-moe-volta-decode.cuh"
-#endif
 #endif
 
 namespace fastllm {
@@ -6745,11 +6725,9 @@ void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device) {
         }
         const int previous = FastllmCudaGetDevice();
         if (previous != device) FastllmCudaSetDevice(device);
-#ifndef USE_ROCM
         if (it->second.weightType == NVFP4_BLOCK_16_S884) {
             qwen4::RetireSm70ScaleTables(it->second.gateWeights, it->second.downWeights);
         }
-#endif
         FastllmCudaFree(it->second.gateWeights);
         if (it->second.gateOperands) FastllmCudaFree(it->second.gateOperands);
         if (previous != device) FastllmCudaSetDevice(previous);
@@ -6779,7 +6757,6 @@ void ReleaseCudaIndexedMoeWeights(Data **weights) {
     }
 }
 
-#ifndef USE_ROCM
 void ReleaseCudaPackedNvfp4Slots(const Data &owner) {
     if (!owner.cudaData) return;
     const int device = owner.dataDeviceIds.empty() ? GetPointerDeviceId(owner.cudaData) : owner.dataDeviceIds.front();
@@ -6889,7 +6866,6 @@ bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data
             out, mix, rows, top, inter, hidden, slots.downBlockM, slots.downBlockK);
     return true;
 }
-#endif
 
 // Negative slots belong to a host projection. The masked down launch uses top=1
 // so its output has one row per route, in the same order as the host results.
@@ -6952,7 +6928,6 @@ bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data
     CudaIndexedMoeSlots slots{};
     bool exactHalfScales = false;
     if (!getIndexedSlots(weights, count, slots, IndexedMoeLayout::Any, &exactHalfScales)) return false;
-#ifndef USE_ROCM
     const int arch = FastllmCudaRuntimeArch();
     if (arch == 60 || arch == 70) {
         if (legacy_experts::run(input, output, indices, scores, gateUp, middle, weights, count, slots,
@@ -6967,7 +6942,6 @@ bool RunCudaIndexedMoeWithActivation(const Data &input, Data &output, const Data
 #endif
         }
     }
-#endif
     return RunCudaIndexedMoeSlots(slots, input, indices, scores, gateUp, middle, output,
                                   weights[2]->dims[0] / 2, activation);
 }

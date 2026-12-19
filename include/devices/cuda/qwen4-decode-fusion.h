@@ -92,7 +92,6 @@ public:
 void PrepareTpExpert(Data &weight, const std::string &name, const std::vector<int> &devices,
                      bool expertParallel, bool directMemory);
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
 // Keep only the checkpoint layout while the GPU also hosts an expert cache.
 // The CUDA backend chooses the applicable kernels; other devices are unchanged.
 class DirectVerifyWeights {
@@ -291,6 +290,5 @@ void PreparePeerProjectionWeights(
 
 bool TryDraftFcPeerShard(int deviceId, int rows, const std::vector<Data> &features, const void *shard);
 bool TryInitPeerDraftHead(const std::vector<int> &devices, size_t maxRows, int hiddenSize, int topK);
-#endif
 
 } // namespace fastllm::qwen4
