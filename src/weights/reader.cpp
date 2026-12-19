@@ -1,0 +1,137 @@
+#include "reader.h"
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+namespace q4::io {
+namespace {
+constexpr size_t window = 4 << 20;
+void check(cudaError_t rc) {
+    if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+}
+struct File {
+    int fd = -1;
+    uint64_t size = 0;
+    ~File() { if (fd >= 0) close(fd); }
+};
+struct Block {
+    int fd;
+    uint64_t offset, end;
+    size_t begin, limit;
+};
+struct Slot {
+    cudaStream_t stream = nullptr;
+    char *buffer = nullptr;
+    void init() {
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        check(cudaMallocHost(&buffer, window));
+    }
+    ~Slot() {
+        if (stream) {
+            cudaStreamSynchronize(stream);
+            cudaStreamDestroy(stream);
+        }
+        if (buffer) cudaFreeHost(buffer);
+    }
+    void upload(const Block &b, const std::vector<Slice> &parts) {
+        check(cudaStreamSynchronize(stream));
+        for (uint64_t pos = b.offset; pos < b.end;) {
+            auto size = pread(b.fd, buffer + (pos - b.offset), b.end - pos, pos);
+            if (size < 0 && errno == EINTR) continue;
+            if (size <= 0) throw std::runtime_error("short read: " + parts[b.begin].path);
+            pos += size;
+        }
+        for (auto i = b.begin; i < b.limit; ++i) {
+            const auto &p = parts[i];
+            auto src = buffer + (p.offset - b.offset);
+            if (p.device)
+                check(cudaMemcpyAsync(p.destination, src, p.size, cudaMemcpyHostToDevice, stream));
+            else
+                std::memcpy(p.destination, src, p.size);
+        }
+    }
+};
+}
+void read(std::vector<Slice> &parts, int workers, int device) {
+    if (parts.empty()) return;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto p = parts[i];
+        if (!p.destination || !p.size || p.offset + p.size < p.offset)
+            throw std::invalid_argument("invalid slice: " + p.path);
+        if (p.size > window) {
+            parts[i].size = window;
+            parts.push_back({p.path, p.offset + window, p.size - window,
+                             static_cast<char *>(p.destination) + window, p.device});
+        }
+    }
+    std::sort(parts.begin(), parts.end(), [](const Slice &a, const Slice &b) {
+        return a.path != b.path ? a.path < b.path : a.offset < b.offset;
+    });
+    std::map<std::string, File> files;
+    std::vector<Block> blocks;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto &p = parts[i];
+        auto &f = files[p.path];
+        if (f.fd < 0) {
+            f.fd = open(p.path.c_str(), O_RDONLY | O_CLOEXEC);
+            struct stat st{};
+            if (f.fd < 0 || fstat(f.fd, &st) || st.st_size < 0)
+                throw std::runtime_error("cannot open: " + p.path);
+            f.size = st.st_size;
+        }
+        auto end = p.offset + p.size;
+        if (end > f.size) throw std::runtime_error("slice exceeds EOF: " + p.path);
+        if (!blocks.empty()) {
+            Block &b = blocks.back();
+            if (f.fd == b.fd && p.offset <= b.end + 4096 && end - b.offset <= window) {
+                b.end = std::max(b.end, end);
+                ++b.limit;
+                continue;
+            }
+        }
+        blocks.push_back({f.fd, p.offset, end, i, i + 1});
+    }
+    std::atomic<size_t> cursor{0};
+    std::mutex errorMutex;
+    std::exception_ptr error;
+    auto run = [&] {
+        try {
+            check(cudaSetDevice(device));
+            Slot slots[2];
+            for (auto &slot : slots) slot.init();
+            unsigned cycle = 0;
+            for (;;) {
+                auto index = cursor.fetch_add(1);
+                if (index >= blocks.size()) break;
+                slots[cycle++ & 1].upload(blocks[index], parts);
+            }
+            for (auto &slot : slots) check(cudaStreamSynchronize(slot.stream));
+        } catch (...) {
+            cursor.store(blocks.size());
+            std::lock_guard<std::mutex> lock(errorMutex);
+            if (!error) error = std::current_exception();
+        }
+    };
+    std::vector<std::thread> pool;
+    try {
+        for (int i = 1; i < std::min<int>(workers, blocks.size()); ++i)
+            pool.emplace_back(run);
+    } catch (...) {
+        cursor.store(blocks.size());
+        for (auto &t : pool) t.join();
+        throw;
+    }
+    run();
+    for (auto &t : pool) t.join();
+    if (error) std::rethrow_exception(error);
+}
+}

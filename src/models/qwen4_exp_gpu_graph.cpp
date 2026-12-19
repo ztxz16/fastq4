@@ -1,0 +1,162 @@
+// GPU graph composition; graph execution and attention math are shared.
+#include "qwen4_exp_graph.h"
+#include "qwen4_exp_execution.h"
+#include "models/qwen4_paged_cache.h"
+#include "utils.h"
+#ifdef USE_CUDA
+#include "fastllm-cuda.cuh"
+#include "fastllm-cuda-mtp.cuh"
+#endif
+namespace fastllm {
+    Qwen4ExpModel::DecodeGraphPolicy Qwen4ExpModel::GpuDecodeGraphPolicy() const {
+        if (Qwen4ResidentExperts::Get(this)) return {false, true};
+        return {false, Qwen4CudaOnlyDeviceMap(moeDeviceMap) &&
+                           Qwen4CudaOnlyDeviceMap(layeredMoeDeviceMap)};
+    }
+
+    Qwen4ExpModel::DraftGraphPolicy Qwen4ExpModel::GpuDraftGraphPolicy(int sequence) const {
+        DraftGraphPolicy policy;
+        policy.device = threadTpRank < 0 && sequence <= 4 && mtpMoeWeights.size() > 2 &&
+                        mtpMoeWeights[2] && mtpMoeWeights[2]->dataDevice == DataDevice::CUDA;
+        policy.tp = threadTpRank >= 0 && sequence <= 4 && !mtpMoeWeights.empty();
+        // Retain the existing TP capture limits, including mixed target maps.
+        policy.placementCompatible = policy.device || (Qwen4CudaOnlyDeviceMap(moeDeviceMap) &&
+                                                       Qwen4CudaOnlyDeviceMap(layeredMoeDeviceMap));
+        return policy;
+    }
+
+#ifdef USE_CUDA
+    void Qwen4ExpModel::DecodeGraphExecution::RunGpuSegmentBody(int startLayer, int nextFullLayer,
+                                                                bool firstAttentionReady) {
+        Data carriedInput, carriedInjection;
+        for (int layer = startLayer; layer < nextFullLayer; layer++) {
+            ApplyDeviceMap(model.deviceMap, layer + 1, model.block_cnt);
+            const std::string layerPrefix =
+                model.languagePrefix + "layers." + std::to_string(layer) + ".";
+
+            Data linearAttentionInput;
+            Data linearAttentionInjection;
+            Data linearAttentionOutput;
+            const Data *currentAttentionOutput = nullptr;
+            const Data *currentAttentionInjection = nullptr;
+            if (layer == startLayer && firstAttentionReady) {
+                currentAttentionOutput = &graphState->attentionOutput;
+                currentAttentionInjection = &graphState->attentionInjection;
+            } else {
+                const std::string attentionHyperPrefix = layerPrefix + "attn_hyper_connection.";
+                if (layer == startLayer) {
+                    model.HyperRead(graphState->hiddenStates[0],attentionHyperPrefix,
+                        linearAttentionInput,&linearAttentionInjection,nullptr,nullptr,nullptr,model.dataType);
+                } else {
+                    linearAttentionInput.FakeFrom(carriedInput,0);linearAttentionInput.Resize(carriedInput.dims);
+                    linearAttentionInjection.FakeFrom(carriedInjection,0);linearAttentionInjection.Resize(carriedInjection.dims);
+                }
+                AssertInFastLLM(
+                    model.IsLinearAttentionLayer(layer),
+                    "Qwen4 decode graph can only enter before a linear-attention layer.");
+                model.RunLinearAttention(layer, linearAttentionInput, pastKeyValues[layer].first,
+                    pastKeyValues[layer].second, linearAttentionOutput, verificationCapture, graphSequence > 1);
+                if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
+                currentAttentionOutput = &linearAttentionOutput;
+                currentAttentionInjection = &linearAttentionInjection;
+            }
+
+            const std::string mlpHyperPrefix = layerPrefix + "mlp_hyper_connection.";
+            Data mlpInput, mlpInjection, mlpOutput;
+            model.HyperRead(graphState->hiddenStates[0],mlpHyperPrefix,mlpInput,&mlpInjection,
+                currentAttentionOutput,currentAttentionInjection,&graphState->hiddenStates[1]);
+            model.RunMoE(layer, mlpInput, mlpOutput);
+            if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
+
+            if (layer + 1 == model.block_cnt) {
+                const std::string finalHyperPrefix =
+                    model.languagePrefix + "hyper_connection_mixer.";
+                Data finalHidden;
+                model.HyperRead(graphState->hiddenStates[1],finalHyperPrefix,finalHidden,nullptr,
+                    &mlpOutput,&mlpInjection,&graphState->hiddenStates[0]);
+                model.ProjectTargetLogits(finalHidden, graphState->logits, verificationCapture != nullptr);
+                ToDataType(graphState->logits, DataType::FLOAT32);
+            } else {
+                const std::string nextAttentionHyperPrefix = model.languagePrefix + "layers." +
+                                                             std::to_string(layer + 1) +
+                                                             ".attn_hyper_connection.";
+                model.HyperRead(graphState->hiddenStates[1],nextAttentionHyperPrefix,carriedInput,&carriedInjection,
+                    &mlpOutput,&mlpInjection,&graphState->hiddenStates[0],model.dataType);
+            }
+        }
+
+        if (nextFullLayer < model.block_cnt) {
+            ApplyDeviceMap(model.deviceMap, nextFullLayer + 1, model.block_cnt);
+            graphState->attentionInput.CopyFrom(carriedInput);
+            graphState->attentionInjection.CopyFrom(carriedInjection);
+        }
+    }
+    void Qwen4ExpModel::DecodeGraphExecution::RunGpuWholeBody() {
+        int startLayer = graphStartLayer;
+        while (startLayer < model.block_cnt) {
+            int nextFullLayer = startLayer + 1;
+            while (nextFullLayer < model.block_cnt && model.IsLinearAttentionLayer(nextFullLayer)) {
+                nextFullLayer++;
+            }
+            RunGpuSegmentBody(startLayer, nextFullLayer,
+                              startLayer != graphStartLayer || !startBeforeAttention);
+            if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
+            if (nextFullLayer >= model.block_cnt) {
+                break;
+            }
+            ApplyDeviceMap(model.deviceMap, nextFullLayer + 1, model.block_cnt);
+            if (!runFullAttentionGraph(
+                    nextFullLayer, graphState->attentionInput, pastKeyValues[nextFullLayer].first,
+                    pastKeyValues[nextFullLayer].second, graphState->attentionOutput)) {
+                FastllmCudaSetThreadError();
+                return;
+            }
+            startLayer = nextFullLayer;
+        }
+    }
+    void Qwen4ExpModel::DecodeGraphExecution::RunGpuSegment(int startLayer, int nextFullLayer,
+                                                            bool wholeGraph,
+                                                            int wholeGraphVariant) {
+        const int segmentKey = wholeGraph ? -1 - wholeGraphVariant : startLayer;
+        runCapturedSegment(segmentKey, [&]() {
+            if (wholeGraph) {
+                RunGpuWholeBody();
+            } else {
+                RunGpuSegmentBody(startLayer, nextFullLayer,
+                                  startLayer != graphStartLayer || !startBeforeAttention);
+            }
+        });
+    }
+    void Qwen4ExpModel::DecodeGraphExecution::RunGpu() {
+        if (wholeGraphReady) {
+            RunGpuSegment(graphStartLayer, model.block_cnt, true,
+                          wholeDenseGraph  ? model.indexerCompressRatio + wholeGraphSparseWidth
+                          : mtpTargetGraph ? model.indexerCompressRatio
+                                           : wholeGraphRemainder);
+
+        } else {
+            int startLayer = graphStartLayer;
+            while (startLayer < model.block_cnt) {
+                int nextFullLayer = startLayer + 1;
+                while (nextFullLayer < model.block_cnt &&
+                       model.IsLinearAttentionLayer(nextFullLayer)) {
+                    nextFullLayer++;
+                }
+                RunGpuSegment(startLayer, nextFullLayer, false, 0);
+                if (nextFullLayer >= model.block_cnt) {
+                    break;
+                }
+                ApplyDeviceMap(model.deviceMap, nextFullLayer + 1, model.block_cnt);
+                model.RunFullAttention(
+                    nextFullLayer, graphState->attentionInput, attentionMask, positionIds,
+                    qsaDeviceCompatibleMask, pastKeyValues[nextFullLayer].first,
+                    pastKeyValues[nextFullLayer].second, requestState, graphState->attentionOutput,
+                    verificationCapture == nullptr
+                        ? nullptr
+                        : &verificationCapture->qsaRawKeys[nextFullLayer]);
+                startLayer = nextFullLayer;
+            }
+        }
+    }
+#endif
+} // namespace fastllm

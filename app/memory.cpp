@@ -1,0 +1,220 @@
+#include <execinfo.h>
+#include "memory.h"
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cuda_runtime.h>
+
+namespace {
+using namespace q4::memory;
+struct alignas(16) Header {
+    Header *next;
+    uint32_t index;
+    uint32_t extra;
+};
+struct alignas(64) Bin {
+    std::mutex lock;
+    Header *head = nullptr;
+};
+struct Storage {
+    std::atomic<bool> active{false};
+    std::byte *base = nullptr;
+    size_t capacity = 0;
+    std::atomic<size_t> used{0}, high{0}, cursor{0}, count{0}, blocked{0};
+    Bin bins[40];
+};
+Storage storage;
+
+// Only touch the small header next to the user's aligned pointer. The original
+// block boundary is recovered on return, even for over-aligned new.
+void *borrow(size_t n, size_t alignment) noexcept {
+    if (alignment < 16) alignment = 16;
+    if (n > storage.capacity || alignment > (1u << 30) || (alignment & (alignment - 1)))
+        denied("host request", n);
+    size_t need = n + sizeof(Header) + (alignment - 16);
+    unsigned index = 64 - __builtin_clzll(need <= 32 ? 31 : need - 1);
+    if (index >= 40) denied("host size", n);
+    size_t size = size_t(1) << index;
+    auto &bin = storage.bins[index];
+    Header *raw;
+    {
+        std::lock_guard<std::mutex> lock(bin.lock);
+        raw = bin.head;
+        if (raw) bin.head = raw->next;
+    }
+    if (!raw) {
+        size_t offset = storage.cursor.fetch_add(size, std::memory_order_relaxed);
+        if (size > storage.capacity || offset > storage.capacity - size)
+            denied("host pool exhausted", n);
+        raw = reinterpret_cast<Header *>(storage.base + offset);
+    }
+    auto addr = (reinterpret_cast<uintptr_t>(raw + 1) + alignment - 1) & ~(alignment - 1);
+    auto h = reinterpret_cast<Header *>(addr) - 1;
+    h->index = index;
+    h->extra = reinterpret_cast<uintptr_t>(h) - reinterpret_cast<uintptr_t>(raw);
+    size_t now = storage.used.fetch_add(size, std::memory_order_relaxed) + size;
+    size_t peak = storage.high.load(std::memory_order_relaxed);
+    while (now > peak && !storage.high.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {}
+    storage.count.fetch_add(1, std::memory_order_relaxed);
+    return reinterpret_cast<void *>(addr);
+}
+inline bool owned(void *p) noexcept {
+    return sealed() && uintptr_t(p) - uintptr_t(storage.base) < storage.capacity;
+}
+void release(void *p) noexcept {
+    if (!p) return;
+    if (!owned(p)) { std::free(p); return; }
+    auto h = static_cast<Header *>(p) - 1;
+    auto index = h->index;
+    auto *raw = reinterpret_cast<Header *>(uintptr_t(h) - h->extra);
+    storage.used.fetch_sub(size_t(1) << index, std::memory_order_relaxed);
+    auto &bin = storage.bins[index];
+    std::lock_guard<std::mutex> lock(bin.lock);
+    raw->next = bin.head;
+    bin.head = raw;
+}
+void *allocate(size_t n, size_t alignment = 16) {
+    if (sealed()) return borrow(n, alignment);
+    void *p = nullptr;
+    if (alignment <= 16) p = std::malloc(n ? n : 1);
+    else if (posix_memalign(&p, alignment, n ? n : 1)) p = nullptr;
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+}
+namespace q4::memory {
+void seal(size_t bytes) {
+    if (sealed() || bytes < 1u << 20 || bytes > (size_t(1) << 38))
+        throw std::logic_error("invalid or duplicate memory seal");
+    auto p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) throw std::bad_alloc();
+    storage.base = static_cast<std::byte *>(p);
+    storage.capacity = bytes;
+    storage.active.store(true, std::memory_order_release);
+}
+bool sealed() noexcept { return storage.active.load(std::memory_order_acquire); }
+Stats stats() noexcept {
+    return {storage.capacity, storage.used.load(), storage.high.load(), storage.cursor.load(),
+            storage.count.load(), storage.blocked.load()};
+}
+[[noreturn]] void denied(const char *name, size_t bytes) noexcept {
+    storage.blocked.fetch_add(1);
+    char line[192];
+    int len = snprintf(line, sizeof(line), "q4 FATAL allocation after seal: %s (%zu bytes)\n", name, bytes);
+    if (len > 0) { auto written = write(STDERR_FILENO, line, std::min<size_t>(len, sizeof(line))); (void)written; }
+    void *trace[40]; int cnt=backtrace(trace,40);backtrace_symbols_fd(trace,cnt,2);
+    _exit(86);
+}
+}
+
+// Export the complete C++ allocation family for executable/DSO ownership
+// transfers. Objects created before the seal can be destroyed after it.
+void *operator new(size_t n) { return allocate(n); }
+void *operator new[](size_t n) { return allocate(n); }
+void *operator new(size_t n, std::align_val_t a) { return allocate(n, size_t(a)); }
+void *operator new[](size_t n, std::align_val_t a) { return allocate(n, size_t(a)); }
+void operator delete(void *p) noexcept { release(p); }
+void operator delete[](void *p) noexcept { release(p); }
+void operator delete(void *p, size_t) noexcept { release(p); }
+void operator delete[](void *p, size_t) noexcept { release(p); }
+void operator delete(void *p, std::align_val_t) noexcept { release(p); }
+void operator delete[](void *p, std::align_val_t) noexcept { release(p); }
+void operator delete(void *p, size_t, std::align_val_t) noexcept { release(p); }
+void operator delete[](void *p, size_t, std::align_val_t) noexcept { release(p); }
+#define Q4_NOTHROW(OP) \
+    void *operator OP(size_t n, const std::nothrow_t &) noexcept { \
+        try { return allocate(n); } catch (...) { return nullptr; } } \
+    void *operator OP(size_t n, std::align_val_t a, const std::nothrow_t &) noexcept { \
+        try { return allocate(n, size_t(a)); } catch (...) { return nullptr; } }
+Q4_NOTHROW(new)
+Q4_NOTHROW(new[])
+#undef Q4_NOTHROW
+
+// GNU ld --wrap checks every direct C/CUDA allocation in the linked project.
+// Calls inside the driver and external DSOs do not use these references.
+#define Q4_GUARD(TYPE, FUNC, ARGS, FORWARD, N) \
+    extern "C" TYPE __real_##FUNC ARGS; \
+    extern "C" TYPE __wrap_##FUNC ARGS { \
+        if (q4::memory::sealed()) q4::memory::denied(#FUNC, (N)); \
+        return __real_##FUNC FORWARD; \
+    }
+Q4_GUARD(void *, malloc, (size_t n), (n), n)
+Q4_GUARD(void *, calloc, (size_t k, size_t n), (k,n), k*n)
+Q4_GUARD(void *, realloc, (void *p, size_t n), (p,n), n)
+Q4_GUARD(void *, aligned_alloc, (size_t a, size_t n), (a,n), n)
+Q4_GUARD(int, posix_memalign, (void **p, size_t a, size_t n), (p,a,n), n)
+Q4_GUARD(void *, mmap, (void *p, size_t n, int r, int f, int d, off_t o), (p,n,r,f,d,o), n)
+Q4_GUARD(void *, numa_alloc_onnode, (size_t n, int node), (n,node), n)
+Q4_GUARD(cudaError_t, cudaMalloc, (void **p, size_t n), (p,n), n)
+Q4_GUARD(cudaError_t, cudaMallocHost, (void **p, size_t n), (p,n), n)
+Q4_GUARD(cudaError_t, cudaMallocManaged, (void **p, size_t n, unsigned f), (p,n,f), n)
+Q4_GUARD(cudaError_t, cudaHostAlloc, (void **p, size_t n, unsigned f), (p,n,f), n)
+Q4_GUARD(cudaError_t, cudaHostRegister, (void *p, size_t n, unsigned f), (p,n,f), n)
+#define Q4_ASYNC(S) \
+    Q4_GUARD(cudaError_t, cudaMallocAsync##S, (void **p, size_t n, cudaStream_t s), (p,n,s), n) \
+    Q4_GUARD(cudaError_t, cudaMallocFromPoolAsync##S, \
+             (void **p, size_t n, cudaMemPool_t pool, cudaStream_t s), (p,n,pool,s), n)
+Q4_ASYNC()
+Q4_ASYNC(_ptsz)
+#undef Q4_ASYNC
+#undef Q4_GUARD
+
+namespace q4::memory {
+namespace {
+struct Chunk {
+    size_t bytes;
+    Chunk *next;
+};
+std::mutex pinnedLock;
+Chunk *available = nullptr;
+}
+void pin(size_t bytes) {
+    void *ptr = nullptr;
+    if (sealed() || available || bytes < 4096 || bytes % 256 ||
+        cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable) != cudaSuccess)
+        throw std::runtime_error("cannot reserve pinned transfer memory");
+    available = new (ptr) Chunk{bytes, nullptr};
+}
+void *stage(size_t bytes) {
+    std::lock_guard<std::mutex> guard(pinnedLock);
+    if (bytes > (size_t(1) << 40)) denied("pinned size", bytes);
+    size_t need = (bytes + 511) & ~size_t(255);
+    for (auto **p = &available; *p; p = &(*p)->next) {
+        Chunk *current = *p;
+        if (current->bytes < need) continue;
+        auto *raw = reinterpret_cast<unsigned char *>(current);
+        if (current->bytes == need) *p = current->next;
+        else *p = new (raw + need) Chunk{current->bytes - need, current->next};
+        current->bytes = need;
+        return raw + 256;
+    }
+    denied("pinned pool exhausted", bytes);
+}
+void unstage(void *ptr) noexcept {
+    if (!ptr) return;
+    auto *chunk = reinterpret_cast<Chunk *>(static_cast<unsigned char *>(ptr) - 256);
+    std::lock_guard<std::mutex> guard(pinnedLock);
+    Chunk *prev = nullptr;
+    auto **p = &available;
+    while (*p && uintptr_t(*p) < uintptr_t(chunk)) {
+        prev = *p;
+        p = &prev->next;
+    }
+    chunk->next = *p;
+    *p = chunk;
+    if (chunk->next && uintptr_t(chunk) + chunk->bytes == uintptr_t(chunk->next)) {
+        chunk->bytes += chunk->next->bytes;
+        chunk->next = chunk->next->next;
+    }
+    if (prev && uintptr_t(prev) + prev->bytes == uintptr_t(chunk)) {
+        prev->bytes += chunk->bytes;
+        prev->next = chunk->next;
+    }
+}
+}
