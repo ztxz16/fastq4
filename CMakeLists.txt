@@ -255,3 +255,29 @@ if(FASTQ4_TESTS)
 endif()
 
 install(TARGETS fastq4 fastq4core RUNTIME DESTINATION bin LIBRARY DESTINATION bin)
+
+# Developer targets are isolated from the inference library and its allocator.
+if(FASTQ4_SM EQUAL 120)
+    add_library(gate_kernel MODULE EXCLUDE_FROM_ALL bench/gate.cu)
+    target_include_directories(gate_kernel PRIVATE include ${cuda}/models)
+    target_compile_options(gate_kernel PRIVATE -O3 --default-stream=per-thread
+        --generate-code=arch=compute_${arch},code=sm_${arch})
+    add_executable(gate_bench EXCLUDE_FROM_ALL bench/gate.cpp)
+    target_include_directories(gate_bench PRIVATE ${cuda}/models)
+    target_link_libraries(gate_bench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+    target_compile_options(gate_bench PRIVATE -O2 -Wall -Wextra)
+    # Reuse the engine objects and replace just the fusion unit with a
+    # recorder build. No extra copies or hooks in fastq4core.
+    add_executable(gate_record EXCLUDE_FROM_ALL bench/record.cpp
+        ${cuda}/models/qwen4-fusion-kernels.cu
+        "$<FILTER:$<TARGET_OBJECTS:fastq4core>,EXCLUDE,qwen4-fusion-kernels[.]cu[.]o$>")
+    target_compile_definitions(gate_record PRIVATE FASTQ4_RECORD_GATE
+        $<TARGET_PROPERTY:fastq4core,COMPILE_DEFINITIONS>)
+    target_include_directories(gate_record PRIVATE app bench ${cuda}/models
+        $<TARGET_PROPERTY:fastq4core,INCLUDE_DIRECTORIES>)
+    target_compile_options(gate_record PRIVATE $<TARGET_PROPERTY:fastq4core,COMPILE_OPTIONS>)
+    target_link_libraries(gate_record PRIVATE CUDA::cudart CUDA::cublasLt CUDA::cublas
+        CUDA::cuda_driver Threads::Threads nccl numa dl)
+    target_link_options(gate_record PRIVATE -Wl,--gc-sections)
+    fastq4_guard(gate_record)
+endif()

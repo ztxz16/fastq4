@@ -49,20 +49,9 @@
 bool FastllmCudaGetSm70Nvfp4ExpertTables(fastllm::Data **weights, int count, int hidden, int inter,
                                          uint8_t **&gateWeights, uint8_t **&downWeights, fastq4::MappedExperts::Layer *&mapped);
 
-// Keep the device passes in sync with DecodeFusion::hasLocalKernels.
-// The host pass needs the declarations for all supported images.
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
-#define QWEN4_LOCAL_FUSION_IMAGE 1
-#else
-#define QWEN4_LOCAL_FUSION_IMAGE 0
-#endif
-
-// Ada and Blackwell use the same m16n8k16 half MMA register layout.
-// Packed FP32 arithmetic is still restricted to Blackwell.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
-#define QWEN4_VERIFY_MMA 1
-#else
-#define QWEN4_VERIFY_MMA 0
+#include "qwen4-gate.cuh"
+#ifdef FASTQ4_RECORD_GATE
+#include "record.h"
 #endif
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 890)
@@ -72,29 +61,6 @@ bool FastllmCudaGetSm70Nvfp4ExpertTables(fastllm::Data **weights, int count, int
 #endif
 
 namespace fastllm::mma16816 {
-// The dense checkpoint supplies independent, row-major [N,K] expert matrices.
-// Load a quad's 32 K elements directly, with the same K permutation for W and X.
-template<int K, int Splits>
-__device__ __forceinline__ void halfExpert(float *acc, const uint8_t *weights, int tile,
-                                           const half *x, int split) {
-    static_assert(K % (32 * Splits) == 0);
-    const int lane = threadIdx.x & 31;
-    const half *w = reinterpret_cast<const half *>(weights) + (tile * 32 + (lane >> 2)) * K;
-#pragma unroll 2
-    for (int k = split * 32 + (lane & 3) * 8; k < K; k += Splits * 32) {
-        const uint4 a = x ? __ldg(reinterpret_cast<const uint4 *>(x + k)) : make_uint4(0, 0, 0, 0);
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const half *p = w + j * 16 * K + k;
-            const uint4 lo = __ldg(reinterpret_cast<const uint4 *>(p));
-            const uint4 hi = __ldg(reinterpret_cast<const uint4 *>(p + 8 * K));
-            mma(acc + 4 * j, lo.x, hi.x, lo.y, hi.y, a.x, a.y);
-            mma(acc + 4 * j, lo.z, hi.z, lo.w, hi.w, a.z, a.w);
-        }
-    }
-}
-
-
 // [32 output channels, 8 positions] tile. All four K segments are
 // cooperatively consumed by the warp, so no post-MMA shuffle is needed.
 __device__ __forceinline__ void project32(float *d, const uint4 *w, uint4 x) {
@@ -107,12 +73,6 @@ __device__ __forceinline__ void project32(float *d, const uint4 *w, uint4 x) {
 }
 }
 namespace fastllm::qwen4 {
-
-#if CUDART_VERSION >= 12000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
-#define FASTQ4_GRID_CONSTANT __grid_constant__
-#else
-#define FASTQ4_GRID_CONSTANT
-#endif
 
 // The FP8 HC and router kernels can prefetch weights before their input
 // is ready. Fall back to an ordinary launch only if the launch mode is rejected.
@@ -254,24 +214,6 @@ static void DispatchSm70Reduction(Launch launch, bool ordered = UseOrderedReduct
     else launch(std::false_type{});
 }
 
-struct alignas(16) Sm70MoeRouteMeta {
-    float routerPartials[8][8 * 256]; // Split-K<=8 router logit partials (64 KB)
-    alignas(16) half inputHalf[8][2048]; // L2-cached FP16 copy of input for W13 (32 KB)
-    float sharedGateProb[8];          // sigmoid(input @ shared_gate_w^T)
-    int32_t uniqueExperts[64];        // active unique expert IDs (<= 64)
-    int32_t uniqueOffsets[65];        // CSR offsets into routeTokens / routeScores
-    int32_t routeTokens[64];          // token index (0..rows-1) for grouped route pos
-    float routeScores[64];            // normalized weight for grouped route pos
-    int32_t rowTopIds[64];            // per-row top-8 expert IDs written by Last8 parallel CTAs
-    float rowTopScores[64];           // per-row top-8 softmax weights written by Last8 parallel CTAs
-    int32_t numUnique;                // number of unique active experts (<= 64)
-    int32_t downCount;                // gate/up batches reused by FP8-shared down
-    int32_t pad[2];
-    // Local offsets for each expert. Adjacent tiles can share a W13 fetch
-    // without changing W2 reduction order or the per-request slot layout.
-    int spans[256];
-};
-
 struct alignas(128) Sm70W2Scratch {
     float accum[8][2048];
     int tileDone[64];
@@ -366,28 +308,6 @@ static Sm70W2Scratch *GetSm70W2Scratch(int device) {
     return ws;
 }
 
-template <int Pair>
-__device__ __forceinline__ unsigned DecodePairFast(unsigned word, half2 sc14) {
-    const unsigned pair = word >> (4 * Pair);
-    const unsigned bits = ((pair << 12) & 0x80008000u) | ((pair << 9) & 0x0e000e00u);
-    half2 weights;
-    memcpy(&weights, &bits, sizeof(weights));
-    weights = __hmul2(weights, sc14);
-    unsigned packed;
-    memcpy(&packed, &weights, sizeof(packed));
-    return packed;
-}
-
-__device__ __forceinline__ void Decode2E4M3Scale14(
-        uint16_t u01, half2 gPow8, half2 kPow14, half2 &sc0, half2 &sc1) {
-    const uint32_t packed = ((uint32_t(u01) & 0xffu) << 7) | ((uint32_t(u01) & 0xff00u) << 15);
-    half2 h;
-    memcpy(&h, &packed, 4);
-    h = __hmul2(__hmul2(h, gPow8), kPow14);
-    sc0 = __low2half2(h);
-    sc1 = __high2half2(h);
-}
-
 __device__ __forceinline__ float LoadGlobalCgF32(const float *p) {
     float v = 0.f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -401,27 +321,6 @@ __device__ __forceinline__ float4 LoadGlobalCgF32x4(const float *p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
                  : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
-#endif
-    return v;
-}
-
-__device__ __forceinline__ uint4 LoadGlobalCsU4(const uint4 *p) {
-    uint4 v{0u, 0u, 0u, 0u};
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-#else
-    v = *p;
-#endif
-    return v;
-}
-
-__device__ __forceinline__ uint16_t LoadGlobalCsU16(const uint16_t *p) {
-    uint16_t v = 0;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
-#else
-    v = *p;
 #endif
     return v;
 }
@@ -1638,222 +1537,6 @@ void Qwen4Sm70SkinnyW13RoutedOnlyKernel(
         up = float(__float2half_rn(up));
         const float act = (gate / (1.0f + __expf(-gate))) * up;
         dstBase[size_t(r) * kInter + blockIdx.x * 32 + c] = __float2half_rn(act);
-    }
-#endif
-}
-
-// Capture expert addresses by value. Each node owns its 2 KiB table, so eager
-// and graph execution need neither a device-side mirror nor a host route read.
-struct HalfExpertTable {
-    const uint8_t *ptrs[256];
-    __device__ const uint8_t *operator[](int id) const { return ptrs[id]; }
-};
-
-template <int kInter = 128, int kSplitWarps = 8, bool Fp8 = false, typename Table = uint8_t **,
-          int Span = 4, bool SharedFp8 = false>
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-// Leave room for three resident CTAs when verifying NVFP4 experts on Ada.
-__global__ __launch_bounds__(64 * kSplitWarps, (kInter == 512 && kSplitWarps == 4 && !Fp8) ? 3 : 2)
-#else
-__global__ __launch_bounds__(64 * kSplitWarps, 2)
-#endif
-void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
-        const FASTQ4_GRID_CONSTANT Table gateTable,
-        const half * __restrict__ xHalfBase,
-        const half * __restrict__ zeroRow,
-        Sm70MoeRouteMeta * __restrict__ meta,
-        half * __restrict__ routedAct, float *const *blockScales = nullptr) {
-#if QWEN4_LOCAL_FUSION_IMAGE
-
-    constexpr int kHidden = 2048;
-    constexpr int kN = 2 * kInter;
-    constexpr int kTilesPerSide = kInter / 32;
-    const int u = blockIdx.z;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    // Volta accepts one tile of up to eight rows. Its routes are contiguous.
-    const auto &local = *meta;
-#else
-    const int group = blockIdx.y;
-    const auto &local = meta[group];
-#endif
-    if (u >= local.numUnique) return;
-    const int expertId = local.uniqueExperts[u];
-    const int start = local.uniqueOffsets[u];
-    int cnt = local.uniqueOffsets[u + 1] - start;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    auto indexFor = [=](int i) { return start + i; };
-#else
-    // Assign disjoint octets of one expert to the tiles containing
-    // their first token. Scatter directly back into the original route order.
-    const int base = group & ~(Span - 1);
-    int spans[Span] = {};
-    int skip = 0;
-    if (gridDim.y > 1) {
-#pragma unroll
-        for (int t = 0; t < Span; ++t) {
-            if (base + t < gridDim.y) spans[t] = meta[base+t].spans[expertId];
-            if (base + t < group) skip -= spans[t] & 15;
-        }
-        skip &= 7;
-        if (skip >= cnt) return;
-        cnt = -skip;
-#pragma unroll
-        for (int t = 0; t < Span; ++t) if (base + t >= group) cnt += spans[t] & 15;
-        cnt = min(cnt, 8);
-    }
-    auto indexFor = [&](int i) {
-        int at = i + skip;
-        int dst = start + i;
-#pragma unroll
-        for (int t = 0; t < Span; ++t) {
-            if (base + t < group || at < 0) continue;
-            const int n = spans[t] & 15;
-            if (at < n) dst = (base + t) * 64 + (spans[t] >> 4) + at;
-            at -= n;
-        }
-        return dst;
-    };
-#endif
-
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int side = warp / kSplitWarps;
-    const int split = warp % kSplitWarps;
-
-    const uint8_t * __restrict__ basePtr = gateTable[expertId];
-    const int tile = blockIdx.x + side * kTilesPerSide;
-#if QWEN4_VERIFY_MMA
-    const int token=lane>>2;
-    int src = 0;
-    if (token < cnt) {
-        const int pos = indexFor(token);
-        src = (pos >> 6) * 8 + meta[pos >> 6].routeTokens[pos & 63];
-    }
-    if (SharedFp8 && blockIdx.x == 0 && tid < 8) {
-        auto *head = meta + base;
-        int jobId = tid == 0 ? atomicAdd(&head->downCount, 1) : 0;
-        jobId = __shfl_sync(0xff, jobId, 0);
-        Fp8DownJob &job = DownJobs(head)[jobId];
-        if (tid == 0) {
-            job.expert = expertId;
-            job.count = cnt;
-        }
-        if (tid < cnt) job.slots[tid] = indexFor(tid);
-    }
-    const half *x = nullptr;
-    if (token < cnt) {
-        if constexpr (SharedFp8) x = meta[src / 8].inputHalf[src % 8];
-        else x = xHalfBase + size_t(src) * kHidden;
-    }
-    float acc[8]={};
-    if constexpr (std::is_same_v<Table, HalfExpertTable>) {
-        mma16816::halfExpert<kHidden, kSplitWarps>(acc, basePtr, tile, x, split);
-    } else if constexpr (Fp8) {
-        mma16816::fp8Expert<kHidden, kSplitWarps>(acc, basePtr, blockScales[expertId], tile, x, split);
-    } else {
-        mma16816::expert<kHidden,kN,kSplitWarps>(acc,basePtr,tile,x,split);
-    }
-    __shared__ float partial[2][kSplitWarps][8][SharedFp8 ? 36 : 32];
-#pragma unroll
-    for(int i=0;i<8;++i)
-        partial[side][split][2*(lane&3)+(i&1)][token+8*(i>>1)]=acc[i];
-#else
-    constexpr int kPairGroups = 64;
-    const int owner = (lane & 3) + ((lane & 16) >> 2);
-    const int col = (lane & 12) * 2 + owner;
-    const uint4 * __restrict__ words128 =
-        reinterpret_cast<const uint4 *>(basePtr) + size_t(tile) * kPairGroups * 32 + col;
-    const uint16_t * __restrict__ scales16 =
-        reinterpret_cast<const uint16_t *>(basePtr + size_t(kN) * kHidden / 2) + size_t(tile) * kPairGroups * 32 + col;
-    const float * __restrict__ globalPerTile =
-        reinterpret_cast<const float *>(basePtr + size_t(kN) * kHidden / 2 + size_t(kN) * (kHidden / 16));
-    const half2 gPow8 = __float2half2_rn(__ldg(globalPerTile + tile) * 256.0f);
-    const half2 kPow14 = __float2half2_rn(16384.0f);
-
-    const half * __restrict__ xHalfRow =
-        (owner < cnt) ? (xHalfBase + size_t(meta->routeTokens[start + owner]) * kHidden) : zeroRow;
-
-    float acc[8] = {};
-    uint4 w0 = LoadGlobalCsU4(words128 + split * 32);
-    uint16_t s0 = LoadGlobalCsU16(scales16 + split * 32);
-    const int kOff0 = split * 32;
-    uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0));
-    uint4 b0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 8));
-    uint4 c0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 16));
-    uint4 d0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 24));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-#pragma unroll 1
-#else
-#pragma unroll 2
-#endif
-    for (int it = 0; it < (kPairGroups / kSplitWarps) - 1; ++it) {
-        const int pg = split + (it + 1) * kSplitWarps;
-        const uint4 w1 = LoadGlobalCsU4(words128 + pg * 32);
-        const uint16_t s1 = LoadGlobalCsU16(scales16 + pg * 32);
-        const int kOff1 = pg * 32;
-        const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1));
-        const uint4 b1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 8));
-        const uint4 c1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 16));
-        const uint4 d1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 24));
-        half2 scA, scB;
-        Decode2E4M3Scale14(s0, gPow8, kPow14, scA, scB);
-        s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
-        s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
-        s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
-        s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
-        s884gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
-        s884gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
-        s884gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
-        s884gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
-        w0 = w1; s0 = s1; a0 = a1; b0 = b1; c0 = c1; d0 = d1;
-    }
-    {
-        half2 scA, scB;
-        Decode2E4M3Scale14(s0, gPow8, kPow14, scA, scB);
-        s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
-        s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
-        s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
-        s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
-        s884gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
-        s884gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
-        s884gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
-        s884gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
-    }
-
-    __shared__ float partial[2][kSplitWarps][8][32];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int r = (lane & 1) + ((lane & 16) >> 2) + (i & 2);
-        const int c = (lane & 12) * 2 + (lane & 2) + (i & 5);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-        // Rows beyond cnt are zero padded and ignored after the barrier.
-        partial[side][split][r][c] = acc[i];
-#else
-        if (r < cnt) partial[side][split][r][c] = acc[i];
-#endif
-    }
-#endif
-    __syncthreads();
-
-    const int totalOut = cnt * 32;
-    if (tid < totalOut) {
-        const int r = tid >> 5;
-        const int c = tid & 31;
-        auto reduce = [&](int j) {
-            if constexpr (kSplitWarps == 4) {
-                return (partial[j][0][r][c] + partial[j][2][r][c]) +
-                       (partial[j][1][r][c] + partial[j][3][r][c]);
-            } else {
-                return ((partial[j][0][r][c] + partial[j][4][r][c]) + (partial[j][2][r][c] + partial[j][6][r][c])) +
-                       ((partial[j][1][r][c] + partial[j][5][r][c]) + (partial[j][3][r][c] + partial[j][7][r][c]));
-            }
-        };
-        float gate = reduce(0), up = reduce(1);
-        gate = float(__float2half_rn(gate));
-        up = float(__float2half_rn(up));
-        const float act = (gate / (1.0f + __expf(-gate))) * up;
-        routedAct[size_t(indexFor(r)) * kInter + blockIdx.x * 32 + c] = __float2half_rn(act);
     }
 #endif
 }
@@ -4193,12 +3876,11 @@ bool TryFusedDecodeMoe(
         const half *xHalfPtr = inputIsHalf ? static_cast<const half *>(input.cudaData) : &meta->inputHalf[0][0];
         const dim3 w13Grid(inter / 32, tiles, 64);
         if (sm120SharedFp8) {
-            auto launch = [&](auto span) {
-                Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<512, 4, false, uint8_t **, decltype(span)::value, true>
-                    <<<w13Grid, 256, 0, stream>>>(gateWeights, nullptr, nullptr, meta, routedAct);
-            };
-            if (tiles <= 4) launch(std::integral_constant<int, 4>{});
-            else launch(std::integral_constant<int, 8>{});
+            if (tiles <= 4) launchSharedFp8Gate<4>(gateWeights, meta, routedAct, tiles, stream);
+            else launchSharedFp8Gate<8>(gateWeights, meta, routedAct, tiles, stream);
+#ifdef FASTQ4_RECORD_GATE
+            fastq4::bench::recordGate(rows, meta, routedAct, gateWeights, stream);
+#endif
         } else if (dense) {
             Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<512, 4><<<w13Grid, 256, 0, stream>>>(
                 gateHalf, xHalfPtr, w2Ws->zeroRow2048, meta, routedAct);

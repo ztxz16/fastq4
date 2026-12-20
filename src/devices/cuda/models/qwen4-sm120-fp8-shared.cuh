@@ -125,20 +125,6 @@ void Qwen4Fp8RouteShared(const float *__restrict__ input, const half *__restrict
 #endif
 }
 
-// One item describes the eight-or-fewer routes that already shared a W13
-// load. Preserve the original token and score for every route, including
-// partial tiles. The producer and consumer run on the same CUDA stream.
-struct Fp8DownJob {
-    int expert, count;
-    int slots[8];
-};
-
-__device__ __forceinline__ Fp8DownJob *DownJobs(Sm70MoeRouteMeta *head) {
-    // Router partials have been consumed before the gate/up launch.
-    static_assert(sizeof(Fp8DownJob) * 64 * 8 <= sizeof(head->routerPartials));
-    return reinterpret_cast<Fp8DownJob *>(head->routerPartials);
-}
-
 // Reuse the FP4 down matrix across the same eight routes as gate/up.
 // Each CTA reduces two K splits for two neighboring output tiles and
 // publishes both together. No activation reshuffle or extra scratch.
