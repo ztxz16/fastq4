@@ -6,7 +6,7 @@
 
 namespace fastq4 {
 struct Placement {
-    struct Slab { void *owner, *device; uint64_t bytes, used; };
+    struct Slab { void *owner, *device; uint64_t bytes, used; bool registered = false; };
     std::vector<Slab> backing;
     Placement() = default;
     Placement(const Placement &) = delete;

@@ -4,6 +4,8 @@
 #include "moe_cache_config.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
+#include <sys/mman.h>
+#include <thread>
 #include <cstdio>
 #include <stdexcept>
 
@@ -25,9 +27,50 @@ Placement::~Placement() {
     if (peer >= 0) cudaSetDevice(peer);
     for (auto &s : backing) {
         if (peer >= 0) cudaFree(s.owner);
-        else cudaFreeHost(s.owner);
+        else if (s.registered) {
+            cudaHostUnregister(s.owner);
+            munmap(s.owner, s.bytes);
+        } else cudaFreeHost(s.owner);
     }
     cudaSetDevice(original);
+}
+// Fault in disjoint, huge-page-aligned regions concurrently before CUDA
+// pins the pages. Fall back to ordinary mapped allocation on unsupported hosts.
+static bool mapSlab(Placement::Slab &s) {
+    auto *p = mmap(nullptr, s.bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    if (madvise(p, s.bytes, MADV_HUGEPAGE) == 0) {
+        constexpr size_t tile = 2u << 20;
+        constexpr int count = 8;
+        auto touch = [&](int worker) {
+            for (size_t i = tile * worker; i < s.bytes; i += count * tile)
+                static_cast<volatile char *>(p)[i] = 0;
+        };
+        std::vector<std::thread> workers;
+        try {
+            for (int i = 1; i < count; ++i) workers.emplace_back(touch, i);
+        } catch (...) {
+            for (auto &t : workers) t.join();
+            munmap(p, s.bytes);
+            return false;
+        }
+        touch(0);
+        for (auto &t : workers) t.join();
+        const auto rc = cudaHostRegister(p, s.bytes, cudaHostRegisterMapped);
+        if (rc == cudaSuccess) {
+            s.owner = p;
+            s.registered = true;
+            return true;
+        }
+        if (rc != cudaErrorMemoryAllocation && rc != cudaErrorNotSupported &&
+            rc != cudaErrorInvalidValue) {
+            munmap(p, s.bytes);
+            check(rc);
+        }
+        cudaGetLastError();
+    }
+    munmap(p, s.bytes);
+    return false;
 }
 void *Placement::place(uint64_t bytes, void *&deviceAddress) {
     deviceAddress = nullptr;
@@ -35,14 +78,15 @@ void *Placement::place(uint64_t bytes, void *&deviceAddress) {
     bytes = (bytes + 255) & ~uint64_t(255);
     if (bytes <= localBudget) { localBudget -= bytes; return nullptr; }
     if (backing.empty() || backing.back().bytes - backing.back().used < bytes) {
-        backing.push_back({nullptr,nullptr,std::max<uint64_t>(128ull<<20,bytes),0});
+        const uint64_t slabBytes = (peer < 0 && routeCache ? 512ull : 128ull) << 20;
+        backing.push_back({nullptr, nullptr, std::max(slabBytes, bytes), 0});
         auto &s = backing.back();
         if (peer >= 0) {
             Device guard(peer);
             check(cudaMalloc(&s.owner,s.bytes));
             s.device = s.owner;
         } else {
-            check(cudaHostAlloc(&s.owner,s.bytes,cudaHostAllocMapped));
+            if (!mapSlab(s)) check(cudaHostAlloc(&s.owner,s.bytes,cudaHostAllocMapped));
             check(cudaHostGetDevicePointer(&s.device,s.owner,0));
         }
     }

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 
@@ -71,10 +72,20 @@ struct Slot {
 }
 void read(std::vector<Slice> &parts, int workers, int device) {
     if (parts.empty()) return;
+    const size_t original = parts.size();
     for (size_t i = 0; i < parts.size(); ++i) {
         const auto p = parts[i];
         if (!p.destination || !p.size || p.offset + p.size < p.offset)
             throw std::invalid_argument("invalid slice: " + p.path);
+        // Advise only fully contained, aligned regions, once per original
+        // CPU table, before the first parallel read faults in the pages.
+        constexpr uintptr_t page = 2u << 20;
+        if (i < original && !p.device && p.size >= 2 * page) {
+            auto base = reinterpret_cast<uintptr_t>(p.destination);
+            auto start = (base + page - 1) & ~(page - 1);
+            auto end = (base + p.size) & ~(page - 1);
+            if (end > start) madvise(reinterpret_cast<void *>(start), end - start, MADV_HUGEPAGE);
+        }
         if (p.size > window) {
             parts[i].size = window;
             parts.push_back({p.path, p.offset + window, p.size - window,

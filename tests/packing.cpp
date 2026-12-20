@@ -65,6 +65,31 @@ void pack(int rows, int cols) {
     assert(fastq4::io::packExperts({{mapped,rows,cols,g,u,host}}));
     assert(!std::memcmp(host,expected.data(),size));
     assert(cudaFreeHost(host)==cudaSuccess);
+    if (rows == 1024 && cols == 2048) {
+        // Three DMA groups and a GPU matrix exercise both streams, reuse
+        // of the first slot, and all-or-nothing validation across the plan.
+        const size_t stride = (size + 255) & ~size_t(255);
+        constexpr size_t count = 61;
+        assert(cudaHostAlloc(&host, count*stride, cudaHostAllocMapped)==cudaSuccess);
+        assert(cudaHostGetDevicePointer(&mapped,host,0)==cudaSuccess);
+        std::vector<fastq4::io::Planar> jobs;
+        for (size_t i=0; i<count; ++i) {
+            std::memcpy(host+i*stride, input.data(), size);
+            jobs.push_back({mapped+i*stride, rows,cols,g,u,host+i*stride});
+        }
+        assert(cudaMemcpy(dst,input.data(),size,cudaMemcpyHostToDevice)==cudaSuccess);
+        jobs.push_back({dst,rows,cols,g,u});
+        auto &last = host[(count-1)*stride + code];
+        last = 127;
+        assert(!fastq4::io::packExperts(jobs));
+        assert(!std::memcmp(host,input.data(),size));
+        last = input[code];
+        assert(fastq4::io::packExperts(jobs));
+        for (size_t i=0; i<count; ++i) assert(!std::memcmp(host+i*stride,expected.data(),size));
+        assert(cudaMemcpy(actual.data(),dst,size,cudaMemcpyDeviceToHost)==cudaSuccess);
+        assert(actual == expected);
+        assert(cudaFreeHost(host)==cudaSuccess);
+    }
     input[code] = 127;
     verify(false);
     input[code] = 126;

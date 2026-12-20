@@ -107,43 +107,68 @@ bool packExperts(const std::vector<Planar> &all) {
     // Small scattered PCIe stores to mapped host RAM are expensive.
     // Pack a slab on the GPU, then transfer the entire slab back in one DMA.
     // All weights must pass validation before any of them are rewritten.
-    auto run = [&](const Planar *src, size_t count) {
-        check(cudaMemcpy(items.p, src, count * sizeof(Planar), cudaMemcpyHostToDevice));
-        convert<false><<<dim3(tiles, unsigned(count)), 256, 18 * cols>>>(items.p, error.p);
-        check(cudaGetLastError());
-    };
     if (std::none_of(all.begin(), all.end(), [](const Planar &w){return w.host;})) {
         convert<false><<<grid, 256, 18 * cols>>>(items.p, error.p);
         check(cudaGetLastError());
     } else {
-        constexpr size_t capacity = 64u << 20;
-        Buffer<unsigned char> scratch(capacity);
-        std::vector<Planar> group;
+        // Split the same 64 MiB staging budget across two independent
+        // streams so a slab can return while the next one uploads. A slot
+        // retains its host descriptors until its previous copy completes.
+        constexpr size_t capacity = 32u << 20;
+        Buffer<unsigned char> scratch(2 * capacity);
+        struct Slot {
+            cudaStream_t stream = nullptr;
+            std::vector<Planar> group;
+            Slot() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
+            ~Slot() {
+                cudaStreamSynchronize(stream);
+                cudaStreamDestroy(stream);
+            }
+        } slots[2];
+        // Reuse the validated device descriptor array. Consecutive groups
+        // update non-overlapping slices, including mixed host/device plans.
+        unsigned turn = 0;
         for (size_t i = 0; i < all.size();) {
+            size_t begin = i;
             auto *base = all[i].host;
             if (!base) {
-                size_t begin = i++;
                 while (i < all.size() && !all[i].host) ++i;
-                run(&all[begin], i-begin);
+                convert<false><<<dim3(tiles, unsigned(i-begin)), 256, 18 * cols>>>(items.p + begin, error.p);
+                check(cudaGetLastError());
                 continue;
             }
+            const int index = turn++ & 1;
+            auto *staging = scratch.p + index * capacity;
+            auto stream = slots[index].stream;
+            auto &group = slots[index].group;
+            check(cudaStreamSynchronize(stream));
             group.clear();
             size_t end = 0;
             while (i < all.size() && all[i].host) {
                 auto w = all[i];
                 size_t offset = uintptr_t(w.host) - uintptr_t(base);
                 size_t size = size_t(w.rows)*w.cols/16*9 + w.rows/32*sizeof(float);
-                if (offset != ((end + 255) & ~size_t(255)) || size > capacity-offset) break;
-                w.base = scratch.p + offset;
+                if (offset != ((end + 255) & ~size_t(255)) || offset > capacity || size > capacity-offset) break;
+                w.base = staging + offset;
                 end = offset + size;
                 group.push_back(w);
                 ++i;
             }
-            if (!end) { run(&all[i++], 1); continue; }
-            check(cudaMemcpy(scratch.p, base, end, cudaMemcpyHostToDevice));
-            run(group.data(), group.size());
-            check(cudaMemcpy(base, scratch.p, end, cudaMemcpyDeviceToHost));
+            if (!end) {
+                // An oversized single matrix can be converted in place.
+                convert<false><<<tiles, 256, 18 * cols>>>(items.p + i, error.p);
+                ++i;
+                check(cudaGetLastError());
+                continue;
+            }
+            check(cudaMemcpyAsync(staging, base, end, cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(items.p + begin, group.data(), group.size()*sizeof(Planar),
+                                  cudaMemcpyHostToDevice, stream));
+            convert<false><<<dim3(tiles, unsigned(group.size())), 256, 18 * cols, stream>>>(items.p + begin, error.p);
+            check(cudaGetLastError());
+            check(cudaMemcpyAsync(base, staging, end, cudaMemcpyDeviceToHost, stream));
         }
+        for (auto &slot : slots) check(cudaStreamSynchronize(slot.stream));
     }
     check(cudaStreamSynchronize(cudaStreamPerThread));
     return true;
