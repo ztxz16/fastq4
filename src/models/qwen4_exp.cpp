@@ -8904,6 +8904,7 @@ namespace fastllm {
             if (shards.size() == models.size()) {
                 for (size_t rank = 0; rank < models.size(); ++rank) {
                     shards[rank]->timestamp = ++models[rank]->prefixSnapshotTimestamp;
+                    shards[rank]->promptGeneration = models[rank]->prefixPromptGeneration;
                 }
                 auto common = std::make_shared<PrefixSnapshot>();
                 common->cachedLen = first->cachedLen;
@@ -8920,6 +8921,17 @@ namespace fastllm {
     // request's sampling policy. Keep this boundary instead of two snapshots.
     static bool Qwen4PromptEndpoint(int length, int promptLength) {
         return promptLength > 0 && (length == promptLength - 1 || length == promptLength);
+    }
+
+    // Quantized prefill and recurrent reductions depend on row grouping.
+    // For long greedy text, end the common part on a complete page and leave
+    // at least one page for edits. Use the same groups on a cold forward.
+    int Qwen4ExpModel::StableTextPrefix(const GenerationConfig &config) const {
+        if (config.input_token_length < 2048 || !config.IsSimpleGreedy() ||
+            threadTpState || threadTpOwner || kvMemConfig.enabled || deviceMap.size() != 1 ||
+            autoWarmupRunning.load() || (servingCache && servingCache->preCapturingRows)) return 0;
+        const int page = std::max(2, GetPageLen());
+        return std::max(0, config.input_token_length / page - 1) * page;
     }
 
     // One exclusive lane can rewind the same KV backing. Keep a chunk before
@@ -9012,15 +9024,28 @@ namespace fastllm {
     Qwen4ExpModel::PrefixSnapshot::Priority
     Qwen4ExpModel::EvictionPriorityLocked(const PrefixSnapshot &snapshot) const {
         using Priority = PrefixSnapshot::Priority;
-        // Fork points compete with ordinary checkpoints again once cold.
+        // Count completed prompts, not chunks. A single long prefill can
+        // publish dozens of checkpoints before the other lanes run again.
+        // Allow two rotations in case the next batch arrives in reverse.
         if (snapshot.priority == Priority::SharedPrompt &&
-            prefixSnapshotTimestamp - snapshot.timestamp > RecurrentPrefixMaxRecords(maxBatch))
+            prefixPromptGeneration - snapshot.promptGeneration > 2LL * std::max(1, maxBatch))
             return Priority::Intermediate;
-        if (snapshot.priority != Priority::LatestPrompt) return snapshot.priority;
+        // Anonymous prompts and answers have no owner to supersede them.
+        // Keep one batch of each. Older endpoints must not crowd out the
+        // previous turn, which may precede a rewritten chat trailer.
+        if (snapshot.priority != Priority::LatestPrompt && snapshot.priority != Priority::DecodeEnd)
+            return snapshot.priority;
+        if (snapshot.priority == Priority::DecodeEnd ||
+            std::find(snapshot.promptOwners.begin(), snapshot.promptOwners.end(), "") != snapshot.promptOwners.end()) {
+            const auto newer = std::count_if(prefixSnapshots.begin(), prefixSnapshots.end(),
+                [&](const auto &item) {
+                    return item->priority == snapshot.priority && item->timestamp > snapshot.timestamp;
+                });
+            return newer >= std::max(1, maxBatch) ? Priority::Intermediate : snapshot.priority;
+        }
         // Rewritten or forked prompts may keep several endpoints for one client.
         // Under pressure give each client one before keeping a second branch.
         for (const auto &owner : snapshot.promptOwners) {
-            if (owner.empty()) return Priority::LatestPrompt;
             const bool hasNewer = std::any_of(prefixSnapshots.begin(), prefixSnapshots.end(), [&](const auto &other) {
                 return other->priority == Priority::LatestPrompt && other->timestamp > snapshot.timestamp &&
                     std::find(other->promptOwners.begin(), other->promptOwners.end(), owner) != other->promptOwners.end();
@@ -9070,19 +9095,23 @@ namespace fastllm {
                 victims.push_back({i, Priority::Intermediate, false, item->timestamp});
                 continue;
             }
-            const bool expired = item->priority == Priority::SharedPrompt &&
-                EvictionPriorityLocked(*item) == Priority::Intermediate;
-            if (!update.promptEnd && item->priority != Priority::Intermediate && !expired &&
-                next.priority != Priority::SharedPrompt) continue;
             const bool ancestor = item->cachedLen < next.cachedLen && item->MatchesPrefix(next.tokens, next.state.prefixImages);
             auto priority = update.promptEnd && ancestor ? item->AfterExtension(update.session) : item->priority;
-            if (priority == Priority::LatestPrompt || priority == Priority::SharedPrompt)
+            if (priority == item->priority)
                 priority = EvictionPriorityLocked(*item);
+            // Under a tight KV budget only the fixed prompt slots may fit.
+            // Optional checkpoints must leave those last endpoints intact.
+            if (!update.promptEnd && (priority == Priority::LatestPrompt || priority > next.priority))
+                continue;
+            if (update.promptEnd && fixedLimit && fixed > fixedLimit && item->linearStorage.empty() &&
+                priority == Priority::SharedPrompt) priority = Priority::Intermediate;
             // Under pressure prefer a superseded/forked turn of this client to
             // another client's last checkpoint, even after a prompt rewrite.
             const bool sameOwner = !update.session.empty() && item->promptOwners.size() == 1 &&
                 item->promptOwners.front() == update.session;
-            victims.push_back({i, priority, !(sameOwner || (ancestor && priority != Priority::LatestPrompt)), item->timestamp});
+            // Prefer the least recently used state for unnamed conversations.
+            // Retiring an ancestor first can drop the only usable fork.
+            victims.push_back({i, priority, !sameOwner, item->timestamp});
         }
         std::sort(victims.begin(), victims.end(), [](const auto &a, const auto &b) {
             return std::tie(a.priority, a.unrelated, a.timestamp) < std::tie(b.priority, b.unrelated, b.timestamp);
@@ -9135,22 +9164,26 @@ namespace fastllm {
             if (owners.size() >= size_t(RecurrentPrefixMaxRecords(maxBatch))) owners.erase(owners.begin());
             owners.push_back(update.session);
             next.priority = Priority::LatestPrompt;
+            ++prefixPromptGeneration;
         }
-        // Never let shared prompts pin all slots. Reclaim the oldest fork's
-        // priority when promoting a new one, without dropping in-flight state.
-        if (!update.existing && next.priority == Priority::SharedPrompt) {
-            PrefixSnapshot *oldest = nullptr;
-            int count = 0;
-            for (const auto &item : prefixSnapshots) {
-                if (item->priority != Priority::SharedPrompt) continue;
-                ++count;
-                if (!oldest || item->timestamp < oldest->timestamp) oldest = item.get();
-            }
-            if (oldest && count >= std::max(1, RecurrentPrefixMaxRecords(maxBatch) / 4))
-                oldest->priority = Priority::Intermediate;
-        }
+        if (!update.existing && next.priority == Priority::SharedPrompt) MakeRoomForSharedPromptLocked();
         next.timestamp = ++prefixSnapshotTimestamp;
+        next.promptGeneration = prefixPromptGeneration;
         if (!update.existing) prefixSnapshots.push_back(update.snapshot);
+    }
+
+    // Bound the number of protected forks without dropping in-flight state.
+    void Qwen4ExpModel::MakeRoomForSharedPromptLocked() {
+        using Priority = PrefixSnapshot::Priority;
+        PrefixSnapshot *oldest = nullptr;
+        int count = 0;
+        for (const auto &item : prefixSnapshots) {
+            if (item->priority != Priority::SharedPrompt) continue;
+            ++count;
+            if (!oldest || item->timestamp < oldest->timestamp) oldest = item.get();
+        }
+        if (oldest && count >= std::max(1, RecurrentPrefixMaxRecords(maxBatch) / 4))
+            oldest->priority = Priority::Intermediate;
     }
 
     void Qwen4ExpModel::OfferPrefixSnapshotLocked(PrefixUpdate update) {
@@ -9220,6 +9253,42 @@ namespace fastllm {
             if (!reserve(cache[layer].first) || !reserve(cache[layer].second)) return {};
         }
         return storage;
+    }
+
+    // A fragmented KV pool can have plenty of free pages but no contiguous
+    // runs for the recurrent tensors. Transfer an idle checkpoint's page
+    // leases as a unit. Pending lookups and active restores pin their owners.
+    void Qwen4ExpModel::RecyclePrefixStorage(PrefixSnapshot &next,
+            const std::vector<std::pair<Data, Data>> &cache) {
+        using Priority = PrefixSnapshot::Priority;
+        std::lock_guard<std::mutex> guard(prefixCacheMutex);
+        auto victim = prefixSnapshots.end();
+        std::pair<Priority, long long> best{Priority::DecodeEnd, 0};
+        for (auto it = prefixSnapshots.begin(); it != prefixSnapshots.end(); ++it) {
+            if (it->use_count() != 1 || (*it)->linearStorage.empty()) continue;
+            const auto key = std::make_pair(EvictionPriorityLocked(**it), (*it)->timestamp);
+            if (key < best) {
+                best = key;
+                victim = it;
+            }
+        }
+        if (victim == prefixSnapshots.end()) return;
+        auto &old = **victim;
+        if (old.layers.size() != next.layers.size()) return;
+        size_t count = 0;
+        auto fits = [&](const Data &src, const Data &slot) {
+            return src.isLinearAttention && src.dataDevice == CUDA && src.cudaData && slot.cudaDataBorrowed &&
+                   src.dataDeviceIds == slot.dataDeviceIds && src.GetBytes() <= slot.GetBytes() &&
+                   count < old.linearStorage.size() && old.linearStorage[count++].get() == slot.cudaData;
+        };
+        for (int l = 0; l < block_cnt; ++l) {
+            if (!IsLinearAttentionLayer(l)) continue;
+            const auto &layer = old.layers[l];
+            if (!layer.linear || !fits(cache[l].first, layer.first) || !fits(cache[l].second, layer.second)) return;
+        }
+        if (count != old.linearStorage.size()) return;
+        next.linearStorage = std::move(old.linearStorage);
+        prefixSnapshots.erase(victim);
     }
 
     void Qwen4ExpModel::MaybeRecordPrefixSnapshot(
@@ -9428,12 +9497,27 @@ namespace fastllm {
             if (!saved.mtpState) return;
         }
         saved.prefixPromptLength = cachedLen + 1 == promptLength ? promptLength : 0;
-        if (cachedLen == state.sharedPromptBoundary)
+        // Editing a message invalidates its prompt and decode endpoints.
+        // Retain one existing chunk far enough back to survive a changed
+        // template tail. Trimming KV alone cannot rewind the recurrent state.
+        const int tail = promptLength - cachedLen;
+        const int page = std::max(2, GetPageLen());
+        const bool beforeTail = !state.sharedPromptBoundary && state.causalServingCache && !kvMemConfig.enabled &&
+            !threadTpOwner && !state.hasMultimodalInput && tail >= page &&
+            tail - page < GetChunkedPrefillSize();
+        if (cachedLen == state.sharedPromptBoundary || beforeTail)
             snapshot->priority = PrefixSnapshot::Priority::SharedPrompt;
+        else if (outputEnd && cachedLen > promptLength && state.causalServingCache &&
+                 !threadTpOwner && !kvMemConfig.enabled)
+            snapshot->priority = PrefixSnapshot::Priority::DecodeEnd;
         snapshot->layers.resize(this->block_cnt);
 
-        if (servingCache && servingCache->fixedPrefixRecords && state.causalServingCache)
+        if (servingCache && servingCache->fixedPrefixRecords && state.causalServingCache) {
             snapshot->linearStorage = servingCache->BorrowPrefixStorage(pastKeyValues, GetChunkedPrefillSize());
+            if (snapshot->linearStorage.empty() && !kvMemConfig.enabled && !threadTpOwner &&
+                (outputEnd || Qwen4PromptEndpoint(cachedLen, promptLength)))
+                RecyclePrefixStorage(*snapshot, pastKeyValues);
+        }
         size_t storageIndex = 0;
         auto copyTensor = [&](const Data &src, Data &dst) {
             if (src.isLinearAttention && !snapshot->linearStorage.empty()) {
@@ -9502,6 +9586,11 @@ namespace fastllm {
         return FindHistoryForRequest(inputTokens, cacheLen, {});
     }
 
+    bool Qwen4ExpModel::TryRestoreRequestHistory(ResponseContext *context) {
+        return FindHistoryForRequest(context->currentTokens, context->cacheLen, {},
+                                     StableTextPrefix(context->generationConfig));
+    }
+
     bool Qwen4ExpModel::TryRestoreMultimodalHistoryCache(ResponseContext *context) {
         if (context->prefixImages.empty()) context->SetMediaPrefixKeys(imageTokenId, videoTokenId);
         return !context->prefixImages.empty() &&
@@ -9509,7 +9598,7 @@ namespace fastllm {
     }
 
     bool Qwen4ExpModel::FindHistoryForRequest(std::vector<int> &inputTokens, int &cacheLen,
-            const std::vector<ResponseContext::PrefixImage> &images) {
+            const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix) {
         cacheLen = 0;
         if (!PrefixCacheEnabled() || inputTokens.size() <= 1) {
             return false;
@@ -9530,12 +9619,35 @@ namespace fastllm {
             if (!threadTpState) {
                 snapshot = FindPrefixSnapshotLocked(
                     inputTokens, (int)inputTokens.size() - 1, -1, images);
+                // Exact repeats need only the logits row. For a short greedy
+                // edit, replay the same tail as a fresh prefill if available.
+                if (stablePrefix > 0 && snapshot && snapshot->cachedLen > stablePrefix &&
+                    snapshot->cachedLen < int(inputTokens.size()) - 1 &&
+                    snapshot->priority != PrefixSnapshot::Priority::DecodeEnd) {
+                    auto boundary = FindPrefixSnapshotLocked(inputTokens, stablePrefix, stablePrefix, images);
+                    if (boundary && boundary->priority == PrefixSnapshot::Priority::SharedPrompt)
+                        snapshot = std::move(boundary);
+                }
             }
             if (snapshot == nullptr) {
                 return false;
             }
             if (!threadTpState) {
+                // A retry can replace the chat trailer after many successful
+                // appends. Keep the last common state when the matching
+                // checkpoint has a longer prompt on another branch.
+                using Priority = PrefixSnapshot::Priority;
+                if (!kvMemConfig.enabled && images.empty() && snapshot->priority < Priority::DecodeEnd &&
+                    snapshot->cachedLen < int(inputTokens.size()) - 1 &&
+                    std::any_of(prefixSnapshots.begin(), prefixSnapshots.end(), [&](const auto &other) {
+                        return other->priority == Priority::LatestPrompt && other->cachedLen > snapshot->cachedLen &&
+                               snapshot->MatchesPrefix(other->tokens, other->state.prefixImages);
+                    })) {
+                    MakeRoomForSharedPromptLocked();
+                    snapshot->priority = Priority::SharedPrompt;
+                }
                 snapshot->timestamp = ++this->prefixSnapshotTimestamp;
+                snapshot->promptGeneration = prefixPromptGeneration;
             }
             PendingPrefixRestore pending;
             pending.cachedLen = snapshot->cachedLen;
@@ -10842,20 +10954,23 @@ namespace fastllm {
                         "Qwen4-Exp currently runs one request per Forward call.");
         AssertInFastLLM((int)pastKeyValues.size() >= this->block_cnt,
                         "Qwen4-Exp received too few cache slots.");
-        // Split only the last text chunk, before TP fans out. Run the prefix
-        // through the usual intermediate path so GDN, QSA, PLE and the shifted
-        // draft state all refer to the same position. No virtual KV rollback.
+        // Run all splits through the normal intermediate path so GDN, QSA,
+        // PLE and the shifted draft state refer to the same token.
         const int rows = inputIds.dims[1];
         const int prompt = generationConfig.input_token_length;
+        const int boundary = rows > 1 && !prefill && !precomputedEmbedding &&
+            generationConfig.causalServingCache ? StableTextPrefix(generationConfig) : 0;
         if (rows > 1 && prompt >= rows && threadTpRank < 0 && !prefill && !precomputedEmbedding &&
-            generationConfig.causalServingCache && CanRecordPrefixSnapshot() &&
+            generationConfig.causalServingCache && (boundary || CanRecordPrefixSnapshot()) &&
             inputIds.dataDevice == CPU && inputIds.cpuData && positionIds.dataDevice == CPU &&
             positionIds.dataType == FLOAT32 && positionIds.cpuData && positionIds.Count(0) == rows &&
             positionIds.dims.size() == 2 && positionIds.dims[1] == rows &&
-            ((const float *)positionIds.cpuData)[rows - 1] == prompt - 1 &&
+            (boundary || ((const float *)positionIds.cpuData)[rows - 1] == prompt - 1) &&
             (attentionMask.dims.empty() || (attentionMask.dataDevice == CPU && attentionMask.cpuData &&
              attentionMask.dims.size() >= 2 && attentionMask.dims[attentionMask.dims.size() - 2] == rows &&
              attentionMask.dims.back() == prompt))) {
+            const int stop = int(reinterpret_cast<const float *>(positionIds.cpuData)[rows - 1]) + 1;
+            const int offset = stop - rows;
             auto run = [&](int start, int end, bool last) {
                 Data ids, pos, mask;
                 Qwen4SplitCpu(inputIds, 1, start, end, ids);
@@ -10863,7 +10978,7 @@ namespace fastllm {
                 if (!attentionMask.dims.empty()) {
                     Data part;
                     Qwen4SplitCpu(attentionMask, -2, start, end, part);
-                    const int keys = prompt - rows + end;
+                    const int keys = offset + end;
                     // A single visible query needs no explicit mask. Keep the same
                     // paged attention path as a chunk ending in a single token.
                     const bool unmasked = end == start + 1 && part.dims.size() == 2 &&
@@ -10878,36 +10993,52 @@ namespace fastllm {
                 return ForwardBatchInternal(1, ids, mask, pos, pastKeyValues, step, lastTokens,
                                             last ? retLogits : nullptr, nullptr, nullptr);
             };
-            // A recurrent state cannot be truncated at a divergence. If two
-            // prompts share most of their first chunk, materialize one extra
-            // checkpoint at a complete page, using the normal prefill path.
-            // Never approximate a hit. Restore still compares every token.
-            int split = 0;
-            if (!threadTpState && !kvMemConfig.enabled && prompt == rows && rows >= 512 &&
-                inputIds.dataType == FLOAT32 && deviceMap.size() == 1) {
-                const auto *ids = reinterpret_cast<const float *>(inputIds.cpuData);
-                const int page = std::max(1, GetPageLen());
-                std::lock_guard<std::mutex> guard(prefixCacheMutex);
-                int common = 0;
-                for (const auto &saved : prefixSnapshots) {
-                    if (!saved || !saved->state.prefixImages.empty() || saved->cachedLen <= common) continue;
-                    int limit = std::min(rows - 1, saved->cachedLen), i = 0;
-                    while (i < limit && ids[i] == saved->tokens[i]) ++i;
-                    if (i == rows - 1) { common = 0; break; }
-                    common = std::max(common, i);
+            // A restored suffix can straddle the original chunk boundary.
+            // Recreate that cut as well as the page cut in the cold pass.
+            if (boundary && offset >= 0 && stop <= prompt) {
+                if (offset < boundary && boundary < stop) {
+                    run(0, boundary - offset, false);
+                    return run(boundary - offset, rows, true);
                 }
-                if (common >= std::max(512, rows / 2))
-                    split = std::min(common, rows - 2) / page * page;
-            }
-            if (split) {
-                {
-                    std::lock_guard<std::mutex> guard(stateMutex);
-                    requestStates[&pastKeyValues.front().first].sharedPromptBoundary = split;
+                const int chunk = GetChunkedPrefillSize();
+                if (offset == boundary && chunk > 0 && chunk - offset % chunk < rows) {
+                    const int cut = chunk - offset % chunk;
+                    run(0, cut, false);
+                    return run(cut, rows, true);
                 }
-                run(0, split, false);
             }
-            run(split, rows - 1, false);
-            return run(rows - 1, rows, true);
+            if (stop == prompt) {
+                // A recurrent state cannot be truncated at a divergence. If two
+                // prompts share most of their first chunk, materialize one extra
+                // checkpoint at a complete page, using the normal prefill path.
+                // Never approximate a hit. Restore still compares every token.
+                int split = 0;
+                if (!boundary && !threadTpState && !kvMemConfig.enabled && prompt == rows && rows >= 512 &&
+                    inputIds.dataType == FLOAT32 && deviceMap.size() == 1) {
+                    const auto *ids = reinterpret_cast<const float *>(inputIds.cpuData);
+                    const int page = std::max(1, GetPageLen());
+                    std::lock_guard<std::mutex> guard(prefixCacheMutex);
+                    int common = 0;
+                    for (const auto &saved : prefixSnapshots) {
+                        if (!saved || !saved->state.prefixImages.empty() || saved->cachedLen <= common) continue;
+                        int limit = std::min(rows - 1, saved->cachedLen), i = 0;
+                        while (i < limit && ids[i] == saved->tokens[i]) ++i;
+                        if (i == rows - 1) { common = 0; break; }
+                        common = std::max(common, i);
+                    }
+                    if (common >= std::max(512, rows / 2))
+                        split = std::min(common, rows - 2) / page * page;
+                }
+                if (split) {
+                    {
+                        std::lock_guard<std::mutex> guard(stateMutex);
+                        requestStates[&pastKeyValues.front().first].sharedPromptBoundary = split;
+                    }
+                    run(0, split, false);
+                }
+                run(split, rows - 1, false);
+                return run(rows - 1, rows, true);
+            }
         }
         qwen4::PrefillL2Scope prefillL2;
         if (inputIds.dims[1] > 1 && !prefill && threadTpRank < 0) {
@@ -13411,6 +13542,8 @@ static thread_local bool strictFlashTail = false;
                 if (kvMemConfig.enabled) state.kvMemTokens = KVReservationTokens(*context, kvMemConfig.maxTokens);
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.prefixImages = context->prefixImages;
+                if (context->multimodalInput.empty())
+                    state.sharedPromptBoundary = StableTextPrefix(context->generationConfig);
                 if (threadTpState && !state.prefixImages.empty()) {
                     state.processedTokens = snapshot->tokens;
                     state.hasMultimodalInput = true;
@@ -13466,6 +13599,8 @@ static thread_local bool strictFlashTail = false;
                 state.cacheOwner = &context->pastKeyValues;
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.hasMultimodalInput = !context->multimodalInput.empty();
+                if (!state.hasMultimodalInput)
+                    state.sharedPromptBoundary = StableTextPrefix(context->generationConfig);
                 state.prefixImages = context->prefixImages;
                 // Bounded text serving slots retain fixed KV and graph storage.
                 // TP owns equivalent slots in its rank workers. Prefix restores

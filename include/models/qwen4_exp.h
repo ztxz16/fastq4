@@ -149,6 +149,7 @@ namespace fastllm {
 
         bool TryRestoreHistoryCache(std::vector<int> &inputTokens,
                                     int &cacheLen) override;
+        bool TryRestoreRequestHistory(ResponseContext *context) override;
         bool TryRestoreMultimodalHistoryCache(ResponseContext *context) override;
         bool ManagesPagedKVAdmission() const override;
         bool SupportsKVReplay() const override;
@@ -641,7 +642,7 @@ namespace fastllm {
 
         struct PrefixSnapshot {
             std::shared_ptr<KvMemPrefix> tiered;
-            enum class Priority { Intermediate, PreviousPrompt, AlternateBranch, LatestPrompt, SharedPrompt };
+            enum class Priority { Intermediate, PreviousPrompt, AlternateBranch, DecodeEnd, LatestPrompt, SharedPrompt };
             Priority priority = Priority::Intermediate;
             // Several clients can finish at the same physical checkpoint.
             std::vector<std::string> promptOwners;
@@ -649,6 +650,7 @@ namespace fastllm {
             int cachedLen = 0;
             int requestId = 0;
             long long timestamp = 0;
+            long long promptGeneration = 0;
             uint64_t tensorBytes = 0;
             uint64_t stateBytes = 0;
             std::vector<int> tokens;
@@ -750,6 +752,7 @@ namespace fastllm {
         std::vector<std::shared_ptr<PrefixSnapshot>> prefixSnapshots;
         std::deque<PendingPrefixRestore> pendingPrefixRestores;
         long long prefixSnapshotTimestamp = 0;
+        long long prefixPromptGeneration = 0;
         int prefixRequestCounter = 0;
         PrefixUpdate stagedTpPrompt;
 
@@ -1241,7 +1244,8 @@ namespace fastllm {
             const std::vector<int> &tokens, int maxCachedLen,
             const std::vector<ResponseContext::PrefixImage> &images = {});
         bool FindHistoryForRequest(std::vector<int> &tokens, int &cacheLen,
-                                   const std::vector<ResponseContext::PrefixImage> &images);
+                                   const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix = 0);
+        int StableTextPrefix(const GenerationConfig &config) const;
         bool RestoreThreadTpPrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);
@@ -1260,6 +1264,8 @@ namespace fastllm {
                                const GenerationConfig &config, Data &hidden,
                                std::vector<int> &tokens, std::vector<int> &positions, bool outputEnd);
         PrefixSnapshot::Priority EvictionPriorityLocked(const PrefixSnapshot &snapshot) const;
+        void MakeRoomForSharedPromptLocked();
+        void RecyclePrefixStorage(PrefixSnapshot &next, const std::vector<std::pair<Data, Data>> &cache);
         bool PlanPrefixUpdateLocked(PrefixUpdate &update) const;
         void ApplyPrefixUpdateLocked(const PrefixUpdate &update);
         void OfferPrefixSnapshotLocked(PrefixUpdate update);
