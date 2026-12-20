@@ -1,0 +1,161 @@
+#include "qwen4_replay_internal.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
+
+namespace fastllm {
+
+const FastQ4Replay::Draft &FastQ4Replay::runDraft(int start, const int *tokens, int n, const void *features) {
+    bool full = n > 1 || drafts == 1;
+    int rows = full ? drafts+1 : 1;
+    auto *b = &draftGraph[full][!qwen4::QsaFitsIndexBudget(start, rows, m.indexerBudget)];
+    if (!b->g) b = &draftGraph[full][b == &draftGraph[full][0]];
+    SpecInput &in = *specInput;
+    for (int i=0; i<rows; ++i) {
+        in.tokens[i] = tokens[std::min(i,n-1)];
+        in.positions[i] = start + std::min(i,n-1);
+    }
+    in.meta[0] = start;
+    in.meta[1] = n;
+    auto upload = [](void *to, const void *from, size_t bytes) {
+        check(cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    };
+    copy(b->hidden, features, hiddenBytes*n);
+    for (int i=n; i<rows; ++i)
+        copy(static_cast<unsigned char *>(b->hidden)+i*hiddenBytes,
+             static_cast<const unsigned char *>(features)+(n-1)*hiddenBytes, hiddenBytes);
+    copy(b->descriptor, b->table.cudaData, b->table.GetBytes());
+    upload(b->tokens, in.tokens, rows*sizeof(float));
+    upload(b->positions, in.positions, rows*sizeof(float));
+    upload(b->meta, in.meta, sizeof(in.meta));
+    b->replay();
+    return *b;
+}
+
+void FastQ4Replay::saveTail(bool save) {
+    auto *at = static_cast<unsigned char *>(tailSnapshot.cudaData);
+    for (auto &v : draftTails) {
+        if (save) copy(at, v.first, v.second);
+        else copy(v.first, at, v.second);
+        at += v.second;
+    }
+}
+
+void FastQ4Replay::propose(int count) {
+    pending = 0;
+    ++rounds;
+    auto *source = target.cudaData;
+    for (int i = 0; i < count; ++i) {
+        const auto &output = i ? runDraft(position - 1 + i, proposed+i-1, 1, source)
+                               : runDraft(position-committed, shifted, committed, source);
+        if (!i) saveTail(true);
+        auto *logits = output.logits;
+        check(fastq4Greedy(logits, vocab, device, device+512, reinterpret_cast<const uint8_t *>(device+513), 0));
+        check(cudaMemcpyAsync(&host->answer, device+512, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        if (threshold > 0.f) {
+            check(fastq4Confidence(logits, vocab, device+512, reinterpret_cast<float *>(device)));
+            check(cudaMemcpyAsync(&verifyInput->peak, device, sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        }
+        check(cudaStreamSynchronize(cudaStreamPerThread));
+        if (host->answer < 0 || host->answer >= vocab) fail("invalid draft");
+        if (threshold > 0.f && verifyInput->peak < threshold) {
+            if (!i && cutoff < 0) threshold = std::max(0.05f, threshold-0.025f);
+            break;
+        }
+        proposed[pending++] = host->answer;
+        source = output.finalHidden;
+    }
+    tried += pending;
+    saveTail(false);
+}
+
+bool FastQ4Replay::emit(int *dst) {
+    if (!config.force && (blocked[next] & 1)) { left=0; return false; }
+    if (thinking && next == thinking->close) thinking = nullptr;
+    if (useDraftMask()) coverage.observe(hostMask[next / 512] & (1u << ((next / 16) % 32)));
+    last[generated++ % 64] = previousToken = *dst = next;
+    --left;
+    return true;
+}
+
+FastQ4Replay::Verification &FastQ4Replay::runVerification(int n, const int *prompt) {
+    const bool indexed = !qwen4::QsaFitsIndexBudget(position, n, m.indexerBudget);
+    auto &b = verifyGraph[n][indexed].g ? verifyGraph[n][indexed] : verifyGraph[n][!indexed];
+    auto &in = *verifyInput;
+    auto stream = cudaStreamPerThread;
+    auto upload = [stream](void *to, const void *from, size_t bytes) {
+        check(cudaMemcpyAsync(to, from, bytes, cudaMemcpyHostToDevice, stream));
+    };
+    in.history[0] = p1;
+    in.history[1] = p2;
+    int prev = p1, before = p2;
+    for (int i=0; i<n; ++i) {
+        in.ids[i] = prompt ? prompt[i] : (i ? proposed[i-1] : previousToken);
+        in.pos[i] = position+i;
+        if (!b.historyIds)
+            gather(in.ids[i], reinterpret_cast<float *>(verifyInput+1)+size_t(i)*m.pleEmbedDim, prev, before, row);
+        AdvancePLEHistory(in.ids[i], m.eosToken, prev, before);
+    }
+    in.meta[0]=position;
+    in.meta[1]=n;
+    copy(b.descriptor,b.table.cudaData,b.table.GetBytes());
+    if (!history) {
+        if (!prompt) fail("missing verification history");
+        history = privateHistory.cudaData;
+        check(cudaMemsetAsync(history, 0, historyBytes, stream));
+    }
+    copy(historyBackup.cudaData, history, historyBytes);
+    copy(b.historyIn, history, historyBytes);
+    if (!prompt && !fastq4::saveVerifyState(b.layout)) fail("verification checkpoint");
+    upload(b.tokens,in.ids,n*sizeof(int));
+    upload(b.positions,in.pos,n*sizeof(float));
+    upload(b.meta,in.meta,sizeof(in.meta));
+    if (b.historyIds) upload(b.historyIds,in.history,sizeof(in.history));
+    else upload(b.ple->cudaData, verifyInput+1, b.ple->GetBytes());
+    b.replay();
+    return b;
+}
+
+void FastQ4Replay::commitVerification(Verification &b, int rows, int evaluated) {
+    FastllmCudaQwen4LaunchLinearUpdates(b.updates, rows, nullptr, 0);
+    // Complete QSA groups have already been published by verification.
+    if (rows < evaluated && !fastq4::repairVerifyTail(b.layout, position, rows))
+        fail("verification tail repair");
+    auto *dst = static_cast<unsigned char *>(privateHistory.cudaData);
+    const size_t added = std::min(historyBytes, hiddenBytes * rows);
+    const size_t kept = historyBytes - added;
+    if (kept) copy(dst, static_cast<unsigned char *>(historyBackup.cudaData) + added, kept);
+    auto *norm = static_cast<unsigned char *>(b.normalized);
+    copy(dst + kept, norm + hiddenBytes * rows - added, added);
+    history = dst;
+    if (flash) appendFlash(*b.flashProjection, position, rows);
+    else copy(target.cudaData, b.residual, rows * hiddenBytes);
+    for (int i = 0; i < rows; ++i) AdvancePLEHistory(verifyInput->ids[i], m.eosToken, p1, p2);
+    position += rows;
+    check(cudaStreamSynchronize(cudaStreamPerThread));
+}
+
+int FastQ4Replay::verify(int *out, int n) {
+    auto &b = runVerification(n, nullptr);
+    int matched = 0;
+    committed = 0;
+    const auto *logits = b.logits;
+    const int acceptedPrefix = useFlashRejection() ? rejectFlash(logits,n,shifted) : -1;
+    for (int i=0; i<n; ++i) {
+        if (acceptedPrefix >= 0) next = shifted[i];
+        else selectToken(logits+i*vocab);
+        if (!emit(out+i)) break;
+        shifted[committed++] = next;
+        if (acceptedPrefix >= 0 ? i == acceptedPrefix : (i+1 == n || next != proposed[i])) break;
+        ++matched;
+    }
+    accepted += matched;
+    if (cutoff < 0 && !adaptiveVerification()) {
+        if (acceptedPrefix >= 0)
+            meanAccepted += (matched-meanAccepted) / std::min(rounds, 8);
+        threshold = std::clamp(threshold +
+                (matched == n-1 ? -0.025f : matched == 0 ? 0.025f : 0.f), 0.05f, 0.7f);
+    }
+    if (left) commitVerification(b, committed, n);
+    return committed ? committed : -1;
+}
+
+} // namespace fastllm

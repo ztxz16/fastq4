@@ -30,7 +30,7 @@ struct Engine::State {
     Placement layout; // Owns external weight storage until model teardown.
     std::unique_ptr<MappedExperts> experts;
     std::unique_ptr<basellm> model;
-    bool variablePrefill = false;
+    PrefillPlan prefill = PrefillPlan::Bounded;
     std::unique_ptr<Replay> replay;
 };
 static DataType type(const std::string &s) {
@@ -122,6 +122,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     state->chunk = serving ? std::min(p.chunk, 256) : p.chunk;
     state->prefillRows = serving ? std::min(p.context, state->chunk * 8) : p.prefillRows;
     state->slots = p.batch;
+    if (!serving && p.fixedPrompt) state->prefill = PrefillPlan::Fixed;
     // Only strict replay and tiered KV have a fixed token budget. A negative
     // limit lets the paged scheduler size the shared pool after warmup.
     const int64_t budget = p.strictMemory ? int64_t(p.context) * p.batch :
@@ -213,7 +214,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     m->max_positions = p.context;
     m->tokensLimit = int(budget);
     if (serving && layout.routeCache) {
-        state->variablePrefill = true;
+        state->prefill = PrefillPlan::Serving;
         state->chunk = std::min({8192, p.context, p.chunk});
         state->prefillRows = std::min(p.context, std::max(8192, state->chunk * 2));
     }
@@ -254,7 +255,7 @@ void Engine::warm() {
     if (cfg.strict) {
         state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()),
             state->prefillRows, state->chunk, state->slots, cfg.prefix,
-            state->layout.draftPath.empty() ? cfg.mtp : -1, cfg.minP, state->variablePrefill);
+            state->layout.draftPath.empty() ? cfg.mtp : -1, cfg.minP, state->prefill);
     } else {
         Sample s;
         s.force = true;

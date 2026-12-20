@@ -340,6 +340,7 @@ int start(int argc, char **argv) {
     // Engine, executor and graph cache have process lifetime. Shut down through
     // _exit after flushing output, without racing CUDA and worker TLS destructors.
     o.plan.prefillRows = int(input.size());
+    o.plan.fixedPrompt = !o.port;
     auto *engine = new Engine(o.plan);
     double loaded = seconds();
     auto warm = [&] {

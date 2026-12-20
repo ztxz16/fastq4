@@ -22,6 +22,8 @@ struct Plan {
     bool strictMemory = true, graph = true, prefix = false, automatic = false;
     // Optional strict prefill shape. Unplanned rows use the resident token graph.
     int prefillRows = 0;
+    // A fixed prompt can omit shorter, alternate mapped prefill windows.
+    bool fixedPrompt = false;
     // Reuse complete prefill chunks only. Requires pooled single-device text serving.
     bool alignedPrefix = false;
     // Split before each assistant's reasoning. Independent of cache enablement.

@@ -1,3 +1,4 @@
+#include "qwen4_ple_history.h"
 #include "models/qwen4_prefill_capture.h"
 #include "devices/cuda/mapped-experts.h"
 #include "../../app/memory.h"
@@ -1638,11 +1639,6 @@ namespace fastllm {
         return Qwen4CudaOnlyDeviceMap(deviceMap) &&
             (Qwen4HostOnlyDeviceMap(moeDeviceMap) ||
              (executionMode == ExecutionMode::Gpu && servingCache));
-    }
-
-    static void AdvancePLEHistory(int current, int eos, int &previous1, int &previous2) {
-        previous2 = current == eos ? eos : previous1;
-        previous1 = current;
     }
 
     static const std::vector<int> *PrefillHostTokens(const Data &inputIds, const std::vector<int> *tokens,
@@ -15102,4 +15098,4 @@ static thread_local bool strictFlashTail = false;
     }
 }
 
-#include "qwen4_replay.inc"
+#include "qwen4_replay_capture.inc"
