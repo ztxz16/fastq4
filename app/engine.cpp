@@ -89,6 +89,10 @@ void configureExpertPlacement(const Plan &p, const std::map<std::string, int> &p
 }
 
 Engine::Engine(const Plan &p) : state(new State) {
+    if (p.alignedPrefix && (!p.prefix || p.strictMemory || p.tp != 1 || p.pp != 1 || p.ep != 1 ||
+            p.dp != 1 || p.resident || p.patches || p.chunk < 2))
+        throw std::invalid_argument("--prefix-aligned requires prefix caching, --pooled-memory, "
+                                    "one compute GPU, text, device KV and --chunk >= 2");
     state->strict = p.strictMemory;
     if (p.strictMemory && (p.batch < 1 || p.tp != 1 || p.pp != 1 || p.dp != 1 || p.ep != 1 ||
             !p.graph || p.moe != "cuda:0" || p.resident ||
@@ -214,6 +218,7 @@ Engine::Engine(const Plan &p) : state(new State) {
     m->max_positions = p.context;
     m->tokensLimit = int(budget);
     m->SetChunkedPrefillSize(p.chunk);
+    static_cast<Qwen4ExpModel *>(m.get())->SetAlignedPrefix(p.alignedPrefix);
     m->SetSaveHistoryChat(p.prefix && !p.strictMemory);
     if (p.resident) {
         KvMemConfig kv;

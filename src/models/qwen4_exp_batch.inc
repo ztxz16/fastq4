@@ -753,7 +753,7 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
             !r.verify;
         // Decode requests may have different positions and accepted prefix lengths.
         if (!(batchDecode || (hybridKvVerify && r.verify)) || seqLens[i] != 1 || scalarTpMtp ||
-            r.state->UsesMediaPositions() || (usesMtp && !r.verify)) {
+            r.state->UsesMediaPositions() || (usesMtp && !r.verify) || IsSinglePrefillTail(*r.state, *r.config)) {
             result[i] = ForwardBatchInternal(1, r.input, r.mask, r.position, *r.cache,
                 *r.config, r.lastTokens, r.logits.empty() ? nullptr : &r.logits)[0];
         } else {

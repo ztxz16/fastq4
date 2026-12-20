@@ -149,7 +149,7 @@ namespace fastllm {
 
         // QSA stores hot and host-backed FP16/E4M3 rows in token-major order.
         // Present those rows to the same paged prefill kernels as device KV.
-        struct Qwen4TieredPrefillView {
+        struct Qwen4PagedPrefillView {
             PagedCacheManager pools[2];
             Data kv[2];
             std::shared_ptr<CudaWorkspace> workspace;
@@ -157,6 +157,61 @@ namespace fastllm {
             bool borrowsFlash = false;
             Qwen4KvMem *tileSource = nullptr;
             Data rowTable{INT32};
+
+            void InitPool(int i, const Data &source, int pages, int pageLen, int heads, int dim) {
+                auto &pool = pools[i];
+                pool.dataType = source.dataType;
+                pool.UpdateUnitSize();
+                pool.dataDevice = CUDA;
+                pool.dataDeviceIds = source.dataDeviceIds;
+                pool.pageLen = pageLen;
+                pool.maxPages = pages;
+                pool.Resize({pages, pageLen, heads, dim});
+            }
+
+            void Attach(int i, int length, int pages, void *table) {
+                auto &view = kv[i];
+                auto &pool = pools[i];
+                Qwen4AttachPagedCache(pool, view, table);
+                view.Resize({pool.dims[2], length, pool.dims[3]});
+                if (tileSource) return;  // Each tile builds its own device table.
+                view.pageIndex.resize(pages);
+                std::iota(view.pageIndex.begin(), view.pageIndex.end(), 0);
+                view.lastPageLen = length - (pages - 1) * pool.pageLen;
+                if (!i) Qwen4UpdatePageTable(view);
+            }
+
+            // FlashInfer uses one page table for both planes. Borrowing KV
+            // pages for GDN checkpoints can give K and V different page IDs.
+            // Repack the live rows without conversion so physical placement
+            // cannot change the attention reduction used by a cold prefill.
+            void Pack(const Data &key, const Data &value) {
+                Qwen4CudaDeviceGuard guard(key.dataDeviceIds);
+                const int length = key.dims[1], page = key.pageLen;
+                const int pages = (length - 1) / page + 1;
+                const int heads = key.dims[0], dim = key.dims[2];
+                const size_t row = GetDataBytes(key.dataType, 1, heads * dim);
+                std::vector<void *> dst(2 * pages);
+                std::vector<const void *> src(2 * pages);
+                std::vector<size_t> bytes(2 * pages);
+                Qwen4PrefillTemporaries({&pools[0], &pools[1]});
+                for (int i = 0; i < 2; ++i) {
+                    const auto &plane = i ? value : key;
+                    auto &pool = pools[i];
+                    InitPool(i, plane, pages, page, heads, dim);
+                    pool.Allocate(false);
+                    Attach(i, length, pages, i ? kv[0].cudaData : nullptr);
+                    for (int p = 0; p < pages; ++p) {
+                        const int j = i * pages + p;
+                        dst[j] = static_cast<uint8_t *>(pool.cudaData) + p * row * page;
+                        src[j] = static_cast<const uint8_t *>(plane.pagedKVCacheData->cudaData)
+                               + plane.pageIndex.at(p) * row * page;
+                        bytes[j] = row * std::min(page, length - p * page);
+                    }
+                }
+                AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                    dst.data(), src.data(), bytes.data(), int(dst.size())), "Qwen4 KV repack failed.");
+            }
 
             // Lease the entire per-device slot when sharing the attention
             // arena. Prefer a single contiguous transfer per plane. Only
@@ -244,34 +299,21 @@ namespace fastllm {
                 }
                 for (int i = 0; i < 2; ++i) {
                     auto &pool = pools[i];
-                    pool.dataType = source.dataType;
-                    pool.UpdateUnitSize();
-                    pool.dataDevice = CUDA;
-                    pool.dataDeviceIds = source.dataDeviceIds;
-                    pool.pageLen = pageLen;
-                    pool.maxPages = allocatedPages;
-                    pool.Resize({allocatedPages, pageLen, storage.heads, storage.dim});
+                    InitPool(i, source, allocatedPages, pageLen, storage.heads, storage.dim);
                     if (!staged && !refill) {
                         pool.cudaData = hot ? (i == 0 ? storage.deviceKey : storage.deviceValue)
                                             : (i == 0 ? storage.mappedKey : storage.mappedValue);
                         pool.cudaDataBorrowed = true;
                     }
-                    auto &view = kv[i];
-                    Qwen4AttachPagedCache(pool, view, refill ? storage.pageSlots :
-                                          (i == 0 ? rowTable.cudaData : kv[0].cudaData));
-                    view.Resize({storage.heads, length, storage.dim});
-                    if (tileSource) continue;  // Each tile builds its own device table.
-                    view.pageIndex.resize(pages);
-                    std::iota(view.pageIndex.begin(), view.pageIndex.end(), 0);
-                    view.lastPageLen = length - (pages - 1) * pageLen;
-                    if (i == 0) Qwen4UpdatePageTable(view);
+                    Attach(i, length, pages, refill ? storage.pageSlots :
+                           (i == 0 ? rowTable.cudaData : kv[0].cudaData));
                 }
                 if (staged && !tileSource && !prefetch)
                     AssertInFastLLM(storage.StagePrefix(pools[0].cudaData, pools[1].cudaData, length),
                                     "Qwen4 KVMem prefill staging failed.");
             }
 
-            ~Qwen4TieredPrefillView() {
+            ~Qwen4PagedPrefillView() {
                 // The page IDs describe borrowed rows, without a page lease.
                 for (auto &view : kv) view.pageIndex.clear();
                 if (lease) {
@@ -1833,7 +1875,7 @@ namespace fastllm {
             pastValue, keyCacheDesc, 1, unitLength,
             kQwen4DenseCacheMaxGrowth, geometricGrowth, decodeReserveTokens);
         bool fusedPrepared = false;
-        std::unique_ptr<Qwen4TieredPrefillView> tieredView;
+        std::unique_ptr<Qwen4PagedPrefillView> tieredView;
         if (!GetKVCacheInCPU() && key.dataDevice == DataDevice::CUDA &&
             value.dataDevice == DataDevice::CUDA) {
             pastKey.ToDevice(DataDevice::CUDA, key.dataDeviceIds, previousLength > 0);
@@ -1859,7 +1901,7 @@ namespace fastllm {
                 pastKey.kvMemCache == pastValue.kvMemCache && prefetch->previous == previousLength &&
                 prefetch->length == previousLength + sequence && qsaDeviceCompatibleMask &&
                 storage->CanStageAppend(previousLength, sequence)) {
-                tieredView = std::make_unique<Qwen4TieredPrefillView>();
+                tieredView = std::make_unique<Qwen4PagedPrefillView>();
                 tieredView->Bind(*storage, pastKey, false, prefetch);
             }
             fusedPrepared = FastllmCudaQwen4AttentionPrepare(
@@ -1949,7 +1991,7 @@ namespace fastllm {
         if (!tieredView && sequence > 1 && !qwen4MtpDecodeEquivalentTarget && qsaDeviceCompatibleMask &&
             pastKey.dataType != FP4_E2M1 && !FastllmCudaGraphIsCapturingFast()) {
             if (auto *storage = Qwen4GetKvMem(pastKey)) {
-                tieredView = std::make_unique<Qwen4TieredPrefillView>();
+                tieredView = std::make_unique<Qwen4PagedPrefillView>();
                 if (servingCache) tieredView->workspace = servingCache->KvPrefillWorkspace(pastKey);
                 const bool slots = Qwen4CanUsePrefillSlots(storage->resident, head_dim);
                 const bool sparse = batch == 1 && (sequence >= 32 || slots) && !qsaIndices.dims.empty() &&
@@ -1992,7 +2034,7 @@ namespace fastllm {
                     contextReady = Qwen4KvMem::SparsePrefill(query, *keyRows, *valueRows,
                         qsaIndices, context, attentionGroup, attentionScale, tieredView->tileSource);
                     if (!contextReady) {
-                        tieredView = std::make_unique<Qwen4TieredPrefillView>();
+                        tieredView = std::make_unique<Qwen4PagedPrefillView>();
                         tieredView->Bind(*Qwen4GetKvMem(pastKey), pastKey);
                         keyRows = &tieredView->kv[0];
                         valueRows = &tieredView->kv[1];
@@ -2011,13 +2053,21 @@ namespace fastllm {
                                      attentionScale, context);
             }
         } else if (Qwen4IsPagedKV(*keyRows) || keyRows->kvMemCache || quantizedKV) {
-            Data &readKey = *keyRows, &readValue = *valueRows;
             const bool pagedDenseTypeOk =
                 query.dataType == FLOAT16
                 || (query.dataType == BFLOAT16 && FastllmCudaFlashInferSupported())
                 ;
-            if (Qwen4IsPagedKV(readKey) && qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
-                readKey.pageIndex == readValue.pageIndex && pagedDenseTypeOk) {
+            const bool pagedDense = Qwen4IsPagedKV(*keyRows) && Qwen4IsPagedKV(*valueRows) &&
+                qsaDeviceCompatibleMask && qsaMask.dims.empty() && pagedDenseTypeOk;
+            if (pagedDense && !tieredView && keyRows->pageIndex != valueRows->pageIndex &&
+                (sequence > 1 || alignedPrefix) && !FastllmCudaGraphIsCapturingFast()) {
+                tieredView = std::make_unique<Qwen4PagedPrefillView>();
+                tieredView->Pack(pastKey, pastValue);
+                keyRows = &tieredView->kv[0];
+                valueRows = &tieredView->kv[1];
+            }
+            Data &readKey = *keyRows, &readValue = *valueRows;
+            if (pagedDense && readKey.pageIndex == readValue.pageIndex) {
                 Data qs, ps, pages, last;
                 GeneratePagedBatchParams(query, {&readKey}, 1, qs, ps, pages, last, {sequence});
                 AttentionPagedBatch(query, readKey, readValue, qs, ps, pages, last,

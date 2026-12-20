@@ -8934,6 +8934,17 @@ namespace fastllm {
         return std::max(0, config.input_token_length / page - 1) * page;
     }
 
+    // Only a complete cold prefill chunk has the same reduction order when
+    // the prompt is extended. A greedy tail can start before the last chunk
+    // ends. Do not reuse any state produced after that extra split.
+    int Qwen4ExpModel::TextCheckpoint(const GenerationConfig &config) {
+        const int tail = StableTextPrefix(config);
+        if (!alignedPrefix) return tail;
+        const int chunk = GetChunkedPrefillSize();
+        const int limit = tail > 0 ? tail : std::max(0, config.input_token_length - 1);
+        return chunk > 0 ? limit / chunk * chunk : 0;
+    }
+
     // One exclusive lane can rewind the same KV backing. Keep a chunk before
     // the chat template tail as well as the prompt and decode boundaries.
     static constexpr int kInplaceKvMemRecords = 3;
@@ -8982,6 +8993,8 @@ namespace fastllm {
         if (cachedLen <= 0 || cachedLen < state.mediaEnd || (state.hasMultimodalInput && state.prefixImages.empty()) ||
             (int)pastKeyValues.size() < block_cnt || !CanRecordPrefixSnapshot()) return false;
         const int delta = cachedLen - state.lastPrefixSnapshotLen;
+        if (alignedPrefix && (cachedLen != state.sharedPromptBoundary || delta <= 0 ||
+                              cachedLen >= promptLength || state.hasMultimodalInput)) return false;
         if (kvMemConfig.enabled) {
             if (!state.causalServingCache || !servingCache) return false;
             if (!outputEnd && !Qwen4PromptEndpoint(cachedLen, promptLength)) {
@@ -9299,6 +9312,7 @@ namespace fastllm {
                 pastKeyValues, state, cachedLen, promptLength, outputEnd)) {
             return;
         }
+        const bool promptEnd = alignedPrefix || Qwen4PromptEndpoint(cachedLen, promptLength);
         // The verifier can publish the accepted GDN state on its transfer stream.
         if (state.mtpState && state.mtpState->targetCheckpoint.transfer)
             state.mtpState->targetCheckpoint.transfer->Synchronize();
@@ -9309,7 +9323,7 @@ namespace fastllm {
             auto existing = FindPrefixSnapshotLocked(
                 state.processedTokens, cachedLen, cachedLen, state.prefixImages);
             if (existing != nullptr) {
-                OfferPrefixSnapshotLocked({existing, state.prefixSessionKey, Qwen4PromptEndpoint(cachedLen, promptLength), true, {}});
+                OfferPrefixSnapshotLocked({existing, state.prefixSessionKey, promptEnd, true, {}});
                 state.lastPrefixSnapshotLen = cachedLen;
                 state.prefixPromptLength = cachedLen + 1 == promptLength ? promptLength : 0;
                 return;
@@ -9513,10 +9527,22 @@ namespace fastllm {
         snapshot->layers.resize(this->block_cnt);
 
         if (servingCache && servingCache->fixedPrefixRecords && state.causalServingCache) {
-            snapshot->linearStorage = servingCache->BorrowPrefixStorage(pastKeyValues, GetChunkedPrefillSize());
-            if (snapshot->linearStorage.empty() && !kvMemConfig.enabled && !threadTpOwner &&
-                (outputEnd || Qwen4PromptEndpoint(cachedLen, promptLength)))
-                RecyclePrefixStorage(*snapshot, pastKeyValues);
+            // Aligned checkpoints are published before the suffix runs.
+            // Use the budgeted slots first so a small KV pool need not evict
+            // the new checkpoint to finish its own prompt.
+            bool borrow = true;
+            if (alignedPrefix) {
+                std::lock_guard<std::mutex> guard(prefixCacheMutex);
+                borrow = std::count_if(prefixSnapshots.begin(), prefixSnapshots.end(),
+                    [](const auto &s) { return s->linearStorage.empty(); }) >= servingCache->fixedPrefixRecords;
+            }
+            if (borrow) {
+                const int spare = alignedPrefix ? std::max(GetChunkedPrefillSize(), tail) : GetChunkedPrefillSize();
+                snapshot->linearStorage = servingCache->BorrowPrefixStorage(pastKeyValues, spare);
+                if (snapshot->linearStorage.empty() && !kvMemConfig.enabled && !threadTpOwner &&
+                    (outputEnd || promptEnd))
+                    RecyclePrefixStorage(*snapshot, pastKeyValues);
+            }
         }
         size_t storageIndex = 0;
         auto copyTensor = [&](const Data &src, Data &dst) {
@@ -9574,7 +9600,7 @@ namespace fastllm {
             auto existing = FindPrefixSnapshotLocked(
                 snapshot->tokens, cachedLen, cachedLen, snapshot->state.prefixImages);
             OfferPrefixSnapshotLocked({existing ? existing : snapshot, state.prefixSessionKey,
-                                       Qwen4PromptEndpoint(cachedLen, promptLength), bool(existing), {}});
+                                       promptEnd, bool(existing), {}});
         }
 
         state.lastPrefixSnapshotLen = cachedLen;
@@ -9588,7 +9614,7 @@ namespace fastllm {
 
     bool Qwen4ExpModel::TryRestoreRequestHistory(ResponseContext *context) {
         return FindHistoryForRequest(context->currentTokens, context->cacheLen, {},
-                                     StableTextPrefix(context->generationConfig));
+                                     TextCheckpoint(context->generationConfig));
     }
 
     bool Qwen4ExpModel::TryRestoreMultimodalHistoryCache(ResponseContext *context) {
@@ -9618,7 +9644,7 @@ namespace fastllm {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
             if (!threadTpState) {
                 snapshot = FindPrefixSnapshotLocked(
-                    inputTokens, (int)inputTokens.size() - 1, -1, images);
+                    inputTokens, alignedPrefix ? stablePrefix : (int)inputTokens.size() - 1, -1, images);
                 // Exact repeats need only the logits row. For a short greedy
                 // edit, replay the same tail as a fresh prefill if available.
                 if (stablePrefix > 0 && snapshot && snapshot->cachedLen > stablePrefix &&
@@ -10895,6 +10921,17 @@ namespace fastllm {
         return cfg.output_logits || !cfg.do_sample || cfg.top_k <= 1 || !(cfg.temperature > 0.f);
     }
 
+    // A one-row prompt remainder is still prefill. The regular sampled
+    // decode graph can use unordered reductions, even on a cold request.
+    bool Qwen4ExpModel::IsSinglePrefillTail(const RequestState &state, const GenerationConfig &config) {
+        const int prompt = config.input_token_length;
+        if (prompt <= 1 || int(state.processedTokens.size()) != prompt - 1 ||
+            !config.causalServingCache || state.hasMultimodalInput || threadTpRank >= 0 ||
+            threadTpState || kvMemConfig.enabled || deviceMap.size() != 1) return false;
+        const int chunk = GetChunkedPrefillSize();
+        return chunk > 1 && (prompt - 1) % chunk == 0 && (alignedPrefix || !PrefixCacheEnabled());
+    }
+
     // MTP pairs hidden[i] with token[i+1]. Consume only the known pairs,
     // then checkpoint the last hidden row before the next proposal advances
     // draft QSA. Prefill and committed decode use the same restore format.
@@ -10961,7 +10998,7 @@ namespace fastllm {
         const int boundary = rows > 1 && !prefill && !precomputedEmbedding &&
             generationConfig.causalServingCache ? StableTextPrefix(generationConfig) : 0;
         if (rows > 1 && prompt >= rows && threadTpRank < 0 && !prefill && !precomputedEmbedding &&
-            generationConfig.causalServingCache && (boundary || CanRecordPrefixSnapshot()) &&
+            generationConfig.causalServingCache && (boundary || (!alignedPrefix && CanRecordPrefixSnapshot())) &&
             inputIds.dataDevice == CPU && inputIds.cpuData && positionIds.dataDevice == CPU &&
             positionIds.dataType == FLOAT32 && positionIds.cpuData && positionIds.Count(0) == rows &&
             positionIds.dims.size() == 2 && positionIds.dims[1] == rows &&
@@ -11080,7 +11117,9 @@ namespace fastllm {
         // implementation as a scheduler batch. Unsupported contexts retain the
         // established scalar path, including prefill and tensor parallelism.
         int batchedToken;
-        if (!prefill && !precomputedEmbedding && TryForwardDecodeBatch(inputIds, attentionMask, positionIds,
+        const bool singleTail = rows == 1 && !prefill && !precomputedEmbedding &&
+            IsSinglePrefillTail(*requestState, generationConfig);
+        if (!singleTail && !prefill && !precomputedEmbedding && TryForwardDecodeBatch(inputIds, attentionMask, positionIds,
                 pastKeyValues, *requestState, generationConfig, lastTokens, retLogits, batchedToken))
             return {batchedToken};
         // With graph replay disabled, one-token decode bypasses ForwardMtpBatch.
@@ -11103,7 +11142,7 @@ namespace fastllm {
                 batch, inputIds, attentionMask, positionIds,
                 pastKeyValues, generationConfig, lastTokens, retLogits,
                 nullptr, nullptr, nullptr, nullptr,
-                true, !requestState->UsesMediaPositions(), false, nullptr, false, precomputedEmbedding);
+                true, !singleTail && !requestState->UsesMediaPositions(), false, nullptr, false, precomputedEmbedding);
             return result;
         }
 
@@ -11196,7 +11235,7 @@ namespace fastllm {
                 batch, inputIds, attentionMask, positionIds,
                 pastKeyValues, generationConfig, lastTokens, retLogits,
                 &targetHidden, nullptr, nullptr, nullptr,
-                false, prefill == nullptr && !requestState->UsesMediaPositions(), false, nullptr, false, precomputedEmbedding, prefill);
+                false, !singleTail && prefill == nullptr && !requestState->UsesMediaPositions(), false, nullptr, false, precomputedEmbedding, prefill);
 
             const std::vector<int> ids = dataToInts(inputIds);
             const std::vector<int> currentPositions =
@@ -13543,7 +13582,7 @@ static thread_local bool strictFlashTail = false;
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.prefixImages = context->prefixImages;
                 if (context->multimodalInput.empty())
-                    state.sharedPromptBoundary = StableTextPrefix(context->generationConfig);
+                    state.sharedPromptBoundary = TextCheckpoint(context->generationConfig);
                 if (threadTpState && !state.prefixImages.empty()) {
                     state.processedTokens = snapshot->tokens;
                     state.hasMultimodalInput = true;
@@ -13600,7 +13639,7 @@ static thread_local bool strictFlashTail = false;
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.hasMultimodalInput = !context->multimodalInput.empty();
                 if (!state.hasMultimodalInput)
-                    state.sharedPromptBoundary = StableTextPrefix(context->generationConfig);
+                    state.sharedPromptBoundary = TextCheckpoint(context->generationConfig);
                 state.prefixImages = context->prefixImages;
                 // Bounded text serving slots retain fixed KV and graph storage.
                 // TP owns equivalent slots in its rank workers. Prefix restores

@@ -22,6 +22,8 @@ struct Plan {
     bool strictMemory = true, graph = true, prefix = false, automatic = false;
     // Optional strict prefill shape. Unplanned rows use the resident token graph.
     int prefillRows = 0;
+    // Reuse complete prefill chunks only. Requires pooled single-device text serving.
+    bool alignedPrefix = false;
 };
 struct Sample {
     int limit = 128, top_k = 1;

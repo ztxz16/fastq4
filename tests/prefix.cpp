@@ -8,7 +8,8 @@
 
 int main(int argc, char **argv) {
     const bool pressure = argc == 3 && std::string(argv[2]) == "pressure";
-    assert(argc == 2 || pressure || (argc == 3 && std::string(argv[2]) == "shared"));
+    const bool aligned = argc == 3 && std::string(argv[2]) == "aligned";
+    assert(argc == 2 || pressure || aligned || (argc == 3 && std::string(argv[2]) == "shared"));
     fastq4::Plan plan;
     plan.strictMemory = false;
     plan.model = plan.tokenizer = argv[1];
@@ -17,7 +18,8 @@ int main(int argc, char **argv) {
         plan.batch = 2;
         plan.context = pressure ? 65536 : 4096;
     }
-    plan.chunk = 2048;
+    plan.alignedPrefix = aligned;
+    plan.chunk = aligned ? 1024 : 2048;
     auto *engine = new fastq4::Engine(plan);
     engine->warm();
     assert(fastq4::memory::sealed());
@@ -40,7 +42,29 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "prefix test cached=%d\n", stats[0]);
         return stats[0];
     };
-    if (argc == 3 && !pressure) {
+    if (aligned) {
+        // Whole chunks only. Leave a row for logits, never use an answer
+        // checkpoint or the incomplete prompt on the next turn.
+        s.top_k = 20;
+        prompt.resize(1024);
+        assert(run() == 0 && run() == 0);
+        prompt.push_back(17);
+        assert(run() == 0 && run() == 1024);
+        prompt.insert(prompt.end(), answer.begin(), answer.end());
+        prompt.push_back(18);
+        assert(run() == 1024);
+        prompt.resize(2141, 19);
+        assert(run() == 1024 && run() == 2048);
+        // A cold greedy prompt has a page split at 1920, before 2048.
+        s.top_k = 1;
+        assert(run() == 1024);
+        const auto first = answer;
+        assert(run() == 1024 && first == answer);
+        prompt[1023] = 42;
+        assert(run() == 0 && first.size() == answer.size());
+        const auto fresh = answer;
+        assert(run() == 1024 && fresh == answer);
+    } else if (argc == 3 && !pressure) {
         // Each history fits the per-request context, but their sum exceeds it.
         // Neither history should evict the other from the shared page pool.
         for (int expected : {0, 2999}) {

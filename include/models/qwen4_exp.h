@@ -136,6 +136,7 @@ namespace fastllm {
         void ConfigureAttentionParallel(int size) override;
         const char *AttentionParallelMediaError() const override;
         bool SetSaveHistoryChat(bool save) override;
+        void SetAlignedPrefix(bool enabled) { alignedPrefix = enabled; }
         // QSA derives the causal boundary from the live KV length. Never build
         // a [suffix, full prompt] mask for ordinary single-request inputs.
         bool NeedAttentionMask(int, int) override { return false; }
@@ -249,6 +250,7 @@ namespace fastllm {
         ThreadTpState *attentionDpExpertGroup = nullptr;
         int attentionDpRank = -1;
         bool PrefixCacheEnabled() const;
+        bool alignedPrefix = false;
         using DpCache = std::vector<std::pair<Data, Data>>;
         std::vector<int> ForwardDpRequests(const Data &ids, const std::vector<Data*> &masks,
             const std::vector<Data*> &positions, const std::vector<int> &lengths,
@@ -1246,6 +1248,8 @@ namespace fastllm {
         bool FindHistoryForRequest(std::vector<int> &tokens, int &cacheLen,
                                    const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix = 0);
         int StableTextPrefix(const GenerationConfig &config) const;
+        int TextCheckpoint(const GenerationConfig &config);
+        bool IsSinglePrefillTail(const RequestState &state, const GenerationConfig &config);
         bool RestoreThreadTpPrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);
