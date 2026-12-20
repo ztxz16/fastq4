@@ -139,7 +139,11 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 
 单卡文本服务开启 `--prefix` 后，除提示末尾外，调度器会尽量保留回答末尾和一个靠近提示尾部的公共状态。下一轮带回完整的回答和工具调用记录更有利于复用。新请求必须逐 token 匹配到快照位置。完全相同的提示仍会重算最后一个 token 以取得 logits。可用页不足时会淘汰旧快照，正在恢复的记录不会被覆盖。
 
-需要对照关缓存时的预填充结果，可以用 `--pooled-memory --prefix-aligned --chunk 8192`。这个选项会自动打开前缀缓存，限单卡文本、设备端 KV，要求 `--chunk` 至少为 2。C++ 调用者设置 `Plan::strictMemory = false`、`Plan::prefix = true` 和 `Plan::alignedPrefix = true`。默认的 `--prefix` 仍优先复用尽可能长的前缀，可能因为分块改变而产生不同的 logits。
+多轮文本对话推荐 `--pooled-memory --turn-prefill --prefix --chunk 8192`。从上一个边界开始计数，遇到第 64 行或之后的首个 `<think>` 特殊 token 就结束当前块，块长最多为 `--chunk`。缓存记录最后一个完整边界。下一轮可以复用到上次回答的开头，重新计算回答和新增的提示。是否开启推理掩码不影响切分。若提示恰好结束在边界，后续扩展可以命中该边界，原样重复则要从更早的位置计算末位 logits。长首轮提示在缓存空间允许时还会保留前一个完整块，供改写结尾时使用。没有轮次标记的长文本按固定块切分。
+
+对照时只去掉 `--prefix`，保留 `--turn-prefill`，让开关缓存时的分块相同。C++ 接口设置 `Plan::strictMemory = false` 和 `Plan::turnPrefill = true`，用 `Plan::prefix` 控制复用。此模式需要含 `<think>` 的配套分词器，限单卡文本、设备端 KV，要求 `--chunk` 至少为 2。多轮冷输入可能增加分块次数，结果也可能与原有固定分块不同。
+
+要保持原有固定分块下关缓存的预填充结果，可以用 `--pooled-memory --prefix-aligned --chunk 8192`。这个选项会自动打开前缀缓存，不能与 `--turn-prefill` 同用，限单卡文本、设备端 KV，要求 `--chunk` 至少为 2。C++ 调用者设置 `Plan::strictMemory = false`、`Plan::prefix = true` 和 `Plan::alignedPrefix = true`。默认的 `--prefix` 仍优先复用尽可能长的前缀，可能因为分块改变而产生不同的 logits。
 
 对齐模式只在完整预填充分块末尾记录快照，保留至少一行计算 logits。贪心请求还要避开原有的尾部分页切分。长度不超过一个分块的提示不会命中，后续对话需要重算不足一块的部分和历史回答。比如分块为 8192 时，长度为 8208 的采样提示重复提交可以复用前 8192 个 token。两侧对照请固定相同的分块大小、模型、精度和输入 token。改变分块本身就可能改变结果。合批解码或随机采样也可能使后续输出分叉。
 

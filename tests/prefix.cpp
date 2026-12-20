@@ -1,24 +1,43 @@
 #include "engine.h"
+#include "json11.hpp"
 #include "memory.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <unistd.h>
+
+static int turnMarker(const std::string &directory) {
+    std::ifstream stream(directory + "/tokenizer_config.json");
+    std::string json(std::istreambuf_iterator<char>{stream}, {}), error;
+    auto config = json11::Json::parse(json, error);
+    assert(error.empty());
+    for (const auto &entry : config["added_tokens_decoder"].object_items())
+        if (entry.second["content"].string_value() == "<think>") return std::stoi(entry.first);
+    return -1;
+}
 
 int main(int argc, char **argv) {
     const bool pressure = argc == 3 && std::string(argv[2]) == "pressure";
     const bool aligned = argc == 3 && std::string(argv[2]) == "aligned";
-    assert(argc == 2 || pressure || aligned || (argc == 3 && std::string(argv[2]) == "shared"));
+    const bool turns = argc == 3 && std::string(argv[2]) == "turns";
+    assert(argc == 2 || pressure || aligned || turns || (argc == 3 && std::string(argv[2]) == "shared"));
+    const int marker = turns ? turnMarker(argv[1]) : -1;
+    assert(!turns || marker >= 0);
     fastq4::Plan plan;
     plan.strictMemory = false;
     plan.model = plan.tokenizer = argv[1];
     plan.automatic = plan.prefix = true;
     if (argc == 3) {
         plan.batch = 2;
-        plan.context = pressure ? 65536 : 4096;
+        // The turn test keeps both the endpoint and a spare full block.
+        plan.context = (pressure || turns) ? 65536 : 4096;
     }
     plan.alignedPrefix = aligned;
+    plan.turnPrefill = turns;
+    plan.strictThinking = !turns;
     plan.chunk = aligned ? 1024 : 2048;
     auto *engine = new fastq4::Engine(plan);
     engine->warm();
@@ -42,7 +61,34 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "prefix test cached=%d\n", stats[0]);
         return stats[0];
     };
-    if (aligned) {
+    if (turns) {
+        // With free slots a long first message also keeps a complete block
+        // before the editable tail. Under pressure the endpoint takes priority.
+        prompt.assign(plan.chunk + 300, 22);
+        prompt.back() = marker;
+        assert(run() == 0);
+        prompt[plan.chunk + 10] = 23;
+        assert(run() == plan.chunk);
+        // Turn cuts must work even with reasoning masks disabled. Only a
+        // completed span may be reused, never the generated continuation.
+        s.top_k = 20;
+        prompt.assign(300, 27);
+        prompt[31] = marker;
+        prompt.back() = marker;
+        assert(run() == 0);
+        prompt.push_back(17);
+        assert(run() == 300);
+        prompt.resize(431, 18);
+        prompt.back() = marker;
+        assert(run() == 300);
+        prompt.push_back(19);
+        assert(run() == 431);
+        s.top_k = 1;
+        prompt[299] = 20;
+        assert(run() == 0);
+        prompt.resize(431 + plan.chunk + 9, 21);
+        assert(run() == 431 && run() == 431 + plan.chunk);
+    } else if (aligned) {
         // Whole chunks only. Leave a row for logits, never use an answer
         // checkpoint or the incomplete prompt on the next turn.
         s.top_k = 20;

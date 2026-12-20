@@ -61,6 +61,7 @@ namespace fastllm {
         bool RetainCudaWorkspace() const override;
         ExecutionMode GetExecutionMode() const { return executionMode; }
         int DensePrefillLimit() const { return indexerBudget; }
+        size_t DraftCacheBytes(int chunkRows) const;
         void ConfigureKvMem(const KvMemConfig &config) override;
         struct KvMemServingBudget {
             size_t pinned = 0, device = 0, snapshots = 0;
@@ -1248,7 +1249,7 @@ namespace fastllm {
         bool FindHistoryForRequest(std::vector<int> &tokens, int &cacheLen,
                                    const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix = 0);
         int StableTextPrefix(const GenerationConfig &config) const;
-        int TextCheckpoint(const GenerationConfig &config);
+        int TextCheckpoint(const ResponseContext &context);
         bool IsSinglePrefillTail(const RequestState &state, const GenerationConfig &config);
         bool RestoreThreadTpPrefixSnapshot(
             ResponseContext *context,

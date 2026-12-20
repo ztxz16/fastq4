@@ -65,6 +65,7 @@ namespace fastllm {
         inline static const std::string language_prefix = "model.language_model.";
         std::map<std::string, std::vector<std::pair<std::string,DataType>>>
             GetTensorMap(const std::vector<std::string> &tensorNames);
+        long long DFlashCacheBytes(int chunkRows) const;
         long long DFlashWindowReserveBytes(int batch, int chunkRows) const;
         struct DFlashContext {
             std::shared_ptr<Qwen35DFlashDeviceProposal> deviceProposal;

@@ -324,6 +324,23 @@ namespace fastllm {
         virtual ~basellm();
 
     protected:
+        // Decide from the token stream alone, independently of cache hits,
+        // prompt length and sampling. Never split into tiny turns if an
+        // input contains repeated special tokens.
+        int prefillTurnToken = -1;
+        template<class T> int PrefillPart(const std::vector<T> &ids, int start, int limit,
+                                          bool completeOnly = false) const {
+            const int count = std::min(limit, int(ids.size()) - start);
+            constexpr int minTurn = 64;
+            if (prefillTurnToken >= 0 && count >= minTurn) {
+                const auto begin = ids.begin() + start;
+                const auto end = begin + count;
+                const auto marker = std::find(begin + minTurn - 1, end, T(prefillTurnToken));
+                if (marker != end) return int(marker - begin) + 1;
+            }
+            return completeOnly && count < limit ? 0 : count;
+        }
+
         // Stop the scheduler and release every request context.  The operation
         // is idempotent so a derived destructor can drop model-specific cache
         // managers only after no request Data object still references them.
@@ -340,6 +357,7 @@ namespace fastllm {
 
     public:
         std::atomic<bool> strictThinking{false};
+        void EnableTurnPrefill();
         // Both the scheduler (int) and the synchronous API (float) supply token IDs.
         template<class T> const ThinkingTokens *PromptThinkingMask(const std::vector<T> &prompt) {
             if (!strictThinking || prompt.empty()) return nullptr;

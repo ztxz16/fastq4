@@ -24,6 +24,8 @@ struct Plan {
     int prefillRows = 0;
     // Reuse complete prefill chunks only. Requires pooled single-device text serving.
     bool alignedPrefix = false;
+    // Split before each assistant's reasoning. Independent of cache enablement.
+    bool turnPrefill = false;
 };
 struct Sample {
     int limit = 128, top_k = 1;

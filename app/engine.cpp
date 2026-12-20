@@ -89,10 +89,12 @@ void configureExpertPlacement(const Plan &p, const std::map<std::string, int> &p
 }
 
 Engine::Engine(const Plan &p) : state(new State) {
-    if (p.alignedPrefix && (!p.prefix || p.strictMemory || p.tp != 1 || p.pp != 1 || p.ep != 1 ||
+    if (p.alignedPrefix && (!p.prefix || p.turnPrefill))
+        throw std::invalid_argument("--prefix-aligned requires prefix caching without --turn-prefill");
+    if ((p.alignedPrefix || p.turnPrefill) && (p.strictMemory || p.tp != 1 || p.pp != 1 || p.ep != 1 ||
             p.dp != 1 || p.resident || p.patches || p.chunk < 2))
-        throw std::invalid_argument("--prefix-aligned requires prefix caching, --pooled-memory, "
-                                    "one compute GPU, text, device KV and --chunk >= 2");
+        throw std::invalid_argument("aligned or turn prefill requires --pooled-memory, one compute GPU, "
+                                    "text, device KV and --chunk >= 2");
     state->strict = p.strictMemory;
     if (p.strictMemory && (p.batch < 1 || p.tp != 1 || p.pp != 1 || p.dp != 1 || p.ep != 1 ||
             !p.graph || p.moe != "cuda:0" || p.resident ||
@@ -191,10 +193,9 @@ Engine::Engine(const Plan &p) : state(new State) {
     if (!m || m->model_struct != "qwen4_exp") throw std::runtime_error("only Qwen4 is supported");
     if (layout.strict && layout.hybrid && !layout.mapped)
         throw std::runtime_error("no eligible direct expert matrices for strict placement");
-    // The native frontend owns BPE. The scheduler only needs special tokens
-    // for the reasoning mask. Copy IDs from the selected companion tokenizer.
+    // Use the companion tokenizer for both turn boundaries and reasoning masks.
     auto cfg = std::filesystem::path(p.tokenizer) / "tokenizer_config.json";
-    if (p.strictThinking && !p.tokenizer.empty() && std::filesystem::is_regular_file(cfg)) {
+    if ((p.strictThinking || p.turnPrefill) && !p.tokenizer.empty() && std::filesystem::is_regular_file(cfg)) {
         auto config = readObject(cfg);
         m->weight.tokenizer.tokenizerConfig = json11::Json::object{
             {"added_tokens_decoder", config["added_tokens_decoder"]}};
@@ -218,7 +219,8 @@ Engine::Engine(const Plan &p) : state(new State) {
     m->max_positions = p.context;
     m->tokensLimit = int(budget);
     m->SetChunkedPrefillSize(p.chunk);
-    static_cast<Qwen4ExpModel *>(m.get())->SetAlignedPrefix(p.alignedPrefix);
+    static_cast<Qwen4ExpModel *>(m.get())->SetAlignedPrefix(p.alignedPrefix || p.turnPrefill);
+    if (p.turnPrefill) m->EnableTurnPrefill();
     m->SetSaveHistoryChat(p.prefix && !p.strictMemory);
     if (p.resident) {
         KvMemConfig kv;
@@ -263,6 +265,10 @@ void Engine::warm() {
         // chunk. Reserve FlashInfer's peak partial output and LSE before
         // sealing. Strict graphs have already pinned their exact storage.
         const auto &model = *static_cast<Qwen4ExpModel *>(state->model.get());
+        // Single-lane DFlash appends a whole prefill chunk before trimming
+        // its sliding KV. The sampling reserve alone cannot hold these rows.
+        if (state->slots == 1 && state->devices == 1 && state->drafts < 0)
+            state->reserve += model.DraftCacheBytes(state->chunk);
         if (state->chunk > 1 && state->chunk < std::min(model.DensePrefillLimit(), model.max_positions) &&
             FastllmCudaFlashInferSupported()) {
             int maxSm = 0;

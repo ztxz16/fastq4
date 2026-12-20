@@ -843,19 +843,23 @@ namespace fastllm {
 
         return result;
     }
-    long long DraftWeights::DFlashWindowReserveBytes(int batch, int chunkRows) const {
-        if (dflashSlidingWindow <= 0 || batch <= 0) return 0;
-        const int prefillTokens = std::max(1, std::min(
-            chunkRows,
-            QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE));
-        const int appendTokens = std::max(prefillTokens, dflashCheckpointBlockSize);
+    long long DraftWeights::DFlashCacheBytes(int chunkRows) const {
+        if (dflashSlidingWindow <= 0) return 0;
+        const int appendTokens = std::max(chunkRows, dflashCheckpointBlockSize);
         const long long unit = Qwen35DFlashCacheAllocationUnit(
             dflashSlidingWindow, dflashCheckpointBlockSize);
         const long long capacity =
             ((Qwen35DFlashCacheTrimThreshold(dflashSlidingWindow) +
               appendTokens + unit - 1) / unit) * unit;
-        const long long cacheBytes = (long long)batch * capacity * dflashLayers *
-                        2 * dflashKvHeads * dflashHeadDim * sizeof(uint16_t);
+        return capacity * dflashLayers * 2 * dflashKvHeads * dflashHeadDim * sizeof(uint16_t);
+    }
+
+    long long DraftWeights::DFlashWindowReserveBytes(int batch, int chunkRows) const {
+        if (dflashSlidingWindow <= 0 || batch <= 0) return 0;
+        const int prefillTokens = std::max(1, std::min(
+            chunkRows,
+            QWEN35_DFLASH_LONG_PREFILL_CHUNK_SIZE));
+        const long long cacheBytes = batch * DFlashCacheBytes(prefillTokens);
         // One append projects selected target features into all draft KV
         // layers. Its transient buffers are shared, not multiplied by B.
         return cacheBytes + (long long)prefillTokens * sizeof(uint16_t) *

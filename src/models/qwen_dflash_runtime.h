@@ -38,6 +38,7 @@ namespace fastllm {
         }
         using DraftWeights::ReserveDFlashProposalSlots;
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
+        using DraftWeights::DFlashCacheBytes;
         using DraftWeights::DFlashWindowReserveBytes;
         long long DraftGraphBytes(int device, bool root, long long vocab, int maxBatch, bool largestFirst) const {
             // Qwen4 runs the draft on the root, with an optional peer vocabulary

@@ -2921,6 +2921,10 @@ namespace fastllm {
         return dflash || (threadTpOwner && threadTpOwner->hasDFlash);
     }
 
+    size_t Qwen4ExpModel::DraftCacheBytes(int chunkRows) const {
+        return dflash ? dflash->DFlashCacheBytes(chunkRows) : 0;
+    }
+
     bool Qwen4ExpModel::HasMtpWeights() const {
         if (Qwen4MtpDraftsPerStep() <= 0) {
             return false;
@@ -8927,7 +8931,7 @@ namespace fastllm {
     // For long greedy text, end the common part on a complete page and leave
     // at least one page for edits. Use the same groups on a cold forward.
     int Qwen4ExpModel::StableTextPrefix(const GenerationConfig &config) const {
-        if (config.input_token_length < 2048 || !config.IsSimpleGreedy() ||
+        if (prefillTurnToken >= 0 || config.input_token_length < 2048 || !config.IsSimpleGreedy() ||
             threadTpState || threadTpOwner || kvMemConfig.enabled || deviceMap.size() != 1 ||
             autoWarmupRunning.load() || (servingCache && servingCache->preCapturingRows)) return 0;
         const int page = std::max(2, GetPageLen());
@@ -8937,10 +8941,24 @@ namespace fastllm {
     // Only a complete cold prefill chunk has the same reduction order when
     // the prompt is extended. A greedy tail can start before the last chunk
     // ends. Do not reuse any state produced after that extra split.
-    int Qwen4ExpModel::TextCheckpoint(const GenerationConfig &config) {
+    int Qwen4ExpModel::TextCheckpoint(const ResponseContext &context) {
+        const auto &config = context.generationConfig;
         const int tail = StableTextPrefix(config);
         if (!alignedPrefix) return tail;
         const int chunk = GetChunkedPrefillSize();
+        if (prefillTurnToken >= 0 && chunk > 0) {
+            // Use the exact same cuts as both scheduler loops, including on
+            // an edited or truncated history. A terminal marker is reusable
+            // on extension. An incomplete final span is not.
+            const auto &ids = context.allTokens;
+            int pos = 0;
+            while (pos < int(ids.size())) {
+                const int rows = PrefillPart(ids, pos, chunk, true);
+                if (!rows) break;
+                pos += rows;
+            }
+            return pos;
+        }
         const int limit = tail > 0 ? tail : std::max(0, config.input_token_length - 1);
         return chunk > 0 ? limit / chunk * chunk : 0;
     }
@@ -8993,8 +9011,15 @@ namespace fastllm {
         if (cachedLen <= 0 || cachedLen < state.mediaEnd || (state.hasMultimodalInput && state.prefixImages.empty()) ||
             (int)pastKeyValues.size() < block_cnt || !CanRecordPrefixSnapshot()) return false;
         const int delta = cachedLen - state.lastPrefixSnapshotLen;
-        if (alignedPrefix && (cachedLen != state.sharedPromptBoundary || delta <= 0 ||
-                              cachedLen >= promptLength || state.hasMultimodalInput)) return false;
+        // A long first question may be edited rather than extended. Preserve
+        // its preceding full block too, without making another prefill cut.
+        const bool beforeFirstTurn = prefillTurnToken >= 0 && chunkedPrefillSize > 0 &&
+            cachedLen < state.sharedPromptBoundary && state.sharedPromptBoundary - cachedLen <= chunkedPrefillSize &&
+            cachedLen % chunkedPrefillSize == 0 &&
+            std::find(state.processedTokens.begin(), state.processedTokens.end(), prefillTurnToken) ==
+                state.processedTokens.end();
+        if (alignedPrefix && ((cachedLen != state.sharedPromptBoundary && !beforeFirstTurn) ||
+                              delta <= 0 || cachedLen > promptLength || state.hasMultimodalInput)) return false;
         if (kvMemConfig.enabled) {
             if (!state.causalServingCache || !servingCache) return false;
             if (!outputEnd && !Qwen4PromptEndpoint(cachedLen, promptLength)) {
@@ -9009,7 +9034,7 @@ namespace fastllm {
             }
         }
         if (delta == 1 && cachedLen == promptLength && state.prefixPromptLength == promptLength) return false;
-        if (delta < RecurrentPrefixInterval(GetPageLen()) &&
+        if (!beforeFirstTurn && delta < RecurrentPrefixInterval(GetPageLen()) &&
             !(delta > 0 && (outputEnd || cachedLen == state.sharedPromptBoundary || Qwen4PromptEndpoint(cachedLen, promptLength))) &&
             !(state.hasMultimodalInput && !state.lastPrefixSnapshotLen)) return false;
 
@@ -9312,7 +9337,8 @@ namespace fastllm {
                 pastKeyValues, state, cachedLen, promptLength, outputEnd)) {
             return;
         }
-        const bool promptEnd = alignedPrefix || Qwen4PromptEndpoint(cachedLen, promptLength);
+        const bool promptEnd = alignedPrefix ? cachedLen == state.sharedPromptBoundary :
+            Qwen4PromptEndpoint(cachedLen, promptLength);
         // The verifier can publish the accepted GDN state on its transfer stream.
         if (state.mtpState && state.mtpState->targetCheckpoint.transfer)
             state.mtpState->targetCheckpoint.transfer->Synchronize();
@@ -9519,7 +9545,8 @@ namespace fastllm {
         const bool beforeTail = !state.sharedPromptBoundary && state.causalServingCache && !kvMemConfig.enabled &&
             !threadTpOwner && !state.hasMultimodalInput && tail >= page &&
             tail - page < GetChunkedPrefillSize();
-        if (cachedLen == state.sharedPromptBoundary || beforeTail)
+        if ((prefillTurnToken >= 0 && cachedLen < state.sharedPromptBoundary) ||
+            (cachedLen == state.sharedPromptBoundary && cachedLen < promptLength) || beforeTail)
             snapshot->priority = PrefixSnapshot::Priority::SharedPrompt;
         else if (outputEnd && cachedLen > promptLength && state.causalServingCache &&
                  !threadTpOwner && !kvMemConfig.enabled)
@@ -9614,7 +9641,7 @@ namespace fastllm {
 
     bool Qwen4ExpModel::TryRestoreRequestHistory(ResponseContext *context) {
         return FindHistoryForRequest(context->currentTokens, context->cacheLen, {},
-                                     TextCheckpoint(context->generationConfig));
+                                     TextCheckpoint(*context));
     }
 
     bool Qwen4ExpModel::TryRestoreMultimodalHistoryCache(ResponseContext *context) {
@@ -9643,8 +9670,10 @@ namespace fastllm {
         {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
             if (!threadTpState) {
+                // The last prompt token must still produce logits on an exact repeat.
+                const int limit = int(inputTokens.size()) - 1;
                 snapshot = FindPrefixSnapshotLocked(
-                    inputTokens, alignedPrefix ? stablePrefix : (int)inputTokens.size() - 1, -1, images);
+                    inputTokens, alignedPrefix ? std::min(stablePrefix, limit) : limit, -1, images);
                 // Exact repeats need only the logits row. For a short greedy
                 // edit, replay the same tail as a fresh prefill if available.
                 if (stablePrefix > 0 && snapshot && snapshot->cachedLen > stablePrefix &&
@@ -10929,7 +10958,8 @@ namespace fastllm {
             !config.causalServingCache || state.hasMultimodalInput || threadTpRank >= 0 ||
             threadTpState || kvMemConfig.enabled || deviceMap.size() != 1) return false;
         const int chunk = GetChunkedPrefillSize();
-        return chunk > 1 && (prompt - 1) % chunk == 0 && (alignedPrefix || !PrefixCacheEnabled());
+        return chunk > 1 && (prefillTurnToken >= 0 || (prompt - 1) % chunk == 0) &&
+            (alignedPrefix || !PrefixCacheEnabled());
     }
 
     // MTP pairs hidden[i] with token[i+1]. Consume only the known pairs,
@@ -13582,7 +13612,7 @@ static thread_local bool strictFlashTail = false;
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.prefixImages = context->prefixImages;
                 if (context->multimodalInput.empty())
-                    state.sharedPromptBoundary = TextCheckpoint(context->generationConfig);
+                    state.sharedPromptBoundary = TextCheckpoint(*context);
                 if (threadTpState && !state.prefixImages.empty()) {
                     state.processedTokens = snapshot->tokens;
                     state.hasMultimodalInput = true;
@@ -13639,7 +13669,7 @@ static thread_local bool strictFlashTail = false;
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.hasMultimodalInput = !context->multimodalInput.empty();
                 if (!state.hasMultimodalInput)
-                    state.sharedPromptBoundary = TextCheckpoint(context->generationConfig);
+                    state.sharedPromptBoundary = TextCheckpoint(*context);
                 state.prefixImages = context->prefixImages;
                 // Bounded text serving slots retain fixed KV and graph storage.
                 // TP owns equivalent slots in its rank workers. Prefix restores

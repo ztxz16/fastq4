@@ -47,6 +47,8 @@ void help() {
     --context N --chunk N --batch N --threads N --no-graph --prefix
     --prefix-aligned       enable prefix reuse at cold prefill chunk boundaries
                            (pooled memory, single GPU, text, device KV)
+    --turn-prefill         split at chat turns, add --prefix to reuse those boundaries
+                           (pooled memory, single GPU, text, device KV)
     --mtp N                0..8 drafts (default 0)
     --draft-min-p P        0..1 | auto (adaptive verification)
     --dflash DIR --block N external draft and block size
@@ -134,6 +136,7 @@ Options parse(int argc, char **argv) {
         else if (k == "--no-graph") p.graph = false;
         else if (k == "--prefix") p.prefix = true;
         else if (k == "--prefix-aligned") p.alignedPrefix = p.prefix = true;
+        else if (k == "--turn-prefill") p.turnPrefill = true;
         else if (k == "--tp") p.tp = integer(1, 64);
         else if (k == "--pp") p.pp = integer(1, 8);
         else if (k == "--ep") p.ep = integer(1, 2);

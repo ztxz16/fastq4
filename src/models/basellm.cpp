@@ -700,6 +700,13 @@ namespace fastllm {
             block(tokenId(text));
     }
 
+    void basellm::EnableTurnPrefill() {
+        std::call_once(thinkingTokensOnce, &basellm::InitThinkingTokens, this);
+        if (thinkingTokens.open < 0)
+            throw std::invalid_argument("--turn-prefill requires a tokenizer with a <think> token");
+        prefillTurnToken = thinkingTokens.open;
+    }
+
     static void AdvanceThinking(GenerationConfig &config, int token) {
         if (config.thinking && token == config.thinking->close) config.thinking = nullptr;
     }
@@ -3012,6 +3019,8 @@ namespace fastllm {
                     profileStartTime = std::chrono::system_clock::now();
                     ClearProfiler();
                 }
+                const int firstPart = seqLens.size() == 1 && !isSingleMultimodal
+                    ? model->PrefillPart(ids, 0, prefillChunkSize) : prefillChunkSize;
                 if (isSingleMultimodal) {
                     ret = model->ForwardMultimodal(
                         inputIds,
@@ -3032,7 +3041,7 @@ namespace fastllm {
                                singleContext->pastKeyValues, generationConfigs[0],
                                tokensManager, logits[0], chunkedPrefillToken)) {
                     ret = {chunkedPrefillToken};
-                } else if (seqLens.size() == 1 && (seqLens[0] > prefillChunkSize ||
+                } else if (seqLens.size() == 1 && (seqLens[0] > firstPart ||
                            (model->kvMemConfig.enabled && !model->SupportsKvMemBatch() && seqLens[0] > 1))) {
                     int len = seqLens[0];
                     std::vector <std::pair <Data, Data> > *pastKeyValue1;
@@ -3044,7 +3053,7 @@ namespace fastllm {
                     }
                     auto prefillStartTime = std::chrono::system_clock::now();
                     for (int st = 0; st < len; ) {
-                        int curLen = std::min(prefillChunkSize, len - st);
+                        int curLen = st == 0 ? firstPart : model->PrefillPart(ids, st, prefillChunkSize);
                         // Retrieve with the final prompt query before sampling.
                         if (model->kvMemConfig.enabled && !model->SupportsKvMemBatch() && curLen > 1 && st + curLen == len) {
                             --curLen;
@@ -4508,10 +4517,10 @@ namespace fastllm {
                                                             tokensManager, &logits);
                                 }
                             } else {
-                                int first, part;
-                                first = part = model->GetChunkedPrefillSize();
+                                const int part = model->GetChunkedPrefillSize();
+                                const int first = isSingleText ? model->PrefillPart(ids, 0, part) : part;
                                 int chunkedPrefillToken = -1;
-                                if (isSingleText && seqLens[0] > first &&
+                                if (isSingleText && seqLens[0] > part &&
                                     model->TryForwardChunkedPrefill(
                                         inputIds, attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
                                         positionIds[0] == nullptr ? Data() : *positionIds[0],
@@ -4526,7 +4535,7 @@ namespace fastllm {
                                     }
                                     for (int st = 0; st < len; ) {
                                         auto chunkStartTime = std::chrono::steady_clock::now();
-                                        int curLen = std::min(st == 0 ? first : part, len - st);
+                                        const int curLen = st == 0 ? first : model->PrefillPart(ids, st, part);
                                         Data curInput, curPositionIds;
                                         SplitPrefillInput(inputIds, st, curLen, curInput);
                                         SplitPrefillInput(*positionIds[0], st, curLen, curPositionIds);
