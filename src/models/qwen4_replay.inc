@@ -1,6 +1,9 @@
 // Included after BatchGraph and the serving cache definitions.
 #include "../../app/replay.h"
 #include "devices/cuda/fastllm-dflash-graph.h"
+#include "devices/cuda/fastq4-verify.h"
+#include "devices/cuda/fastq4-state.h"
+#include "utils/dflash_sampling.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <cuda_runtime.h>
@@ -227,10 +230,11 @@ struct FastQ4Replay {
         if (!graphs[0]->usePinnedPle) openTable();
         // Prime the tokenizer and sampling paths before the first real prompt.
         m.PromptThinkingMask(std::vector<int>{1});
-        samplingBytes = std::max(FastllmCudaTopKFirstSamplingWorkspaceBytes(1),
+        const int sampleRows = flash ? drafts+1 : 1;
+        samplingBytes = std::max(FastllmCudaTopKFirstSamplingWorkspaceBytes(sampleRows),
                                  FastllmCudaSamplingSoftmaxWorkspaceSize(1, vocab));
         reserve(samplingScratch, samplingBytes);
-        reserve(samplingRows, 2 * sizeof(float) * vocab);
+        reserve(samplingRows, std::max(2, sampleRows) * sizeof(float) * vocab);
         reserve(samplingParams, sizeof(Sampling));
         blocked.resize(vocab);
         for (int id : m.eos_token_ids) block(id, 1);
@@ -254,6 +258,10 @@ struct FastQ4Replay {
         config.repetition = 1.05f;
         generated = 1;
         selectToken(logitSource);
+        if (flash) {
+            fastq4::VerifyFilter init{{}, 1.f, 20};
+            collectFlash(logitSource, init, 1);
+        }
         generated = 0;
         config = {};
         preparePrefill(rows, chunk);
@@ -489,6 +497,7 @@ struct FastQ4Replay {
         } else reset();
         generated = 0;
         pending = tried = accepted = rounds = committed = 0;
+        meanAccepted = 0.f;
         threshold = cutoff < 0 ? 0.2f : cutoff;
         config = s;
         if (s.temperature == 0) config.top_k = 1;

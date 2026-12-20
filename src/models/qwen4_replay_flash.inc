@@ -6,6 +6,10 @@
     Data *flashNorm = nullptr;
     int flashStride = 0, flashBlock = 0, flashTopK = 0;
     size_t packetBytes = 0;
+    float meanAccepted = 0.f;
+    Data flashCandidates;
+    using Candidates = fastq4::VerifyCandidates;
+    Candidates *hostCandidates = nullptr;
     FastllmDFlashKvView caches[5]{};
     void prepareFlash(Model::RequestState &state) {
         if (!state.mtpState || !state.mtpState->dflashSession || flash->dflashLayers != 5 ||
@@ -41,7 +45,10 @@
         packetBytes = sizeof(caches) + 2*flashBlock*sizeof(float) + sizeof(FastllmDFlashSelection);
         size_t outputBytes = sizeof(int)*drafts*(1+2*flashTopK);
         reserveBytes(flashOutput,outputBytes);
-        check(cudaMallocHost(&flashInput, std::max(packetBytes+outputBytes, flashRows.GetBytes())));
+        reserveBytes(flashCandidates, sizeof(Candidates));
+        const size_t offset = packetBytes + outputBytes;
+        check(cudaMallocHost(&flashInput, std::max(offset+sizeof(Candidates), flashRows.GetBytes())));
+        hostCandidates = new (flashInput+offset) Candidates{};
     }
     void appendFlash(Data &projected, int start, int n) {
         if (n < 1 || n > 4096 || !projected.cudaData || projected.dataType != BFLOAT16 ||
@@ -54,7 +61,51 @@
             static_cast<const FastllmDFlashKvView *>(flashViews.cudaData),
             5,n,flash->dflashKvHeads,128,flash->dflashRmsNormEps);
     }
+    bool useFlashRejection() const {
+        return config.repetition == 1.f && config.top_k > 1 && config.top_k <= Candidates::width &&
+               config.temperature > 0 && std::isfinite(1.f/config.temperature);
+    }
+    static float uniformDraw() {
+        // Keep the largest representable draw below 1 even for RAND_MAX.
+        return std::min(float(rand() / (RAND_MAX + 1.0)), 0x1.fffffep-1f);
+    }
+    void collectFlash(const float *logits, fastq4::VerifyFilter filter, int n) {
+        if (!fastq4::collectCandidates(logits, reinterpret_cast<const uint8_t *>(device+513), filter,
+                n, vocab, static_cast<float *>(samplingRows.cudaData), samplingScratch.cudaData,
+                static_cast<Candidates *>(flashCandidates.cudaData), hostCandidates))
+            fail("DFlash2 target candidates");
+        check(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+    int rejectFlash(const float *logits, int n, int *out) {
+        fastq4::VerifyFilter filter{{}, config.temperature, config.top_k};
+        // Row i is reachable only after accepting the first i proposals.
+        bool inside = thinking != nullptr;
+        for (int i=0; i<n; ++i) {
+            if (i && inside && proposed[i-1] == thinking->close) inside = false;
+            filter.mask[i] = (config.force ? 1 : 0) | (inside ? 2 : 0);
+        }
+        collectFlash(logits, filter, n);
+        auto &c = *hostCandidates;
+        for (int i=0; i<n; ++i) {
+            const int k = c.count[i];
+            if (k <= 0 || k > config.top_k) fail("invalid DFlash2 target candidates");
+            std::pair<float,int> row[Candidates::width];
+            for (int j=0; j<k; ++j) row[j] = {-c.scores[i][j],c.ids[i][j]};
+            std::sort(row,row+k);
+            for (int j=0; j<k; ++j) c.ids[i][j] = row[j].second;
+            c.count[i] = dflash::FilterTopP(k,config.top_p,[&](int j){ return -row[j].first; },c.scores[i]);
+            if (!c.count[i]) fail("invalid DFlash2 target distribution");
+        }
+        const auto *ids = reinterpret_cast<const int *>(flashInput+packetBytes) + drafts;
+        const auto *probs = reinterpret_cast<const float *>(ids + drafts*flashTopK);
+        return dflash::RejectProposals(n-1,flashTopK,proposed,ids,probs,c.count,c.ids,c.scores,out,uniformDraw);
+    }
     void proposeFlash(int count) {
+        // Shorten expensive verification on low-agreement continuations.
+        // Decide before drawing any candidates. Fixed thresholds retain the
+        // requested block size, and high agreement can grow back to it.
+        if (cutoff < 0 && useFlashRejection() && rounds >= 6 && meanAccepted < 1.6f)
+            count = std::min(count, 5);
         ++rounds;
         pending = 0;
         auto stream = cudaStreamPerThread;
@@ -78,10 +129,13 @@
         selection.probabilities = reinterpret_cast<float *>(selection.candidateIds + drafts*flashTopK);
         selection.vocab = vocab;
         selection.anchor = previousToken;
-        selection.temperature = threshold > 0.f ? 1.f : 0.f;
-        // Each committed ID is drawn from the target. Choosing the most
-        // likely proposal avoids adding an independent draft sampling error.
-        selection.greedyConfidence = threshold > 0.f;
+        if (useFlashRejection()) {
+            selection.temperature = config.temperature;
+            for (int i=0; i<drafts; ++i) selection.uniforms[i] = uniformDraw();
+        } else {
+            selection.temperature = threshold > 0.f ? 1.f : 0.f;
+            selection.greedyConfidence = threshold > 0.f;
+        }
         std::memcpy(ids+2*flashBlock,&selection,sizeof(selection));
         check(cudaMemcpyAsync(flashPacket,flashInput,packetBytes,cudaMemcpyHostToDevice,stream));
         check(cudaGraphLaunch(static_cast<cudaGraphExec_t>(flashExec),stream));

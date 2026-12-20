@@ -10,6 +10,7 @@
 #include "devices/cuda/fastllm-cuda-event.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "utils/dflash_sampling.h"
+#include "devices/cuda/fastq4-verify.h"
 #include "utils/utils.h"
 #include <random>
 #include <chrono>
@@ -5346,7 +5347,7 @@ __global__ void PackMtpCandidates(const float *masked, float *proposal, float *s
     if (id >= vocab) return;
     for (int row = blockIdx.y; row < batch; row += gridDim.y) {
         float score = masked[size_t(row) * vocab + id];
-        proposal[size_t(row) * stride + id] = 0.f;
+        if (proposal) proposal[size_t(row) * stride + id] = 0.f;
         if (score != -INFINITY) {
             int slot = atomicAdd(counts + row, 1);
             if (slot < k) {
@@ -5393,6 +5394,44 @@ __global__ void FinishCompactMtpSample(const int *ids, const float *probs, const
     }
 }
 
+}
+
+namespace fastq4 {
+namespace {
+__global__ void filterVerifyRows(const float *logits, const uint8_t *blocked, VerifyFilter filter,
+        int vocab, float *out, float *temp, int *k) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (i >= vocab) return;
+    if (!i) {
+        temp[row] = filter.temperature;
+        k[row] = filter.k;
+    }
+    const int j = row * vocab + i;
+    const float v = logits[j];
+    out[j] = (blocked[i] & filter.mask[row]) || !isfinite(v) ? -INFINITY : v;
+}
+}
+
+bool collectCandidates(const float *logits, const uint8_t *blocked, VerifyFilter filter,
+        int rows, int vocab, float *scratch, void *radix, VerifyCandidates *device,
+        VerifyCandidates *host) {
+    if (rows < 1 || rows > VerifyCandidates::rows || vocab <= 0 || vocab > INT_MAX / rows ||
+        filter.k < 1 || filter.k > VerifyCandidates::width || filter.k > vocab ||
+        !std::isfinite(filter.temperature) || filter.temperature <= 0) return false;
+    cudaStream_t stream = cudaStreamPerThread;
+    dim3 grid((vocab - 1) / 256 + 1, rows);
+    // Reuse the compact output arrays for parameters up to the pack step.
+    filterVerifyRows<<<grid, 256, 0, stream>>>(logits, blocked, filter, vocab, scratch,
+        device->scores[0], device->ids[0]);
+    if (cudaGetLastError() != cudaSuccess ||
+        !MaskTopKFirstLogits(scratch, scratch, device->scores[0], device->ids[0], rows, vocab,
+            static_cast<flashinfer::sampling::RadixRowState *>(radix)) ||
+        cudaMemsetAsync(device->count, 0, rows * sizeof(int), stream) != cudaSuccess) return false;
+    PackMtpCandidates<<<grid, 256, 0, stream>>>(scratch, nullptr, device->scores[0], device->ids[0],
+        device->count, rows, vocab, 0, VerifyCandidates::width);
+    return cudaGetLastError() == cudaSuccess &&
+        cudaMemcpyAsync(host, device, sizeof(*host), cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+}
 }
 
 static bool FastllmCudaMtpSampleDraftBatchImpl(float *logits, float *proposalProbs,

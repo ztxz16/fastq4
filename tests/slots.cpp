@@ -70,6 +70,26 @@ int main(int argc, char **argv) {
     assert(x >= 0 && engine->fetch(x, tmp, 1, stats)==1 && stats[0]==256);
     assert(engine->fetch(x, tmp, 8, stats)>0);
     engine->cancel(x);
+    if (!plan.draft.empty()) {
+        // Exercise the compact verifier, its two boundaries and the causal
+        // fallback on the same sealed slot, varying the output capacity.
+        s.repetition = 1.f;
+        s.temperature = .7f;
+        for (int k : {2,20,64,65}) {
+            s.top_k = k;
+            s.limit = 47;
+            x = engine->launch(suffix,s);
+            assert(x >= 0);
+            for (int i=0; i<s.limit;) {
+                const int room = std::min(i%8+1,s.limit-i);
+                const int got = engine->fetch(x,tmp,room,stats);
+                assert(got > 0 && got <= room);
+                for (int j=0; j<got; ++j) assert(tmp[j] >= 0 && tmp[j] < 248320);
+                i += got;
+            }
+            assert(engine->fetch(x,tmp,8,stats) == -1);
+        }
+    }
     auto m = fastq4::memory::stats();
     assert(!m.capacity && !m.committed && !m.borrows && !m.denied && !fastq4ExternalBorrows());
     std::fprintf(stderr, "strict slots, prefix extension and cancellation OK\n");

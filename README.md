@@ -84,7 +84,11 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 | 双卡 | 先设置 `CUDA_VISIBLE_DEVICES=0,1`。`--tp 2`、`--tp 2 --ep 2`、`--tp 2 --dp 2` 或 `--pp 2`。TP 与 PP 互斥。DP2 限文本、GPU 专家、本地 KV，支持普通或 DFlash 解码，禁用前缀。 |
 | 调试 | `--no-graph` 关闭 CUDA Graph，`--kernel-tune quick --kernel-profile profile.json` 测量并写出配置，`--kernel-tune cache --kernel-profile profile.json` 复用。 |
 
-严格模式预捕获不同验证长度。`--draft-min-p 0` 使用完整可用窗口，正数按草稿置信度截断，`auto` 根据接受情况调节阈值。MTP 和 DFlash2 都选高概率草稿，验证时按目标模型分布依次取样，命中后继续，未命中时输出目标 token。严格 DFlash2 依赖可捕获的 GPU 选择器，块长上限为 8。兼容模式沿用原调度器，普通贪心解码仍用固定最大窗口。要运行自适应对照，在单卡命令中同时传 `--top-k 20 --top-p 0.95 --temperature 1`，并检查请求没有再次把温度改为零。
+严格模式预捕获不同验证长度。`--draft-min-p 0` 使用完整可用窗口，正数按草稿置信度截断，`auto` 根据接受情况调节阈值。严格 DFlash2 依赖可捕获的 GPU 选择器，块长上限为 8。
+
+严格 DFlash2 在温度为正、`top_k` 为 2 到 64、重复惩罚为 1 时，按草稿分布抽样，整轮取回目标候选，用拒绝采样校正。使用 `auto` 时，如果近期平均每轮接受不足 1.6 个草稿，会把验证窗口暂时缩到最多 6 行。接受量恢复后可重新用满窗口。其他采样配置和 MTP 保留按目标模型逐行验证的路径。随机采样消耗的随机数会变化。建议对照使用 `--top-k 20 --top-p 0.95 --temperature 0.7`。
+
+显存紧张时，严格模式可直接读取主存中的冷专家。兼容模式的自动 CPU 专家放置会使推测解码回退。单卡 NVFP4 混推需要 DFlash2 时可用 `--pooled-memory --moe numa --expert-mib 7552 --ngram cpu --projection fp8 --dflash DIR --block 8 --draft-min-p auto`。缓存大小取决于实际显存、上下文和分块。预热后仅复用已准备的混推图，其他形状走现有分组专家计算路径。
 
 ## 迭代与测试
 

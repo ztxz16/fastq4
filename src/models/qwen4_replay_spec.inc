@@ -143,10 +143,8 @@
     }
     struct Verification : Binding {
         std::vector<FastllmCudaQwen4LinearUpdate> updates;
-        struct Tail {
-            void *keys, *positions, *raw;
-        };
-        std::vector<Tail> tail;
+        Data entries;
+        fastq4::VerifyLayout layout{};
         void *residual = nullptr;
     };
     struct VerificationInput {
@@ -157,25 +155,31 @@
     Verification verifyGraph[maxDraft + 2][2];
     std::vector<Data> convBackup;
     Data tailBackup, historyBackup;
-    size_t oneTail = 0;
     int shifted[maxDraft+1]{}, committed = 0;
     static void reserveBytes(Data &v, size_t bytes) {
         if (!bytes || bytes > INT_MAX || !Qwen4PrepareDecodeGraphWorkspace(v, INT8, {int(bytes)}, 0))
             throw std::runtime_error("cannot reserve strict graph workspace");
     }
     void prepareVerify(Model::RequestState &state) {
+        if (!fastq4::prepareVerifyState()) fail("verification kernel warmup");
         check(cudaMallocHost(&verifyInput, sizeof(VerificationInput) +
                 sizeof(float) * size_t(m.pleEmbedDim) * (drafts+1)));
         reserveBytes(historyBackup, historyBytes);
         convBackup.resize(m.block_cnt);
-        size_t tails = 0;
+        std::vector<fastq4::VerifyState> convStates;
+        int convFloats = 0;
         for (int l=0; l<m.block_cnt; ++l) {
             if (m.IsLinearAttentionLayer(l)) {
                 if (!Qwen4PrepareDecodeGraphWorkspace(convBackup[l], FLOAT32, cache[l].first.dims, 0))
                     fail("conv backup");
-            } else ++tails;
+                const int count = convBackup[l].Count(0);
+                if (convFloats && count != convFloats) fail("inconsistent convolution shape");
+                convFloats = count;
+                convStates.push_back({cache[l].first.cudaData,convBackup[l].cudaData});
+            }
         }
-        oneTail = m.indexerCompressRatio * (m.indexerHeadDim + 1) * sizeof(float);
+        const int tails = m.block_cnt - int(convStates.size());
+        const size_t oneTail = m.indexerCompressRatio * (m.indexerHeadDim + 1) * sizeof(float);
         reserveBytes(tailBackup, oneTail * tails);
         for (int n=2; n<=drafts+1; ++n) {
             bool shortQsa = Model::RequestBatchState::ShortQsa(m, 1, n);
@@ -199,12 +203,15 @@
                 qwen4::GdnHeads heads{m.num_k_heads,m.num_v_heads,m.head_k_dim,m.head_v_dim};
                 std::vector<unsigned char> table(g.indirectSpecTotalBytes);
                 std::vector<FastllmCudaQwen4LinearCommitItem> items;
+                auto entries = convStates;
+                auto *tail = static_cast<unsigned char *>(tailBackup.cudaData);
                 for (int l=0; l<m.block_cnt; ++l) {
                     auto &kv = cache[l];
                     if (!m.IsLinearAttentionLayer(l)) {
                         bindQsa(g, l, table.data()+g.qsaPackOffsets.at(l), kv.first, kv.second, state, layout);
-                        b.tail.push_back({state.indexerTailKeyTensors.at(l)->cudaData,
+                        entries.push_back({state.indexerTailKeyTensors.at(l)->cudaData, tail,
                             state.indexerTailPositionTensors.at(l)->cudaData, v.qsaRawKeys.at(l).cudaData});
+                        tail += oneTail;
                         continue;
                     }
                     auto &conv = v.linearConvInputs.at(l);
@@ -220,39 +227,14 @@
                     items.push_back({&conv, &convBackup[l], &kv.second, &upd, &kv.first, &kv.second});
                 }
                 if (!FastllmCudaQwen4PrepareLinearUpdates(items, n, b.updates)) fail("GDN commit plan");
+                reserveBytes(b.entries, entries.size() * sizeof(entries[0]));
+                check(cudaMemcpy(b.entries.cudaData, entries.data(), b.entries.GetBytes(), cudaMemcpyHostToDevice));
+                b.layout = {int(convStates.size()),tails,convFloats,m.indexerCompressRatio,m.indexerHeadDim,
+                    static_cast<const fastq4::VerifyState *>(b.entries.cudaData),
+                    static_cast<const float *>(a.attention.positionIds.cudaData)};
                 reserveBytes(b.table, table.size());
                 check(cudaMemcpy(b.table.cudaData, table.data(), table.size(), cudaMemcpyHostToDevice));
             }
-        }
-    }
-    // The verification kernel writes candidate KV rows beyond the committed
-    // prefix. Only a partial QSA group needs repair on rejection. Complete
-    // groups inside the accepted prefix have already been published.
-    void tailState(Verification &b, int count) {
-        const int ratio = m.indexerCompressRatio;
-        const size_t keyBytes = m.indexerHeadDim * sizeof(float);
-        auto *at = static_cast<unsigned char *>(tailBackup.cudaData);
-        for (auto &v : b.tail) {
-            if (!count) {
-                copy(at, v.keys, ratio*keyBytes);
-                copy(at+ratio*keyBytes, v.positions, ratio*sizeof(float));
-            } else {
-                int tail = (position+count)%ratio;
-                int old = std::max(0, tail-count);
-                if (old) {
-                    copy(v.keys, at, old*keyBytes);
-                    copy(v.positions, at+ratio*keyBytes, old*sizeof(float));
-                }
-                int rows = tail-old;
-                if (rows) {
-                    copy(static_cast<unsigned char *>(v.keys)+old*keyBytes,
-                        static_cast<unsigned char *>(v.raw)+(count-rows)*keyBytes, rows*keyBytes);
-                    copy(static_cast<float *>(v.positions)+old,
-                        static_cast<float *>(b.g->requests[0]->attention.positionIds.cudaData)+count-rows,
-                        rows*sizeof(float));
-                }
-            }
-            at += oneTail;
         }
     }
     bool emit(int *dst) {
@@ -287,9 +269,7 @@
         copy(g.indirectSpecUpload.storage.cudaData,b.table.cudaData,b.table.GetBytes());
         copy(historyBackup.cudaData, history, historyBytes);
         copy(a.pleConvHistoryIn.cudaData, history, historyBytes);
-        for (size_t i=0; i<convBackup.size(); ++i) if (convBackup[i].cudaData)
-            copy(convBackup[i].cudaData, cache[i].first.cudaData, convBackup[i].GetBytes());
-        tailState(b, 0);
+        if (!fastq4::saveVerifyState(b.layout)) fail("verification checkpoint");
         upload(g.tokenUpload.storage.cudaData,in.ids,n*sizeof(int));
         upload(a.attention.positionIds.cudaData,in.pos,n*sizeof(float));
         upload(a.attention.decodeMeta.cudaData,in.meta,sizeof(in.meta));
@@ -298,21 +278,26 @@
         if (!g.Replay()) fail("verification launch");
         int matched = 0;
         committed = 0;
-        // Sample only the committed rows, in causal order. A draft match
-        // exposes the next row, a mismatch emits the target's correction.
+        const auto *logits = static_cast<const float *>(g.logits.cudaData);
+        const int acceptedPrefix = flash && useFlashRejection() ? rejectFlash(logits,n,shifted) : -1;
         for (int i=0; i<n; ++i) {
-            selectToken(static_cast<const float *>(g.logits.cudaData)+i*vocab);
+            if (acceptedPrefix >= 0) next = shifted[i];
+            else selectToken(logits+i*vocab);
             if (!emit(out+i)) break;
             shifted[committed++] = next;
-            if (i+1 == n || next != proposed[i]) break;
+            if (acceptedPrefix >= 0 ? i == acceptedPrefix : (i+1 == n || next != proposed[i])) break;
             ++matched;
         }
         accepted += matched;
+        if (acceptedPrefix >= 0 && cutoff < 0)
+            meanAccepted += (matched-meanAccepted) / std::min(rounds, 8);
         if (cutoff < 0) threshold = std::clamp(threshold +
                 (matched == n-1 ? -0.025f : matched == 0 ? 0.025f : 0.f), 0.05f, 0.7f);
         if (left) {
             FastllmCudaQwen4LaunchLinearUpdates(b.updates, committed, nullptr, 0);
-            if (committed < n) tailState(b, committed);
+            // Complete QSA groups have already been published by verification.
+            if (committed < n && !fastq4::repairVerifyTail(b.layout,position,committed))
+                fail("verification tail repair");
             auto *dst = static_cast<unsigned char *>(privateHistory.cudaData);
             size_t added = std::min(historyBytes, hiddenBytes*committed);
             size_t kept = historyBytes-added;

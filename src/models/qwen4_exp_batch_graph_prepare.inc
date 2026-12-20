@@ -11,6 +11,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         (threadTpRank >= 0 && mode != ExecutionMode::Gpu && !hostTpVerify && !(mode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
         (kvMemConfig.enabled && mode != ExecutionMode::Gpu) || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
     const bool localHybridVerify = indirectVerify && drafts.empty() && BatchGraph::LocalHybridTarget(*this);
+    // A new hybrid graph owns mapped CPU/GPU mailboxes for every MoE layer.
+    // After warmup only replay an existing shape, including its QSA layout.
+    const bool replayOnly = localHybridVerify && fastq4::memory::sealed();
+    if (replayOnly && (!owned || !owned->CanReplay())) return false;
     const bool fullHybridGraph = mode == ExecutionMode::Hybrid &&
         ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights) || localHybridVerify);
     if (mode == ExecutionMode::Hybrid) {
@@ -100,13 +104,17 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     const int verifyPosAligned = ((verifyPosWords + 3) / 4) * 4;
     const int verifyWordsPerReq = verifyPosAligned + 4;
     const bool usesPackedUpload = packedDecode || packedVerify;
-    if (owned && usesPackedUpload != (owned->decodeUpload.device >= 0)) owned.reset();
+    if (owned && usesPackedUpload != (owned->decodeUpload.device >= 0)) {
+        if (replayOnly) return false;
+        owned.reset();
+    }
     if (!owned) owned = std::make_shared<BatchGraph>();
     auto &g = *owned;
     g.hostTpVerify = hostTpVerify;
     using TargetWorkspace = BatchGraph::TargetWorkspace;
     const bool countChanged = g.requests.size() != count;
     if (countChanged || g.indirectVerify != indirectVerify) {
+        if (replayOnly) return false;
         g.Reset(); g.signature.clear(); g.indirectVerify = indirectVerify;
         g.convSpecOffsets.clear(); g.gdnSpecOffsets.clear(); g.qsaPackOffsets.clear(); g.qsaMaxCaps.clear();
         g.indirectSpecTotalBytes = 0; g.indirectSpecCount = 0;
@@ -831,6 +839,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         }
     }
     g.changed = signature != g.signature;
+    if (replayOnly && g.changed) return false;
     if (g.changed) { g.Reset(); g.signature = signature; }
     g.tpModel = threadTpRank >= 0 ? this : nullptr;
     int totalRows = 0;

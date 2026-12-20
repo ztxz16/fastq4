@@ -172,6 +172,13 @@ if(FASTQ4_TESTS)
                 --block 8 --draft-min-p auto --pooled-memory --context 9216 --chunk 8192
                 --temperature 0.7 --top-k 20 --top-p 0.95 --raw --prompt "${draft_prompt}" --bench 32 --runs 2)
             set_tests_properties(pooled-dflash PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" TIMEOUT 300 RUN_SERIAL TRUE)
+            # Warmup sees a full block. Short proposals and the final partial
+            # block must not allocate per-layer mapped mailboxes after sealing.
+            add_test(NAME hybrid-dflash COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --dflash "${FASTQ4_TEST_DRAFT}"
+                --moe numa --expert-mib 2048 --ngram cpu --threads 8
+                --block 8 --draft-min-p auto --pooled-memory --context 9216 --chunk 4096
+                --temperature 0.7 --top-k 20 --top-p 0.95 --raw --prompt "${draft_prompt}" --bench 48 --runs 2)
+            set_tests_properties(hybrid-dflash PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" TIMEOUT 300 RUN_SERIAL TRUE)
         endif()
         add_test(NAME strict-inference COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --effort off --prompt "你好" --bench 8 --runs 2)
         set_tests_properties(strict-inference PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 arena_peak=0 arena_cursor=0 pool_requests=0 external=0 denied=0 strict=1" TIMEOUT 300 RUN_SERIAL TRUE)
@@ -217,7 +224,7 @@ if(FASTQ4_TESTS)
     target_compile_options(test_video PRIVATE -UNDEBUG -Wall -Wextra)
     target_link_libraries(test_video PRIVATE ${video_libs})
     add_test(NAME video COMMAND test_video)
-    foreach(test IN ITEMS memory packing reader)
+    foreach(test IN ITEMS memory packing reader verify)
         add_executable(test_${test} tests/${test}.cpp)
         target_compile_options(test_${test} PRIVATE -UNDEBUG -fno-builtin)
         target_include_directories(test_${test} BEFORE PRIVATE app src)
@@ -226,7 +233,7 @@ if(FASTQ4_TESTS)
         add_test(NAME ${test} COMMAND test_${test})
     endforeach()
     target_link_libraries(test_memory PRIVATE CUDA::cuda_driver)
-    set_tests_properties(packing PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(packing verify PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 install(TARGETS fastq4 fastq4core RUNTIME DESTINATION bin LIBRARY DESTINATION bin)

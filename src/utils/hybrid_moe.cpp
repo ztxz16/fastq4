@@ -1,4 +1,5 @@
 #include "utils/hybrid_moe.h"
+#include "../../app/memory.h"
 #include "utils.h"
 #include "moe_cache_config.h"
 #include "devices/cuda/fastllm-cuda.cuh"
@@ -282,6 +283,9 @@ bool HybridMoeBatch::Run(const Data &input, const Data &index, const Data &score
     if (!impl || impl->owner != owner || impl->device != device || impl->weights != weights ||
         impl->count != count || impl->layer != layer || impl->input.dims != input.dims ||
         impl->index.dims != index.dims || impl->input.dataType != input.dataType) {
+        // A different width needs fresh mapped mailboxes. Keep the prepared
+        // width intact and let the caller use the existing grouped MoE path.
+        if (fastq4::memory::sealed()) return false;
         impl.reset();
         auto next = std::make_unique<Impl>();
         next->device = device; next->weights = weights; next->count = count;
