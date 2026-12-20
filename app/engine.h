@@ -35,6 +35,7 @@ struct Sample {
 class Engine {
 public:
     explicit Engine(const Plan &);
+    Engine(const Plan &, bool serving);
     ~Engine();
     void warm();
     // Number of prompt rows actually executed by multi-row graphs on the last launch.

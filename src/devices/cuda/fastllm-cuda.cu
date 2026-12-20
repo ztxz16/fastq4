@@ -6237,6 +6237,24 @@ std::shared_ptr<fastllm::CudaWorkspace> fastllm::TakeIdleCudaPrefillWorkspace(si
     }
 }
 
+// A scratch group identifies the transient buffers of mutually exclusive
+// graphs. No eager blocks or persistent inputs are eligible. The caller
+// retains the graphs and stops borrowing before submitting the next graph.
+std::vector<void *> FastQ4SerialScratch(const void *group, size_t stride, std::vector<void *> &bases) {
+    std::vector<void *> slots;
+    if (!group || !stride || FastllmCudaGraphMemoryPoolActive()) return slots;
+    auto view = FastllmGetCudaMemPoolView(FastllmCudaGetDevice());
+    std::lock_guard<std::mutex> lock(*view.lock);
+    for (const auto &b : *view.bigBuffers) {
+        if (b.busy || !b.graphPins || b.graphScratchGroup != group) continue;
+        for (size_t i = 0; i < b.size / stride; ++i) {
+            bases.push_back(b.data);
+            slots.push_back(static_cast<unsigned char *>(b.data) + i * stride);
+        }
+    }
+    return slots;
+}
+
 size_t FastllmCudaReleaseIdleCachedBuffers(int device) {
     size_t released = 0;
     const int previous = FastllmCudaGetDevice();

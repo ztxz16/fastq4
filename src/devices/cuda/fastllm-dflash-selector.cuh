@@ -128,8 +128,9 @@ __global__ void DFlashSelectPath(const float2 * __restrict__ candidates, const f
     }
 }
 
-// Single-wave 56-CTA (2 prevs/CTA) bit-exact DFlashTransitionScores for topK=16, rank=256.
-// Halves successor codebook loads via uint4 coalesced SMEM caching and eliminates the 16 KB products buffer.
+// Read each successor once per position for mapped codebooks. On local
+// memory keep the two-predecessor tile for greater parallelism.
+template<int kPrevPerCta>
 __global__ __launch_bounds__(256, 4)
 void DFlashTransitionScoresFast2(
         const float2 * __restrict__ candidates,
@@ -140,7 +141,6 @@ void DFlashTransitionScoresFast2(
         float * __restrict__ scores) {
     constexpr int kTopK = 16;
     constexpr int kRank = 256;
-    constexpr int kPrevPerCta = 2;
     const int slots = gridDim.y;
     candidates += size_t(blockIdx.z) * slots * kTopK;
     hidden += size_t(blockIdx.z) * slots * kRank;
@@ -162,14 +162,15 @@ void DFlashTransitionScoresFast2(
 
     const uint4 * __restrict__ predU4 = reinterpret_cast<const uint4 *>(predecessor);
     const uint4 * __restrict__ succU4 = reinterpret_cast<const uint4 *>(successor);
-    for (int p = 0; p < nPrev; ++p) {
+    const int lane = tid % 32;
+    for (int p = tid / 32; p < nPrev; p += 8) {
         int previous = pos ? int(__ldg(&candidates[(pos - 1) * kTopK + prevBase + p].x)) : request->anchor;
         if (unsigned(previous) >= unsigned(vocab)) previous = 0;
-        if (tid < 32) {
-            const uint4 pv = __ldg(predU4 + size_t(previous) * 32 + tid);
-            const float4 h0 = __ldg(reinterpret_cast<const float4 *>(hidden + pos * kRank + tid * 8));
-            const float4 h1 = __ldg(reinterpret_cast<const float4 *>(hidden + pos * kRank + tid * 8 + 4));
-            const int b = tid * 8;
+        {
+            const uint4 pv = __ldg(predU4 + size_t(previous) * 32 + lane);
+            const float4 h0 = __ldg(reinterpret_cast<const float4 *>(hidden + pos * kRank + lane * 8));
+            const float4 h1 = __ldg(reinterpret_cast<const float4 *>(hidden + pos * kRank + lane * 8 + 4));
+            const int b = lane * 8;
             sCtx[p][b + 0] = __fmul_rn(__uint_as_float(pv.x << 16), h0.x);
             sCtx[p][b + 1] = __fmul_rn(__uint_as_float(pv.x & 0xffff0000u), h0.y);
             sCtx[p][b + 2] = __fmul_rn(__uint_as_float(pv.y << 16), h0.z);
@@ -215,7 +216,11 @@ void FastllmCudaDFlashSelect(const float *candidates, const float *hidden,
     if (topK == 16 && rank == 256 &&
         ((reinterpret_cast<uintptr_t>(predecessor) | reinterpret_cast<uintptr_t>(successor) |
           reinterpret_cast<uintptr_t>(hidden)) & 15) == 0) {
-        DFlashTransitionScoresFast2<<<dim3(8, slots, batch), 256, 0, cudaStreamPerThread>>>(
+        if (fastq4::MappedExperts::active())
+            DFlashTransitionScoresFast2<16><<<dim3(1, slots, batch), 256, 0, cudaStreamPerThread>>>(
+                pairs, hidden, static_cast<const uint16_t *>(predecessor),
+                static_cast<const uint16_t *>(successor), request, scores);
+        else DFlashTransitionScoresFast2<2><<<dim3(8, slots, batch), 256, 0, cudaStreamPerThread>>>(
             pairs, hidden, static_cast<const uint16_t *>(predecessor),
             static_cast<const uint16_t *>(successor), request, scores);
     } else {

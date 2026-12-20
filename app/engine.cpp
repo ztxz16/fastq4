@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include "engine.h"
 #include "replay.h"
+#include "mapped-experts.h"
 #include "../src/weights/placement.h"
 #include "model.h"
 #include "fastllm-cuda.cuh"
@@ -31,8 +32,9 @@ struct Engine::State {
     size_t hostBytes = 512ull << 20;
     std::vector<std::unique_ptr<CudaMemoryReservation>> budgets;
     Placement layout; // Owns external weight storage until model teardown.
+    std::unique_ptr<MappedExperts> experts;
     std::unique_ptr<basellm> model;
-    bool strict = false;
+    bool strict = false, variablePrefill = false;
     std::unique_ptr<Replay> replay;
 };
 static DataType type(const std::string &s) {
@@ -88,7 +90,8 @@ void configureExpertPlacement(const Plan &p, const std::map<std::string, int> &p
     SetMoeDeviceLayers(p.layers);
 }
 
-Engine::Engine(const Plan &p) : state(new State) {
+Engine::Engine(const Plan &p) : Engine(p, false) {}
+Engine::Engine(const Plan &p, bool serving) : state(new State) {
     if (p.alignedPrefix && (!p.prefix || p.turnPrefill))
         throw std::invalid_argument("--prefix-aligned requires prefix caching without --turn-prefill");
     if ((p.alignedPrefix || p.turnPrefill) && (p.strictMemory || p.tp != 1 || p.pp != 1 || p.ep != 1 ||
@@ -105,8 +108,8 @@ Engine::Engine(const Plan &p) : state(new State) {
     if (!p.strictMemory) std::fprintf(stderr, "fastq4 compatibility scheduler: bounded pool requests enabled\n");
     state->profileOut = configureKernels(p);
     SetGpuMemRatio(p.gpuRatio);
-    state->chunk = p.chunk;
-    state->prefillRows = p.prefillRows;
+    state->chunk = serving ? std::min(p.chunk, 256) : p.chunk;
+    state->prefillRows = serving ? std::min(p.context, state->chunk * 8) : p.prefillRows;
     state->slots = p.batch;
     state->prefix = p.prefix;
     state->drafts = p.draft.empty() ? p.mtp : -1;
@@ -168,6 +171,7 @@ Engine::Engine(const Plan &p) : state(new State) {
     context.maxLength = p.context;
     auto &layout = state->layout;
     layout.strict = p.strictMemory;
+    layout.packedPrefill = p.precision == "auto" || p.precision == "w4a4";
     layout.peer = p.peer;
     layout.prefix = p.prefix;
     layout.drafts = p.mtp ? p.mtp : (!p.draft.empty() ? (p.block ? p.block-1 : 7) : 0);
@@ -178,7 +182,7 @@ Engine::Engine(const Plan &p) : state(new State) {
     // Place weights with room for one full request before growing the pool.
     layout.tokens = p.resident ? p.resident : p.strictMemory ? int(budget) : p.context;
     layout.batch = p.batch;
-    layout.chunk = p.chunk;
+    layout.chunk = state->chunk;
     layout.patches = p.patches;
     layout.gpuRatio = p.gpuRatio;
     layout.ceiling = p.target;
@@ -218,7 +222,12 @@ Engine::Engine(const Plan &p) : state(new State) {
     m->maxBatch = p.batch;
     m->max_positions = p.context;
     m->tokensLimit = int(budget);
-    m->SetChunkedPrefillSize(p.chunk);
+    if (serving && layout.routeCache) {
+        state->variablePrefill = true;
+        state->chunk = std::min({8192, p.context, p.chunk});
+        state->prefillRows = std::min(p.context, std::max(8192, state->chunk * 2));
+    }
+    m->SetChunkedPrefillSize(state->chunk);
     static_cast<Qwen4ExpModel *>(m.get())->SetAlignedPrefix(p.alignedPrefix || p.turnPrefill);
     if (p.turnPrefill) m->EnableTurnPrefill();
     m->SetSaveHistoryChat(p.prefix && !p.strictMemory);
@@ -248,9 +257,11 @@ void Engine::warm() {
         FastQ4PreparePagedWorkspace();
     }
     FastllmCudaSetDevice(0);
+    if (state->layout.routeCache)
+        state->experts = std::make_unique<MappedExperts>(state->layout.keepFree);
     state->model->AutoWarmup();
     if (state->strict) {
-        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()), state->prefillRows, state->chunk, state->slots, state->prefix, state->drafts, state->threshold);
+        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()), state->prefillRows, state->chunk, state->slots, state->prefix, state->drafts, state->threshold, state->variablePrefill);
     } else {
         Sample s;
         s.force = true;
@@ -288,6 +299,10 @@ void Engine::warm() {
             if (!HasCudaReservation(device))
                 state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, state->reserve));
         }
+    }
+    if (state->experts) {
+        FastllmCudaReleaseIdleCachedBuffers(0);
+        state->experts->finish();
     }
     kernels::Freeze();
     if (!state->profileOut.empty()) {

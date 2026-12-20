@@ -8,16 +8,29 @@ namespace fastllm { namespace fp8block {
 // Each warp owns a disjoint K slice of sixteen output channels. A decoded
 // weight fragment serves both eight-token MMA fragments before it is retired.
 // Scale groups must align to the sixteen-element MMA reduction step.
-template<int Tokens, int Warps>
+template<int Tokens, int Warps, bool Masked = false>
 __global__ void BlockFp8MmaBatch(const __nv_bfloat16 *__restrict__ input,
         const uint8_t *__restrict__ weights, const float *__restrict__ scales,
         const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ output,
-        int rows, int inner, int columns, int blockM, int blockK) {
+        int rows, int inner, int columns, int blockM, int blockK,
+        const unsigned *const *mask = nullptr) {
 #if __CUDA_ARCH__ >= 800 && !defined(CUDA_NO_TENSOR_CORE)
     static_assert(Tokens == 8 || Tokens == 16);
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int group = lane / 4, part = lane % 4;
     const int channel = blockIdx.x * 16 + group, first = blockIdx.y * Tokens;
+    if constexpr (Masked) {
+        // A skipped proposal tile must not participate in the full-width top-k.
+        const auto *bits = *mask;
+        if (bits && !(bits[blockIdx.x / 32] & (1u << (blockIdx.x % 32)))) {
+            for (int i = threadIdx.x; i < Tokens * 16; i += blockDim.x) {
+                const int row = first + i / 16, col = blockIdx.x * 16 + i % 16;
+                if (row < rows && col < columns)
+                    output[size_t(row) * columns + col] = __ushort_as_bfloat16(0xff80);
+            }
+            return;
+        }
+    }
     const int scaleColumns = (inner + blockM - 1) / blockM;
     float accum[Tokens / 8][4] = {};
     for (int base = warp * 64; base < inner; base += Warps * 64) {

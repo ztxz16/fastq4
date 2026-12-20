@@ -1,4 +1,5 @@
 #include "models/qwen4_prefill_capture.h"
+#include "mapped-experts.h"
 #include "devices/cuda/qwen4-fusion-kernels.h"
 //
 // FP8 MoE CUDA kernels and runtime helpers.
@@ -5229,6 +5230,7 @@ struct FastllmMoeNVFP4ExpertTable {
     uint8_t **downWeights = nullptr;
     void *gateOperands = nullptr;
     void *downOperands = nullptr;
+    fastq4::MappedExperts::Layer *mapped = nullptr;
 };
 
 static std::map<std::pair<int, const void*>, FastllmMoeNVFP4ExpertTable> fastllmMoeNVFP4ExpertTables;
@@ -5322,6 +5324,9 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
     cached.members = std::move(members);
     cached.gateWeights = static_cast<uint8_t **>(devicePointers.release());
     cached.downWeights = cached.gateWeights + experts;
+    if (s884 && weightType == fastllm::NVFP4_BLOCK_16_S884_E4M3 &&
+        experts == 256 && hidden == 2048 && inter == 512 && firstGate->cudaDataBorrowed)
+        cached.mapped = fastq4::MappedExperts::bind(cached.gateWeights, pointers.data());
     if (s884 && weightType == fastllm::NVFP4_BLOCK_16_S884) {
         const size_t opBytes = fastllm::awq_sm70::ResidentNvfp4WorkspaceBytes(experts);
         void *ops = FastllmCudaMalloc(opBytes * 2);

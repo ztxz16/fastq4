@@ -75,7 +75,12 @@ struct FastllmDFlashSelection {
     int anchor, vocab;
     // Greedy proposals with normalized confidence for adaptive verification.
     int greedyConfidence = 0;
+    // Optional proposal-only mask, one bit per 16 output channels.
+    const unsigned *tiles = nullptr;
 };
+
+void FastQ4DraftHead(const void *input, const void *weight, const void *scales,
+                     void *scores, int rows, int vocab, const FastllmDFlashSelection *selection);
 
 void FastllmCudaDFlashSelect(const float *candidates, const float *hidden,
         const void *predecessor, const void *successor, const FastllmDFlashSelection *request,

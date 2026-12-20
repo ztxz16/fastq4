@@ -4119,7 +4119,11 @@ namespace fastllm {
                         if (tensor.bytes != (uint64_t)tensor.intShape[0] * tensor.intShape[1] * sizeof(uint16_t))
                             throw std::runtime_error("Invalid projection weight size: " + weightName);
                         projectionFormats[{tensorName, weightName}] = format;
-                        if (weightName == "lm_head.weight" && !dflashPath.empty()) {
+                        // In strict single-slot hybrid mode the draft may use the
+                        // resident block-FP8 head. Keep any explicit draft format.
+                        const bool shared = placement && placement->routeCache && format == FP8_E4M3 &&
+                            !std::getenv("FASTLLM_DRAFT_QUANT");
+                        if (weightName == "lm_head.weight" && !dflashPath.empty() && !shared) {
                             // Keep the checkpoint head until the draft prepares its own native or quantized shards.
                             model->weight.AddEmptyWeight(QwenDFlashCheckpointHead, tensor.intShape,
                                                          dataType == BFLOAT16 ? BFLOAT16 : FLOAT16);

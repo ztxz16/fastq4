@@ -45,8 +45,9 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "mapped-experts.h"
 bool FastllmCudaGetSm70Nvfp4ExpertTables(fastllm::Data **weights, int count, int hidden, int inter,
-                                         uint8_t **&gateWeights, uint8_t **&downWeights);
+                                         uint8_t **&gateWeights, uint8_t **&downWeights, fastq4::MappedExperts::Layer *&mapped);
 
 // Keep the device passes in sync with DecodeFusion::hasLocalKernels.
 // The host pass needs the declarations for all supported images.
@@ -4057,6 +4058,7 @@ bool TryFusedDecodeMoe(
     }
     uint8_t **gateWeights = nullptr;
     uint8_t **downWeights = nullptr;
+    fastq4::MappedExperts::Layer *mapped = nullptr;
     HalfExpertTable gateHalf, downHalf;
     if (dense) {
         if (!GetLocalHalfSlots(expertWeights, expertWeightCount, device, &gateHalf, &downHalf))
@@ -4066,7 +4068,7 @@ bool TryFusedDecodeMoe(
             return false;
         gateWeights = slots.gate;
         downWeights = slots.down;
-    } else if (!blockFp8 && !FastllmCudaGetSm70Nvfp4ExpertTables(expertWeights, expertWeightCount, hidden, inter, gateWeights, downWeights)) {
+    } else if (!blockFp8 && !FastllmCudaGetSm70Nvfp4ExpertTables(expertWeights, expertWeightCount, hidden, inter, gateWeights, downWeights, mapped)) {
         return false;
     }
 
@@ -4154,6 +4156,9 @@ bool TryFusedDecodeMoe(
             meta, counter, rows, hidden, inter, routeScale);
     }
 
+    const bool overlap = mapped && sm120SharedFp8 &&
+        fastq4::MappedExperts::prepareGate(mapped, static_cast<const int *>(indexOut.cudaData), rows);
+    if (mapped && !overlap) fastq4::MappedExperts::decode(mapped, static_cast<const int *>(indexOut.cudaData), rows);
     if (blockFp8) {
         Sm70HyperMixPeerBuffers peers{};
         const bool push = wantDirectPush && (reinterpret_cast<uintptr_t>(output.cudaData) & 15) == 0 &&
@@ -4236,6 +4241,7 @@ bool TryFusedDecodeMoe(
             meta, routedAct, sharedAct, rows, hidden, inter);
     }
 
+    if (overlap) fastq4::MappedExperts::waitDown();
     // Grouped down with weighted reduction and gated shared expert output.
     if (w2Ws) {
         const dim3 w2Grid(64, 5, 1);

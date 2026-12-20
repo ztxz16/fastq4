@@ -102,6 +102,15 @@ void Placement::apply() {
         if (limit <= reserved)
             throw std::invalid_argument("insufficient strict GPU budget for backbone and KV, reduce context, batch or chunk");
         localBudget = budget*16/17;
+        if (packedPrefill && peer < 0 && nvfp4 && batch == 1 && (externalDraft || !drafts)) {
+            // Keep an immutable, packed source for arbitrary replacements.
+            // Input embedding accesses are sparse even during verification.
+            routeCache = true;
+            keepFree = available - limit;
+            localBudget = 0;
+            fastllm::SetCudaEmbedding(false);
+            fastllm::SetCudaSlabMB(32);
+        }
         if (peer >= 0) {
             size_t freePeer, totalPeer;
             {

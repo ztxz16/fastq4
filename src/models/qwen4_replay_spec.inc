@@ -244,7 +244,9 @@
         --left;
         return true;
     }
-    int verify(int *out, int n) {
+    // Prompt tails already supply every input ID. They can use the same
+    // causal verification graph without proposing, sampling or rolling back.
+    Verification &runVerification(int n, const int *prompt) {
         const bool indexed = !qwen4::QsaFitsIndexBudget(position, n, m.indexerBudget);
         auto &b = verifyGraph[n][indexed].g ? verifyGraph[n][indexed] : verifyGraph[n][!indexed];
         auto &g = *b.g;
@@ -258,7 +260,7 @@
         in.history[1] = p2;
         int prev = p1, before = p2;
         for (int i=0; i<n; ++i) {
-            in.ids[i] = i ? proposed[i-1] : previousToken;
+            in.ids[i] = prompt ? prompt[i] : (i ? proposed[i-1] : previousToken);
             in.pos[i] = position+i;
             if (!g.usePinnedPle)
                 gather(in.ids[i], reinterpret_cast<float *>(verifyInput+1)+size_t(i)*m.pleEmbedDim, prev, before, row);
@@ -267,15 +269,45 @@
         in.meta[0]=position;
         in.meta[1]=n;
         copy(g.indirectSpecUpload.storage.cudaData,b.table.cudaData,b.table.GetBytes());
+        if (!history) {
+            if (!prompt) fail("missing verification history");
+            history = privateHistory.cudaData;
+            check(cudaMemsetAsync(history, 0, historyBytes, stream));
+        }
         copy(historyBackup.cudaData, history, historyBytes);
         copy(a.pleConvHistoryIn.cudaData, history, historyBytes);
-        if (!fastq4::saveVerifyState(b.layout)) fail("verification checkpoint");
+        if (!prompt && !fastq4::saveVerifyState(b.layout)) fail("verification checkpoint");
         upload(g.tokenUpload.storage.cudaData,in.ids,n*sizeof(int));
         upload(a.attention.positionIds.cudaData,in.pos,n*sizeof(float));
         upload(a.attention.decodeMeta.cudaData,in.meta,sizeof(in.meta));
         if (g.usePinnedPle) upload(g.pleHistoryUpload.storage.cudaData,in.history,sizeof(in.history));
         else upload(a.ple.cudaData, verifyInput+1, a.ple.GetBytes());
         if (!g.Replay()) fail("verification launch");
+        return b;
+    }
+    void commitVerification(Verification &b, int rows, int evaluated) {
+        auto &g = *b.g;
+        auto &a = *g.requests[0];
+        FastllmCudaQwen4LaunchLinearUpdates(b.updates, rows, nullptr, 0);
+        // Complete QSA groups have already been published by verification.
+        if (rows < evaluated && !fastq4::repairVerifyTail(b.layout, position, rows))
+            fail("verification tail repair");
+        auto *dst = static_cast<unsigned char *>(privateHistory.cudaData);
+        const size_t added = std::min(historyBytes, hiddenBytes * rows);
+        const size_t kept = historyBytes - added;
+        if (kept) copy(dst, static_cast<unsigned char *>(historyBackup.cudaData) + added, kept);
+        auto *norm = static_cast<unsigned char *>(a.attention.verification.pleNormalized.cudaData);
+        copy(dst + kept, norm + hiddenBytes * rows - added, added);
+        history = dst;
+        if (flash) appendFlash(g.dflashPreAllKv, position, rows);
+        else copy(target.cudaData, b.residual, rows * hiddenBytes);
+        for (int i = 0; i < rows; ++i) AdvancePLEHistory(verifyInput->ids[i], m.eosToken, p1, p2);
+        position += rows;
+        check(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+    int verify(int *out, int n) {
+        auto &b = runVerification(n, nullptr);
+        auto &g = *b.g;
         int matched = 0;
         committed = 0;
         const auto *logits = static_cast<const float *>(g.logits.cudaData);
@@ -293,23 +325,6 @@
             meanAccepted += (matched-meanAccepted) / std::min(rounds, 8);
         if (cutoff < 0) threshold = std::clamp(threshold +
                 (matched == n-1 ? -0.025f : matched == 0 ? 0.025f : 0.f), 0.05f, 0.7f);
-        if (left) {
-            FastllmCudaQwen4LaunchLinearUpdates(b.updates, committed, nullptr, 0);
-            // Complete QSA groups have already been published by verification.
-            if (committed < n && !fastq4::repairVerifyTail(b.layout,position,committed))
-                fail("verification tail repair");
-            auto *dst = static_cast<unsigned char *>(privateHistory.cudaData);
-            size_t added = std::min(historyBytes, hiddenBytes*committed);
-            size_t kept = historyBytes-added;
-            if (kept) copy(dst, static_cast<unsigned char *>(historyBackup.cudaData)+added, kept);
-            auto *norm = static_cast<unsigned char *>(a.attention.verification.pleNormalized.cudaData);
-            copy(dst+kept, norm+hiddenBytes*committed-added, added);
-            history = dst;
-            if (flash) appendFlash(g.dflashPreAllKv,position,committed);
-            else copy(target.cudaData, b.residual, committed * hiddenBytes);
-            for (int i=0; i<committed; ++i) AdvancePLEHistory(in.ids[i], m.eosToken, p1, p2);
-            position += committed;
-            check(cudaStreamSynchronize(stream));
-        }
+        if (left) commitVerification(b, committed, n);
         return committed ? committed : -1;
     }

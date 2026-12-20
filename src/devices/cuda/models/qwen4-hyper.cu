@@ -775,10 +775,10 @@ namespace {
 #endif
 
     __global__ void Qwen4HyperCombineFp32Vec4Kernel(
-            const float4 * __restrict__ hyperInput,
+            const float4 *hyperInput,
             const void * __restrict__ blockOutput, int blockType,
             const float * __restrict__ injection,
-            float4 * __restrict__ output,
+            float4 *output,
             uint64_t rows, int groups, int blockChannels4) {
         const uint64_t totalVecs = rows * uint64_t(blockChannels4);
         const uint64_t idx = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;

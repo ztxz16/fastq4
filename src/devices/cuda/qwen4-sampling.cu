@@ -1563,7 +1563,17 @@ bool FastllmCudaTopKFirstSampling(float *logits, float *temperatures,
 }
 
 #include "devices/cuda/fastllm-dflash-graph.h"
+#include "devices/cuda/mapped-experts.h"
+#include "devices/cuda/fastllm-fp8-block-batch.cuh"
 #include "fastllm-dflash-selector.cuh"
+
+void FastQ4DraftHead(const void *input, const void *weight, const void *scales,
+                     void *scores, int rows, int vocab, const FastllmDFlashSelection *selection) {
+    fastllm::fp8block::BlockFp8MmaBatch<8, 4, true><<<(vocab+15)/16, 128, 0, cudaStreamPerThread>>>(
+        static_cast<const __nv_bfloat16 *>(input), static_cast<const uint8_t *>(weight),
+        static_cast<const float *>(scales), nullptr, static_cast<__nv_bfloat16 *>(scores),
+        rows, 2048, vocab, 128, 128, &selection->tiles);
+}
 
 __global__ void FastllmDFlashScatterDraftProbsKernel(
         float *draftProbs, const int *candidateIds,

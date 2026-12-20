@@ -1,4 +1,5 @@
 #include "models/qwen4_prefill_capture.h"
+#include "devices/cuda/mapped-experts.h"
 // SM89/SM120 Qwen4 GDN. Adapted from Basalt v0.7.0 gdn_prompt.cu (MIT) and Infernix
 // (Apache-2.0). License texts and attribution are in third_party/basalt_i8.
 // Each CTA carries its FP32 state across 16-token chunks. The grouped FP16 Q/K,
@@ -600,7 +601,7 @@ __global__ void __launch_bounds__(7 * 32, 1) gdn_chunk_kernel_3way(float* __rest
                                                                    const float* __restrict__ conv_w,
                                                                    const QkChunkT<In>* __restrict__ qk,
                                                                    const Control* __restrict__ ctl,
-                                                                   In* __restrict__ y, int T) {
+                                                                   In* __restrict__ y, int T, int segStart = 0) {
     constexpr int MaxDV = 48;
     constexpr int MaxNC = 6;
     extern __shared__ __align__(16) unsigned char backing[];
@@ -622,8 +623,9 @@ __global__ void __launch_bounds__(7 * 32, 1) gdn_chunk_kernel_3way(float* __rest
 #endif
     }
     __syncthreads();
-    if (warp == MaxNC) produce_var<In, HV, MaxDV, HK_T>(sm, qkv, qk, ctl, head, vstart, dv, chunks, T, lane);
-    else if (warp < nc) consume<In, HV, MaxDV, ST, HK_T>(sm, state, hist, qkv, conv_w, y, head, vstart, chunks, T, warp, lane);
+    if (warp == MaxNC) produce_var<In, HV, MaxDV, HK_T>(sm, qkv + int64_t(segStart) * conv_channels_kh<HK_T, HV>(),
+        qk, ctl, head, vstart, dv, chunks, T, lane);
+    else if (warp < nc) consume<In, HV, MaxDV, ST, HK_T>(sm, state, hist, qkv, conv_w, y, head, vstart, chunks, T, warp, lane, segStart);
 }
 
 constexpr int valueHeads = 32;
@@ -1140,7 +1142,9 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
         }
     }
 
-    if (arch == 89 && mode == 32 && !fuseOutProj) {
+    const bool compact = mode == 48 && tokens > 2048 &&
+        fastllm::FastQ4FixedPrefillCapture() && fastq4::MappedExperts::active();
+    if (compact || (arch == 89 && mode == 32 && !fuseOutProj)) {
         constexpr int kSm89SegTokens = 2048; // multiple of CK=16; 41 MiB working set fits in 72 MiB SM89 L2
         const int segCap = std::min(tokens, kSm89SegTokens);
         const size_t segChunksCap = (size_t(segCap) + CK - 1) / CK;
@@ -1161,7 +1165,16 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
                 gdn_prepare_kernel<half, valueHeads><<<HK * sChunks, NTH, 0, stream>>>(
                     previous, input, convWeights, static_cast<const half *>(decay.cudaData),
                     static_cast<const half *>(beta.cudaData), 1e-6f, sT, qk, control, sStart);
-                if (deepRing) {
+                if (compact) {
+                    gdn_chunk_kernel_3way<half, valueHeads><<<valueHeads * 3, 7 * 32, sizeof(ChunkShared<half, 48>), stream>>>(
+                        static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, sT, sStart);
+                    if (fuseOutProj) {
+                        NormalizeAndGateQuantFp8<<<sT, 256, 0, stream>>>(core, static_cast<const half *>(z.cudaData),
+                            static_cast<const float *>(norm.cudaData), eps, static_cast<uint8_t *>(quantPtr), scalesPtr,
+                            tokens, tiledOutput, sStart);
+                        continue;
+                    }
+                } else if (deepRing) {
                     gdn_chunk_kernel<half, valueHeads, 32, 7><<<valueHeads * 4, 5 * 32, sizeof(ChunkShared<half, 32, 7>), stream>>>(
                         static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, sT, sStart);
                 } else {
@@ -1172,8 +1185,16 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
                     core, static_cast<const half *>(z.cudaData), static_cast<const float *>(norm.cudaData),
                     eps, static_cast<half *>(output.cudaData), tiledOutput, sStart);
             }
+            if (compact && fuseOutProj) {
+                // State is carried between aligned segments in FP32. The
+                // convolution history advances only after the complete pass.
+                AssertInFastLLM(FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                    quantPtr, scalesPtr, *fusedOutProjWeight, *fusedOutProjOut, tokens, hidden, outFeatures),
+                    "Qwen4 segmented GDN projection failed.");
+                *fusedOutProjDone = true;
+            }
             SaveConvHistory<<<(channels + 255) / 256, 256, 0, stream>>>(input, convState, tokens);
-            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN SM89 segmented prefill failed.");
+            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN segmented prefill failed.");
             return true;
         }
     }

@@ -907,7 +907,11 @@ bool cuda::nvfp4_tma_moe::TryPackedPrefill(const Data &input, const Data &ids, c
     p.sharedGate = gate ? gate->cudaData : nullptr;
     p.output = static_cast<float *>(output.cudaData);
     p.stream = cudaStreamPerThread;
-    return ExecutePackedPrefill(p, table->gateWeights, table->downWeights, workspace);
+    auto **gatePtrs = table->mapped ? fastq4::MappedExperts::prefill(table->mapped, p.indices, p.batch)
+                                    : table->gateWeights;
+    bool ok = ExecutePackedPrefill(p, gatePtrs, gatePtrs + table->experts, workspace);
+    if (table->mapped) fastq4::finishExpertPrompt(table->mapped);
+    return ok;
 }
 #endif
 
@@ -993,6 +997,7 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
     auto *p = static_cast<half *>(projected.cudaData);
     int *positions = nullptr;
     const bool isE4M3 = (table->weightType == NVFP4_BLOCK_16_S884_E4M3);
+    if (table->mapped && top == 8) fastq4::MappedExperts::decode(table->mapped, ids, rows);
     if (indexed) {
         const dim3 gateGrid(inter / 32, 1, routes), downGrid(hidden / 32, 1, routes);
         if (isE4M3) {
@@ -1400,12 +1405,13 @@ bool FastllmCudaTrySm70DecodeAddShared(const fastllm::Data &input, const fastllm
 }
 
 bool FastllmCudaGetSm70Nvfp4ExpertTables(fastllm::Data **weights, int count, int hidden, int inter,
-                                         uint8_t **&gateWeights, uint8_t **&downWeights) {
+                                         uint8_t **&gateWeights, uint8_t **&downWeights, fastq4::MappedExperts::Layer *&mapped) {
     FastllmMoeNVFP4ExpertTable *table = nullptr;
     if (!FastllmGetMoeNVFP4ExpertTable(weights, count, hidden, inter, table, true) ||
         !table || !table->gateWeights || !table->downWeights) {
         return false;
     }
+    mapped = table->mapped;
     gateWeights = table->gateWeights;
     downWeights = table->downWeights;
     return true;

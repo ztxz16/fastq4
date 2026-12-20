@@ -7,7 +7,22 @@
     int flashStride = 0, flashBlock = 0, flashTopK = 0;
     size_t packetBytes = 0;
     float meanAccepted = 0.f;
-    Data flashCandidates;
+    Data flashCandidates, flashMask;
+    unsigned *hostMask = nullptr;
+    bool maskDraft = false;
+    void prepareDraftMask(const std::vector<int> &prompt) {
+        // Limit only adaptive, sampled proposals. Include complete vocabulary
+        // tiles for the prompt in every language. Verification remains dense.
+        maskDraft = hostMask && cutoff < 0 && useFlashRejection();
+        if (!maskDraft) return;
+        const size_t words = flashMask.GetBytes() / sizeof(unsigned);
+        std::fill_n(hostMask, words, 0u);
+        std::fill_n(hostMask, std::min<size_t>(words, 128), ~0u);
+        for (int token : prompt) hostMask[token / 512] |= 1u << ((token / 16) % 32);
+        hostMask[words-1] = ~0u;
+        check(cudaMemcpyAsync(flashMask.cudaData, hostMask, flashMask.GetBytes(),
+                              cudaMemcpyHostToDevice, cudaStreamPerThread));
+    }
     using Candidates = fastq4::VerifyCandidates;
     Candidates *hostCandidates = nullptr;
     FastllmDFlashKvView caches[5]{};
@@ -39,7 +54,7 @@
             for (auto &plane : flashCache[l]) reserveBytes(plane, perCache);
             caches[l] = {flashCache[l][0].cudaData, flashCache[l][1].cudaData, flashStride, flashStride, 0};
         }
-        reserveBytes(flashRows, sizeof(FastllmDFlashAcceptedRow) * 4096);
+        reserveBytes(flashRows, sizeof(FastllmDFlashAcceptedRow) * 8192);
         reserveBytes(flashViews, sizeof(caches));
         check(cudaMemcpy(flashViews.cudaData,caches,sizeof(caches),cudaMemcpyHostToDevice));
         packetBytes = sizeof(caches) + 2*flashBlock*sizeof(float) + sizeof(FastllmDFlashSelection);
@@ -51,7 +66,7 @@
         hostCandidates = new (flashInput+offset) Candidates{};
     }
     void appendFlash(Data &projected, int start, int n) {
-        if (n < 1 || n > 4096 || !projected.cudaData || projected.dataType != BFLOAT16 ||
+        if (n < 1 || n > 8192 || !projected.cudaData || projected.dataType != BFLOAT16 ||
             std::max<size_t>(projected.GetBytes(), projected.expansionBytes) < size_t(n)*10*flash->dflashKvHeads*128*2) fail("invalid DFlash2 projection");
         auto *rows = reinterpret_cast<FastllmDFlashAcceptedRow *>(flashInput);
         for (int i=0; i<n; ++i) rows[i]={i,0,start+i,start+i};
@@ -106,6 +121,8 @@
         // requested block size, and high agreement can grow back to it.
         if (cutoff < 0 && useFlashRejection() && rounds >= 6 && meanAccepted < 1.6f)
             count = std::min(count, 5);
+        if (mapped && cutoff < 0 && useFlashRejection() && rounds >= 4 && meanAccepted < 1.5f)
+            count = std::min(count, 3);
         ++rounds;
         pending = 0;
         auto stream = cudaStreamPerThread;
@@ -129,6 +146,8 @@
         selection.probabilities = reinterpret_cast<float *>(selection.candidateIds + drafts*flashTopK);
         selection.vocab = vocab;
         selection.anchor = previousToken;
+        if (maskDraft && (hostMask[previousToken / 512] & (1u << ((previousToken / 16) % 32))))
+            selection.tiles = static_cast<const unsigned *>(flashMask.cudaData);
         if (useFlashRejection()) {
             selection.temperature = config.temperature;
             for (int i=0; i<drafts; ++i) selection.uniforms[i] = uniformDraw();

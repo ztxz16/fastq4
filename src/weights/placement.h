@@ -16,6 +16,9 @@ struct Placement {
     uint64_t localBudget = 0, mapped = 0;
     // Returns the final CPU write address or nullptr for a CUDA upload.
     void *place(uint64_t bytes, void *&deviceAddress);
+    // A strict replay cache is sized after graph and KV allocations.
+    bool packedPrefill = false, routeCache = false;
+    uint64_t keepFree = 0;
     bool automatic = false;
     bool nvfp4 = false;
     bool hybrid = false;

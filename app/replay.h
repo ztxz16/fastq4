@@ -11,5 +11,5 @@ struct Replay {
     virtual void cancel(int handle) = 0;
     virtual int fetch(int handle, int *, int capacity, int *) = 0;
 };
-std::unique_ptr<Replay> prepareReplay(fastllm::Qwen4ExpModel &, int rows, int chunk, int slots, bool prefix, int drafts, float threshold);
+std::unique_ptr<Replay> prepareReplay(fastllm::Qwen4ExpModel &, int rows, int chunk, int slots, bool prefix, int drafts, float threshold, bool variable);
 }

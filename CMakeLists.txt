@@ -233,6 +233,12 @@ if(FASTQ4_TESTS)
         add_test(NAME ${test} COMMAND test_${test})
     endforeach()
     target_link_libraries(test_memory PRIVATE CUDA::cuda_driver)
+    add_executable(test_mapped_experts tests/mapped-experts.cu)
+    target_compile_options(test_mapped_experts PRIVATE -O2 --default-stream=per-thread
+        --generate-code=arch=compute_${arch},code=sm_${arch})
+    target_link_libraries(test_mapped_experts PRIVATE fastq4core)
+    add_test(NAME mapped-experts COMMAND test_mapped_experts)
+    set_tests_properties(mapped-experts PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
     set_tests_properties(packing verify PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 

@@ -1,4 +1,5 @@
 #include "models/qwen4_prefill_capture.h"
+#include "devices/cuda/mapped-experts.h"
 #include "../../app/memory.h"
 #include "qwen_dflash_runtime.h"
 #include <random>
@@ -12743,7 +12744,19 @@ namespace fastllm {
                     if (embPtr->dataType != DataType::FLOAT32) {
                         ToDataType(*embPtr, DataType::FLOAT32);
                     }
-                    RunPLEProjection(*embPtr, *hiddenStates, *requestState, pleOutput, nullptr);
+                    if (f.fixedPrefill && fastq4::MappedExperts::active() &&
+                            hiddenStates->dims[1] > qwen4::HyperPrefillTileRows) {
+                        const int n = hiddenStates->dims[1];
+                        for (int i=0; i<n; i+=qwen4::HyperPrefillTileRows) {
+                            int count = std::min(qwen4::HyperPrefillTileRows,n-i);
+                            Data x, h, tile;
+                            Qwen4BatchView(x,*embPtr,i,count);
+                            Qwen4BatchView(h,*hiddenStates,i,count);
+                            RunPLEProjection(x,h,*requestState,tile,nullptr);
+                            AddTo(h,tile);
+                        }
+                        pleAddedInplace = true;
+                    } else RunPLEProjection(*embPtr, *hiddenStates, *requestState, pleOutput, nullptr);
                 }
                 if (consumedAsyncPle) {
                     f.pleAsyncEmbedding.FreeSpace();
@@ -13187,9 +13200,15 @@ namespace fastllm {
             const bool compact = !f.targetMultiHidden && !f.prefill && Qwen4CompactTpPrefill(rows);
             const bool recycle = !f.verificationCapture && (compact || rows >= 32768) && Qwen4ReusePrefillWorkspace(rows);
             if (compact && recycle) ReleasePrefillTemporary(f.layerData->mlpInput);
-            HyperCombine(*hiddenStates, mlpOutput, mlpInjection,
-                         *nextHiddenStates);
-            std::swap(hiddenStates, nextHiddenStates);
+            // Before PLE the old residual has no remaining consumers. Each
+            // vector belongs to one lane, so combine directly into its owner.
+            if (!(f.fixedPrefill && fastq4::MappedExperts::active() &&
+                    hiddenStates->dataType == FLOAT32 && mlpInjection.dataType == FLOAT32 &&
+                    mlpOutput.dataType == FLOAT32 && !hiddenStates->isFake && !hiddenStates->cudaDataBorrowed &&
+                    FastllmCudaQwen4HyperCombine(*hiddenStates, mlpOutput, mlpInjection, *hiddenStates, hcCount))) {
+                HyperCombine(*hiddenStates, mlpOutput, mlpInjection, *nextHiddenStates);
+                std::swap(hiddenStates, nextHiddenStates);
+            }
             if (recycle &&
                 (nextHiddenStates == &f.hiddenBuffers[0] || nextHiddenStates == &f.hiddenBuffers[1]) &&
                 !nextHiddenStates->cudaDataBorrowed)
@@ -14947,7 +14966,12 @@ static thread_local bool strictFlashTail = false;
                     : (dflash ? dflash->Lookahead() : 0);
                 const int steps = std::min(2 * (drafts + 1), std::max(0, context - 1));
                 const int sampleSteps = std::min(2 * (std::max(drafts, dflashLookahead) + 1), std::max(0, context - 1));
-                const int length = std::max(1, std::min(GetChunkedPrefillSize(), context - steps));
+                // Fixed strict prefill probes, captures and replays the full
+                // requested width below. Keep this eager weight/KV warmup
+                // small to avoid retaining large buffers in decode graphs.
+                const int warmRows = fastq4::MappedExperts::active() ?
+                    std::min(GetChunkedPrefillSize(), 512) : GetChunkedPrefillSize();
+                const int length = std::max(1, std::min(warmRows, context - steps));
                 std::printf("[Fastllm] Qwen4-Exp runtime warmup: prefill %d tokens, decode %d steps, MTP %d.\n",
                     length, steps, drafts);
                 std::fflush(stdout);

@@ -1,4 +1,5 @@
 #include "fastllm-nvfp4-s884-prefill.h"
+#include "mapped-experts.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 
@@ -1415,6 +1416,10 @@ bool ExecutePackedPrefill(const PrefillParams &p, const uint8_t *const *gate, co
     WorkspaceView ws;
     const int routes = std::min(p.batch, kMaxSliceBatch) * p.topk;
     const size_t bytes = ws.Layout(nullptr, routes);
+    if (void *storage = fastq4::MappedExperts::workspace(bytes)) {
+        ws.Layout(storage, routes);
+        return EnqueuePrefill<true>(p, ws, gate, down);
+    }
     if (workspace.expansionSize && (workspace.dataType != INT8 || !workspace.cudaData ||
         workspace.dataDeviceIds.size() != 1 || workspace.dataDeviceIds[0] != p.device)) workspace.FreeSpace();
     workspace.dataDevice = CUDA;

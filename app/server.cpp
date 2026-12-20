@@ -425,10 +425,7 @@ int strictService(const Options &o) {
     close(sockets[1]);
     Socket channel(sockets[0]);
     Plan plan = o.plan;
-    // Moderately sized windows also help requests far shorter than --chunk.
-    plan.prefillRows = std::min(plan.context, std::min(plan.chunk, 256) * 8);
-    plan.chunk = std::min(plan.chunk, 256);
-    auto *engine = new Engine(plan);
+    auto *engine = new Engine(plan, true);
     std::vector<int> input(plan.context);
     engine->warm();
     std::fprintf(stderr, "fastq4 strict inference pid=%d HTTP frontend pid=%d (unsealed)\n", int(parent), int(pid));

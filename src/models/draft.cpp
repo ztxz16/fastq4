@@ -46,6 +46,8 @@
 #include "models/qwen3_cuda_common.h"
 #include "devices/cuda/fastllm-cuda-gdn.h"
 #include "devices/cuda/fastllm-dflash-graph.h"
+#include "devices/cuda/mapped-experts.h"
+#include <cuda_runtime_api.h>
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
@@ -1583,6 +1585,11 @@ namespace fastllm {
             if (deferredTpLinearWeights.count(name) != 0) {
                 return;
             }
+            // A temporary BF16 gate/up is four times larger than its packed
+            // replacement. Do not let a graph pin this oversized upload buffer.
+            if (fastq4::MappedExperts::active() && !it->second.cudaData &&
+                    it->second.dataType == BFLOAT16 && name.find(".mlp.gateup_proj.") != std::string::npos)
+                it->second.directMemory = true;
             it->second.ToDevice(DataDevice::CUDA, {device}, true);
             if (it->second.dataType == FP8_E4M3 && Qwen35DFlashMlpDown(it->second))
                 FastllmCudaPrepareFp8MarlinWideLinear(it->second);
@@ -1799,7 +1806,13 @@ namespace fastllm {
                 dflashNvfp4DraftLmHead.ToDevice(DataDevice::CUDA, {device}, true);
                 Qwen35PrepareDraftNvfp4Layout(dflashNvfp4DraftLmHead, device);
             }
-            if (dflashNvfp4DraftLmHead.dims.empty() && supported(head) &&
+            // Strict mixed inference reuses the resident FP8 target head for
+            // full-vocabulary proposals. Rejection uses the probabilities from that head.
+            const bool sharedHead = fastq4::MappedExperts::active() && !std::getenv("FASTLLM_DRAFT_QUANT") &&
+                head.dataType == DataType::FP8_E4M3 && !head.multiDeviceData && head.dims.size() == 2 &&
+                FastllmCudaCutlassCanLinearFP8E4M3Block128(head, DataType::BFLOAT16,
+                    std::max(8,dflashCheckpointBlockSize), head.dims[1], head.dims[0]);
+            if (!sharedHead && dflashNvfp4DraftLmHead.dims.empty() && supported(head) &&
                 (head.dataType != DataType::DATA_GGUF_FORMAT || dflashDraftTokenIds.empty())) {
                 const bool converted = Qwen35CopyOrQuantizeDraftHead(
                     head, dflashNvfp4DraftLmHead);
@@ -2439,7 +2452,7 @@ namespace fastllm {
             Data &scComb, Data &scProj, Data &scProjBf16,
             Data &scCtx, Data &scHalf, Data &scAllKvFp16,
             Data &outAllKv) {
-        if (rows <= 0 || rows > 4096 || dflashTargetLayerIds.empty()) return false;
+        if (rows <= 0 || rows > 8192 || dflashTargetLayerIds.empty()) return false;
         PrepareDFlashWeightsForDevice(device);
         PrepareDFlashRotary(device);
         auto fcIt = weight.weight.find("dflash.fc.weight");
@@ -2512,7 +2525,7 @@ namespace fastllm {
             Data &scCtx, Data &scHalf, Data &scAllKvFp16,
             Data &outAllKv,
             bool tp4FcSharded) {
-        if (rows <= 0 || rows > 4096 || features.size() != dflashTargetLayerIds.size()) return false;
+        if (rows <= 0 || rows > 8192 || features.size() != dflashTargetLayerIds.size()) return false;
         auto fcIt = weight.weight.find("dflash.fc.weight");
         auto normIt = weight.weight.find("dflash.hidden_norm.weight");
         auto allKvIt = weight.weight.find("dflash.all_kv.weight");
@@ -3744,7 +3757,7 @@ namespace fastllm {
         std::thread::id batchDraftThread;
         bool triedSelectorBooks = false;
         bool ownsSelectorBooks = true;
-        void *selectorBooks = nullptr;
+        void *selectorBooks = nullptr, *pinnedBooks = nullptr;
         size_t bookBytes = 0;
         Data transitionScores, batchResults;
         std::shared_ptr<Qwen35DFlashBatchReadback> readback;
@@ -3770,6 +3783,21 @@ namespace fastllm {
                 return;
             }
             bookBytes = pred.GetBytes();
+            if (fastq4::MappedExperts::active()) {
+                // Sparse transition scores read only the proposed token rows.
+                // Leave full selector precision in a single immutable host slab.
+                if (cudaHostAlloc(&pinnedBooks, 2*bookBytes, cudaHostAllocMapped) == cudaSuccess) {
+                    if (cudaHostGetDevicePointer(&selectorBooks, pinnedBooks, 0) == cudaSuccess) {
+                        std::memcpy(pinnedBooks, pred.cpuData, bookBytes);
+                        std::memcpy(static_cast<uint8_t *>(pinnedBooks)+bookBytes, succ.cpuData, bookBytes);
+                        if (activeRows > 1) PrepareTransitionScores(1, activeRows-1, k);
+                        return;
+                    }
+                    cudaFreeHost(pinnedBooks);
+                    pinnedBooks = nullptr;
+                }
+                cudaGetLastError();
+            }
             uint64_t free = 0, total = 0;
             if (!FastllmCudaGetMemoryInfo(device, free, total) ||
                 double(free) < 2 * bookBytes + double(128ULL << 20)) {
@@ -3815,7 +3843,8 @@ namespace fastllm {
             tokenIds.FreeSpace(); kvViews.FreeSpace(); attentionScratch.FreeSpace();
             candidates.FreeSpace(); selector.FreeSpace(); headFp16.FreeSpace();
             transitionScores.FreeSpace();
-            if (selectorBooks && ownsSelectorBooks) FastllmCudaDirectFree(selectorBooks);
+            if (pinnedBooks) cudaFreeHost(pinnedBooks);
+            else if (selectorBooks && ownsSelectorBooks) FastllmCudaDirectFree(selectorBooks);
             FastllmCudaSetDevice(previous);
         }
     };
@@ -6689,8 +6718,26 @@ namespace fastllm {
             // The exact FP16 projection remains available when draft quantization is off.
             const bool hasDraftHead = FastllmCudaRuntimeArch() == 120 && !dflashNvfp4DraftLmHead.dims.empty() &&
                 dflashNvfp4DraftLmHead.cudaData && draftQuantMode != "off";
-            if (hasDraftHead || useShortlist || !books ||
-                !books->Project(slotHidden, DFlashLmHead(), fullLogits, true)) {
+            auto &target = DFlashLmHead();
+            const int columns = target.dims.size() == 2 ? target.dims[0] : 0;
+            if (graph && books && batch == 1 && !hasDraftHead && !useShortlist &&
+                    fastq4::MappedExperts::active() && !std::getenv("FASTLLM_DRAFT_QUANT") &&
+                    slotHidden.dataType == BFLOAT16 && totalLmHeadRows > 4 && totalLmHeadRows <= 8 &&
+                    slotHidden.dims.back() == 2048 && target.dataType == FP8_E4M3 &&
+                    target.blockK == 128 && target.blockM == 128 && !target.IsRepacked &&
+                    target.cudaData && columns > 0 && columns == int(books->bookBytes / (2 * dflashSelectorRank)) && target.dims[1] == 2048 &&
+                    !target.extraCudaData.empty() && target.extraCudaData[0]) {
+                ::fastllm::Qwen3CudaPrepareLocalOutput(fullLogits, device);
+                fullLogits.dataType = BFLOAT16;
+                fullLogits.UpdateUnitSize();
+                fullLogits.Resize({totalLmHeadRows, columns});
+                fullLogits.Allocate(false);
+                auto *selection = reinterpret_cast<const FastllmDFlashSelection *>(
+                    static_cast<uint8_t *>(graph->kvViews.cudaData) + selectionOffset);
+                FastQ4DraftHead(slotHidden.cudaData, target.cudaData, target.extraCudaData[0],
+                                fullLogits.cudaData, totalLmHeadRows, columns, selection);
+            } else if (hasDraftHead || useShortlist || !books ||
+                !books->Project(slotHidden, target, fullLogits, true)) {
                 RunDFlashLmHead(device, slotHidden, DFlashLmHead(), *GetEmptyData(), fullLogits, useShortlist);
             }
             fullLogits.Reshape(
