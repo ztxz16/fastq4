@@ -131,8 +131,6 @@ namespace fastllm {
         };
     };
 
-    class MimoToolGrammar;
-
     struct ThinkingTokens;
 
     struct GenerationConfig {
@@ -154,8 +152,6 @@ namespace fastllm {
         bool enable_hash_id = false; // 给会话添加hash id
         bool add_special_tokens = true; // prompt添加special tokens（chatglm模型生效）
         std::multiset <int> stop_token_ids;
-        std::shared_ptr<MimoToolGrammar> tool_call_grammar;
-        int tool_call_grammar_state = 0;
         std::shared_ptr<const std::vector<uint32_t>> tool_call_token_mask;
         bool AllowsToolToken(int token) const {
             if (token < 0) return false;

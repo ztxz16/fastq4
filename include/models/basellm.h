@@ -37,7 +37,6 @@ namespace fastllm {
     };
 
     class basellm;
-    class MimoToolVocabulary;
     struct ResponseContext;
 
     struct PDPrefillPagePlan {
@@ -763,9 +762,6 @@ namespace fastllm {
 
         void PrepareToolCallConstraint(GenerationConfig &generationConfig);
         void AdvanceToolCallConstraintText(std::string &text, int tokenId);
-        void AdvanceToolCallGrammar(GenerationConfig &config, int tokenId);
-        std::once_flag toolConstraintVocabularyOnce;
-        std::shared_ptr<const MimoToolVocabulary> toolConstraintVocabulary;
 
         virtual void UpdateToolCallConstraintState(ResponseContext *context, int tokenId);
 

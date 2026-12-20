@@ -4,7 +4,6 @@
 
 #include "basellm.h"
 #include "parallel/model.h"
-#include "models/mimo_tool_grammar.h"
 #include "devices/disk/diskdevice.h"
 #include "utils.h"
 #include "utils/cuda_cache_budget.h"
@@ -712,38 +711,12 @@ namespace fastllm {
     }
 
     void basellm::PrepareToolCallConstraint(ResponseContext *context, GenerationConfig &generationConfig) {
-        if (context) generationConfig.tool_call_grammar_state = context->generationConfig.tool_call_grammar_state;
         generationConfig.tool_call_generated_text = context ? context->toolCallConstraintGeneratedText : "";
         PrepareToolCallConstraint(generationConfig);
     }
 
     void basellm::PrepareToolCallConstraint(GenerationConfig &generationConfig) {
         generationConfig.tool_call_allowed_token_ids.clear();
-        if (generationConfig.tool_call_grammar) {
-            std::call_once(toolConstraintVocabularyOnce, [&] {
-                AssertInFastLLM(!weight.tokenizer.tokenToStringDict.empty(),
-                    "MiMo tool grammar requires a native tokenizer vocabulary.");
-                auto tokens = std::make_shared<std::vector<std::string>>();
-                for (const auto &entry : weight.tokenizer.tokenToStringDict) {
-                    if (entry.first < 0) continue;
-                    if ((int)tokens->size() <= entry.first) tokens->resize(entry.first + 1);
-                    (*tokens)[entry.first] = weight.tokenizer.DecodeTokens({entry.first});
-                }
-                // The output head can be padded beyond the tokenizer vocabulary.
-                // Empty entries stay forbidden, but the bitset must cover all logits.
-                auto head = weight.weight.find("lm_head.weight");
-                if (head != weight.weight.end() && !head->second.dims.empty())
-                    tokens->resize(std::max(tokens->size(), (size_t)head->second.dims[0]));
-                toolConstraintVocabulary = std::make_shared<MimoToolVocabulary>(std::move(tokens));
-            });
-            std::set<int> stops(eos_token_ids.begin(), eos_token_ids.end());
-            stops.insert(eos_token_id);
-            stops.insert(generationConfig.stop_token_ids.begin(), generationConfig.stop_token_ids.end());
-            generationConfig.tool_call_grammar->Bind(toolConstraintVocabulary, stops);
-            generationConfig.tool_call_token_mask = generationConfig.tool_call_grammar->Mask(
-                generationConfig.tool_call_grammar_state);
-            return;
-        }
         if (!generationConfig.tool_call_name_constraint_enabled &&
             !generationConfig.tool_call_parameter_name_constraint_enabled) {
             return;
@@ -829,13 +802,6 @@ namespace fastllm {
         generationConfig.tool_call_allowed_token_ids = std::move(allowedIds);
     }
 
-    void basellm::AdvanceToolCallGrammar(GenerationConfig &config, int tokenId) {
-        config.tool_call_grammar_state = config.tool_call_grammar->AdvanceToken(
-            config.tool_call_grammar_state, tokenId);
-        AssertInFastLLM(config.tool_call_grammar_state >= 0, "Invalid MiMo tool grammar transition.");
-        config.tool_call_token_mask.reset();
-    }
-
     bool basellm::CommitGeneratedToken(ResponseContext &ctx, int token, int maxTotalLens) {
         if (token == eos_token_id || eos_token_ids.count(token) || ctx.generationConfig.stop_token_ids.count(token)) {
             ctx.isEnding = true;
@@ -860,10 +826,6 @@ namespace fastllm {
 
     void basellm::UpdateToolCallConstraintState(ResponseContext *context, int tokenId) {
         if (context) AdvanceThinking(context->generationConfig, tokenId);
-        if (context && context->generationConfig.tool_call_grammar && tokenId >= 0) {
-            AdvanceToolCallGrammar(context->generationConfig, tokenId);
-            return;
-        }
         if (context == nullptr ||
             (!context->generationConfig.tool_call_name_constraint_enabled &&
              !context->generationConfig.tool_call_parameter_name_constraint_enabled) ||
@@ -3311,12 +3273,6 @@ namespace fastllm {
             if (c->isAbort || (!first && c->NeedsPrefill()) || c->currentTokens.size() != 1 ||
                 c->generationConfig.thinking || c->generationConfig.NeedsTokenHistory() || c->generationConfig.output_logits ||
                 !c->multimodalInput.empty() || c->HasPendingPD()) return false;
-            // Bind the first grammar state before the sampler compiles it. Use
-            // a copy just as the ordinary scheduler does for per-step masks.
-            if (first && c->generationConfig.tool_call_grammar) {
-                auto config = c->generationConfig;
-                PrepareToolCallConstraint(c, config);
-            }
             contexts.push_back(c);
         }
         if (contexts.empty() || contexts.size() > (size_t)batchLimit) return false;
