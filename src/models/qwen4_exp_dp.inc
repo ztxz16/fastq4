@@ -8,20 +8,11 @@
             throw std::invalid_argument("Qwen4 attention DP2 requires two GPU EP ranks before warmup");
         if (kvMemConfig.enabled || GetKVCacheInCPU())
             throw std::invalid_argument("Qwen4 attention DP2 requires device-local KV");
-        const char *dspark = std::getenv("FASTLLM_DSPARK_MODEL_PATH");
-        if (Qwen4MtpDraftsPerStep() > 0 || (dspark && *dspark) || Qwen4EnvInt("FASTLLM_DSPARK_TOKENS", 0) > 0)
+        if (engineOptions.mtp > 0)
             throw std::invalid_argument("Qwen4 attention DP2 supports ordinary or DFlash2 decoding only");
         if (saveHistoryChat) throw std::invalid_argument("History caching is not supported with Qwen4 attention DP2");
-        if (const char *flag = std::getenv("FASTLLM_PREFIX_CACHE")) {
-            std::string value(flag);
-            const auto start = value.find_first_not_of(" \t\r\n");
-            if (start != std::string::npos) {
-                value = value.substr(start, value.find_last_not_of(" \t\r\n") - start + 1);
-                std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
-                if (value != "0" && value != "false" && value != "off" && value != "no")
-                    throw std::invalid_argument("Prefix cache is not supported with Qwen4 attention DP2");
-            }
-        }
+        if (engineOptions.prefix)
+            throw std::invalid_argument("Prefix cache is not supported with Qwen4 attention DP2");
         threadTpState->attentionDp2 = true;
     }
 

@@ -38,15 +38,12 @@ namespace fastllm {
 
         bool activateNuma = false;
         int numaThreads = -1;
-        int numas = -1;
         bool cudaSync = false;
-        bool printLogits = false;
         bool printProfile = false;
         bool skipWarmup = false;
         bool cudaGraph = false;
         bool cudaMemCheck = false;
         bool useFusedTransferAttn = true;
-        bool useFusedGdnPrefill = true;
     };
 
     const FastllmEnv &GetFastllmEnv();

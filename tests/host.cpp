@@ -9,10 +9,28 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 
 using namespace fastllm;
 namespace fastq4 {
 void configureExpertPlacement(const Plan &, const std::map<std::string,int> &, const std::string &);
+}
+static void testDraftThreshold() {
+    fastq4::Plan plan;
+    assert(plan.draftThreshold() == 0.f);
+    plan.min_p = "auto";
+    assert(plan.draftThreshold() == -1.f);
+    plan.min_p = "0.45";
+    assert(plan.draftThreshold() == 0.45f);
+    plan.min_p = "1";
+    assert(plan.draftThreshold() == 1.f);
+    for (const char *bad : {"", "nan", "inf", "-0.01", "1.1", "0.2tail"}) {
+        plan.min_p = bad;
+        try {
+            plan.draftThreshold();
+            assert(false);
+        } catch (const std::invalid_argument &) {}
+    }
 }
 static void testPlacement() {
     fastq4::Plan plan;
@@ -48,6 +66,7 @@ int main() {
     alignas(CudaWorkspace) static unsigned char storage[sizeof(CudaWorkspace)];
     static auto *workspace = new (storage) CudaWorkspace(0, {{backing,sizeof(backing)}}, []{});
     dies("CUDA workspace", []{sink = workspace->Allocate(128);});
+    testDraftThreshold();
     testPlacement();
     SetThreads(8);
     std::vector<std::unique_ptr<Data>> buffers;

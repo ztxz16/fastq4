@@ -155,7 +155,7 @@ Options parse(int argc, char **argv) {
         else if (k == "--mtp") p.mtp = integer(0, 8);
         else if (k == "--draft-min-p") p.min_p = value();
         else if (k == "--dflash") p.draft = value();
-        else if (k == "--block") p.block = integer(1, 128);
+        else if (k == "--block") p.block = integer(2, 128);
         else if (k == "--mtp-file") p.mtp_file = value();
         else if (k == "--vision") p.vision = value();
         else if (k == "--tokenizer") p.tokenizer = value();
@@ -215,11 +215,7 @@ Options parse(int argc, char **argv) {
     if (p.dp > 1 && (!pictures.empty() || p.mtp || p.resident || p.prefix || p.patches || p.moe != "cuda:0"))
         throw std::invalid_argument("DP2 needs GPU experts, local KV and text-only ordinary or DFlash decoding");
     if (p.dp > p.tp || p.resident > p.context) throw std::invalid_argument("invalid parallel or KV layout");
-    if (p.min_p != "auto") {
-        size_t end;
-        float f = std::stof(p.min_p, &end);
-        if (end != p.min_p.size() || !(f >= 0 && f <= 1)) throw std::invalid_argument("bad draft threshold");
-    }
+    if (o.encodeOnly) p.draftThreshold();
     if (p.tokenizer.empty() && std::filesystem::is_directory(p.model)) p.tokenizer = p.model;
     if (p.tokenizer.empty() && (o.ids.empty() || (!o.outputIds && !o.benchmark)))
         throw std::invalid_argument("specify --tokenizer for GGUF text");

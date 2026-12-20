@@ -2,7 +2,6 @@
 #define FASTLLM_RECURRENT_PREFIX_CACHE_H
 
 #include <algorithm>
-#include <cctype>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -22,15 +21,6 @@ struct RecurrentPrefixKey {
     bool promptTail = false, rollingOutput = false;
     std::vector<int> tokens;
 };
-
-inline bool RecurrentPrefixCacheEnabled() {
-    const char *value = std::getenv("FASTLLM_PREFIX_CACHE");
-    if (!value || !*value) return true;
-    std::string flag(value);
-    std::transform(flag.begin(), flag.end(), flag.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    return flag == "1" || flag == "true" || flag == "yes" || flag == "on";
-}
 
 inline int RecurrentPrefixLimit(const char *name, int fallback) {
     const char *value = std::getenv(name);

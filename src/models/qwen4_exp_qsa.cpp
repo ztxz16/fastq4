@@ -720,7 +720,7 @@ namespace fastllm {
                     if (rawKeyCapture->dims.empty()) {
                         rawKeyCapture->CopyFrom(currentKeysFloat);
                         const int capacity = std::max(
-                            sequence, Qwen4MtpDraftsPerStep() + 1);
+                            sequence, engineOptions.mtp + 1);
                         if (capacity > sequence) {
                             rawKeyCapture->Expansion(
                                 {capacity, this->indexerHeadDim});

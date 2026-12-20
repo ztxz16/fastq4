@@ -431,54 +431,24 @@ namespace fastllm {
     void Qwen4ExpModel::InitThreadTp() {
         if (threadTpRank >= 0 || threadTpState)
             return;
-        const char *ep = std::getenv("FASTLLM_EP");
-        const bool ep2 = ep && std::strcmp(ep, "2") == 0;
-        if (ep && *ep && std::strcmp(ep, "1") != 0 && !ep2)
-            throw std::invalid_argument("Qwen4 --ep supports 1 (MoE TP) or 2 (NVFP4 expert parallel)");
-        const char *env = std::getenv("FASTLLM_TP");
-        if (env == nullptr || *env == 0) {
-            if (ep2) throw std::invalid_argument("Qwen4 --ep 2 requires exactly 2 TP devices");
-            return;
-        }
-        std::string spec(env);
-        std::vector<int> devices;
-        std::map<int, int> ratios;
-        const int deviceCount = FastllmCudaGetDeviceCount();
-        if (spec == "auto" || spec == "true" || spec == "on" || spec == "1") {
-            for (int d = 0; d < deviceCount; ++d)
-                devices.push_back(d);
-        } else {
-            const std::string type = spec.find("multicuda") == 0 ? "multicuda" : "cuda";
-            if (spec.find(type) != 0)
-                spec = type + ":" + spec;
-            devices = ParseDeviceIds(spec, type, ratios);
-        }
-        for (int d : devices) {
-            AssertInFastLLM(d >= 0 && d < deviceCount, "Qwen4 TP has an invalid CUDA device.");
-            AssertInFastLLM(!ratios.count(d) || ratios[d] == 1,
-                            "Qwen4 TP currently requires equal device ratios.");
-        }
-        AssertInFastLLM(std::set<int>(devices.begin(), devices.end()).size() == devices.size(),
-                        "Qwen4 TP device IDs must be unique.");
-        if (ep2 && devices.size() != 2)
-            throw std::invalid_argument("Qwen4 --ep 2 requires exactly 2 TP devices");
-        if (devices.size() <= 1)
-            return;
+        const int count = engineOptions.tp;
+        if (count <= 1) return;
+        const bool ep2 = engineOptions.ep == 2;
+        AssertInFastLLM(count <= FastllmCudaGetDeviceCount(), "Qwen4 TP exceeds visible CUDA devices.");
         AssertInFastLLM(Qwen4CudaOnlyDeviceMap(deviceMap), "Qwen4 TP requires CUDA dense weights.");
-        const int count = devices.size();
         AssertInFastLLM(num_k_heads % count == 0 && num_v_heads % count == 0 &&
                             num_attention_heads % count == 0 &&
                             (num_key_value_heads % count == 0 || count % num_key_value_heads == 0),
                         "Qwen4 TP degree must divide query and linear attention heads.");
         AssertInFastLLM(!GetKVCacheInCPU(), "Qwen4 TP requires CUDA KV caches.");
         threadTpState.reset(new ThreadTpState());
-        threadTpState->devices = std::move(devices);
+        for (int d = 0; d < count; ++d) threadTpState->devices.push_back(d);
         threadTpState->prefillPleUpload.resize(threadTpState->devices.size());
         threadTpState->hybrid.Init(*this, threadTpState->devices);
         if (ep2 && (threadTpState->hybrid.hostMoe || num_experts % 2))
             throw std::invalid_argument("Qwen4 --ep 2 requires an even number of routed experts, all on GPU");
         threadTpState->routedExpertEp2 = ep2;
-        threadTpState->mtpGpuExperts = Qwen4MtpDraftsPerStep() > 0;
+        threadTpState->mtpGpuExperts = engineOptions.mtp > 0;
     }
 
     std::function<bool(const std::string &)> Qwen4ExpModel::GetHalfProjectionFilter(DataType format) const {
@@ -588,7 +558,7 @@ namespace fastllm {
             // Select the draft rows while the canonical full target head
             // is still available. Partition by subset row, preserving
             // TopK lane order and balancing even a skewed token list.
-            if (Qwen4MtpDraftsPerStep() > 0) PrepareMtpDraftSubsetHead();
+            if (engineOptions.mtp > 0) PrepareMtpDraftSubsetHead();
             for (int r = 0; r < count; ++r) {
                 scheme[devices[r]] = {qwen4_tp::VocabRange(tp.vocabSize, count, r)};
             }
@@ -684,7 +654,7 @@ namespace fastllm {
 
     void Qwen4ExpModel::StreamHybridThreadTpWeight(const std::string &name, Data &source) {
         // The MTP subset head and DFlash NVFP4 draft head need the full host head before splitting.
-        if (name == "lm_head.weight" && (Qwen4MtpDraftsPerStep() > 0 || dflash != nullptr)) return;
+        if (name == "lm_head.weight" && (engineOptions.mtp > 0 || dflash != nullptr)) return;
         if (SplitThreadTpWeight(name, source) < 0)
             Qwen4StreamTpReplica(source, threadTpState->devices);
     }
@@ -725,6 +695,7 @@ namespace fastllm {
         tp.bf16PrefillMoeReduce = canReduceBF16 && (!useCustomMoeAtype || moeAtype == BFLOAT16);
         for (int rank = 0; rank < count; ++rank) {
             auto model = std::unique_ptr<Qwen4ExpModel>(new Qwen4ExpModel());
+            model->engineOptions = engineOptions;
             model->threadTpRank = rank;
             model->threadTpOwner = &tp;
             model->weight.dicts = weight.dicts;
@@ -795,7 +766,7 @@ namespace fastllm {
                         &model->weight[prefix + "down_proj.weight"];
                 }
             }
-            if (Qwen4MtpDraftsPerStep() > 0) {
+            if (engineOptions.mtp > 0) {
                 model->mtpWeightsStatus.store(mtpWeightsStatus.load());
                 model->mtpMoeWeights.assign(2 + 2 * num_experts, nullptr);
                 model->mtpMoeBiass = model->mtpMoeWeights;
@@ -1272,7 +1243,7 @@ namespace fastllm {
     Qwen4ExpModel::ThreadTpState::MtpOutput Qwen4ExpModel::ThreadTpState::ReadMtpOutput(
             const Data *key, bool consumePending) {
         MtpOutput output;
-        if (!hasDFlash && Qwen4MtpDraftsPerStep() == 0) return output;
+        if (!hasDFlash && !mtpGpuExperts) return output;
 
         // Keep the cache and all rank queues alive through a scheduler read or pop.
         std::lock_guard<std::mutex> guard(forwardMutex);
@@ -1455,7 +1426,7 @@ namespace fastllm {
             }
             // A following draft or verifier may resize the same candidates.
             // All ranks must finish reading before their next sampling call.
-            if (Qwen4MtpDraftsPerStep() > 0)
+            if (mtpGpuExperts)
                 Barrier();
             return true;
         }
@@ -1615,7 +1586,7 @@ namespace fastllm {
                             });
             const bool serving = fresh && maxBatch == 1 && !autoWarmupRunning.load() &&
                 !hasMultimodalInput && !GetKVCacheInCPU() && generationConfig.input_token_length >= indexerBudget;
-            const bool mtp = Qwen4MtpDraftsPerStep() > 0;
+            const bool mtp = engineOptions.mtp > 0;
             const bool reuseMtpGraphs = mtp && serving && cudaGraph &&
                 !saveHistoryChat && !PrefixCacheEnabled() && generationConfig.IsSimpleGreedy() &&
                 std::all_of(tp.ranks.begin(), tp.ranks.end(),
@@ -1764,7 +1735,7 @@ namespace fastllm {
                 // Every rank runs the same proposal/acceptance state machine.
                 // Global vocabulary sampling keeps rollback and collectives aligned.
                 auto tokens =
-                    (Qwen4MtpDraftsPerStep() > 0 || tp.hasDFlash)
+                    (engineOptions.mtp > 0 || tp.hasDFlash)
                         ? model.ForwardPrepared(batch, ids, mask, positions, cache, generationConfig,
                             lastTokens, r == 0 ? logits : nullptr, precomputedEmbedding ? &embedding : nullptr)
                         : model.ForwardTarget(batch, ids, mask, positions, cache, generationConfig,

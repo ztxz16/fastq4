@@ -328,7 +328,7 @@ struct Qwen4ExpModel::BatchedRequest {
     }
 
     int DraftGraphRows(int validRows) const {
-        return std::max(validRows, state->mtpState->proposals.empty() ? Qwen4MtpDraftsPerStep() + 1 : 1);
+        return std::max(validRows, state->mtpState->proposals.empty() ? state->mtpState->capacity + 1 : 1);
     }
 };
 
@@ -491,7 +491,7 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
         std::all_of(tp.ranks.begin(), tp.ranks.end(), [](const auto &rank) {
             return rank->CanUseResidentExperts();
         }));
-    if (!tp.hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
+    if (!tp.hasDFlash && engineOptions.mtp > 0 &&
         (tp.ranks.empty() || (!tryResident && !tp.ranks.front()->UsesNativeMtpServingGraphs()) ||
          !std::all_of(requests.begin(), requests.end(), [](const auto *r) { return r->verify; }))) return false;
     std::lock_guard<std::mutex> guard(tp.forwardMutex);
@@ -542,7 +542,7 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
             model.ForwardMtpBatch(batch, rank == 0 ? publishKv : std::function<void()>{});
             if (rank == 0) for (size_t i = 0; i < requests.size(); ++i)
                 requests[i]->output = std::move(local[i].output);
-        }, !tp.hasDFlash && Qwen4MtpDraftsPerStep() == 0,
+        }, !tp.hasDFlash && engineOptions.mtp == 0,
            tp.pendingDraft.Active() && requests.size() == 1 && requests[0]->verify && tp.caches.size() == 1);
     } catch (...) {
         for (auto *slot : slots) slot->failed = true;
@@ -749,7 +749,7 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
             }
             r.verify = usesMtp && !mtp->proposals.empty();
         }
-        const bool scalarTpMtp = threadTpState && !threadTpState->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
+        const bool scalarTpMtp = threadTpState && !threadTpState->hasDFlash && engineOptions.mtp > 0 &&
             !r.verify;
         // Decode requests may have different positions and accepted prefix lengths.
         if (!(batchDecode || (hybridKvVerify && r.verify)) || seqLens[i] != 1 || scalarTpMtp ||
@@ -3658,7 +3658,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             // The native draft owns independent KV. Submit it from the accepted
             // hidden rows while the CPU restores the target checkpoint.
             const bool overlap = !save && requests.size() == 1 && threadTpOwner && threadTpOwner->peerMtp &&
-                !r.config->IsSimpleGreedy() && minP == 0.f && !window && Qwen4MtpDraftsPerStep() >= 3 &&
+                !r.config->IsSimpleGreedy() && minP == 0.f && !window && engineOptions.mtp >= 3 &&
                 UsesNativeMtpServingGraphs() && GetFastllmEnv().cudaGraph &&
                 ThreadTpAllTrue(r.hidden.cudaDataBorrowed && executionMode == ExecutionMode::Gpu &&
                     !threadTpOwner->hybrid.hostMoe && mtp.key.dims.size() == 3 &&
@@ -4076,8 +4076,8 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     if (peerDraft && graph->indirectVerify && requests.front()->state->mtpState->sampleProposal &&
         UsesNativeMtpServingGraphs() &&
         requests[0]->state->mtpState->proposalCount == 0 && !requests[0]->state->mtpState->collectDraftPeak &&
-        Qwen4MtpDraftsPerStep() >= 3 &&
-        threadTpOwner->TryDraftChain(*this, requests, *graph, Qwen4MtpDraftsPerStep())) return {};
+        engineOptions.mtp >= 3 &&
+        threadTpOwner->TryDraftChain(*this, requests, *graph, engineOptions.mtp)) return {};
     // Never retain a graph across proposal windows. The first (padded)
     // step establishes the rollback checkpoint. Arm the continuation only
     // after a real single-row step with a fixed, fully reserved KVMem index.
@@ -4088,7 +4088,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         graph->finalHidden.dims == graph->hidden.dims && graph->finalHidden.dataType == graph->hidden.dataType &&
         graph->requests.front()->attention.decodeMeta.Count(0) == 2) {
         auto &mtp = *requests.front()->state->mtpState;
-        const int64_t end = int64_t(mtp.key.dims[1]) + Qwen4MtpDraftsPerStep() - int(mtp.proposals.size()) - 1;
+        const int64_t end = int64_t(mtp.key.dims[1]) + engineOptions.mtp - int(mtp.proposals.size()) - 1;
         const auto blocks = mtp.attentionState.indexerBlockKeyTensors.find(block_cnt);
         if (UsesDirectKvMemIndex(mtp.attentionState) && !mtp.attentionState.UsesMediaPositions() &&
             blocks != mtp.attentionState.indexerBlockKeyTensors.end() && blocks->second &&
@@ -4253,7 +4253,7 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
     };
     auto &p = pendingDraft;
     if (r.overlapDraft && rank == 0 && !p.tokens)
-        p.tokens = static_cast<int *>(FastllmCudaTryHostMalloc(Qwen4MaxMtpDrafts * sizeof(int)));
+        p.tokens = static_cast<int *>(FastllmCudaTryHostMalloc(mtp.capacity * sizeof(int)));
     const bool async = r.overlapDraft && AllTrue(rank, caches.size() == 1 && (rank || p.tokens) &&
         !model.pleDiskReader && (rank || model.pinnedPleCtx) &&
         samePages(mtp.key) && samePages(mtp.value));
@@ -4284,7 +4284,7 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
 }
 
 void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests, AdaptiveDraftWindow *window) {
-    const int count = Qwen4MtpDraftsPerStep();
+    const int count = engineOptions.mtp;
     const float minP = DraftMinProbability();
     std::vector<BatchedRequest*> active = requests;
     std::vector<Data*> hidden;

@@ -9,17 +9,23 @@
     float meanAccepted = 0.f;
     Data flashCandidates, flashMask;
     unsigned *hostMask = nullptr;
-    bool maskDraft = false;
+    enum class FlashSampling { GreedyDraft, Rejection, Adaptive };
+    FlashSampling flashSampling = FlashSampling::GreedyDraft;
     dflash::DraftCoverage coverage;
-    bool adaptiveVerification() const {
-        return flash && mapped && cutoff < 0 && useFlashRejection();
-    }
-    void prepareDraftMask(const std::vector<int> &prompt) {
+    bool adaptiveVerification() const { return flashSampling == FlashSampling::Adaptive; }
+    bool useFlashRejection() const { return flashSampling != FlashSampling::GreedyDraft; }
+    bool useDraftMask() const { return hostMask && adaptiveVerification(); }
+    void prepareFlashSampling(const std::vector<int> &prompt) {
+        // Both proposal and verification use the same normalized request settings.
+        flashSampling = FlashSampling::GreedyDraft;
+        if (config.repetition == 1.f && config.top_k > 1 && config.top_k <= Candidates::width &&
+            config.temperature > 0 && std::isfinite(1.f/config.temperature))
+            flashSampling = mapped && cutoff < 0 ? FlashSampling::Adaptive : FlashSampling::Rejection;
+
         // Limit only adaptive, sampled proposals. Include complete vocabulary
         // tiles for the prompt in every language. Verification remains dense.
+        if (!useDraftMask()) return;
         coverage = {};
-        maskDraft = hostMask && adaptiveVerification();
-        if (!maskDraft) return;
         const size_t words = flashMask.GetBytes() / sizeof(unsigned);
         std::fill_n(hostMask, words, 0u);
         std::fill_n(hostMask, std::min<size_t>(words, 128), ~0u);
@@ -80,10 +86,6 @@
             static_cast<const FastllmDFlashAcceptedRow *>(flashRows.cudaData),
             static_cast<const FastllmDFlashKvView *>(flashViews.cudaData),
             5,n,flash->dflashKvHeads,128,flash->dflashRmsNormEps);
-    }
-    bool useFlashRejection() const {
-        return config.repetition == 1.f && config.top_k > 1 && config.top_k <= Candidates::width &&
-               config.temperature > 0 && std::isfinite(1.f/config.temperature);
     }
     static float uniformDraw() {
         // Keep the largest representable draw below 1 even for RAND_MAX.
@@ -147,7 +149,7 @@
         selection.probabilities = reinterpret_cast<float *>(selection.candidateIds + drafts*flashTopK);
         selection.vocab = vocab;
         selection.anchor = previousToken;
-        if (maskDraft && coverage.useMask())
+        if (useDraftMask() && coverage.useMask())
             selection.tiles = static_cast<const unsigned *>(flashMask.cudaData);
         if (useFlashRejection()) {
             // Sharpen only the proposal. Rejection uses the exact probabilities

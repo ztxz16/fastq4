@@ -84,9 +84,9 @@ namespace fastllm {
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM) && defined(__linux__)
         const bool bind =
             mtpIteration
-                ? model.threadTpRank < 0 && inputIds.dims[1] == 1 && Qwen4MtpDraftsPerStep() > 0
+                ? model.threadTpRank < 0 && inputIds.dims[1] == 1 && model.engineOptions.mtp > 0
                 : !pipelinedPrefill && !model.threadTpState && model.threadTpRank < 0 &&
-                      inputIds.dims[1] == 1 && Qwen4MtpDraftsPerStep() == 0;
+                      inputIds.dims[1] == 1 && model.engineOptions.mtp == 0;
         affinity.reset(
             new HybridPeerState::CallerAffinity(bind ? model.hybridPeer.get() : nullptr));
 #endif

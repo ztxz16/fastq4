@@ -515,7 +515,7 @@ struct FastQ4Replay {
         config = s;
         if (s.temperature == 0) config.top_k = 1;
         else if (s.top_k <= 0) config.top_k = vocab;
-        if (flash && mapped) prepareDraftMask(ids);
+        if (flash) prepareFlashSampling(ids);
         left = s.limit;
         thinking = m.PromptThinkingMask(ids);
         if (cached && position == ids.size()) selectToken(logitSource);

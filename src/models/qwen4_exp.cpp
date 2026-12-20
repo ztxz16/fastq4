@@ -1278,13 +1278,7 @@ namespace fastllm {
     }
 
     bool Qwen4ExpModel::PrefixCacheEnabled() const {
-        return attentionDpRank < 0 && !SupportsPrefillBatching() && Qwen4EnvFlagEnabled("FASTLLM_PREFIX_CACHE", true);
-    }
-
-    constexpr int Qwen4MaxMtpDrafts = 8;
-
-    int Qwen4MtpDraftsPerStep() {
-        return std::max(0, std::min(Qwen4MaxMtpDrafts, Qwen4EnvInt("FASTLLM_QWEN4_ENABLE_MTP", 0)));
+        return attentionDpRank < 0 && !SupportsPrefillBatching() && engineOptions.prefix && !engineOptions.strict;
     }
 
     struct Qwen4ExpModel::PinnedInputStaging {
@@ -2406,7 +2400,7 @@ namespace fastllm {
                 this->moeLinears.insert(down);
             }
         }
-        if (Qwen4MtpDraftsPerStep() > 0) {
+        if (engineOptions.mtp > 0) {
             if (ggufModel) mergeGgufIndexer("mtp.layers.0.self_attn.indexer.");
             const std::string mlp = "mtp.layers.0.mlp.";
             const std::string sharedGate =
@@ -2443,7 +2437,7 @@ namespace fastllm {
             }
         }
         if (weight.dicts.count("dflash.model_path")) {
-            dflash = std::make_unique<QwenDFlashRuntime>(*this);
+            dflash = std::make_unique<QwenDFlashRuntime>(*this, engineOptions.block);
         }
 
     }
@@ -2469,7 +2463,7 @@ namespace fastllm {
                     "ple_embedding.ngram_embedding.weight_scale") !=
                     std::string::npos;
             });
-        const bool loadMtp = !dflash && Qwen4MtpDraftsPerStep() > 0;
+        const bool loadMtp = !dflash && engineOptions.mtp > 0;
         if (dflash) result = dflash->MapExternalWeights(tensorNames);
         for (const std::string &name : tensorNames) {
             if (result.count(name)) continue;
@@ -2927,7 +2921,7 @@ namespace fastllm {
     }
 
     bool Qwen4ExpModel::HasMtpWeights() const {
-        if (Qwen4MtpDraftsPerStep() <= 0) {
+        if (engineOptions.mtp <= 0) {
             return false;
         }
         const int status = this->mtpWeightsStatus.load(std::memory_order_acquire);
@@ -4389,8 +4383,7 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::Prepare() {
-        const char *setting = std::getenv("FASTLLM_QWEN35_MM_MAX_PATCHES");
-        const int patches = setting ? std::atoi(setting) : 0;
+        const int patches = engineOptions.patches;
         if (patches <= 0 || visionWorkspace || threadTpRank >= 0 || visionDepth == 0) return;
         const std::string device = VisionDevice();
         if (!Qwen4StartsWith(device, "cuda")) return;
@@ -6234,7 +6227,7 @@ namespace fastllm {
         }
 
         std::shared_ptr<MtpRuntimeState> cloned =
-            std::make_shared<MtpRuntimeState>();
+            std::make_shared<MtpRuntimeState>(engineOptions.mtp);
         if (threadTpRank > 0 && threadTpOwner && threadTpOwner->hasDFlash) return cloned;
         if (source.dflashSession) {
             cloned->dflashSession = std::make_shared<QwenDFlashSession>();
@@ -7596,7 +7589,6 @@ namespace fastllm {
     }
 
     FastllmMtpDraftOutput Qwen4ExpModel::MtpRuntimeState::PrepareDraftOutput(int vocab, int device, float *peak) {
-        const int capacity = Qwen4MtpDraftsPerStep();
         const int slot = proposalCount;
         AssertInFastLLM(slot >= 0 && slot < capacity,
             "Qwen4-Exp MTP proposal slot is out of sync.");
@@ -10698,19 +10690,13 @@ namespace fastllm {
         // Warm the maximum workspace before admitting smaller live shapes.
         if (!ignoreWarmup && ((servingCache && servingCache->preCapturingRows) || autoWarmupRunning.load()))
             return 0.f;
-        const char *value = std::getenv("FASTLLM_QWEN4_MTP_MIN_P");
-        if (!value || !*value) return 0.f;
-        if (std::strcmp(value, "auto") == 0) {
-            // DP verification wave sizes are coordinated by the DP scheduler.
+        // Strict replay pre-captures every verification width, even when
+        // the live request uses a fixed confidence threshold.
+        if (engineOptions.strict || engineOptions.minP < 0) {
             if (adaptive) *adaptive = attentionDpRank < 0 && executionMode != ExecutionMode::Cpu;
             return 0.f;
         }
-        char *end = nullptr;
-        const float probability = std::strtof(value, &end);
-        AssertInFastLLM(end != value && *end == '\0' &&
-            std::isfinite(probability) && probability >= 0 && probability <= 1,
-            "FASTLLM_QWEN4_MTP_MIN_P must be auto or in [0, 1].");
-        return probability;
+        return engineOptions.minP;
     }
 
     int Qwen4ExpModel::ConfidentDrafts(const MtpRuntimeState &mtp, int limit, float minProbability,
@@ -10751,7 +10737,7 @@ namespace fastllm {
     void Qwen4ExpModel::GenerateMtpProposals(MtpRuntimeState &mtp, const GenerationConfig &generationConfig,
             const Data &targetHidden, const std::vector<int> &tokens, const std::vector<int> &positions,
             AdaptiveDraftWindow *window) {
-        const int draftCount = Qwen4MtpDraftsPerStep();
+        const int draftCount = engineOptions.mtp;
         const float minProbability = DraftMinProbability();
         const bool checkGreedyProbability = minProbability > 0.f && generationConfig.IsSimpleGreedy();
 
@@ -11001,8 +10987,8 @@ namespace fastllm {
         // The snapshot can now share the partially filled draft page.
         if (servingCache && servingCache->mtp.first && !outputEnd) {
             Qwen4PagedAppendBatch pages;
-            pages.Add(mtp.key, Qwen4MtpDraftsPerStep());
-            pages.Add(mtp.value, Qwen4MtpDraftsPerStep());
+            pages.Add(mtp.key, engineOptions.mtp);
+            pages.Add(mtp.value, engineOptions.mtp);
             CommitServingPages(pages);
         }
     }
@@ -11178,7 +11164,7 @@ namespace fastllm {
         }
 
         if (requestState->mtpState == nullptr) {
-            requestState->mtpState = std::make_shared<MtpRuntimeState>();
+            requestState->mtpState = std::make_shared<MtpRuntimeState>(engineOptions.mtp);
             requestState->mtpState->attentionState.kvMemTokens = requestState->kvMemTokens;
         }
         MtpRuntimeState &mtp = *requestState->mtpState;
@@ -12191,7 +12177,7 @@ namespace fastllm {
                         // capacity metadata and reserve its actual row count.
                         const int capacity = std::max({
                             Qwen4AxisCapacity(rawKeys, 0), inputIds.dims[1],
-                            Qwen4MtpDraftsPerStep() + 1});
+                            engineOptions.mtp + 1});
                         rawKeys.Expansion({capacity, this->indexerHeadDim});
                         rawKeys.expansionDims = {capacity, this->indexerHeadDim};
                         rawKeys.Resize({0, this->indexerHeadDim});
@@ -13850,7 +13836,7 @@ static thread_local bool strictFlashTail = false;
             // Ordinary warmup runs before the KV loan. Only pre-capture
             // after every rank has a complete cache and the same MTP mode.
             if (maxBatch != 1 || threadTpState->hasDFlash || threadTpState->ranks.empty() ||
-                !Qwen4MtpDraftsPerStep() || dataType != FLOAT16) return;
+                !engineOptions.mtp || dataType != FLOAT16) return;
             for (auto &rank : threadTpState->ranks) {
                 if (!rank->CanUseResidentExperts()) return;
                 Qwen4CudaDeviceGuard guard({threadTpState->devices[rank->threadTpRank]});
@@ -13860,7 +13846,7 @@ static thread_local bool strictFlashTail = false;
         if (isTp ? (threadTpState->ranks.empty() || !threadTpState->ranks.front()->servingCache)
                  : !servingCache) return;
         const bool hasDraft = isTp ? threadTpState->hasDFlash : bool(dflash);
-        const int nativeDrafts = hasDraft ? 0 : Qwen4MtpDraftsPerStep();
+        const int nativeDrafts = hasDraft ? 0 : engineOptions.mtp;
         const auto *nativeOwner = isTp ? threadTpState->ranks.front().get() : this;
         if (nativeDrafts && !residentTp && !nativeOwner->UsesNativeMtpServingGraphs()) return;
 
@@ -14207,7 +14193,7 @@ static thread_local bool strictFlashTail = false;
         const auto *servingDraft = targets.front().first->dflash.get();
         const int lookahead = servingDraft ? servingDraft->Lookahead()
             : (threadTpOwner && threadTpOwner->hasDFlash ? threadTpOwner->dflashLookahead
-               : (hasMtp ? Qwen4MtpDraftsPerStep() : 0));
+               : (hasMtp ? engineOptions.mtp : 0));
         const int linearSlots = std::max(1, maxBatch);
         long long totalBytesPerToken = 0, totalFixedBytes = 0;
         for (auto &[device, budget] : budgets) {
@@ -14642,7 +14628,7 @@ static thread_local bool strictFlashTail = false;
         // A fixed rank may also serve alongside a peer borrowing KV pages.
         // Publish the fixed batch route only if every rank is complete.
         if (cacheNvfp4 && num_experts_per_tok == 8 && GetFastllmEnv().cudaGraph &&
-            wholeRank && dataType == FLOAT16 && (servingDraft || !Qwen4MtpDraftsPerStep()) &&
+            wholeRank && dataType == FLOAT16 && (servingDraft || !engineOptions.mtp) &&
             (!servingDraft || !threadTpState || threadTpState->hybrid.hybridEp)) {
             bool complete = true;
             for (size_t rank = 0; rank < targets.size(); ++rank) {
@@ -14707,7 +14693,7 @@ static thread_local bool strictFlashTail = false;
         if (!FastllmCudaResidentExpertsReady(weights, block_cnt)) return;
         // Tune the partial-cache path on the original records before
         // binding canonical GPU views. Neither operation touches requests.
-        FastllmCudaWarmupElasticMoe(weights, block_cnt, num_experts_per_tok, Qwen4MtpDraftsPerStep() + 1);
+        FastllmCudaWarmupElasticMoe(weights, block_cnt, num_experts_per_tok, engineOptions.mtp + 1);
         FastllmCudaResidentExperts views;
         FastllmCudaGetResidentExperts(weights, block_cnt, num_experts_per_tok, views);
     }
@@ -14820,7 +14806,7 @@ static thread_local bool strictFlashTail = false;
             pages.Add(layer.second, appendTokens);
         }
         if (state.mtpState && servingCache->mtp.first) {
-            const int count = appendTokens + Qwen4MtpDraftsPerStep();
+            const int count = appendTokens + engineOptions.mtp;
             pages.Add(state.mtpState->key, count);
             pages.Add(state.mtpState->value, count);
         }
@@ -14960,7 +14946,7 @@ static thread_local bool strictFlashTail = false;
                 int context = max_positions;
                 if (GetMaxTokens() > 0) context = std::min(context, GetMaxTokens());
                 if (tokensLimit > 0) context = std::min(context, tokensLimit);
-                const int drafts = Qwen4MtpDraftsPerStep();
+                const int drafts = engineOptions.mtp;
                 const int dflashLookahead = (threadTpState && threadTpState->hasDFlash)
                     ? threadTpState->dflashLookahead
                     : (dflash ? dflash->Lookahead() : 0);

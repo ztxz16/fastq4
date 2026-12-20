@@ -67,6 +67,8 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 
 ## 选择计算路径
 
+通过命令行或 C++ 的 `fastq4::Plan` 设置并行度、图开关、前缀缓存、图像预算和草稿参数。引擎不再改写进程环境。权重加载器和各 TP rank 在模型初始化前收到同一份配置。CUDA Graph 开关仍通过后端全局接口设置。修改公共头文件后请重新编译使用这些头文件的程序。
+
 严格模式使用一张计算卡、FP16 激活、常驻 KV 和完整解码图。CPU 或磁盘专家计算、连续合批、TP、PP、DP、EP、多模态、KV 卸载、BF16 激活和关闭图仍需显式指定 `--pooled-memory`。
 
 | 目的 | 参数与边界 |
@@ -74,9 +76,9 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 | 单卡自动 | 默认按可用显存估计专家放置。`--gpu-mib 11264` 可指定估算目标，非硬上限。`--moe cuda:0` 显式全卡专家。 |
 | 借用显存或主存 | 严格 Auto 对支持直接加载的 safetensors 专家，在预算不足时用固定页锁定主存。可指定 `--expert-peer 1` 使用支持 P2P 的第二张可见卡。计算保留在主卡。实测 NVFP4 和 FP8，NVFP4 借存仅启用 SM120 的直接布局。GGUF 借存仍需兼容模式。 |
 | NVFP4 | SM120 下识别到 NVFP4 时默认投影用 FP8、预填充用 Ordered。`--projection fp8 --precision w4a4` 启用快速路径。另有 `--precision w4a8`。 |
-| FP8 或 GGUF | FP8 直接传模型目录。GGUF 传文件或分片首文件，并给 `--tokenizer DIR`。可用 `--mtp-file FILE`、`--vision FILE` 加载配套权重。 |
+| FP8 或 GGUF | FP8 直接传模型目录。GGUF 传文件或分片首文件，并给 `--tokenizer DIR`。Q4_K_M 在严格模式下可能缺少常驻图，已验证可用 `--pooled-memory` 加载并使用 DFlash2。可用 `--mtp-file FILE`、`--vision FILE` 加载配套权重。 |
 | MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 自动调节。 |
-| DFlash2 | `--dflash DIR --block 8 --draft-min-p auto`，与 MTP 二选一。接受率依赖输入。 |
+| DFlash2 | `--dflash DIR --block 8 --draft-min-p auto`，与 MTP 二选一。显式块长至少为 2，不能超过检查点上限，严格模式最大为 8。接受率依赖输入。 |
 | 合批、前缀、长上下文 | `--batch 8 --prefix --context 65536 --chunk 4096`。`--parallel 8` 在基准测试中同时启动八个请求。`--context` 约束输入加输出。 |
 | KV | `--kv fp16`、`bf16` 或 `fp8`。兼容调度器的设备端共享 KV 池在预热时按可用显存、`--gpu-ratio` 和工作区需求定容，最多容纳 `--batch × --context` 个 token。`--kv-mib` 可进一步限制预算。`--resident 8192` 指定分层 KV 的常驻 token 数，与 `--kv-mib` 互斥。 |
 | CPU 混推 | `--moe cpu --layers 36 --expert-mib 2048` 将最后 36 层的专家放在主机，并给 GPU 专家缓存 2048 MiB。另有 `numa` 和 `disk` 后端。 |

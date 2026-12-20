@@ -240,7 +240,7 @@
     bool emit(int *dst) {
         if (!config.force && (blocked[next] & 1)) { left=0; return false; }
         if (thinking && next == thinking->close) thinking = nullptr;
-        if (maskDraft) coverage.observe(hostMask[next / 512] & (1u << ((next / 16) % 32)));
+        if (useDraftMask()) coverage.observe(hostMask[next / 512] & (1u << ((next / 16) % 32)));
         last[generated++ % 64] = previousToken = *dst = next;
         --left;
         return true;
@@ -312,7 +312,7 @@
         int matched = 0;
         committed = 0;
         const auto *logits = static_cast<const float *>(g.logits.cudaData);
-        const int acceptedPrefix = flash && useFlashRejection() ? rejectFlash(logits,n,shifted) : -1;
+        const int acceptedPrefix = useFlashRejection() ? rejectFlash(logits,n,shifted) : -1;
         for (int i=0; i<n; ++i) {
             if (acceptedPrefix >= 0) next = shifted[i];
             else selectToken(logits+i*vocab);

@@ -211,16 +211,6 @@ namespace fastllm {
         return lowered == "true" || lowered == "1" || lowered == "yes" || lowered == "on";
     }
 
-    static bool Qwen35MoeIsTrueString(const char *value) {
-        return value != nullptr && Qwen35MoeIsTrueString(std::string(value));
-    }
-
-    static bool Qwen35DFlashExactVerifyEnabled() {
-        static const bool enabled = Qwen35MoeIsTrueString(
-            std::getenv("FASTLLM_CUDA_DFLASH_EXACT_VERIFY"));
-        return enabled;
-    }
-
     static bool Qwen35DFlashBackboneTpForced() {
         // "force" keeps an explicit escape hatch for benchmarking other
         // GPU/interconnect topologies.
@@ -285,31 +275,13 @@ namespace fastllm {
         return arch > 0 && arch <= 75;
     }
 
-    static bool Qwen35DFlashTpDefaultTopology(
-            const std::vector<int> &devices,
-            const std::map<int, int> &ratios) {
-        if (devices.size() < 2) return false;
-        if (devices.size() > 2 && !std::all_of(devices.begin(), devices.end(), [](int device) {
-                CudaDeviceScope selected({device});
-                return FastllmCudaRuntimeArch() == 70;
-            })) {
-            return false;
-        }
-        auto ratioFor = [&](int device) {
-            auto it = ratios.find(device);
-            return it == ratios.end() ? 1 : std::max(1, it->second);
-        };
-        return std::all_of(devices.begin() + 1, devices.end(), [&](int peer) {
-            return ratioFor(devices.front()) == ratioFor(peer);
+    static bool Qwen35DFlashBackboneTpEnabledFor(const std::vector<int> &devices) {
+        if (!Qwen35DFlashBackboneTpRequested() || devices.size() < 2) return false;
+        if (Qwen35DFlashBackboneTpForced() || devices.size() == 2) return true;
+        return std::all_of(devices.begin(), devices.end(), [](int device) {
+            CudaDeviceScope selected({device});
+            return FastllmCudaRuntimeArch() == 70;
         });
-    }
-
-    static bool Qwen35DFlashBackboneTpEnabledFor(
-            const std::vector<int> &devices,
-            const std::map<int, int> &ratios) {
-        return Qwen35DFlashBackboneTpRequested() && devices.size() > 1 &&
-               (Qwen35DFlashBackboneTpForced() ||
-                Qwen35DFlashTpDefaultTopology(devices, ratios));
     }
 
     static uint64_t Qwen35DFlashTpMinWeightBytes() {
@@ -472,135 +444,6 @@ namespace fastllm {
                 FastllmCudaGraphPointerTablesEnd();
             }
         };
-        static std::string Qwen35TrimString(const std::string &s) {
-            int l = 0, r = (int)s.size();
-            while (l < r && std::isspace((unsigned char)s[l])) {
-                l++;
-            }
-            while (r > l && std::isspace((unsigned char)s[r - 1])) {
-                r--;
-            }
-            return s.substr(l, r - l);
-        }
-
-        static bool Qwen35IsDisabledTpSpec(const std::string &value) {
-            std::string v = value;
-            std::transform(v.begin(), v.end(), v.begin(),
-                           [](unsigned char c) { return (char)std::tolower(c); });
-            return v.empty() || v == "0" || v == "false" || v == "off" ||
-                v == "no" || v == "none" || v == "disable";
-        }
-
-        static bool AppendQwen35CudaDevicesFromSpec(const std::string &spec,
-                                                    const std::string &type,
-                                                    int defaultRatio,
-                                                    std::vector<int> &devices,
-                                                    std::map<int, int> &ratios) {
-            std::map<int, int> parsedRatios;
-            std::vector<int> parsed = ParseDeviceIds(spec, type, parsedRatios);
-            if (parsed.empty() && (spec == "cuda" || spec == "multicuda")) {
-                parsed.push_back(0);
-            }
-            bool added = false;
-            for (int device : parsed) {
-                if (device < 0 || device == 99999) {
-                    continue;
-                }
-                int ratio = defaultRatio;
-                auto ratioIt = parsedRatios.find(device);
-                if (ratioIt != parsedRatios.end() && ratioIt->second > 0) {
-                    ratio = ratioIt->second;
-                }
-                if (ratio <= 0) {
-                    ratio = 1;
-                }
-                if (std::find(devices.begin(), devices.end(), device) == devices.end()) {
-                    devices.push_back(device);
-                }
-                ratios[device] += ratio;
-                added = true;
-            }
-            return added;
-        }
-
-        static bool ParseQwen35GPUForwardSpec(const std::string &rawSpec,
-                                              std::vector<int> &devices,
-                                              std::map<int, int> &ratios) {
-            std::string spec = Qwen35TrimString(rawSpec);
-            if (Qwen35IsDisabledTpSpec(spec)) {
-                return false;
-            }
-
-            std::string lower = spec;
-            std::transform(lower.begin(), lower.end(), lower.begin(),
-                           [](unsigned char c) { return (char)std::tolower(c); });
-            if (lower == "1" || lower == "true" || lower == "on" || lower == "auto") {
-                int count = FastllmCudaGetDeviceCount();
-                for (int i = 0; i < count; i++) {
-                    devices.push_back(i);
-                    ratios[i] = 1;
-                }
-                return !devices.empty();
-            }
-
-            std::string parseSpec = spec;
-            std::string type = "cuda";
-            if (StartWith(lower, "multicuda")) {
-                type = "multicuda";
-            } else if (!StartWith(lower, "cuda")) {
-                parseSpec = "cuda:" + spec;
-            }
-            return AppendQwen35CudaDevicesFromSpec(parseSpec, type, 1, devices, ratios);
-        }
-
-        static bool GetQwen35GPUForwardDevices(const std::map<std::string, int> &deviceMap,
-                                               std::vector<int> &devices,
-                                               std::map<int, int> &ratios) {
-            devices.clear();
-            ratios.clear();
-            const char *env = std::getenv("FASTLLM_TP");
-            if (env == nullptr || Qwen35IsDisabledTpSpec(Qwen35TrimString(env))) {
-                env = std::getenv("FASTLLM_QWEN35_THREAD_TP");
-            }
-            if (env != nullptr) {
-                ParseQwen35GPUForwardSpec(env, devices, ratios);
-            }
-
-            if (devices.empty()) {
-                for (auto &it : deviceMap) {
-                    std::string lower = it.first;
-                    std::transform(lower.begin(), lower.end(), lower.begin(),
-                                   [](unsigned char c) { return (char)std::tolower(c); });
-                    if (StartWith(lower, "multicuda")) {
-                        AppendQwen35CudaDevicesFromSpec(it.first, "multicuda", it.second, devices, ratios);
-                    }
-                }
-            }
-            if (devices.empty()) {
-                for (auto &it : deviceMap) {
-                    std::string lower = it.first;
-                    std::transform(lower.begin(), lower.end(), lower.begin(),
-                                   [](unsigned char c) { return (char)std::tolower(c); });
-                    if (StartWith(lower, "cuda")) {
-                        AppendQwen35CudaDevicesFromSpec(it.first, "cuda", it.second, devices, ratios);
-                    }
-                }
-            }
-
-            std::vector<int> uniqueDevices;
-            std::set<int> seen;
-            for (int device : devices) {
-                if (device >= 0 && seen.insert(device).second) {
-                    uniqueDevices.push_back(device);
-                    if (ratios.find(device) == ratios.end() || ratios[device] <= 0) {
-                        ratios[device] = 1;
-                    }
-                }
-            }
-            devices.swap(uniqueDevices);
-            return !devices.empty();
-        }
-
         static void PrepareQwen35EmbeddingWeightType(Data &embedWeight,
                                                      DataType outputType,
                                                      bool requireCpu) {
@@ -869,7 +712,7 @@ namespace fastllm {
              (long long)4 * dflashLayers * dflashKvHeads * dflashHeadDim);
     }
 
-    void DraftWeights::ConfigureDFlash() {
+    void DraftWeights::ConfigureDFlash(int block) {
         auto getDictValue = [&](const std::string &key, const std::string &defaultValue) {
             auto it = this->weight.dicts.find(key);
             if (it != this->weight.dicts.end()) {
@@ -908,12 +751,7 @@ namespace fastllm {
             dflashRopeTheta = (float)atof(getDictValue(
                 "dflash.rope_parameters.rope_theta",
                 getDictValue("dflash.rope_theta", "10000000")).c_str());
-            dflashRuntimeBlockSize = dflashCheckpointBlockSize;
-            const char *runtimeBlock =
-                std::getenv("FASTLLM_DFLASH_BLOCK_SIZE");
-            if (runtimeBlock != nullptr && runtimeBlock[0] != '\0') {
-                dflashRuntimeBlockSize = atoi(runtimeBlock);
-            }
+            dflashRuntimeBlockSize = block ? block : dflashCheckpointBlockSize;
             dflashTargetLayerIds.clear();
             const std::string targetLayers = getDictValue(
                 "dflash.dflash_config.target_layer_ids", "");
@@ -1541,13 +1379,9 @@ namespace fastllm {
         const bool useFp16LinearWeights =
             Qwen35DFlashFp16LinearWeightsEnabledFor(device);
         std::set<std::string> deferredTpLinearWeights;
-        std::vector<int> tpDevices;
-        std::map<int, int> tpRatios;
-        if (!dflashTpBackboneDecisionMade &&
-            GetQwen35GPUForwardDevices(
-                this->deviceMap, tpDevices, tpRatios) &&
-            !tpDevices.empty() && tpDevices.front() == device &&
-            Qwen35DFlashBackboneTpEnabledFor(tpDevices, tpRatios)) {
+        const auto &tpDevices = boundTpDevices;
+        if (!dflashTpBackboneDecisionMade && !tpDevices.empty() && tpDevices.front() == device &&
+            Qwen35DFlashBackboneTpEnabledFor(tpDevices)) {
             for (const auto &item : weight.weight) {
                 if (!Qwen35DFlashTpLinearEligible(
                         item.first, item.second)) {
@@ -1849,15 +1683,12 @@ namespace fastllm {
             dflashTpBackboneDecisionMade) {
             return;
         }
-        std::vector<int> devices;
+        const auto &devices = boundTpDevices;
+        if (devices.empty() || devices.front() != device) return;
         std::map<int, int> ratios;
-        if (!GetQwen35GPUForwardDevices(
-                this->deviceMap, devices, ratios) || devices.empty() ||
-            devices.front() != device) {
-            return;
-        }
+        for (int rank : devices) ratios[rank] = 1;
         dflashTpBackboneDecisionMade = true;
-        if (!Qwen35DFlashBackboneTpEnabledFor(devices, ratios)) {
+        if (!Qwen35DFlashBackboneTpEnabledFor(devices)) {
             std::printf(
                 "[Qwen3.5 DFlash2] backbone TP skipped: the default "
                 "topology is unsupported; set "
@@ -5858,7 +5689,7 @@ namespace fastllm {
         const bool hostLookup = peerCudaEmbedding ||
             (embedWeight.lockInCPU && embedWeight.dataDevice == CPU && embedWeight.cpuData && nativeHostType);
         if ((devices.size() <= 1 || graphTp) && dflashHeadDim == 128 && (useCudaEmbedding || hostLookup) && !useShortlist && sampled &&
-            Qwen35EnvDefaultEnabled("FASTLLM_CUDA_GRAPH") && useImplicitAttention &&
+            Qwen35CudaGraphEnabled() && useImplicitAttention &&
             FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow)) {
             auto &workspace = GetQwen35CudaGraphWorkspace(this, device);
             auto &sharedBooks = workspace.dflashBatchBooks;

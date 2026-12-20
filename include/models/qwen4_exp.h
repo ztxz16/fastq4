@@ -6,6 +6,7 @@
 #define FASTLLM_QWEN4_EXP_H
 
 #include "basellm.h"
+#include "models/qwen4_options.h"
 #include "parallel/model.h"
 #include "parallel/prefill_combine.h"
 #include "utils/execution_mode.h"
@@ -51,6 +52,7 @@ namespace fastllm {
         Qwen4ExpModel();
         ~Qwen4ExpModel() override;
 
+        fastq4::Qwen4Options engineOptions;
         void InitParams() override;
         void SetMoeAtype(DataType type) override;
         void SetNvfp4PrefillMode(Nvfp4PrefillMode mode);
@@ -586,6 +588,8 @@ namespace fastllm {
 
         std::unique_ptr<QwenDFlashRuntime> dflash;
         struct MtpRuntimeState {
+            explicit MtpRuntimeState(int drafts) : capacity(drafts) {}
+            const int capacity;
             std::shared_ptr<QwenDFlashSession> dflashSession;
             // Pool ownership must outlive destruction of the KV page references.
             RequestState attentionState;

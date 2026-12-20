@@ -26,6 +26,7 @@ struct Plan {
     bool alignedPrefix = false;
     // Split before each assistant's reasoning. Independent of cache enablement.
     bool turnPrefill = false;
+    float draftThreshold() const;
 };
 struct Sample {
     int limit = 128, top_k = 1;

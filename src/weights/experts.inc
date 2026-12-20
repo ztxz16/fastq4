@@ -13,7 +13,7 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
     std::vector<Data *> toPack;
     std::vector<unsigned char *> mappedTargets;
     std::vector<std::string> staged;
-    const bool single = model.deviceMap.size() == 1 && !IsThreadTensorParallelLoadEnabled();
+    const bool single = model.deviceMap.size() == 1 && (!plan || plan->options.tp == 1);
     size_t pendingBytes = 0;
     auto publish = [&] {
         fastq4::io::read(slices, workers, 0);

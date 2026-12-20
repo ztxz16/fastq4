@@ -37,7 +37,7 @@ namespace fastllm {
                 !kv.second.pageIndex.empty())
                 return false;
         PrepareWeights();
-        const bool nativeMtp = Qwen4MtpDraftsPerStep() > 0;
+        const bool nativeMtp = engineOptions.mtp > 0;
         const bool useDFlash = dflash != nullptr && MtpSupportsGenerationConfig(generationConfig);
         if (useDFlash) {
             for (int l = 0; l < block_cnt; ++l) {
@@ -96,7 +96,7 @@ namespace fastllm {
             // Once workers start, never retry a partially appended request through
             // serial Forward. All fallback checks must precede this boundary.
             if (mtp && !request->mtpState) {
-                request->mtpState = std::make_shared<MtpRuntimeState>();
+                request->mtpState = std::make_shared<MtpRuntimeState>(engineOptions.mtp);
                 request->mtpState->attentionState.kvMemTokens = request->kvMemTokens;
             }
             request->causalServingCache |= generationConfig.causalServingCache || autoWarmupRunning.load();

@@ -8,7 +8,6 @@
 #include "fastllm-cuda.cuh"
 #include "cudaworkspace.h"
 #include "qwen4_exp.h"
-#include <cstdlib>
 #include <stdexcept>
 #include <filesystem>
 #include <fstream>
@@ -24,9 +23,6 @@ namespace fastq4 {
 using namespace fastllm;
 struct Engine::State {
     int chunk, devices, prefillRows, slots;
-    bool prefix;
-    int drafts;
-    float threshold;
     std::string profileOut;
     size_t reserve = 0;
     size_t hostBytes = 512ull << 20;
@@ -34,7 +30,7 @@ struct Engine::State {
     Placement layout; // Owns external weight storage until model teardown.
     std::unique_ptr<MappedExperts> experts;
     std::unique_ptr<basellm> model;
-    bool strict = false, variablePrefill = false;
+    bool variablePrefill = false;
     std::unique_ptr<Replay> replay;
 };
 static DataType type(const std::string &s) {
@@ -46,9 +42,14 @@ static DataType type(const std::string &s) {
     if (s == "fp8") return FP8_E4M3;
     throw std::invalid_argument("unsupported data type: " + s);
 }
-static void env(const char *name, const std::string &value) {
-    if (value.empty()) unsetenv(name);
-    else if (setenv(name, value.c_str(), 1)) throw std::runtime_error(name);
+
+float Plan::draftThreshold() const {
+    if (min_p == "auto") return -1.f;
+    size_t end;
+    const float value = std::stof(min_p, &end);
+    if (end != min_p.size() || !(value >= 0 && value <= 1))
+        throw std::invalid_argument("bad draft threshold");
+    return value;
 }
 
 namespace {
@@ -98,7 +99,17 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
             p.dp != 1 || p.resident || p.patches || p.chunk < 2))
         throw std::invalid_argument("aligned or turn prefill requires --pooled-memory, one compute GPU, "
                                     "text, device KV and --chunk >= 2");
-    state->strict = p.strictMemory;
+    auto &layout = state->layout;
+    if (p.mtp < 0 || p.mtp > 8 || (!p.draft.empty() && p.mtp))
+        throw std::invalid_argument("choose MTP (0..8 drafts) or DFlash2");
+    if (p.block && (p.draft.empty() || p.block < 2 || p.block > (p.strictMemory ? 8 : 128)))
+        throw std::invalid_argument("invalid DFlash2 block size");
+    if (p.tp < 1 || (p.ep != 1 && !(p.ep == 2 && p.tp == 2)))
+        throw std::invalid_argument("invalid TP or EP degree");
+    layout.options = {p.tp, p.ep, p.patches, p.mtp, p.block, p.draftThreshold(), p.strictMemory, p.prefix};
+    layout.draftPath = p.draft;
+    if (!layout.draftPath.empty() && layout.draftPath.back() != '/' && layout.draftPath.back() != '\\')
+        layout.draftPath += '/';
     if (p.strictMemory && (p.batch < 1 || p.tp != 1 || p.pp != 1 || p.dp != 1 || p.ep != 1 ||
             !p.graph || p.moe != "cuda:0" || p.resident ||
             p.patches || p.activation != "fp16"))
@@ -111,9 +122,6 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     state->chunk = serving ? std::min(p.chunk, 256) : p.chunk;
     state->prefillRows = serving ? std::min(p.context, state->chunk * 8) : p.prefillRows;
     state->slots = p.batch;
-    state->prefix = p.prefix;
-    state->drafts = p.draft.empty() ? p.mtp : -1;
-    state->threshold = p.min_p == "auto" ? -1.f : std::stof(p.min_p);
     // Only strict replay and tiered KV have a fixed token budget. A negative
     // limit lets the paged scheduler size the shared pool after warmup.
     const int64_t budget = p.strictMemory ? int64_t(p.context) * p.batch :
@@ -142,18 +150,6 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     int visible = 0;
     if (cudaGetDeviceCount(&visible) != cudaSuccess || state->devices > visible)
         throw std::runtime_error("insufficient visible CUDA devices");
-    env("FASTLLM_TP", tp);
-    env("FASTLLM_EP", std::to_string(p.ep));
-    env("FASTLLM_QWEN35_MM_MAX_PATCHES", std::to_string(p.patches));
-    env("FASTLLM_QWEN4_ENABLE_MTP", std::to_string(p.mtp));
-    // Strict sampling can shorten verification even under a static threshold.
-    // Pre-capture all widths before the allocator closes.
-    env("FASTLLM_QWEN4_MTP_MIN_P", p.strictMemory && state->drafts ? "auto" : p.min_p);
-    env("FASTLLM_DFLASH_MODEL_PATH", p.draft);
-    env("FASTLLM_DFLASH_BLOCK_SIZE", p.block ? std::to_string(p.block) : "");
-    env("FASTLLM_PREFIX_CACHE", p.prefix && !p.strictMemory ? "1" : "0");
-    env("FASTLLM_CUDA_SERVING_WARMUP", "1");
-    env("FASTLLM_CUDA_GRAPH", p.graph ? "1" : "0");
     SetThreads(p.threads);
     std::map<std::string,int> pipeline;
     for (int device=0; device<p.pp; ++device)
@@ -169,13 +165,8 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     SetCudaGraph(p.graph);
     ContextOptions context;
     context.maxLength = p.context;
-    auto &layout = state->layout;
-    layout.strict = p.strictMemory;
     layout.packedPrefill = p.precision == "auto" || p.precision == "w4a4";
     layout.peer = p.peer;
-    layout.prefix = p.prefix;
-    layout.drafts = p.mtp ? p.mtp : (!p.draft.empty() ? (p.block ? p.block-1 : 7) : 0);
-    layout.externalDraft = !p.draft.empty();
     layout.direct = std::filesystem::is_directory(p.model);
     layout.automatic = p.automatic;
     layout.onDeviceTable = p.ngram == "cuda";
@@ -183,11 +174,10 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     layout.tokens = p.resident ? p.resident : p.strictMemory ? int(budget) : p.context;
     layout.batch = p.batch;
     layout.chunk = state->chunk;
-    layout.patches = p.patches;
     layout.gpuRatio = p.gpuRatio;
     layout.ceiling = p.target;
     auto &m = state->model;
-    if (std::filesystem::is_directory(p.model)) {
+    if (layout.direct) {
         auto proj = p.projection == "fp4" ? NVFP4_BLOCK_16 : type(p.projection);
         m = CreateLLMModelFromHF(p.model, DATA_AUTO_SOURCE, 128, true, "", "", false,
                                   false, FLOAT32, 128, "", context, false, proj, &layout);
@@ -195,7 +185,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
         m = CreateLLMModelFromGGUFFile(p.model, p.tokenizer, p.mtp_file, p.vision, context, &layout);
     }
     if (!m || m->model_struct != "qwen4_exp") throw std::runtime_error("only Qwen4 is supported");
-    if (layout.strict && layout.hybrid && !layout.mapped)
+    if (p.strictMemory && layout.hybrid && !layout.mapped)
         throw std::runtime_error("no eligible direct expert matrices for strict placement");
     // Use the companion tokenizer for both turn boundaries and reasoning masks.
     auto cfg = std::filesystem::path(p.tokenizer) / "tokenizer_config.json";
@@ -260,8 +250,11 @@ void Engine::warm() {
     if (state->layout.routeCache)
         state->experts = std::make_unique<MappedExperts>(state->layout.keepFree);
     state->model->AutoWarmup();
-    if (state->strict) {
-        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()), state->prefillRows, state->chunk, state->slots, state->prefix, state->drafts, state->threshold, state->variablePrefill);
+    const auto &cfg = state->layout.options;
+    if (cfg.strict) {
+        state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()),
+            state->prefillRows, state->chunk, state->slots, cfg.prefix,
+            state->layout.draftPath.empty() ? cfg.mtp : -1, cfg.minP, state->variablePrefill);
     } else {
         Sample s;
         s.force = true;
@@ -278,7 +271,7 @@ void Engine::warm() {
         const auto &model = *static_cast<Qwen4ExpModel *>(state->model.get());
         // Single-lane DFlash appends a whole prefill chunk before trimming
         // its sliding KV. The sampling reserve alone cannot hold these rows.
-        if (state->slots == 1 && state->devices == 1 && state->drafts < 0)
+        if (state->slots == 1 && state->devices == 1 && !state->layout.draftPath.empty())
             state->reserve += model.DraftCacheBytes(state->chunk);
         if (state->chunk > 1 && state->chunk < std::min(model.DensePrefillLimit(), model.max_positions) &&
             FastllmCudaFlashInferSupported()) {
@@ -313,7 +306,7 @@ void Engine::warm() {
         if (!out) throw std::runtime_error("cannot write kernel profile");
         std::filesystem::rename(temp, state->profileOut);
     }
-    if (state->strict) memory::sealStrict();
+    if (state->layout.options.strict) memory::sealStrict();
     else memory::seal(state->hostBytes);
 }
 int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images &images) {

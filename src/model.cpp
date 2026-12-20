@@ -320,31 +320,6 @@ namespace fastllm {
                deviceName[deviceType.size()] == ':';
     }
 
-    static std::string TrimAndLower(const std::string &s) {
-        int l = 0, r = (int)s.size();
-        while (l < r && std::isspace((unsigned char)s[l])) {
-            l++;
-        }
-        while (r > l && std::isspace((unsigned char)s[r - 1])) {
-            r--;
-        }
-        std::string ret = s.substr(l, r - l);
-        std::transform(ret.begin(), ret.end(), ret.begin(),
-                       [](unsigned char c) { return (char)std::tolower(c); });
-        return ret;
-    }
-
-    static bool IsDisabledTpSpec(const std::string &spec) {
-        return spec.empty() || spec == "false" || spec == "off" ||
-               spec == "none" || spec == "disable";
-    }
-
-    static bool IsThreadTensorParallelLoadEnabled() {
-        const auto *tp = std::getenv("FASTLLM_TP");
-        return tp && !IsDisabledTpSpec(TrimAndLower(tp));
-    }
-
-
     static std::string GetSpecialWeightSelectedDevice(const basellm *model, const std::string &weightName) {
         if (model->specialWeights.find(weightName) == model->specialWeights.end()) {
             return "";
@@ -2425,9 +2400,7 @@ namespace fastllm {
     }
 
     static bool HostMoeServingImport(const basellm &model) {
-        const char *serving = std::getenv("FASTLLM_CUDA_SERVING_WARMUP");
-        return serving && std::strcmp(serving, "1") == 0 &&
-               (model.SupportsDirectHostMoeImport(false) || model.SupportsDirectHostMoeImport(true));
+        return model.SupportsDirectHostMoeImport(false) || model.SupportsDirectHostMoeImport(true);
     }
 
     static std::string DirectHostMoeDevice(const basellm &model, const std::string &name) {
@@ -3020,6 +2993,38 @@ namespace fastllm {
         return true;
     }
 
+    static void AddDFlashFiles(const std::string &path, std::set<std::string> &files) {
+        const std::string index = path + "model.safetensors.index.json";
+        if (!FileExists(index)) {
+            const auto file = path + "model.safetensors";
+            AssertInFastLLM(FileExists(file), "DFlash checkpoint has no model.safetensors: " + path);
+            files.insert(file);
+            return;
+        }
+        std::string error;
+        const auto shards = json11::Json::parse(ReadAllFile(index), error)["weight_map"];
+        AssertInFastLLM(error.empty() && !shards.object_items().empty(),
+                        "Failed to parse DFlash safetensors index.");
+        for (const auto &entry : shards.object_items()) files.insert(path + entry.second.string_value());
+    }
+
+    static void ConfigureQwen4(basellm *model, const fastq4::Placement *placement) {
+        if (!placement) return;
+        // CreateModelWithType accepts only Qwen4 target checkpoints.
+        static_cast<Qwen4ExpModel *>(model)->engineOptions = placement->options;
+        const auto &path = placement->draftPath;
+        if (path.empty()) return;
+        std::string error;
+        const auto config = json11::Json::parse(ReadAllFile(path + "config.json"), error);
+        AssertInFastLLM(error.empty(), "Failed to parse DFlash config.json.");
+        const auto &arch = config["architectures"].array_items();
+        AssertInFastLLM(std::any_of(arch.begin(), arch.end(), [](const auto &v) {
+            return v.string_value() == "DFlash2DraftModel";
+        }), "The draft checkpoint is not DFlash2DraftModel.");
+        AddDictRecursion(model, "dflash.", config);
+        model->weight.AddDict("dflash.model_path", path);
+    }
+
     std::unique_ptr<basellm> CreateLLMModelFromGGUFFile(
             const std::string &fileName, const std::string &originalPath,
             const std::string &externalMtpPath, const std::string &mmprojPath,
@@ -3133,56 +3138,14 @@ namespace fastllm {
             throw std::invalid_argument("Qwen4 expects an external MTP GGUF file");
         }
 
-        std::string dflashPath;
-        const char *dflashPathEnv = std::getenv("FASTLLM_DFLASH_MODEL_PATH");
-        if (dflashPathEnv != nullptr && dflashPathEnv[0] != '\0') {
-            dflashPath = dflashPathEnv;
-            if (dflashPath.back() != '/' && dflashPath.back() != '\\') {
-                dflashPath += "/";
-            }
-        }
-        if (!dflashPath.empty()) {
+        ConfigureQwen4(model, placement);
+        if (placement && !placement->draftPath.empty()) {
             if (!externalMtpPath.empty()) throw std::invalid_argument("MTP and DFlash are mutually exclusive");
-
-            std::string dflashConfigError;
-            auto dflashConfig = json11::Json::parse(
-                ReadAllFile(dflashPath + "config.json"), dflashConfigError);
-            AssertInFastLLM(dflashConfigError.empty(),
-                            "Failed to parse DFlash config.json.");
-            bool dflashArchitecture = false;
-            for (const auto &architecture :
-                 dflashConfig["architectures"].array_items()) {
-                dflashArchitecture |=
-                    architecture.string_value() == "DFlash2DraftModel";
-            }
-            AssertInFastLLM(dflashArchitecture,
-                            "The draft checkpoint is not DFlash2DraftModel.");
-            AddDictRecursion(model, "dflash.", dflashConfig);
-            model->weight.AddDict("dflash.model_path", dflashPath);
-
             std::set<std::string> dflashFiles;
-            std::string dflashIndexFile =
-                dflashPath + "model.safetensors.index.json";
-            if (!FileExists(dflashIndexFile)) {
-                AssertInFastLLM(
-                    FileExists(dflashPath + "model.safetensors"),
-                    "DFlash checkpoint has no model.safetensors: " +
-                        dflashPath);
-                dflashFiles.insert(dflashPath + "model.safetensors");
-            } else {
-                std::string dflashIndexError;
-                auto dflashIndex = json11::Json::parse(
-                    ReadAllFile(dflashIndexFile),
-                    dflashIndexError)["weight_map"];
-                AssertInFastLLM(dflashIndexError.empty(),
-                                "Failed to parse DFlash safetensors index.");
-                for (const auto &item : dflashIndex.object_items()) {
-                    dflashFiles.insert(dflashPath + item.second.string_value());
-                }
-            }
+            AddDFlashFiles(placement->draftPath, dflashFiles);
             dflashSafeTensors.reset(new SafeTensors(dflashFiles));
             printf("[Fastllm] GGUF target: loading external DFlash2 from %s\n",
-                   dflashPath.c_str());
+                   placement->draftPath.c_str());
         }
 
         arch = ConvertGGUFTypeToFastllmType(arch);
@@ -3204,7 +3167,7 @@ namespace fastllm {
                 }
             }
             model->ConfigureContext(contextOptions);
-            if (model->YarnConfig() && !dflashPath.empty())
+            if (model->YarnConfig() && placement && !placement->draftPath.empty())
                 throw std::invalid_argument("context extension is unavailable with DFlash");
         }
 
@@ -3233,8 +3196,8 @@ namespace fastllm {
         ReportModelLoadProgress("weights_prepare", 0, 1);
         if (arch == "qwen4_exp") {
             // Remap before the main-layer filter. An explicit draft always takes precedence.
-            if (!isBasalt && externalMtpPath.empty() && dflashPath.empty() &&
-                ggufMtpLayerCount > 0 && Qwen4MtpDraftsPerStep() > 0) {
+            if (!isBasalt && externalMtpPath.empty() && placement && placement->options.mtp > 0 &&
+                ggufMtpLayerCount > 0) {
                 AssertInFastLLM(ggufMainLayerCount > 0 && ggufMtpLayerCount == 1,
                                 "Qwen4 GGUF requires one embedded MTP layer after the target.");
                 const std::string prefix = "model.language_model.layers." + std::to_string(ggufMainLayerCount) + ".";
@@ -3246,7 +3209,7 @@ namespace fastllm {
             }
             PrepareQwen4GGUFTasks(params, readGGUFTasks);
             if (!isBasalt && params["qwen4exp.hyper_connection.count"].int_value() == 4 &&
-                !IsThreadTensorParallelLoadEnabled())
+                (!placement || placement->options.tp == 1))
                 qwen4::SelectPackedHyperWeights(model->deviceMap, readGGUFTasks);
         }
         if (!mmprojPath.empty()) {
@@ -3825,15 +3788,6 @@ namespace fastllm {
             path += "/";
         }
 
-        std::string dflashPath;
-        const char *dflashPathEnv = std::getenv("FASTLLM_DFLASH_MODEL_PATH");
-        if (dflashPathEnv != nullptr && dflashPathEnv[0] != '\0') {
-            dflashPath = dflashPathEnv;
-            if (dflashPath.back() != '/' && dflashPath.back() != '\\') {
-                dflashPath += "/";
-            }
-        }
-
         // 1. 检查是否有 model.safetensors.index.json,如果有就读取
         std::set <std::string> stFiles;
         std::string stIndexFile = path + "model.safetensors.index.json";
@@ -3867,27 +3821,7 @@ namespace fastllm {
                 stFiles.insert(path + it.second.string_value());
             }
         }
-        if (!dflashPath.empty()) {
-            std::string dflashIndexFile =
-                dflashPath + "model.safetensors.index.json";
-            if (!FileExists(dflashIndexFile)) {
-                AssertInFastLLM(
-                    FileExists(dflashPath + "model.safetensors"),
-                    "DFlash checkpoint has no model.safetensors: " +
-                    dflashPath);
-                stFiles.insert(dflashPath + "model.safetensors");
-            } else {
-                std::string dflashIndexError;
-                auto dflashIndex = json11::Json::parse(
-                    ReadAllFile(dflashIndexFile),
-                    dflashIndexError)["weight_map"];
-                AssertInFastLLM(dflashIndexError.empty(),
-                                "Failed to parse DFlash safetensors index.");
-                for (auto it : dflashIndex.object_items()) {
-                    stFiles.insert(dflashPath + it.second.string_value());
-                }
-            }
-        }
+        if (placement && !placement->draftPath.empty()) AddDFlashFiles(placement->draftPath, stFiles);
         SafeTensors safeTensors(stFiles);
         NormalizeRawNVFP4Scales(path, safeTensors);
         if (placement) {
@@ -3943,27 +3877,10 @@ namespace fastllm {
             throw std::invalid_argument("--projection_type requires a Qwen4-Exp family safetensors model and fp8 or fp4.");
         }
         AddDictRecursion(model, "", config);
-        if (!dflashPath.empty()) {
-            std::string dflashConfigError;
-            auto dflashConfig = json11::Json::parse(
-                ReadAllFile(dflashPath + "config.json"),
-                dflashConfigError);
-            AssertInFastLLM(dflashConfigError.empty(),
-                            "Failed to parse DFlash config.json.");
-            bool dflashArchitecture = false;
-            for (const auto &architecture :
-                 dflashConfig["architectures"].array_items()) {
-                dflashArchitecture |=
-                    architecture.string_value() == "DFlash2DraftModel";
-            }
-            AssertInFastLLM(dflashArchitecture,
-                            "The draft checkpoint is not DFlash2DraftModel.");
-            AddDictRecursion(model, "dflash.", dflashConfig);
-            model->weight.AddDict("dflash.model_path", dflashPath);
-        }
+        ConfigureQwen4(model, placement);
         ReadGeneration(path,config,model);
         model->ConfigureContext(contextOptions);
-        if (model->YarnConfig() && !dflashPath.empty())
+        if (model->YarnConfig() && placement && !placement->draftPath.empty())
             throw std::invalid_argument("context extension is unavailable with DFlash");
         model->weight.AddDict("model_directory", path);
         model->InitParams();
@@ -4123,7 +4040,7 @@ namespace fastllm {
                         // resident block-FP8 head. Keep any explicit draft format.
                         const bool shared = placement && placement->routeCache && format == FP8_E4M3 &&
                             !std::getenv("FASTLLM_DRAFT_QUANT");
-                        if (weightName == "lm_head.weight" && !dflashPath.empty() && !shared) {
+                        if (weightName == "lm_head.weight" && placement && !placement->draftPath.empty() && !shared) {
                             // Keep the checkpoint head until the draft prepares its own native or quantized shards.
                             model->weight.AddEmptyWeight(QwenDFlashCheckpointHead, tensor.intShape,
                                                          dataType == BFLOAT16 ? BFLOAT16 : FLOAT16);

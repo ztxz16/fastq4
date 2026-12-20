@@ -31,7 +31,7 @@ Placement::~Placement() {
 }
 void *Placement::place(uint64_t bytes, void *&deviceAddress) {
     deviceAddress = nullptr;
-    if (!strict || !hybrid || !bytes) return nullptr;
+    if (!options.strict || !hybrid || !bytes) return nullptr;
     bytes = (bytes + 255) & ~uint64_t(255);
     if (bytes <= localBudget) { localBudget -= bytes; return nullptr; }
     if (backing.empty() || backing.back().bytes - backing.back().used < bytes) {
@@ -68,6 +68,7 @@ void Placement::observe(const std::string &name, uint64_t n, bool packed) {
 }
 void Placement::apply() {
     if (!automatic) return;
+    const auto &cfg = options;
     if (peer >= 0) {
         int access = 0;
         check(cudaDeviceCanAccessPeer(&access,0,peer));
@@ -78,17 +79,18 @@ void Placement::apply() {
     if (cudaMemGetInfo(&available,&total)!=cudaSuccess)
         throw std::runtime_error("cannot query available CUDA memory");
     uint64_t limit = ceiling ? std::min<uint64_t>(available,ceiling) : available;
-    if (strict) limit = std::min(limit, uint64_t(double(total) * gpuRatio));
+    if (cfg.strict) limit = std::min(limit, uint64_t(double(total) * gpuRatio));
     // Conservative Qwen4-35B estimates. Keep untied input/output tables,
     // graph workspaces, recurrent state and paged attention separate.
     uint64_t attention = uint64_t(tokens) * 24 * 1024 + batch * 72 * MiB;
     uint64_t workspace = 1700 * MiB + uint64_t(chunk) * 270 * 1024;
-    if (patches) workspace += 512 * MiB + uint64_t(patches)*128*1024;
+    if (cfg.patches) workspace += 512 * MiB + uint64_t(cfg.patches)*128*1024;
     if (batch >= 8) workspace += (batch > 16 ? 2560 : 1280)*MiB;
-    if (strict) {
-        if (prefix) workspace += 66 * MiB * batch;
+    if (cfg.strict) {
+        const int drafts = draftPath.empty() ? cfg.mtp : (cfg.block ? cfg.block - 1 : 7);
+        if (cfg.prefix) workspace += 66 * MiB * batch;
         if (drafts) workspace += uint64_t(batch)*(96+16*drafts)*MiB;
-        if (externalDraft) workspace += 1024*MiB + uint64_t(tokens)*5120;
+        if (!draftPath.empty()) workspace += 1024*MiB + uint64_t(tokens)*5120;
     }
     if (onDeviceTable) fixed += table;
     uint64_t reserved = fixed + attention + workspace;
@@ -96,13 +98,13 @@ void Placement::apply() {
     uint64_t budget = limit > reserved ? limit - reserved : 0;
     hybrid = budget < experts + experts/16;
     uint64_t cache = 0;
-    if (hybrid && strict) {
+    if (hybrid && cfg.strict) {
         if (!direct || (nvfp4 && FastllmCudaRuntimeArch() != 120))
             throw std::invalid_argument("strict overflow needs direct safetensors weights and a supported GPU layout");
         if (limit <= reserved)
             throw std::invalid_argument("insufficient strict GPU budget for backbone and KV, reduce context, batch or chunk");
         localBudget = budget*16/17;
-        if (packedPrefill && peer < 0 && nvfp4 && batch == 1 && (externalDraft || !drafts)) {
+        if (packedPrefill && peer < 0 && nvfp4 && batch == 1 && !cfg.mtp) {
             // Keep an immutable, packed source for arbitrary replacements.
             // Input embedding accesses are sparse even during verification.
             routeCache = true;
@@ -138,7 +140,7 @@ void Placement::apply() {
     }
     std::fprintf(stderr,
         "fastq4 auto device=%s free=%.0f target=%.0f fixed=%.0f table=%.0f experts=%.0f kv=%.0f workspace=%.0f cache=%.0f MiB\n",
-        hybrid ? (strict ? (peer >= 0 ? "peer" : "mapped-host") : "hybrid") : "gpu", double(available)/MiB, double(limit)/MiB, double(fixed)/MiB,
+        hybrid ? (cfg.strict ? (peer >= 0 ? "peer" : "mapped-host") : "hybrid") : "gpu", double(available)/MiB, double(limit)/MiB, double(fixed)/MiB,
         double(table)/MiB, double(experts)/MiB, double(attention)/MiB, double(workspace)/MiB, double(cache)/MiB);
 }
 }

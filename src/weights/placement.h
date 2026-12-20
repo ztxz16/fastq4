@@ -1,4 +1,5 @@
 #pragma once
+#include "models/qwen4_options.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -11,8 +12,10 @@ struct Placement {
     Placement(const Placement &) = delete;
     Placement &operator=(const Placement &) = delete;
     ~Placement();
-    bool strict = false, direct = false, prefix = false, externalDraft = false;
-    int peer = -1, drafts = 0;
+    Qwen4Options options;
+    std::string draftPath;
+    bool direct = false;
+    int peer = -1;
     uint64_t localBudget = 0, mapped = 0;
     // Returns the final CPU write address or nullptr for a CUDA upload.
     void *place(uint64_t bytes, void *&deviceAddress);
@@ -26,7 +29,6 @@ struct Placement {
     int tokens = 0;
     int batch = 1;
     int chunk = 0;
-    int patches = 0;
     float gpuRatio = 1.f;
     uint64_t ceiling = 0;
     uint64_t experts = 0, fixed = 0, table = 0;

@@ -424,7 +424,7 @@ namespace fastllm {
     }
 
     std::vector<std::string> Qwen4ExpModel::HybridNVFP4Placements() const {
-        if (threadTpState || threadTpRank >= 0 || Qwen4MtpDraftsPerStep() != 0 ||
+        if (threadTpState || threadTpRank >= 0 || engineOptions.mtp != 0 ||
             deviceMap.size() != 1 || !Qwen4CudaOnlyDeviceMap(deviceMap)) return {};
         std::vector<std::string> placements;
         placements.reserve(block_cnt);
@@ -527,7 +527,7 @@ namespace fastllm {
                 if (!kvMemConfig.enabled && num_experts_per_tok > 0 &&
                     num_experts_per_tok <= MoeDecodeScheduler::maxExperts && hcCount == 4 &&
                     indexerCompressRatio == 4 && indexerHeadDim == 128 &&
-                    Qwen4MtpDraftsPerStep() == 0 && GetMoeCudaCacheBytes() > 0) {
+                    engineOptions.mtp == 0 && GetMoeCudaCacheBytes() > 0) {
                     std::vector<std::string> epPlacements;
                     epPlacements.reserve(block_cnt);
                     for (int layer = 0; layer < block_cnt; ++layer)
@@ -602,7 +602,7 @@ namespace fastllm {
             !kvMemConfig.enabled && num_experts_per_tok > 0 &&
             num_experts_per_tok <= MoeDecodeScheduler::maxExperts && hcCount == 4 &&
             indexerCompressRatio == 4 && indexerHeadDim == 128 &&
-            Qwen4MtpDraftsPerStep() == 0 && GetMoeCudaCacheBytes() > 0 &&
+            engineOptions.mtp == 0 && GetMoeCudaCacheBytes() > 0 &&
             int(weights.size()) >= block_cnt) {
             std::vector<CudaPrefillStage> ppStages;
             if (BuildCudaPrefillStages(deviceMap, block_cnt, ppStages) && ppStages.size() >= 2) {
@@ -683,7 +683,7 @@ namespace fastllm {
     int Qwen4ExpModel::KvMemLookahead() const {
         const auto *tp = threadTpOwner ? threadTpOwner : threadTpState.get();
         if (tp && tp->hasDFlash) return tp->dflashLookahead;
-        return dflash ? dflash->Lookahead() : Qwen4MtpDraftsPerStep();
+        return dflash ? dflash->Lookahead() : engineOptions.mtp;
     }
 
     int64_t Qwen4ExpModel::KvMemPoolTokens(const KvMemConfig &config) const {
@@ -835,7 +835,7 @@ namespace fastllm {
         bool asyncDisk = false;
         if (batch == 1 && inputIds.dims == std::vector<int>({1, 1}) &&
             !DiskMoeLayerIndices(weights).empty() &&
-            !prefill && !threadTpState && threadTpRank < 0 && Qwen4MtpDraftsPerStep() == 0 &&
+            !prefill && !threadTpState && threadTpRank < 0 && engineOptions.mtp == 0 &&
             Qwen4TensorDumpDirectory() == nullptr && Qwen4CudaOnlyDeviceMap(deviceMap)) {
             std::map<int, int> ratios;
             const auto devices = ParseDeviceIds(SelectDeviceFromMap(deviceMap, 1, block_cnt), "cuda", ratios);

@@ -13,12 +13,12 @@ namespace fastllm {
         friend struct FastQ4Replay;
     public:
         using Session = DFlashContext;
-        explicit QwenDFlashRuntime(basellm &target) {
+        QwenDFlashRuntime(basellm &target, int block) {
             embed_dim = target.embed_dim;
             block_cnt = target.block_cnt;
             max_positions = target.max_positions;
             weight.dicts = target.weight.dicts;
-            ConfigureDFlash();
+            ConfigureDFlash(block);
             AssertInFastLLM(std::is_sorted(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) &&
                 std::adjacent_find(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) == dflashTargetLayerIds.end() &&
                 dflashTargetLayerIds.back() + 1 < block_cnt, "DFlash capture layers must precede an attention block.");
@@ -152,7 +152,6 @@ namespace fastllm {
                          std::vector<std::vector<unsigned char>*> &accepteds);
     private:
         bool bound = false;
-        std::vector<int> boundTpDevices;
     };
 
     struct QwenDFlashSession {
@@ -239,18 +238,8 @@ namespace fastllm {
         const bool enableSm70Tp4Mlp =
             deferHeadForTp2 && tpDevices.size() >= 2 && FastllmCudaRuntimeArch() == 70 &&
             tpDevices.front() == device;
-        if (enableSm70Tp4Mlp) {
-            this->deviceMap.clear();
-            for (int d : tpDevices) {
-                this->deviceMap["cuda:" + std::to_string(d)] = 1;
-            }
-            this->dflashTpBackboneDecisionMade = false;
-            this->boundTpDevices = tpDevices;
-        } else {
-            this->deviceMap = {{"cuda:" + std::to_string(device), 1}};
-            this->dflashTpBackboneDecisionMade = true;
-            this->boundTpDevices.clear();
-        }
+        dflashTpBackboneDecisionMade = !enableSm70Tp4Mlp;
+        if (enableSm70Tp4Mlp) boundTpDevices = tpDevices;
         auto &source = parent.weight.weight;
         for (auto it = source.begin(); it != source.end();) {
             auto current = it++;

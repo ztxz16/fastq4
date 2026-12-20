@@ -660,7 +660,7 @@ namespace fastllm {
         Data *stageOutput, Data *pleEmbedding) {
         // Native TP verification uses the batched target with rank-owned KV and
         // recurrent state. Scalar calls before admission must run the ordinary layers.
-        if (threadTpOwner && !threadTpOwner->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
+        if (threadTpOwner && !threadTpOwner->hasDFlash && engineOptions.mtp > 0 &&
             graphMode == ExecutionMode::Gpu) return false;
         const bool boundedStage = graphEndLayer >= 0;
         if (!boundedStage)
@@ -756,7 +756,7 @@ namespace fastllm {
             if (entry == nullptr) {
                 entry.reset(new DecodeCudaGraphState());
             }
-            if (hybridDenseGraph && Qwen4MtpDraftsPerStep() > 0) {
+            if (hybridDenseGraph && engineOptions.mtp > 0) {
                 const Data &key = pastKeyValues[this->kvCacheId].first;
                 entry->verifierEagerAttention |=
                     key.dims.size() == 3 && key.dims[1] < this->indexerBudget;

@@ -35,7 +35,6 @@ namespace fastllm {
     void Qwen4BatchPack(const std::vector<Data*> &parts, Data &output);
     void Qwen4AttentionInput(const Data &input, Data &output, DataType type);
     void Qwen4PrefillTemporaries(std::initializer_list<Data *> tensors);
-    int Qwen4MtpDraftsPerStep();
     const char *Qwen4TensorDumpDirectory();
     bool Qwen4StartsWith(const std::string &value, const std::string &prefix);
     bool Qwen4EndsWith(const std::string &value, const std::string &suffix);

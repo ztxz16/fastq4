@@ -51,7 +51,7 @@ namespace fastllm {
     public:
         WeightMap weight;
         int maxBatch = -1;
-        std::map<std::string,int> deviceMap;
+        std::vector<int> boundTpDevices;
         std::vector<Data> speculativeDFlashHiddenStates;
         std::atomic<bool> threadTpWeightsPrepared{false};
         std::vector<int> threadTpPreparedDevices;
@@ -128,7 +128,7 @@ namespace fastllm {
         std::vector <int> dflashTargetLayerIds;
         Data dflashRopeInvFreq;
         float dflashRopeInvFreqTheta = 0.0f;
-        void ConfigureDFlash();
+        void ConfigureDFlash(int block);
         void AppendDFlashTargetHidden(int device, int tokens, DFlashContext &context,
                                       std::vector<Data> &features);
         bool PrepareDFlashPrecomputeScratch(int device, int rows,
