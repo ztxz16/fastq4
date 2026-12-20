@@ -10,6 +10,66 @@
 
 using namespace fastq4;
 
+static void draftCoverage() {
+    fastllm::dflash::DraftCoverage recent;
+    assert(recent.useMask());
+    recent.observe(false);
+    assert(!recent.useMask());
+    recent.observe(true);
+    assert(recent.useMask());
+    recent.observe(false);
+    for (int i=0; i<13; ++i) {
+        recent.observe(true);
+        assert(!recent.useMask());
+    }
+    recent.observe(true);
+    assert(recent.useMask());
+    recent.observe(false);
+    recent = {};
+    assert(recent.useMask());
+}
+
+static void verificationBudget() {
+    using fastllm::dflash::VerificationBudget;
+    VerificationBudget certain, diffuse, mixed;
+    for (int i=0; i<15; ++i) assert(certain.extend(i, 1.f));
+    assert(diffuse.extend(0, 1.f/16) && !diffuse.extend(1, 1.f/16));
+    assert(mixed.extend(0, .95f) && mixed.extend(1, .85f));
+    assert(!mixed.extend(2, .2f));
+}
+
+// A diffuse second row after token 0 is omitted. After token 1 the second
+// draft is verified and rejected with nonzero probability. Enumerate the
+// draws and check both conditional target distributions, including bonuses.
+static void adaptiveRejection() {
+    using namespace fastllm::dflash;
+    const int ids[] = {0,1,2,3, 0,1,2,3};
+    const int counts[] = {2,2,1}, target[][2] = {{0,1},{0,1},{2,0}};
+    int joint[2][2]{};
+    for (int first=0; first<2; ++first) {
+        float q[] = {.5f,.5f,0,0, .25f,.25f,.25f,.25f};
+        if (first) { q[4]=.75f; q[6]=q[7]=0; }
+        float p[][2] = {{.5f,.5f}, {.75f,.25f}, {1,0}};
+        if (first) std::swap(p[1][0],p[1][1]);
+        VerificationBudget budget;
+        assert(budget.extend(0, .5f));
+        const int steps = 1 + int(budget.extend(1, q[4]));
+        assert(steps == 1 + first);
+        for (int pick=0; pick<4; ++pick) {
+            const int proposal[] = {first, first ? int(pick==3) : pick};
+            for (int bin=0; bin<12; ++bin) {
+                int out[3]{}, draws=0;
+                auto draw = [&] { return ++draws==2 ? (bin+.5f)/12.f : .5f; };
+                const int n = RejectProposals(steps,4,proposal,ids,q,counts,target,p,out,draw);
+                assert(n>=1 && out[0]==first && (out[1]==0 || out[1]==1));
+                if (n==2) assert(out[2]==2);
+                ++joint[first][out[1]];
+            }
+        }
+    }
+    assert(joint[0][0]==36 && joint[0][1]==12 && joint[1][0]==12 && joint[1][1]==36);
+}
+
 // Duplicate proposal IDs, a zero target mass and a bonus after acceptance.
 static void rejection() {
     std::mt19937 rng(41);
@@ -114,6 +174,9 @@ static void tails() {
     cudaFree(source); cudaFree(backup); cudaFree(key); cudaFree(saved); cudaFree(entries);
 }
 int main() {
+    draftCoverage();
+    verificationBudget();
+    adaptiveRejection();
     rejection();
     int n=0;
     if (cudaGetDeviceCount(&n)!=cudaSuccess || n==0) return 77;

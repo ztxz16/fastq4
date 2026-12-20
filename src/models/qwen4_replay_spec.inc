@@ -240,6 +240,7 @@
     bool emit(int *dst) {
         if (!config.force && (blocked[next] & 1)) { left=0; return false; }
         if (thinking && next == thinking->close) thinking = nullptr;
+        if (maskDraft) coverage.observe(hostMask[next / 512] & (1u << ((next / 16) % 32)));
         last[generated++ % 64] = previousToken = *dst = next;
         --left;
         return true;
@@ -321,10 +322,12 @@
             ++matched;
         }
         accepted += matched;
-        if (acceptedPrefix >= 0 && cutoff < 0)
-            meanAccepted += (matched-meanAccepted) / std::min(rounds, 8);
-        if (cutoff < 0) threshold = std::clamp(threshold +
-                (matched == n-1 ? -0.025f : matched == 0 ? 0.025f : 0.f), 0.05f, 0.7f);
+        if (cutoff < 0 && !adaptiveVerification()) {
+            if (acceptedPrefix >= 0)
+                meanAccepted += (matched-meanAccepted) / std::min(rounds, 8);
+            threshold = std::clamp(threshold +
+                    (matched == n-1 ? -0.025f : matched == 0 ? 0.025f : 0.f), 0.05f, 0.7f);
+        }
         if (left) commitVerification(b, committed, n);
         return committed ? committed : -1;
     }

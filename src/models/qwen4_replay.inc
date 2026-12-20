@@ -515,11 +515,7 @@ struct FastQ4Replay {
         config = s;
         if (s.temperature == 0) config.top_k = 1;
         else if (s.top_k <= 0) config.top_k = vocab;
-        if (flash && mapped) {
-            prepareDraftMask(ids);
-            if (cutoff < 0 && useFlashRejection())
-                threshold = 0.35f;
-        }
+        if (flash && mapped) prepareDraftMask(ids);
         left = s.limit;
         thinking = m.PromptThinkingMask(ids);
         if (cached && position == ids.size()) selectToken(logitSource);
@@ -556,7 +552,10 @@ struct FastQ4Replay {
         stats[0] = cached;
         stats[1] = stats[2] = 0;
         if (!left) {
-            if (drafts) fprintf(stderr, "fastq4 %s rounds=%d proposed=%d accepted=%d threshold=%.3f\n", flash ? "DFlash2" : "MTP", rounds, tried, accepted, threshold);
+            if (adaptiveVerification())
+                fprintf(stderr, "fastq4 DFlash2 rounds=%d proposed=%d accepted=%d window=adaptive\n", rounds, tried, accepted);
+            else if (drafts)
+                fprintf(stderr, "fastq4 %s rounds=%d proposed=%d accepted=%d threshold=%.3f\n", flash ? "DFlash2" : "MTP", rounds, tried, accepted, threshold);
             return -1;
         }
         if (generated) {

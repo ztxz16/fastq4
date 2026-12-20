@@ -10,10 +10,15 @@
     Data flashCandidates, flashMask;
     unsigned *hostMask = nullptr;
     bool maskDraft = false;
+    dflash::DraftCoverage coverage;
+    bool adaptiveVerification() const {
+        return flash && mapped && cutoff < 0 && useFlashRejection();
+    }
     void prepareDraftMask(const std::vector<int> &prompt) {
         // Limit only adaptive, sampled proposals. Include complete vocabulary
         // tiles for the prompt in every language. Verification remains dense.
-        maskDraft = hostMask && cutoff < 0 && useFlashRejection();
+        coverage = {};
+        maskDraft = hostMask && adaptiveVerification();
         if (!maskDraft) return;
         const size_t words = flashMask.GetBytes() / sizeof(unsigned);
         std::fill_n(hostMask, words, 0u);
@@ -116,13 +121,9 @@
         return dflash::RejectProposals(n-1,flashTopK,proposed,ids,probs,c.count,c.ids,c.scores,out,uniformDraw);
     }
     void proposeFlash(int count) {
-        // Shorten expensive verification on low-agreement continuations.
-        // Decide before drawing any candidates. Fixed thresholds retain the
-        // requested block size, and high agreement can grow back to it.
-        if (cutoff < 0 && useFlashRejection() && rounds >= 6 && meanAccepted < 1.6f)
+        const bool adaptive = adaptiveVerification();
+        if (!mapped && cutoff < 0 && useFlashRejection() && rounds >= 6 && meanAccepted < 1.6f)
             count = std::min(count, 5);
-        if (mapped && cutoff < 0 && useFlashRejection() && rounds >= 4 && meanAccepted < 1.5f)
-            count = std::min(count, 3);
         ++rounds;
         pending = 0;
         auto stream = cudaStreamPerThread;
@@ -146,10 +147,13 @@
         selection.probabilities = reinterpret_cast<float *>(selection.candidateIds + drafts*flashTopK);
         selection.vocab = vocab;
         selection.anchor = previousToken;
-        if (maskDraft && (hostMask[previousToken / 512] & (1u << ((previousToken / 16) % 32))))
+        if (maskDraft && coverage.useMask())
             selection.tiles = static_cast<const unsigned *>(flashMask.cudaData);
         if (useFlashRejection()) {
-            selection.temperature = config.temperature;
+            // Sharpen only the proposal. Rejection uses the exact probabilities
+            // returned by the selector and the unmodified target temperature.
+            const float draftTemp = config.temperature * .8f;
+            selection.temperature = adaptive && std::isfinite(1.f / draftTemp) ? draftTemp : config.temperature;
             for (int i=0; i<drafts; ++i) selection.uniforms[i] = uniformDraw();
         } else {
             selection.temperature = threshold > 0.f ? 1.f : 0.f;
@@ -162,11 +166,13 @@
         check(cudaMemcpyAsync(result,flashOutput.cudaData,flashOutput.GetBytes(),cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));
         auto *probs = reinterpret_cast<float *>(result+drafts*(flashTopK+1));
+        dflash::VerificationBudget budget;
         for (int i=0; i<count; ++i) {
             if (result[i]<0 || result[i]>=vocab || result[drafts+i*flashTopK]<0) break;
-            if (*std::max_element(probs+i*flashTopK,probs+(i+1)*flashTopK) < threshold) break;
+            const float peak = *std::max_element(probs+i*flashTopK,probs+(i+1)*flashTopK);
+            if (adaptive ? !budget.extend(i, peak) : peak < threshold) break;
             proposed[pending++] = result[i];
         }
         tried += pending;
-        if (!pending && cutoff < 0) threshold = std::max(0.05f, threshold-0.025f);
+        if (!adaptive && !pending && cutoff < 0) threshold = std::max(0.05f, threshold-0.025f);
     }

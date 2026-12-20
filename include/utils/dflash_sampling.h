@@ -6,6 +6,33 @@
 namespace fastllm {
 namespace dflash {
 
+// A covered punctuation token should not immediately re-enable a shortlist
+// that has repeatedly missed the generated vocabulary. Track committed IDs
+// only. Resume the shortlist when at most one of the last 16 was outside it.
+struct DraftCoverage {
+    unsigned misses = 0;
+    void observe(bool covered) { misses = ((misses << 1) | unsigned(!covered)) & 0xffffu; }
+    bool useMask() const { return !(misses & 1u) && !(misses & (misses - 1u)); }
+};
+
+// On mapped experts a proposal and the common part of verification cost
+// about ten incremental rows. Keep a row only while its expected extra
+// token improves (1 + sum of prefix pass probabilities) / (10 + rows).
+// Use only the conditional distribution, never the draw or a future row.
+struct VerificationBudget {
+    float reach = 1.f, tokens = 1.f;
+    bool extend(int row, float peak) {
+        // Confidence is less predictive after the first draft. Discount
+        // diffuse rows but leave near-deterministic continuations intact.
+        const float concentration = peak * peak;
+        const float pass = row ? peak * (.6f + .4f * concentration * concentration) : peak;
+        reach *= pass;
+        if (row && reach * (10.f + row) <= tokens) return false;
+        tokens += reach;
+        return true;
+    }
+};
+
 // Scores arrive in descending order after top-k, including all cutoff ties.
 template<class Score>
 inline int FilterTopP(int count, float topP, Score score, float *probability) {
