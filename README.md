@@ -126,22 +126,42 @@ ninja -C build
 CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 ```
 
-开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。权重包含 MTP 时可配置 `-DFASTQ4_TEST_MTP=ON`，另可设置 `-DFASTQ4_TEST_DRAFT=/path/to/Dflash2` 测试外部草稿。无 GPU 时可加 `-E packing` 运行纯主机测试。
+开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。QSA 批处理文件保持完整优化，降低优化等级可能导致静态共享内存超限。编译器支持时，QSA、融合解码和 GGUF 专家缓存三个大文件使用 `--split-compile=8`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。权重包含 MTP 时可配置 `-DFASTQ4_TEST_MTP=ON`，另可设置 `-DFASTQ4_TEST_DRAFT=/path/to/Dflash2` 测试外部草稿。无 GPU 时可加 `-E packing` 运行纯主机测试。
 
 - `app/` 是命令行、HTTP、分词器和推理接口。改协议不需要编译 CUDA。`app/engine.cpp` 把参数转为后端配置。
 - `src/weights/` 负责放置估算、文件读取、逐张量计划和投影转换。`src/model.cpp` 处理权重映射，模型只保留 Qwen4。不同厂商导出和不匹配布局保留兼容读取。
 - `src/models/qwen4_exp*` 实现模型、图与并行路径，`draft.cpp` 保留 DFlash 所需的代码。`src/devices/cuda/models/qwen4-*.cu` 分别编译 IO、GDN、QSA、索引、稀疏计算、PLE 和权重打包。采样和验证在 `src/devices/cuda/qwen4-sampling.cu`。
 - `tests/` 里有内存拦截、并发复用、截断文件、量化布局、协议和真实模型前缀分叉测试。`--output-ids` 输出 token ID，模型诊断走 stderr。`--ids` 输入为小端 int32 文件，`--encode-only` 输出为十进制文本。
 
+### 调试严格回放
+
+修改 [DFlash2 采样和提案](src/models/qwen4_replay_flash.cpp)、[MTP 和多行验证](src/models/qwen4_replay_spec.cpp)、[调度和预填充回放](src/models/qwen4_replay.cpp) 时，运行 `ninja -C build fastq4` 即可。图绑定和捕获仍依赖模型私有状态，修改 [捕获实现](src/models/qwen4_replay_capture.inc) 或回放内部头文件会重编模型主文件。
+
+### 独立测量 NVFP4 专家门控
+
+以下开发目标仅用于 SM120 上的 Qwen4-35B-A3B NVFP4、FP8 共享专家和 DFlash2。常规构建、安装及推理不会执行采集。采集时需要全显存单卡，`INPUT` 为 1 至 8192 个小端 int32 token。使用可信的本地样本和模块。记录包含输入激活和专家权重，保留在私有临时目录，用完后清理。
+
+```bash
+B="$PWD/build"
+ninja -C "$B" gate_record gate_kernel gate_bench
+T=$(mktemp -d)
+(cd "$T" && "$B/gate_record" "$MODEL" "$DF" "$INPUT")
+"$B/gate_bench" "$B/libgate_kernel.so" "$T"/w13-*.bin
+```
+
+采集器只保存实际出现的行数，每种形状取最后一组活跃路由。基准重放与 [生产实现](src/devices/cuda/models/qwen4-gate.cuh) 相同的 gate/up 和 SwiGLU 内核，逐位核对 FP16 输出并检查下投影任务。计时排除数据加载和校验，报告 9 组、每组 128 次调用的 CUDA 事件均值的中位数。该数值仅表示权重驻留时一个算子的耗时。修改布局或输入格式后需重新采集。
+
+持续迭代时可用 `"$B/gate_bench" --watch "$T"/w13-*.bin` 保留 GPU 输入和权重。修改内核后在另一终端运行 `ninja -C build gate_kernel`，将重新构建的 `libgate_kernel.so` 的绝对路径输入基准终端，每行一个，Ctrl+D 结束。加载和卸载仅发生在独立进程中。正式测端到端速度前重新构建 `fastq4`。
+
 ## 内存契约
 
-加载阶段先为可直接放置的权重确定目标及偏移。按文件和偏移排序，4 MiB 合并读取，最多 16 个读线程，每线程两套页锁定窗口和异步 CUDA 流。单一连续 CPU 区间直接 `pread` 到目标。GPU 经固定窗口上传到最终地址，gate/up 直接写入合并后的对应区间，符合条件的 NVFP4 在卡上重排。兼容模式的主机专家分批交给混推布局转换器。严格模式的 NVFP4 映射权重最多用 64 MiB 临时显存分批重排，按连续区间回传。日志 `fastq4 direct import` 显示实际走该路径的张量、字节和线程数。TP、GGUF、部分转换与其他特殊布局仍有中间步骤。磁盘模式的 PLE 大表按需读取，首次请求可能承担缺页和 I/O。
+加载阶段先为可直接放置的权重确定目标及偏移。按文件和偏移排序，4 MiB 合并读取，最多 16 个读线程，每线程两套页锁定窗口和异步 CUDA 流。单一连续 CPU 区间直接 `pread` 到目标。GPU 经固定窗口上传到最终地址，gate/up 直接写入合并后的对应区间，符合条件的 NVFP4 在卡上重排。兼容模式的主机专家分批交给混推布局转换器。严格模式在主存映射专家前尝试使用透明大页并行预触页，无法注册时回退到 CUDA 页锁定分配。NVFP4 映射权重通过两个 32 MiB 缓冲区交替上传、重排和回传。日志 `fastq4 direct import` 显示实际走该路径的张量、字节和线程数。TP、GGUF、部分转换与其他特殊布局仍有中间步骤。磁盘模式的 PLE 大表按需读取，首次请求可能承担缺页和 I/O。
 
 ### 严格模式
 
-默认启用，也可显式传入 `--strict-memory`。命令行分词在预热前完成。预热只用输入长度规划图，使用占位数据运行，实际输入在封存后处理。解码图、KV 页表、GDN 和 PLE 状态、主机输入区、采样数组和输出区均在封存前绑定。未命中前缀时从位置零开始，在上下文长度越过索引预算时切换 QSA 图。磁盘 PLE 使用预先打开的文件和固定行缓冲。推理入口见 [qwen4_replay.inc](src/models/qwen4_replay.inc)。严格模式所需的解码图或配置不受支持时启动失败，程序不会自动切换到兼容模式。
+默认启用，也可显式传入 `--strict-memory`。命令行分词在预热前完成。预热只用输入长度规划图，使用占位数据运行，实际输入在封存后处理。解码图、KV 页表、GDN 和 PLE 状态、主机输入区、采样数组和输出区均在封存前绑定。未命中前缀时从位置零开始，在上下文长度越过索引预算时切换 QSA 图。磁盘 PLE 使用预先打开的文件和固定行缓冲。推理入口见 [qwen4_replay.cpp](src/models/qwen4_replay.cpp)。严格模式所需的解码图或配置不受支持时启动失败，程序不会自动切换到兼容模式。
 
-严格模式的命令行按输入分词结果自动设置 `Plan::prefillRows`。嵌入调用可在创建引擎前将它设为预计的提示长度。动态专家缓存路径每个窗口最多取 `min(--chunk, 8192)` 行，其他路径上限为 `min(--chunk, 4096)`，最多预捕获 32 个窗口。每个窗口保存独立的绝对位置和注意力调度表，顺序回放时共享临时缓冲区。磁盘 PLE 由已有线程池分段读取。冷启动和额外常驻显存随图数量增加。每个窗口先用占位输入运行，记录所需空间，再捕获、检查节点、实例化并试回放。图内只允许内核、设备间复制、清零和空节点。若某个窗口依赖主机专家路由或无法安全捕获，预热日志会输出 `strict prefill fallback` 及原因。引擎保留通过检查的窗口。开启动态专家缓存的 DFlash2 HTTP 服务可以把未覆盖的输入按验证图宽度分批提交，直接使用提示中的 token，不生成草稿。剩下的单行及其他模式未覆盖的尾部使用常驻单 token 图。执行失败或持久状态地址变化仍会报错。
+严格模式的命令行按输入分词结果自动设置 `Plan::prefillRows`。固定输入的命令行只捕获计划中连续的窗口。嵌入调用可在创建引擎前将它设为预计的提示长度，默认保留短窗口。若每轮输入长度固定，可显式设置 `Plan::fixedPrompt = true`。HTTP 服务仍按可变长度规划。动态专家缓存路径每个窗口最多取 `min(--chunk, 8192)` 行，其他路径上限为 `min(--chunk, 4096)`，最多预捕获 32 个窗口。每个窗口保存独立的绝对位置和注意力调度表，顺序回放时共享临时缓冲区。磁盘 PLE 由已有线程池分段读取。冷启动和额外常驻显存随图数量增加。每个窗口先用占位输入运行，记录所需空间，再捕获、检查节点、实例化并试回放。图内只允许内核、设备间复制、清零和空节点。若某个窗口依赖主机专家路由或无法安全捕获，预热日志会输出 `strict prefill fallback` 及原因。引擎保留通过检查的窗口。开启动态专家缓存的 DFlash2 HTTP 服务可以把未覆盖的输入按验证图宽度分批提交，直接使用提示中的 token，不生成草稿。剩下的单行及其他模式未覆盖的尾部使用常驻单 token 图。执行失败或持久状态地址变化仍会报错。
 
 `fastq4 strict prefill` 记录预热时图覆盖的行数、宽度和图数。嵌入调用可用 `Engine::replayedPrefillRows()` 查询最近一次成功启动请求中实际由多行图处理的行数。各架构按能力选择 GDN、PLE 和专家计算内核。
 
