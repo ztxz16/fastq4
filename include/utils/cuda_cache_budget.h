@@ -1,9 +1,9 @@
-#ifndef FASTLLM_CUDA_CACHE_BUDGET_H
-#define FASTLLM_CUDA_CACHE_BUDGET_H
+#ifndef FASTQ4_CUDA_CACHE_BUDGET_H
+#define FASTQ4_CUDA_CACHE_BUDGET_H
 
 #include <algorithm>
 
-namespace fastllm {
+namespace q4core {
     // Shared by paged AutoWarmup and models with continuous KV storage.
     // Measure available memory after warming the actual serving workspaces.
     inline long long CudaCacheRuntimeHeadroom(long long total, long long available) {

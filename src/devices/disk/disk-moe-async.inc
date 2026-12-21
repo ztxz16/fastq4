@@ -1,7 +1,7 @@
 // Included after the disk cache helpers. Only the ordinary GGUF disk adapter
 // uses this coordinator; CPU compute still uses the configured worker pool.
-#include "devices/cuda/fastllm-cuda-disk-moe-async.h"
-namespace fastllm {
+#include "devices/cuda/cuda-disk-moe-async.h"
+namespace q4core {
 struct DiskMoeAsyncRuntime {
     struct Job { int layer, topk; unsigned sequence; };
     struct CpuBatch : CpuMergeMOE { using CpuMergeMOE::Run; };
@@ -48,7 +48,7 @@ struct DiskMoeAsyncRuntime {
     std::vector<std::vector<Data *>> layers;
     std::unordered_set<const Data *> keys;
     std::unordered_multimap<DiskExpertEntry *, const uint8_t **> recordSlots;
-    std::unique_ptr<FastllmCudaDiskMoeAsync> mailbox;
+    std::unique_ptr<Q4CudaDiskMoeAsync> mailbox;
     std::thread coordinator;
     std::mutex mutex;
     std::condition_variable wake,changed;
@@ -68,13 +68,13 @@ struct DiskMoeAsyncRuntime {
     explicit DiskMoeAsyncRuntime(DiskExpertCache &cache,int device,
             const std::vector<std::vector<Data *>> &layers)
         :cache(cache),device(device),hidden(layers[0][2]->dims[1]),layers(layers),candidates(layers.size()) {
-        std::vector<FastllmCudaDiskMoeAsyncLayout> layout;
+        std::vector<Q4CudaDiskMoeAsyncLayout> layout;
         for(const auto &table:layers) {
             const Data &g=*table[2],&d=*table[3];
             layout.push_back({g.ggmlType,d.ggmlType,hidden,d.dims[1],int(table.size()/2-1),g.GetBytes(),g.GetBytes()+d.GetBytes()});
             for(size_t i=2;i<table.size();++i)keys.insert(table[i]);
         }
-        mailbox=FastllmCudaDiskMoeAsync::Create(layout,device);
+        mailbox=Q4CudaDiskMoeAsync::Create(layout,device);
         if(mailbox){
             recordSlots.reserve(keys.size()/2);
             for(size_t l=0;l<layers.size();++l){
@@ -91,7 +91,7 @@ struct DiskMoeAsyncRuntime {
     }
     void Begin(bool retainWorkspace){
         std::unique_lock<std::mutex> lock(mutex);
-        AssertInFastLLM(!running,"Disk async decode request is already active.\n");
+        Q4Check(!running,"Disk async decode request is already active.\n");
         error=nullptr;cancelled=false;finishing=false;ready=false;running=true;start=true;
         retainPrefillWorkspace=retainWorkspace;
         mailbox->ResetFailure();
@@ -111,7 +111,7 @@ struct DiskMoeAsyncRuntime {
     }
     template<class Group>
     bool RunFusedCpu(const std::vector<Group *> &selected,const Job &job,
-                     const FastllmCudaDiskMoeAsync::HostRequest &request){
+                     const Q4CudaDiskMoeAsync::HostRequest &request){
         if(selected.empty())return true;
         const Data &gate=*layers[job.layer][2],&down=*layers[job.layer][3];
         const int inter=down.dims[1];
@@ -237,7 +237,7 @@ struct DiskMoeAsyncRuntime {
             std::vector<Data *> biases(weights.size(),nullptr);
             const auto started=std::chrono::steady_clock::now();
             CpuBatch cpu;
-            cpu.Run("MergeMOE",{{"input",&x},{"output",&output},{"index",&index},{"score",&score},
+            cpu.Run(Op::MergeMOE,{{"input",&x},{"output",&output},{"index",&index},{"score",&score},
                 {"weights",reinterpret_cast<Data *>(weights.data())},{"biass",reinterpret_cast<Data *>(biases.data())},
                 {"w1",&a},{"w2",&b},{"w3",&c}}, {},
                 {{"weights___batch",int(weights.size())},{"biass___batch",int(weights.size())},
@@ -298,8 +298,8 @@ struct DiskMoeAsyncRuntime {
             }
             cache.FinishPromotion(entry,promotion,device,uploaded);
         }
-        FastllmCudaSyncCurrentThreadStream();
-        AssertInFastLLM(!FastllmCudaGetThreadError(),"Disk asynchronous cache maintenance failed.\n");
+        Q4CudaSyncCurrentThreadStream();
+        Q4Check(!Q4CudaGetThreadError(),"Disk asynchronous cache maintenance failed.\n");
     }
     void ClearCandidates() {
         for (auto &candidate : candidates) {
@@ -313,7 +313,7 @@ struct DiskMoeAsyncRuntime {
         cache.ReclaimCpu();
     }
     void Loop(){
-        FastllmCudaSetDevice(device);
+        Q4CudaSetDevice(device);
         std::unique_lock<std::mutex> lock(mutex);
         while(true){
             wake.wait(lock,[&]{return stopping||start;});
@@ -423,12 +423,12 @@ DiskMoeAsyncScope::DiskMoeAsyncScope(const std::vector<std::vector<Data *>> &lay
 DiskMoeAsyncScope::~DiskMoeAsyncScope(){try{Finish();}catch(...) {}}
 void DiskMoeAsyncScope::Finish(){
     if(!impl || !impl->active)return;
-    if(impl->posted)FastllmCudaSyncCurrentThreadStream();
+    if(impl->posted)Q4CudaSyncCurrentThreadStream();
     const bool gpuFailure=impl->runtime->mailbox->Failed();
-    const bool failed=FastllmCudaGetThreadError() || gpuFailure || std::uncaught_exceptions()>0;
+    const bool failed=Q4CudaGetThreadError() || gpuFailure || std::uncaught_exceptions()>0;
     activeDiskMoeAsync=nullptr;impl->active=false;
     impl->runtime->End(failed);
-    AssertInFastLLM(!gpuFailure,"Disk asynchronous CPU completion timed out.\n");
+    Q4Check(!gpuFailure,"Disk asynchronous CPU completion timed out.\n");
 }
 bool DiskMoeAsyncScope::TryRun(int layer,const Data &input,const Data &index,const Data &score,Data &output,
                              const std::function<void()> &shared){
@@ -442,7 +442,7 @@ bool DiskMoeAsyncScope::TryRun(int layer,const Data &input,const Data &index,con
     // A resident layer is handled by its ordinary CUDA implementation. It
     // must not end the lease needed by disk layers later in the same step.
     if(layer<0)return false;
-    if(FastllmCudaGraphIsCapturingFast() || !r.mailbox->CanRun(layer,input,index,score,output)){
+    if(Q4CudaGraphIsCapturingFast() || !r.mailbox->CanRun(layer,input,index,score,output)){
         scope->Finish();return false;
     }
     const unsigned seq=r.Queue(layer,index.dims[1]);scope->impl->posted=true;

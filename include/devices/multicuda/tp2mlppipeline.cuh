@@ -1,5 +1,5 @@
-#ifndef FASTLLM_TP2_MLP_PIPELINE_CUH
-#define FASTLLM_TP2_MLP_PIPELINE_CUH
+#ifndef FASTQ4_TP2_MLP_PIPELINE_CUH
+#define FASTQ4_TP2_MLP_PIPELINE_CUH
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -9,7 +9,7 @@
 #include <cstdio>
 #include "devices/multicuda/tp2wht6allreduce.cuh"
 
-namespace fastllm {
+namespace q4core {
 
 // Native TP adds the replicated residual on rank 0 before its FP16 sum.
 // Keep that rounding order when moving the reduction to another stream.
@@ -200,5 +200,5 @@ private:
     cudaStream_t communication = nullptr;
     cudaEvent_t ready = nullptr, complete = nullptr;
 };
-} // namespace fastllm
+} // namespace q4core
 #endif

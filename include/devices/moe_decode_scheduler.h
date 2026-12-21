@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 
 // Timing and admission policy only: independent of weight encoding, memory
 // placement and kernels. A backend reports measured CPU/compute/refill costs
@@ -462,4 +462,4 @@ private:
         std::fill(links.begin(), links.end(), Link{});
     }
 };
-} // namespace fastllm
+} // namespace q4core

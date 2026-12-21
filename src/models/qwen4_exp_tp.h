@@ -1,12 +1,13 @@
 #pragma once
+#include "core/generation.h"
 #include "qwen4_exp.h"
 #include "qwen4_tp_sampling.h"
 #include "qwen4_exp_hybrid.h"
 #include "utils/persistent_worker_group.h"
-#include "fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-mtp.cuh"
-#include "devices/cuda/fastllm-cuda-sampling.h"
-namespace fastllm {
+#include "cuda_common.cuh"
+#include "devices/cuda/cuda-mtp.cuh"
+#include "devices/cuda/cuda-sampling.h"
+namespace q4core {
     struct Qwen4ExpModel::ThreadTpState {
         // The prefix snapshot can leave an odd number of prompt rows. Keep
         // consecutive shards and give the first ranks one extra row.
@@ -67,18 +68,18 @@ namespace fastllm {
                 // A wider shape can allocate two new distribution planes while
                 // previous graphs still pin smaller pairs.
                 const int64_t target = rows * vocab;
-                elements += target + slots * drafts * vocab + 2 * FastllmMtpVerifierShapeLimit(target);
+                elements += target + slots * drafts * vocab + 2 * Q4MtpVerifierShapeLimit(target);
             }
             return elements * sizeof(float);
         }
 
-        std::vector<const FastllmCudaTopKCandidate *> verifyTopKHostPtrs;
+        std::vector<const Q4CudaTopKCandidate *> verifyTopKHostPtrs;
         std::vector<int> verifyTopKBaseOffsets;
         std::atomic<bool> rankFailed{false};
         // Per-rank graph references are borrowed only for a synchronous draft chain.
         std::vector<BatchGraph *> draftGraphs;
-        std::vector<FastllmMtpDraftShard> draftShards;
-        std::vector<FastllmMtpVerifyShard> verifyShards;
+        std::vector<Q4MtpDraftShard> draftShards;
+        std::vector<Q4MtpVerifyShard> verifyShards;
         std::function<bool()> PrepareShardVerification(int rank, const ForwardWorkspace &f,
             BatchGraph *graph, const Data &logits, int rows);
         // One native chain can span two serialized TP calls. The scheduler
@@ -165,4 +166,4 @@ namespace fastllm {
         };
         std::vector<VisionRank> visionRanks;
     };
-} // namespace fastllm
+} // namespace q4core

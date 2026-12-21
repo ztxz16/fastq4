@@ -1,7 +1,7 @@
 #pragma once
-#include "fastllm.h"
+#include "core/tensor.h"
 
-namespace fastllm {
+namespace q4core {
 bool TrySm120HcNormalizedMix(const Data &input, const Data &down, const Data &up, int groups, Data &mixed);
 bool CanUseSm120HcPrefill(int rows, int fullWidth, int hcCount, int device);
 bool TrySm120HcPrefill(const Data &residualIn, const Data *block, const Data *prevInjection,

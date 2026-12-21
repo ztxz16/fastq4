@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fastllm.h"
+#include "core/operators.h"
 #include <functional>
 #include <map>
 #include <memory>
@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 // Numerical semantics belong to the expert layout, not to the storage tier.
 // Keep score placement, projection rounding and activation quantization distinct.
 enum class HybridMoeMath { Standard, Glm5, DeepSeekV41, Qwen38FlashNext, Hy4Flash };

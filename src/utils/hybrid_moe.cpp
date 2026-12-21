@@ -2,79 +2,80 @@
 #include "../../app/memory.h"
 #include "utils.h"
 #include "moe_cache_config.h"
-#include "devices/cuda/fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-graph-workspace.h"
-#include "devices/multicuda/fastllm-multicuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/moe_api.cuh"
+#include "devices/cuda/cuda-graph-workspace.h"
+#include "devices/multicuda/multicuda.cuh"
 #include "devices/numas/numasdevice.h"
-#include "devices/cuda/fastllm-cuda-moe-policy.h"
-#include "devices/cuda/fastllm-moe-prefetch.h"
+#include "devices/cuda/cuda-moe-policy.h"
+#include "devices/cuda/moe-prefetch.h"
 
-namespace fastllm {
+namespace q4core {
 HybridMoeGraph::~HybridMoeGraph() { Reset(); }
 void HybridMoeGraph::Reset() {
-    const int previous = FastllmCudaGetDevice();
-    if (device >= 0) FastllmCudaSetDevice(device);
-    if (replay) FastllmCudaGraphExecDestroy(replay);
-    if (exec) FastllmCudaGraphExecDestroy(exec);
-    if (graph) FastllmCudaGraphDestroy(graph);
-    for (void *handle : handles) FastllmCudaReleaseNativeMoeFullGraph(handle);
+    const int previous = Q4CudaGetDevice();
+    if (device >= 0) Q4CudaSetDevice(device);
+    if (replay) Q4CudaGraphExecDestroy(replay);
+    if (exec) Q4CudaGraphExecDestroy(exec);
+    if (graph) Q4CudaGraphDestroy(graph);
+    for (void *handle : handles) Q4CudaReleaseNativeMoeFullGraph(handle);
     handles.clear();
     graph = exec = replay = nullptr;
     launches = 0;
     device = -1;
-    FastllmCudaSetDevice(previous);
+    Q4CudaSetDevice(previous);
 }
 bool HybridMoeGraph::Compose(const std::vector<const void *> &children,
                             std::vector<void *> ownedHandles) {
     Reset();
-    device = FastllmCudaGetDevice();
+    device = Q4CudaGetDevice();
     handles = std::move(ownedHandles);
     bool ok = !children.empty() &&
-        FastllmCudaGraphCompose(children.data(), children.size(), &graph, &exec);
+        Q4CudaGraphCompose(children.data(), children.size(), &graph, &exec);
     if (ok && !handles.empty())
-        ok = FastllmCudaCreateNativeMoeReplayGraph(graph, handles.data(), handles.size(), &replay);
+        ok = Q4CudaCreateNativeMoeReplayGraph(graph, handles.data(), handles.size(), &replay);
     if (!ok) Reset();
     return ok;
 }
 bool HybridMoeGraph::Launch() {
     if (!exec) return false;
     const bool timed = launches < 8 || launches % 64 == 0;
-    const bool ok = handles.empty() ? FastllmCudaGraphLaunch(exec) :
-        FastllmCudaLaunchNativeMoeFullGraph(timed ? exec : replay,
+    const bool ok = handles.empty() ? Q4CudaGraphLaunch(exec) :
+        Q4CudaLaunchNativeMoeFullGraph(timed ? exec : replay,
             handles.data(), handles.size(), timed);
     if (ok) ++launches;
     return ok;
 }
 
 HybridMoeRemoteWorkspace::~HybridMoeRemoteWorkspace() {
-    const int original = FastllmCudaGetDevice();
-    if (source >= 0) FastllmCudaSyncDevice(source);
-    if (device >= 0) FastllmCudaSyncDevice(device);
-    if (ready) FastllmCudaEventDestroy(ready);
-    if (done) FastllmCudaEventDestroy(done);
-    FastllmCudaSetDevice(original);
+    const int original = Q4CudaGetDevice();
+    if (source >= 0) Q4CudaSyncDevice(source);
+    if (device >= 0) Q4CudaSyncDevice(device);
+    if (ready) Q4CudaEventDestroy(ready);
+    if (done) Q4CudaEventDestroy(done);
+    Q4CudaSetDevice(original);
 }
 
 void RunRemoteHybridMoe(HybridMoeRemoteWorkspace &remote,
     const Data &input, const Data &index, const Data &score, Data &output, int device,
     const std::function<void(HybridMoeRemoteWorkspace &)> &compute) {
-    AssertInFastLLM(input.dataDevice == CUDA && input.dataDeviceIds.size() == 1 &&
+    Q4Check(input.dataDevice == CUDA && input.dataDeviceIds.size() == 1 &&
         index.dataDevice == CUDA && score.dataDevice == CUDA &&
         index.dataDeviceIds == input.dataDeviceIds && score.dataDeviceIds == input.dataDeviceIds &&
         input.cudaData && index.cudaData && score.cudaData && device >= 0 &&
         device != input.dataDeviceIds.front(), "Invalid remote resident MoE placement.");
     const int source = input.dataDeviceIds.front();
-    FastllmCudaSetDevice(source);
-    const bool capturing = FastllmCudaGraphIsCapturingFast();
+    Q4CudaSetDevice(source);
+    const bool capturing = Q4CudaGraphIsCapturingFast();
     if (!remote.ready) {
-        AssertInFastLLM(!capturing, "Remote MoE must warm up before graph capture.");
+        Q4Check(!capturing, "Remote MoE must warm up before graph capture.");
         remote.source = source; remote.device = device;
-        remote.ready = FastllmCudaEventCreate();
-        FastllmCudaSetDevice(device);
-        remote.done = FastllmCudaEventCreate();
-        AssertInFastLLM(FastllmCudaGraphPrepareCaptureDevice(), "Remote MoE capture preparation failed.");
+        remote.ready = Q4CudaEventCreate();
+        Q4CudaSetDevice(device);
+        remote.done = Q4CudaEventCreate();
+        Q4Check(Q4CudaGraphPrepareCaptureDevice(), "Remote MoE capture preparation failed.");
     }
-    AssertInFastLLM(remote.source == source && remote.device == device,
+    Q4Check(remote.source == source && remote.device == device,
         "Remote MoE graph owner changed.");
     auto allocate = [](Data &dst, DataType type, const std::vector<int> &dims, int owner) {
         if (dst.dataDevice != CUDA || dst.dataDeviceIds != std::vector<int>{owner} || dst.dataType != type) {
@@ -84,31 +85,31 @@ void RunRemoteHybridMoe(HybridMoeRemoteWorkspace &remote,
         dst.Resize(dims); dst.Allocate(false);
     };
     auto copy = [](Data &dst, const Data &src) {
-        AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+        Q4Check(Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
             dst.cudaData, src.cudaData, src.GetBytes()), "Remote MoE async transfer failed.");
     };
-    FastllmCudaSetDevice(device);
+    Q4CudaSetDevice(device);
     allocate(remote.input, input.dataType, input.dims, device);
     allocate(remote.index, index.dataType, index.dims, device);
     allocate(remote.score, score.dataType, score.dims, device);
-    FastllmCudaSetDevice(source);
+    Q4CudaSetDevice(source);
     copy(remote.input, input); copy(remote.index, index); copy(remote.score, score);
-    FastllmCudaEventRecordCurrentThread(remote.ready);
-    FastllmCudaSetDevice(device);
-    FastllmCudaCurrentThreadStreamWaitEvent(remote.ready);
-    if (capturing) AssertInFastLLM(FastllmCudaGraphJoinCapture(), "Remote MoE capture join failed.");
+    Q4CudaEventRecordCurrentThread(remote.ready);
+    Q4CudaSetDevice(device);
+    Q4CudaCurrentThreadStreamWaitEvent(remote.ready);
+    if (capturing) Q4Check(Q4CudaGraphJoinCapture(), "Remote MoE capture join failed.");
     std::vector<size_t> allocations;
     {
-        FastllmCudaAllocationRecorder recorder(capturing ? nullptr : &allocations);
+        Q4CudaAllocationRecorder recorder(capturing ? nullptr : &allocations);
         compute(remote);
     }
-    FastllmCudaEventRecordCurrentThread(remote.done);
+    Q4CudaEventRecordCurrentThread(remote.done);
     if (!capturing) {
-        FastllmCudaEventSynchronize(remote.done);
-        AssertInFastLLM(FastllmCudaReserveGraphWorkspace(allocations), "Remote MoE scratch reservation failed.");
+        Q4CudaEventSynchronize(remote.done);
+        Q4Check(Q4CudaReserveGraphWorkspace(allocations), "Remote MoE scratch reservation failed.");
     }
-    FastllmCudaSetDevice(source);
-    FastllmCudaCurrentThreadStreamWaitEvent(remote.done);
+    Q4CudaSetDevice(source);
+    Q4CudaCurrentThreadStreamWaitEvent(remote.done);
     allocate(output, remote.output.dataType, remote.output.dims, source);
     copy(output, remote.output);
 }
@@ -177,7 +178,7 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
             if (!pending.empty()) RegisterHostMoeWeightBatch(pending, true);
         };
     }
-    std::vector<FastllmCudaMoeCacheLayer> cacheLayers;
+    std::vector<Q4CudaMoeCacheLayer> cacheLayers;
     cacheLayers.reserve(layers.size());
     for (const auto &layer : layers) {
         cacheLayers.push_back({layer.weights, layer.count,
@@ -189,7 +190,7 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
     // converting every layer to the least common representation.
     // GGUF goes first: backends that snapshot before NUMA registration retain
     // their original ordering. The V4.1 contract already registers first.
-    std::map<std::pair<int, int>, std::vector<FastllmCudaMoeCacheLayer>> groups;
+    std::map<std::pair<int, int>, std::vector<Q4CudaMoeCacheLayer>> groups;
     for (const auto &layer : cacheLayers) {
         if (!layer.weights || layer.weightsBatch < 4 || !layer.weights[2] || !layer.weights[3]) return false;
         const auto *gate = layer.weights[2], *down = layer.weights[3];
@@ -199,21 +200,21 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
             std::make_pair(int(gate->dataType), int(down->dataType));
         groups[key].push_back(layer);
     }
-    auto prepareGroup = [&](const std::vector<FastllmCudaMoeCacheLayer> &group,
+    auto prepareGroup = [&](const std::vector<Q4CudaMoeCacheLayer> &group,
                             const std::map<int, uint64_t> &budgets) {
-        const auto source = allCpu && !registerWeights ? FastllmCompactHostWeights::BorrowImmutable
-                                                       : FastllmCompactHostWeights::Snapshot;
-        return FastllmCudaPrepareMoeCacheWithBudgets(group.data(), int(group.size()), registerWeights,
+        const auto source = allCpu && !registerWeights ? Q4CompactHostWeights::BorrowImmutable
+                                                       : Q4CompactHostWeights::Snapshot;
+        return Q4CudaPrepareMoeCacheWithBudgets(group.data(), int(group.size()), registerWeights,
             allowStreaming, budgets, fullyResident, source);
     };
     if (groups.size() == 1) {
         // Preserve the original budget and registration behavior for uniform models.
         if (!prepareGroup(cacheLayers, deviceBudgets)) return false;
-        return FastllmCudaSetMoeCacheBudgetFraction(const_cast<Data **>(layers.front().weights),
+        return Q4CudaSetMoeCacheBudgetFraction(const_cast<Data **>(layers.front().weights),
             layers.front().count, budgetFraction);
     }
     if (math == HybridMoeMath::DeepSeekV41 && registerWeights) registerWeights();
-    auto bytes = [](const std::vector<FastllmCudaMoeCacheLayer> &selected, int device) {
+    auto bytes = [](const std::vector<Q4CudaMoeCacheLayer> &selected, int device) {
         long double total = 0;
         for (const auto &layer : selected) {
             if (device >= 0 && layer.cacheDevice >= 0 && layer.cacheDevice != device) continue;
@@ -231,7 +232,7 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
         // Divide, never duplicate, the existing per-device budget. Account for
         // PP ownership independently so uneven stage layouts do not waste slots.
         std::map<int, uint64_t> budgets;
-        for (int device = 0; device < FastllmCudaGetDeviceCount(); ++device) {
+        for (int device = 0; device < Q4CudaGetDeviceCount(); ++device) {
             const long double owned = bytes(cacheLayers, device), part = bytes(group, device);
             const auto explicitBudget = deviceBudgets.find(device);
             const uint64_t budget = explicitBudget == deviceBudgets.end()
@@ -239,14 +240,14 @@ bool HybridMoeCachePlan::Prepare(const std::function<void()> &registerNumaWeight
             budgets[device] = owned > 0 ? uint64_t(budget * (part / owned)) : 0;
         }
         const bool ok = prepareGroup(group, budgets) &&
-            FastllmCudaSetMoeCacheBudgetFraction(const_cast<Data **>(group.front().weights),
+            Q4CudaSetMoeCacheBudgetFraction(const_cast<Data **>(group.front().weights),
                 group.front().weightsBatch, double(budgetFraction * (bytes(group, -1) / total)));
         prepared = prepared && ok;
         if (ok) keys.push_back(group.front().weights[2]);
-        std::fprintf(stderr, "[Fastllm] Expert cache storage group: %zu layers, %.3f GiB weights, %s.\n",
+        std::fprintf(stderr, "[fastq4] Expert cache storage group: %zu layers, %.3f GiB weights, %s.\n",
             group.size(), double(bytes(group, -1) / (1ULL << 30)), ok ? "ready" : "host fallback");
     }
-    return prepared && FastllmCudaLinkMoeCacheGroups(keys);
+    return prepared && Q4CudaLinkMoeCacheGroups(keys);
 }
 
 struct HybridMoeBatch::Impl {
@@ -257,11 +258,11 @@ struct HybridMoeBatch::Impl {
     Data input, index, score, output;
     HybridMoeGraph graph; // Destroy before the storage and cache handle it uses.
     ~Impl() {
-        const int previous = FastllmCudaGetDevice();
-        if (device >= 0) FastllmCudaSetDevice(device);
-        if (graph) FastllmCudaSyncCurrentThreadStream();
+        const int previous = Q4CudaGetDevice();
+        if (device >= 0) Q4CudaSetDevice(device);
+        if (graph) Q4CudaSyncCurrentThreadStream();
         graph.Reset();
-        FastllmCudaSetDevice(previous);
+        Q4CudaSetDevice(previous);
     }
 };
 HybridMoeBatch::HybridMoeBatch() = default;
@@ -269,15 +270,15 @@ HybridMoeBatch::~HybridMoeBatch() = default;
 bool HybridMoeBatch::Run(const Data &input, const Data &index, const Data &score,
                         Data &output, Data **weights, int count, int layer,
                         const std::function<void()> &launchParallel) {
-    if (FastllmCudaGraphIsCapturingFast() || input.dims.size() != 2 || input.dims[0] < 1 ||
+    if (Q4CudaGraphIsCapturingFast() || input.dims.size() != 2 || input.dims[0] < 1 ||
         input.dataDevice != CUDA || input.dataDeviceIds.size() != 1 ||
         index.dataDevice != CUDA || score.dataDevice != CUDA ||
         index.dataDeviceIds != input.dataDeviceIds || score.dataDeviceIds != input.dataDeviceIds ||
         index.dims.size() != 2 || index.dims[0] != input.dims[0] || score.dims != index.dims ||
         index.dataType != INT32 || score.dataType != FLOAT32) return false;
     const int device = input.dataDeviceIds.front();
-    if (FastllmCudaGetDevice() != device) return false;
-    auto *owner = FastllmCudaNativeMoeGraphOwner(weights, count, input.dims[0]);
+    if (Q4CudaGetDevice() != device) return false;
+    auto *owner = Q4CudaNativeMoeGraphOwner(weights, count, input.dims[0]);
     if (!owner) return false;
     HostMoePlacementScope placement(weights && count >= 4 ? weights[2] : nullptr);
     if (!impl || impl->owner != owner || impl->device != device || impl->weights != weights ||
@@ -292,10 +293,10 @@ bool HybridMoeBatch::Run(const Data &input, const Data &index, const Data &score
         next->owner = owner; next->layer = layer;
         next->input.CopyFrom(input); next->index.CopyFrom(index); next->score.CopyFrom(score);
         void *child = nullptr;
-        void *handle = FastllmCudaCreateNativeMoeFullGraph(next->input, next->index, next->score,
+        void *handle = Q4CudaCreateNativeMoeFullGraph(next->input, next->index, next->score,
             next->output, weights, count, layer, nullptr, &child);
         if (!handle || !child) {
-            if (handle) FastllmCudaReleaseNativeMoeFullGraph(handle);
+            if (handle) Q4CudaReleaseNativeMoeFullGraph(handle);
             return false;
         }
         if (!next->graph.Compose({child}, {handle})) return false;
@@ -304,14 +305,14 @@ bool HybridMoeBatch::Run(const Data &input, const Data &index, const Data &score
         for (auto pair : {std::make_pair(&impl->input, &input),
                           std::make_pair(&impl->index, &index),
                           std::make_pair(&impl->score, &score)})
-            AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+            Q4Check(Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
                 pair.first->cudaData, pair.second->cudaData, pair.second->GetBytes()),
                 "Hybrid batch input transfer failed");
     }
     // The caller's branch is submitted once, only after eligibility succeeds.
     // The mailbox graph owns the routed CPU/GPU join and any staged uploads.
     if (launchParallel) launchParallel();
-    AssertInFastLLM(impl->graph.Launch(), "Hybrid batch expert replay failed");
+    Q4Check(impl->graph.Launch(), "Hybrid batch expert replay failed");
     output.CopyFrom(impl->output);
     return true;
 }
@@ -320,17 +321,17 @@ HybridMoeDecodeStep::~HybridMoeDecodeStep() { Finish(); }
 void HybridMoeDecodeStep::Begin(Data **weights, int count, int topk,
                                const std::vector<int> *devices) {
     Finish();
-    policy = FastllmCudaBeginMoeDecode(weights, count, topk, devices);
+    policy = Q4CudaBeginMoeDecode(weights, count, topk, devices);
 }
 void HybridMoeDecodeStep::WaitCpu() {
-    FastllmCudaWaitMoeDecodeCpu(policy);
+    Q4CudaWaitMoeDecodeCpu(policy);
 }
 void HybridMoeDecodeStep::Finish() {
     if (!policy) return;
     void *current = policy;
     policy = nullptr;
-    if (deviceLocal) FastllmCudaEndMoeDecodeOnDevice(current);
-    else FastllmCudaEndMoeDecode(current);
+    if (deviceLocal) Q4CudaEndMoeDecodeOnDevice(current);
+    else Q4CudaEndMoeDecode(current);
 }
 HybridMoeDecodeGroup::~HybridMoeDecodeGroup() {
     // Preserve deterministic device order. Individual destructors become no-ops.
@@ -359,13 +360,13 @@ void HybridMoePrefetch(std::vector<std::vector<Data *>> &weights,
     auto &table = weights[layer];
     if (table.size() <= 2) return;
     HostMoePlacementScope placement(table[2]);
-    FastllmCudaPrefetchMoeGGUFHost(table.data(), int(table.size()) / 2 - 1);
+    Q4CudaPrefetchMoeGGUFHost(table.data(), int(table.size()) / 2 - 1);
 }
 bool RunHybridMoe(const Data &input, const Data &index, const Data &score,
                   Data &output, Data **weights, int count, int layer,
                   const std::function<void()> &launchParallel) {
     HostMoePlacementScope placement(weights && count >= 4 ? weights[2] : nullptr);
-    return FastllmCudaMergeMOEHybrid(input, index, score, output, weights, count,
+    return Q4CudaMergeMOEHybrid(input, index, score, output, weights, count,
                                    layer, launchParallel);
 }
 bool RunHybridMoeOnDevices(const Data &input, const Data &index, const Data &score,
@@ -373,7 +374,7 @@ bool RunHybridMoeOnDevices(const Data &input, const Data &index, const Data &sco
                           const std::vector<int> &devices,
                           const std::function<void()> &launchParallel) {
     HostMoePlacementScope placement(weights && count >= 4 ? weights[2] : nullptr);
-    return FastllmCudaMergeMOEHybridOnDevices(input, index, score, output,
+    return Q4CudaMergeMOEHybridOnDevices(input, index, score, output,
         weights, count, layer, devices, launchParallel);
 }
 }

@@ -1,18 +1,18 @@
 #pragma once
-#include "devices/cuda/fastllm-cuda-conv.cuh"
-#include "fastllm-cuda.cuh"
-#include "../moe/fastllm-moe-gguf-reduce.cuh"
+#include "devices/cuda/cuda-conv.cuh"
+#include "cuda_common.cuh"
+#include "../moe/moe-gguf-reduce.cuh"
 #include "qwen4-kernel-image.cuh"
 #include "qwen4-hc-repack-sm75.cuh"
-#include "devices/cuda/fastllm-splitk-workspace.h"
+#include "devices/cuda/splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-fusion-kernels.h"
-#include "devices/cuda/attention/fastllm-fp4-kv.cuh"
+#include "devices/cuda/attention/fp4-kv.cuh"
 #include "devices/cuda/qwen4-qsa-workspace.h"
-#include "devices/cuda/fastllm-cuda-hybrid-dsa.h"
-#include "fastllm-cuda-rope.cuh"
+#include "devices/cuda/cuda-hybrid-dsa.h"
+#include "cuda-rope.cuh"
 #include "utils.h"
-#include "fastllm-kernel-benchmark.cuh"
+#include "kernel-benchmark.cuh"
 #include "models/qwen4_kvmem.h"
 #include <stdexcept>
 
@@ -77,7 +77,7 @@ namespace {
     }
 
     // Match the public ToDataType conversion kernels. In particular,
-    // FastllmCudaFloat2HalfKernel uses round-toward-zero, which is observable
+    // Q4CudaFloat2HalfKernel uses round-toward-zero, which is observable
     // when the converted activation feeds the recurrent GDN.
     template <typename T>
     __device__ __forceinline__ T Qwen4CudaCastFromFloat(float value);
@@ -101,9 +101,9 @@ namespace {
 
     __device__ __forceinline__ void Qwen4CudaStoreCast(
             void *data, int type, uint64_t index, float value) {
-        if (type == (int)fastllm::DataType::FLOAT32) {
+        if (type == (int)q4core::DataType::FLOAT32) {
             ((float*)data)[index] = value;
-        } else if (type == (int)fastllm::DataType::FLOAT16) {
+        } else if (type == (int)q4core::DataType::FLOAT16) {
             ((half*)data)[index] =
                 Qwen4CudaCastFromFloat<half>(value);
         } else {
@@ -148,10 +148,10 @@ namespace {
 
     __device__ __forceinline__ float Qwen4CudaLoadActivation(
             const void *data, int type, uint64_t index) {
-        if (type == (int)fastllm::DataType::FLOAT32) {
+        if (type == (int)q4core::DataType::FLOAT32) {
             return ((const float*)data)[index];
         }
-        if (type == (int)fastllm::DataType::FLOAT16) {
+        if (type == (int)q4core::DataType::FLOAT16) {
             return __half2float(((const half*)data)[index]);
         }
         return __bfloat162float(((const __nv_bfloat16*)data)[index]);
@@ -172,17 +172,17 @@ namespace {
         }
     }
 
-    bool Qwen4CudaActivationType(fastllm::DataType type) {
-        return type == fastllm::DataType::FLOAT32 ||
-               type == fastllm::DataType::FLOAT16 ||
-               type == fastllm::DataType::BFLOAT16;
+    bool Qwen4CudaActivationType(q4core::DataType type) {
+        return type == q4core::DataType::FLOAT32 ||
+               type == q4core::DataType::FLOAT16 ||
+               type == q4core::DataType::BFLOAT16;
     }
 
 } // namespace
 
-static bool Qwen4AttentionCudaData(const fastllm::Data &data, int device,
+static bool Qwen4AttentionCudaData(const q4core::Data &data, int device,
                                   bool dense = true) {
-    if (data.dataDevice != fastllm::DataDevice::CUDA || !data.cudaData ||
+    if (data.dataDevice != q4core::DataDevice::CUDA || !data.cudaData ||
         data.multiDeviceData || (!data.dataDeviceIds.empty() &&
         data.dataDeviceIds[0] != device) ||
         (dense && data.strides.size() != data.dims.size())) {
@@ -198,13 +198,13 @@ static bool Qwen4AttentionCudaData(const fastllm::Data &data, int device,
     return true;
 }
 
-static void Qwen4AttentionAllocate(fastllm::Data &data,
-                                   const fastllm::Data &reference,
+static void Qwen4AttentionAllocate(q4core::Data &data,
+                                   const q4core::Data &reference,
                                    const std::vector<int> &shape, bool initialize = true) {
     data.dataType = reference.dataType;
     data.UpdateUnitSize();
     data.Resize(shape);
-    data.ToDevice(fastllm::DataDevice::CUDA, reference.dataDeviceIds, false);
+    data.ToDevice(q4core::DataDevice::CUDA, reference.dataDeviceIds, false);
     data.Allocate(initialize);
 }
 

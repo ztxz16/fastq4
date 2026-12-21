@@ -2,20 +2,21 @@
 // Created by huangyuyang on 8/2/24.
 //
 
+#include "core/runtime.h"
+#include "core/environment.h"
+#include "core/pages.h"
+#include "devices/cpu/alivethreadpool.h"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
-#include "devices/cuda/fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-linear-output.h"
-#include "devices/cuda/fastllm-draft-head.cuh"
-#include "devices/cuda/fastllm-cuda-dspark.h"
-#include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
-#include "devices/cuda/fastllm-cuda-v41-gguf.h"
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-#include "devices/cuda/fastllm-dsv41-mega.h"
-#endif
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/cuda-linear-output.h"
+#include "devices/cuda/cuda-nvfp4-fused.h"
+#include "devices/cuda/cuda-v41-gguf.h"
 #include "devices/multicuda/multicudadevice.h"
 
-#include "fastllm-multicuda.cuh"
+#include "multicuda.cuh"
 #include "gguf.h"
 
 #include "utils.h"
@@ -43,7 +44,7 @@
 #include <unistd.h>
 #endif
 
-namespace fastllm {
+namespace q4core {
     static void SyncCudaAndCheck(int device, const char *where);
     void DeviceGetInfos(int deviceId, std::string &specialId, int &mallocType);
 
@@ -52,7 +53,7 @@ namespace fastllm {
     static thread_local bool multiCudaWorkerOrderedCapture = false;
 
     static bool MultiCudaEnvFlagEnabled(const char *name, bool defaultValue = false) {
-        const char *v = std::getenv(name);
+        const char *v = ::q4core::Environment(name);
         if (v == nullptr) return defaultValue;
         return v[0] != '\0' && strcmp(v, "0") != 0 &&
                strcmp(v, "false") != 0 && strcmp(v, "FALSE") != 0 &&
@@ -60,13 +61,13 @@ namespace fastllm {
     }
 
     static bool MultiCudaDedicatedWorkersEnabled() {
-        return !MultiCudaEnvFlagEnabled("FASTLLM_DISABLE_MULTICUDA_DEDICATED_WORKERS");
+        return !MultiCudaEnvFlagEnabled("FASTQ4_DISABLE_MULTICUDA_DEDICATED_WORKERS");
     }
 
     static bool MultiCudaDsv4DeepGemmMoeEnabled() {
-        const char *v = std::getenv("FASTLLM_CUDA_DSV4_MOE_DEEPGEMM_SM120");
+        const char *v = ::q4core::Environment("FASTQ4_CUDA_DSV4_MOE_DEEPGEMM_SM120");
         return v == nullptr || MultiCudaEnvFlagEnabled(
-            "FASTLLM_CUDA_DSV4_MOE_DEEPGEMM_SM120");
+            "FASTQ4_CUDA_DSV4_MOE_DEEPGEMM_SM120");
     }
 
     static bool IsDedicatedWorkerCudaDevice(int device) {
@@ -77,12 +78,12 @@ namespace fastllm {
     }
 
     static int GetMultiCudaWorkerCpuBase() {
-        const char *v = std::getenv("FASTLLM_MULTICUDA_WORKER_CPU_BASE");
+        const char *v = ::q4core::Environment("FASTQ4_MULTICUDA_WORKER_CPU_BASE");
         return v == nullptr ? -1 : std::max(0, std::atoi(v));
     }
 
     static int GetMultiCudaWorkerSpinIters() {
-        const char *v = std::getenv("FASTLLM_MULTICUDA_WORKER_SPIN_ITERS");
+        const char *v = ::q4core::Environment("FASTQ4_MULTICUDA_WORKER_SPIN_ITERS");
         return v == nullptr ? (1 << 18) : std::max(0, std::atoi(v));
     }
 
@@ -140,9 +141,9 @@ namespace fastllm {
 
         void Loop() {
             BindCurrentThreadToCpu(workerIndex);
-            FastllmCudaSetDevice(deviceId);
-            submissionEvent = FastllmCudaEventCreate();
-            completionEvent = FastllmCudaEventCreate();
+            Q4CudaSetDevice(deviceId);
+            submissionEvent = Q4CudaEventCreate();
+            completionEvent = Q4CudaEventCreate();
             ready.store(true, std::memory_order_release);
             uint64_t lastRunId = 0;
             const int spinLimit = GetMultiCudaWorkerSpinIters();
@@ -155,18 +156,18 @@ namespace fastllm {
                     if (currentOp != nullptr) {
                         currentMultiCudaDedicatedWorker = this;
                         if (waitForSubmissionEvent.load(std::memory_order_acquire)) {
-                            FastllmCudaCurrentThreadStreamWaitEvent(submissionEvent);
+                            Q4CudaCurrentThreadStreamWaitEvent(submissionEvent);
                         }
                         currentOp->Run();
                         if (syncDeviceAfterRun.load(std::memory_order_acquire)) {
                             // Generic MultiCUDA ops still use the original lifetime boundary: their
                             // arguments can be temporary Data objects owned by the caller.
-                            FastllmCudaSyncDevice(deviceId);
+                            Q4CudaSyncDevice(deviceId);
                         } else {
                             // The async path is restricted to operators whose device buffers are
                             // process-persistent.  Publish an event after the last kernel/collective
                             // so the caller can order its own per-thread stream without blocking CPU.
-                            FastllmCudaEventRecordCurrentThread(completionEvent);
+                            Q4CudaEventRecordCurrentThread(completionEvent);
                         }
                         currentMultiCudaDedicatedWorker = nullptr;
                     }
@@ -286,7 +287,7 @@ namespace fastllm {
     }
 
     static bool SubmitMultiCudaDeviceOps(const std::vector<int> &opDevices,
-                                         const std::vector<fastllm::MultiThreadBaseOp*> &ops,
+                                         const std::vector<q4core::MultiThreadBaseOp*> &ops,
                                          std::vector<MultiCudaDedicatedWorker*> &workers,
                                          std::vector<uint64_t> &targetIds,
                                          bool syncDeviceAfterRun = true) {
@@ -310,7 +311,7 @@ namespace fastllm {
 
     static bool SubmitOrderedMultiCudaDeviceOps(
             const std::vector<int> &opDevices,
-            const std::vector<fastllm::MultiThreadBaseOp*> &ops,
+            const std::vector<q4core::MultiThreadBaseOp*> &ops,
             std::vector<MultiCudaDedicatedWorker*> &workers,
             std::vector<uint64_t> &targetIds) {
         if (opDevices.size() != ops.size()) {
@@ -332,13 +333,13 @@ namespace fastllm {
             }
         }
 
-        int originalDevice = FastllmCudaGetDevice();
+        int originalDevice = Q4CudaGetDevice();
         for (int i = 0; i < (int)workers.size(); ++i) {
-            FastllmCudaSetDevice(opDevices[i]);
-            FastllmCudaEventRecordCurrentThread(
+            Q4CudaSetDevice(opDevices[i]);
+            Q4CudaEventRecordCurrentThread(
                 workers[i]->GetSubmissionEvent());
         }
-        FastllmCudaSetDevice(originalDevice);
+        Q4CudaSetDevice(originalDevice);
 
         targetIds.reserve(ops.size());
         for (int i = 0; i < (int)ops.size(); ++i) {
@@ -360,7 +361,7 @@ namespace fastllm {
     // the result.  Returning false means nothing was submitted and the synchronous fallback is safe.
     static bool RunPersistentMultiCudaDeviceOpsAsync(
             const std::vector<int> &opDevices,
-            const std::vector<fastllm::MultiThreadBaseOp*> &ops,
+            const std::vector<q4core::MultiThreadBaseOp*> &ops,
             int completionDevice,
             void *&completionEvent) {
         completionEvent = nullptr;
@@ -382,7 +383,7 @@ namespace fastllm {
         if (completionEvent == nullptr) {
             // Submission already happened, so do not let the caller execute the operation twice.
             // This is only an initialization/error fallback and is not expected on CUDA devices.
-            FastllmCudaSyncDevice(completionDevice);
+            Q4CudaSyncDevice(completionDevice);
         }
         return true;
     }
@@ -396,16 +397,16 @@ namespace fastllm {
                 device(device), event(event), wait(wait) {}
 
         void Run() override {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             if (wait) {
-                FastllmCudaCurrentThreadStreamWaitEvent(event);
+                Q4CudaCurrentThreadStreamWaitEvent(event);
                 // 等到这个事件之后，worker 自己的 per-thread stream 才并进调用方正在
                 // 捕获的图。捕获活跃标志是 thread_local 的，只有在本线程上做一次
-                // "精确查询"才会置位；否则后续算子里的 FastllmCudaGraphIsCapturingFast()
+                // "精确查询"才会置位；否则后续算子里的 Q4CudaGraphIsCapturingFast()
                 // 会一路返回 false，于是走同步的 cudaMemset / cudaMemcpy 把捕获打断。
-                FastllmCudaGraphIsCapturing();
+                Q4CudaGraphIsCapturing();
             } else {
-                FastllmCudaEventRecordCurrentThread(event);
+                Q4CudaEventRecordCurrentThread(event);
             }
         }
     };
@@ -455,27 +456,27 @@ namespace fastllm {
         MultiCudaGraphReplayOp(int device, void *exec) : device(device), exec(exec) {}
 
         void Run() override {
-            FastllmCudaSetDevice(device);
-            ok = FastllmCudaGraphLaunch(exec);
+            Q4CudaSetDevice(device);
+            ok = Q4CudaGraphLaunch(exec);
         }
     };
 
     bool MultiCudaLaunchGraphs(const std::vector<int> &devices, const std::vector<void *> &execs) {
-        if (devices.empty() || devices.size() != execs.size() || FastllmCudaGraphIsCapturingFast())
+        if (devices.empty() || devices.size() != execs.size() || Q4CudaGraphIsCapturingFast())
             return false;
         std::set<int> unique;
         for (size_t i = 0; i < devices.size(); ++i) {
             if (devices[i] < 0 || !execs[i] || !unique.insert(devices[i]).second) return false;
         }
 
-        const int original = FastllmCudaGetDevice();
+        const int original = Q4CudaGetDevice();
         auto serial = [&]() {
             bool ok = true;
             for (size_t i = 0; i < devices.size(); ++i) {
-                FastllmCudaSetDevice(devices[i]);
-                ok = FastllmCudaGraphLaunch(execs[i]) && ok;
+                Q4CudaSetDevice(devices[i]);
+                ok = Q4CudaGraphLaunch(execs[i]) && ok;
             }
-            FastllmCudaSetDevice(original);
+            Q4CudaSetDevice(original);
             return ok;
         };
         // A worker must never wait on a dispatch lock held by its caller.
@@ -501,27 +502,27 @@ namespace fastllm {
         bool ok = true;
         if (parallel) {
             for (size_t i = 0; i < devices.size(); ++i) {
-                FastllmCudaSetDevice(devices[i]);
-                FastllmCudaEventRecordCurrentThread(workers[i]->GetSubmissionEvent());
+                Q4CudaSetDevice(devices[i]);
+                Q4CudaEventRecordCurrentThread(workers[i]->GetSubmissionEvent());
             }
             for (size_t i = 0; i < devices.size(); ++i)
                 ids.push_back(workers[i]->Submit(&ops[i], false, true));
             WaitMultiCudaDeviceOps(workers, ids);
             for (size_t i = 0; i < devices.size(); ++i) {
-                FastllmCudaSetDevice(devices[i]);
-                FastllmCudaCurrentThreadStreamWaitEvent(workers[i]->GetCompletionEvent());
+                Q4CudaSetDevice(devices[i]);
+                Q4CudaCurrentThreadStreamWaitEvent(workers[i]->GetCompletionEvent());
                 ok = ops[i].ok && ok;
             }
         } else {
             return serial();
         }
-        FastllmCudaSetDevice(original);
+        Q4CudaSetDevice(original);
         return ok;
     }
 
-    static void RunMultiCudaDeviceOpsOnTemporaryThreads(const std::vector<fastllm::MultiThreadBaseOp*> &ops) {
+    static void RunMultiCudaDeviceOpsOnTemporaryThreads(const std::vector<q4core::MultiThreadBaseOp*> &ops) {
         if (ops.size() <= 1) {
-            for (fastllm::MultiThreadBaseOp *op : ops) {
+            for (q4core::MultiThreadBaseOp *op : ops) {
                 op->Run();
             }
             return;
@@ -529,7 +530,7 @@ namespace fastllm {
 
         std::vector<std::thread> threads;
         threads.reserve(ops.size());
-        for (fastllm::MultiThreadBaseOp *op : ops) {
+        for (q4core::MultiThreadBaseOp *op : ops) {
             threads.emplace_back([op]() {
                 op->Run();
                 // MultiCUDA operators may enqueue work on several internal CUDA streams.
@@ -544,7 +545,7 @@ namespace fastllm {
     }
 
     static void RunMultiCudaDeviceOps(const std::vector<int> &opDevices,
-                                      const std::vector<fastllm::MultiThreadBaseOp*> &ops) {
+                                      const std::vector<q4core::MultiThreadBaseOp*> &ops) {
         if (currentMultiCudaDedicatedWorker != nullptr) {
             // Finish every producer stream on the outer worker's device before handing its
             // tensor pointers to nested workers on other devices.
@@ -572,13 +573,13 @@ namespace fastllm {
             // dependencies when model operators alternate between the scheduler
             // thread and persistent per-device streams.
             WaitMultiCudaDeviceOps(workers, targetIds);
-            int originalDevice = FastllmCudaGetDevice();
+            int originalDevice = Q4CudaGetDevice();
             for (int i = 0; i < (int)workers.size(); ++i) {
-                FastllmCudaSetDevice(opDevices[i]);
-                FastllmCudaCurrentThreadStreamWaitEvent(
+                Q4CudaSetDevice(opDevices[i]);
+                Q4CudaCurrentThreadStreamWaitEvent(
                     workers[i]->GetCompletionEvent());
             }
-            FastllmCudaSetDevice(originalDevice);
+            Q4CudaSetDevice(originalDevice);
             return;
         }
 
@@ -586,20 +587,20 @@ namespace fastllm {
         // dispatch (e.g. output-gather after an async TP scope) must finish caller
         // producers on every participating CUDA device, not just the current one.
         // Waiting on workers after Run() cannot repair an earlier stale-input read.
-        const int producerDevice = FastllmCudaGetDevice();
+        const int producerDevice = Q4CudaGetDevice();
         ForceDeviceSync();
         for (int device : opDevices) {
             if (device != producerDevice && IsDedicatedWorkerCudaDevice(device)) {
-                FastllmCudaSyncDevice(device);
+                Q4CudaSyncDevice(device);
             }
         }
-        FastllmCudaSetDevice(producerDevice);
+        Q4CudaSetDevice(producerDevice);
         if (SubmitMultiCudaDeviceOps(opDevices, ops, workers, targetIds)) {
             WaitMultiCudaDeviceOps(workers, targetIds);
             return;
         }
 
-        auto *pool = fastllm::GetAlivePool();
+        auto *pool = q4core::GetAlivePool();
         for (int i = 0; i < (int)ops.size(); i++) {
             pool->PushOp(i, ops[i]);
         }
@@ -612,19 +613,19 @@ namespace fastllm {
         // the caller is free to destroy the ops and recycle their tensor buffers.
         // Wait until every rank has enqueued its work before synchronizing, so
         // collective launches cannot deadlock while another rank is still queued.
-        int originalDevice = FastllmCudaGetDevice();
+        int originalDevice = Q4CudaGetDevice();
         for (int device : opDevices) {
             if (IsDedicatedWorkerCudaDevice(device)) {
-                FastllmCudaSyncDevice(device);
+                Q4CudaSyncDevice(device);
             }
         }
-        FastllmCudaSetDevice(originalDevice);
+        Q4CudaSetDevice(originalDevice);
     }
 
     static void RunMultiCudaDeviceOpsAndDelete(const std::vector<int> &opDevices,
-                                               std::vector<fastllm::MultiThreadBaseOp*> &ops) {
+                                               std::vector<q4core::MultiThreadBaseOp*> &ops) {
         RunMultiCudaDeviceOps(opDevices, ops);
-        for (fastllm::MultiThreadBaseOp *op : ops) {
+        for (q4core::MultiThreadBaseOp *op : ops) {
             delete op;
         }
         ops.clear();
@@ -654,7 +655,7 @@ namespace fastllm {
                 callback(callback), error(error), rank(rank), device(device) {}
 
         void Run() override {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             try {
                 (*callback)(rank, device);
             } catch (...) {
@@ -725,8 +726,8 @@ namespace fastllm {
 
     bool MultiCudaSynchronizeDeviceCallbacks(const std::vector<int> &devices) {
         if (devices.empty() || currentMultiCudaDedicatedWorker != nullptr ||
-            FastllmCudaGraphIsCapturingFast()) return false;
-        const int originalDevice = FastllmCudaGetDevice();
+            Q4CudaGraphIsCapturingFast()) return false;
+        const int originalDevice = Q4CudaGetDevice();
         auto &pool = GetMultiCudaDedicatedWorkerPool();
         {
             // Keep each completion record stable until the host has joined it.
@@ -742,12 +743,12 @@ namespace fastllm {
                 }
             }
             for (size_t i = 0; i < events.size(); ++i) {
-                FastllmCudaSetDevice(devices[i]);
-                FastllmCudaEventSynchronize(events[i]);
+                Q4CudaSetDevice(devices[i]);
+                Q4CudaEventSynchronize(events[i]);
             }
         }
-        const bool ok = !FastllmCudaGetThreadError();
-        FastllmCudaSetDevice(originalDevice);
+        const bool ok = !Q4CudaGetThreadError();
+        Q4CudaSetDevice(originalDevice);
         return ok;
     }
 
@@ -769,36 +770,36 @@ namespace fastllm {
         if (event == nullptr) {
             return false;
         }
-        FastllmCudaSetDevice(device);
-        FastllmCudaCurrentThreadStreamWaitEvent(event);
+        Q4CudaSetDevice(device);
+        Q4CudaCurrentThreadStreamWaitEvent(event);
         return true;
     }
 
     template <typename CudaOpType>
-    static void RunCudaUnaryOp(const std::string &opType, const DataDict &datas,
+    static void RunCudaUnaryOp(Op opType, const DataDict &datas,
                                const FloatDict &floatParams, const IntDict &intParams);
 
     template <typename CudaOpType>
-    static bool RunReplicatedMultiCudaUnaryInplace(const std::string &opType, Data &input,
+    static bool RunReplicatedMultiCudaUnaryInplace(Op opType, Data &input,
                                                    const FloatDict &floatParams, const IntDict &intParams);
 
     template <typename CudaOpType>
-    static bool RunShardedMultiCudaUnaryInplace(const std::string &opType, Data &input,
+    static bool RunShardedMultiCudaUnaryInplace(Op opType, Data &input,
                                                 const FloatDict &floatParams, const IntDict &intParams);
 
     template <typename CudaOpType>
-    static bool RunReplicatedMultiCudaUnary(const std::string &opType, Data &input, Data &output,
+    static bool RunReplicatedMultiCudaUnary(Op opType, Data &input, Data &output,
                                             const FloatDict &floatParams, const IntDict &intParams,
                                             bool syncRootPayload = true);
 
     template <typename CudaOpType>
-    static bool RunShardedMultiCudaUnary(const std::string &opType, Data &input, Data &output,
+    static bool RunShardedMultiCudaUnary(Op opType, Data &input, Data &output,
                                          const FloatDict &floatParams, const IntDict &intParams);
 
-    static void RunCudaSelectExpertOp(const std::string &opType, const DataDict &datas,
+    static void RunCudaSelectExpertOp(Op opType, const DataDict &datas,
                                       const FloatDict &floatParams, const IntDict &intParams);
 
-    static bool RunReplicatedMultiCudaSelectExpert(const std::string &opType, Data &logits, Data *gateBias,
+    static bool RunReplicatedMultiCudaSelectExpert(Op opType, Data &logits, Data *gateBias,
                                                    Data &index, Data &score,
                                                    const FloatDict &floatParams, const IntDict &intParams);
 
@@ -806,43 +807,35 @@ namespace fastllm {
         this->cudaDevice = cudaDevice;
         this->deviceType = "multicuda";
 
-        this->ops["ToFloat16"] = (BaseOperator*)(new MultiCudaToFloat16());
-        this->ops["ToFloat32"] = (BaseOperator*)(new MultiCudaToFloat32());
-        this->ops["ConvertToFloat16"] = (BaseOperator*)(new MultiCudaConvertToFloat16());
-        this->ops["ConvertToFloat32"] = (BaseOperator*)(new MultiCudaConvertToFloat32());
-        this->ops["ToBFloat16"] = (BaseOperator*)(new MultiCudaToBFloat16());
-        this->ops["ConvertToBFloat16"] = (BaseOperator*)(new MultiCudaConvertToBFloat16());
-        this->ops["SoftMax"] = (BaseOperator*)(new MultiCudaSoftMaxOp());
-        this->ops["Sigmoid"] = (BaseOperator*)(new MultiCudaSigmoidOp());
-        this->ops["SelectExpert"] = (BaseOperator*)(new MultiCudaSelectExpertOp());
-        this->ops["LinearAdd"] = (BaseOperator*)(new MultiCudaLinearAddOp());
-        this->ops["LinearSwiglu"] = (BaseOperator*)(new MultiCudaLinearSwigluOp());
-        this->ops["RMSNorm"] = (BaseOperator*)(new MultiCudaRMSNormOp());
-        this->ops["RMSNormPart"] = (BaseOperator*)(new MultiCudaRMSNormPartOp());
-        this->ops["AddTo"] = (BaseOperator*)(new MultiCudaAddToOp());
-        this->ops["Cat"] = (BaseOperator*)(new MultiCudaCatOp());
-        this->ops["Split"] = (BaseOperator*)(new MultiCudaSplitOp());
-        this->ops["Swiglu"] = (BaseOperator*)(new MultiCudaSwigluOp());
-        this->ops["PermuteSelf"] = (BaseOperator*)(new MultiCudaPermuteSelfOp());
-        this->ops["LlamaRotatePosition2D"] = (BaseOperator*)(new MultiCudaLlamaRotatePosition2DOp());
-        this->ops["LlamaRotatePosition2DPart"] = (BaseOperator*)(new MultiCudaLlamaRotatePosition2DPartOp());
-        this->ops["RopeEncoding"] = (BaseOperator*)(new MultiCudaRopeEncodingOp());
-        this->ops["YarnRopeEncoding"] = (BaseOperator*)(new MultiCudaYarnRopeEncodingOp());
-        this->ops["Qwen35InterleavedRope"] = (BaseOperator*)(new MultiCudaQwen35InterleavedRopeOp());
-        this->ops["CatDirect"] = (BaseOperator*)(new MultiCudaCatDirectOp());
-        this->ops["Mul"] = (BaseOperator*)(new MultiCudaMulOp());
-        this->ops["AppendPagedCache"] = (BaseOperator*)(new MultiCudaAppendPagedCacheOp());
-        this->ops["AttentionPaged"] = (BaseOperator*)(new MultiCudaAttentionPagedOp());
-        this->ops["AttentionPagedBatch"] = (BaseOperator*)(new MultiCudaAttentionPagedBatchOp());
-        this->ops["QKVRMSNormRopeSplitAppendPagedCache"] =
-                (BaseOperator*)(new MultiCudaQKVRMSNormRopeSplitAppendPagedCacheOp());
-        this->ops["MLP"] = (BaseOperator*)(new MultiCudaMLPOp());
-        this->ops["Linear"] = (BaseOperator*)(new MultiCudaLinearOp());
-        this->ops["MergeMOE"] = (BaseOperator*)(new MultiCudaMergeMOE());
-        this->ops["MergeAttention"] = (BaseOperator*)(new MultiCudaMergeAttention());
+        Bind<MultiCudaToFloat16>(Op::ToFloat16);
+        Bind<MultiCudaToFloat32>(Op::ToFloat32);
+        Bind<MultiCudaConvertToFloat16>(Op::ConvertToFloat16);
+        Bind<MultiCudaConvertToFloat32>(Op::ConvertToFloat32);
+        Bind<MultiCudaToBFloat16>(Op::ToBFloat16);
+        Bind<MultiCudaConvertToBFloat16>(Op::ConvertToBFloat16);
+        Bind<MultiCudaSoftMaxOp>(Op::SoftMax);
+        Bind<MultiCudaSigmoidOp>(Op::Sigmoid);
+        Bind<MultiCudaSelectExpertOp>(Op::SelectExpert);
+        Bind<MultiCudaLinearSwigluOp>(Op::LinearSwiglu);
+        Bind<MultiCudaRMSNormOp>(Op::RMSNorm);
+        Bind<MultiCudaAddToOp>(Op::AddTo);
+        Bind<MultiCudaCatOp>(Op::Cat);
+        Bind<MultiCudaSplitOp>(Op::Split);
+        Bind<MultiCudaSwigluOp>(Op::Swiglu);
+        Bind<MultiCudaPermuteSelfOp>(Op::PermuteSelf);
+        Bind<MultiCudaRopeEncodingOp>(Op::RopeEncoding);
+        Bind<MultiCudaInterleavedRopeOp>(Op::InterleavedRope);
+        Bind<MultiCudaCatDirectOp>(Op::CatDirect);
+        Bind<MultiCudaMulOp>(Op::Mul);
+        Bind<MultiCudaAppendPagedCacheOp>(Op::AppendPagedCache);
+        Bind<MultiCudaAttentionPagedOp>(Op::AttentionPaged);
+        Bind<MultiCudaAttentionPagedBatchOp>(Op::AttentionPagedBatch);
+        Bind<MultiCudaMLPOp>(Op::MLP);
+        Bind<MultiCudaLinearOp>(Op::Linear);
+        Bind<MultiCudaMergeMOE>(Op::MergeMOE);
     }
 
-    static void ResetMultiCudaTensor(fastllm::Data &data) {
+    static void ResetMultiCudaTensor(q4core::Data &data) {
         if (!data.multiDeviceData) {
             data.ClearTensorParallelLayout();
             return;
@@ -855,7 +848,7 @@ namespace fastllm {
         data.ClearTensorParallelLayout();
     }
 
-    static bool HasReplicatedMultiCudaTensor(const fastllm::Data &data, const std::vector <int> &devices) {
+    static bool HasReplicatedMultiCudaTensor(const q4core::Data &data, const std::vector <int> &devices) {
         if (!data.multiDeviceData || !data.IsTensorParallelReplicated()) {
             return false;
         }
@@ -880,7 +873,7 @@ namespace fastllm {
         return true;
     }
 
-    static bool PromoteReplicatedCudaReplicaToRoot(fastllm::Data &data,
+    static bool PromoteReplicatedCudaReplicaToRoot(q4core::Data &data,
                                                     const std::vector<int> &devices) {
         if (!data.multiDeviceData || !data.IsTensorParallelReplicated()) {
             return false;
@@ -906,8 +899,8 @@ namespace fastllm {
             return false;
         }
 
-        const int originalDevice = FastllmCudaGetDevice();
-        FastllmCudaSyncDevice(sourceDevice);
+        const int originalDevice = Q4CudaGetDevice();
+        Q4CudaSyncDevice(sourceDevice);
         data.dataDevice = DataDevice::CUDA;
         data.dataDeviceIds = {sourceDevice};
         data.cudaData = source->cudaData;
@@ -919,11 +912,11 @@ namespace fastllm {
         data.expansionSize = source->expansionSize;
         data.expansionBytes = source->expansionBytes;
         ResetMultiCudaTensor(data);
-        FastllmCudaSetDevice(originalDevice);
+        Q4CudaSetDevice(originalDevice);
         return true;
     }
 
-    static void SyncReplicatedCpuIntData(fastllm::Data &data, const std::vector <int> &devices) {
+    static void SyncReplicatedCpuIntData(q4core::Data &data, const std::vector <int> &devices) {
         if (data.cpuIntDatas.empty()) {
             return;
         }
@@ -937,7 +930,7 @@ namespace fastllm {
     }
 
     // 确保 data 在指定设备上具有 REPLICATED 布局；已有完整副本时直接复用，否则重建并按需拷贝数据。
-    static void EnsureReplicatedMultiCudaTensor(fastllm::Data &data, const std::vector <int> &devices, bool copyData) {
+    static void EnsureReplicatedMultiCudaTensor(q4core::Data &data, const std::vector <int> &devices, bool copyData) {
         bool rootHasSource = data.dims.empty() || data.Count(0) == 0 ||
             (data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr) ||
             (data.dataDevice == DataDevice::CPU && data.cpuData != nullptr);
@@ -964,7 +957,7 @@ namespace fastllm {
             // allocation. If a rank is missing or stale, preserve one healthy
             // local replica before rebuilding instead of deleting the only
             // payload and later copying from a null CPU root.
-            AssertInFastLLM(
+            Q4Check(
                 PromoteReplicatedCudaReplicaToRoot(data, devices),
                 "MultiCuda cannot rebuild a replicated tensor without a root or local payload.\n");
         }
@@ -973,14 +966,14 @@ namespace fastllm {
         SyncReplicatedCpuIntData(data, devices);
     }
 
-    static void RefreshReplicatedMultiCudaTensor(fastllm::Data &data, const std::vector <int> &devices) {
+    static void RefreshReplicatedMultiCudaTensor(q4core::Data &data, const std::vector <int> &devices) {
         ResetMultiCudaTensor(data);
         PrepareMultiCudaReplicatedData(data, devices, true);
         SyncReplicatedCpuIntData(data, devices);
     }
 
-    static void EnsureReplicatedMultiCudaScratch(fastllm::Data &scratch,
-                                                 const fastllm::Data &reference,
+    static void EnsureReplicatedMultiCudaScratch(q4core::Data &scratch,
+                                                 const q4core::Data &reference,
                                                  const std::vector<int> &devices) {
         bool stale = scratch.dataType != reference.dataType;
         if (!stale && scratch.multiDeviceData) {
@@ -1016,15 +1009,15 @@ namespace fastllm {
             local->Resize(reference.dims);
             local->dataDevice = DataDevice::CUDA;
             local->dataDeviceIds = {device};
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             local->Allocate(false);
         }
         if (!devices.empty()) {
-            FastllmCudaSetDevice(devices[0]);
+            Q4CudaSetDevice(devices[0]);
         }
     }
 
-    static void SyncReplicatedRootFromReplica(fastllm::Data &data, const std::vector <int> &devices) {
+    static void SyncReplicatedRootFromReplica(q4core::Data &data, const std::vector <int> &devices) {
         if (devices.empty()) {
             return;
         }
@@ -1055,8 +1048,8 @@ namespace fastllm {
                 }
                 int localDevice = local->dataDeviceIds.empty() ?
                     localIt.first : local->dataDeviceIds[0];
-                FastllmCudaSetDevice(localDevice);
-                if (FastllmCudaFreeAfterCurrentThreadStream(local->cudaData)) {
+                Q4CudaSetDevice(localDevice);
+                if (Q4CudaFreeAfterCurrentThreadStream(local->cudaData)) {
                     local->cudaData = nullptr;
                     local->expansionSize = 0;
                     local->expansionBytes = 0;
@@ -1068,7 +1061,7 @@ namespace fastllm {
             // caller that immediately copies or converts the collapsed tensor
             // can allocate its destination on the last worker GPU and race a
             // cross-device copy.
-            FastllmCudaSetDevice(rootDevice);
+            Q4CudaSetDevice(rootDevice);
         }
     }
 
@@ -1098,23 +1091,23 @@ namespace fastllm {
         return a / GcdInt(a, b) * b;
     }
 
-    static bool IsGGUFTensor(const fastllm::Data &data) {
-        return data.dataType == fastllm::DataType::DATA_GGUF_FORMAT && data.ggmlType >= 0;
+    static bool IsGGUFTensor(const q4core::Data &data) {
+        return data.dataType == q4core::DataType::DATA_GGUF_FORMAT && data.ggmlType >= 0;
     }
 
-    static int GetGGUFBlockSize(const fastllm::Data &data) {
+    static int GetGGUFBlockSize(const q4core::Data &data) {
         return IsGGUFTensor(data) ? (int)ggml_blck_size((ggml_type)data.ggmlType) : 1;
     }
 
-    static int GetMultiCudaSplitUnit(const fastllm::Data &data, int splitAxis) {
+    static int GetMultiCudaSplitUnit(const q4core::Data &data, int splitAxis) {
         int unit = data.groupCnt <= 0 ? 128 : data.groupCnt;
-        if (data.dataType == fastllm::DataType::FP8_E4M3) {
+        if (data.dataType == q4core::DataType::FP8_E4M3) {
             int blockSize = splitAxis == 0 ? data.blockK : data.blockM;
             if (blockSize > 0) {
                 unit = blockSize;
             }
         }
-        if (data.dataType == fastllm::DataType::NVFP4) {
+        if (data.dataType == q4core::DataType::NVFP4) {
             if (data.blockK > 0) {
                 unit = LcmInt(unit, data.blockK);
             }
@@ -1128,9 +1121,9 @@ namespace fastllm {
         return std::max(1, unit);
     }
 
-    static int GetMultiCudaSplitUnit(const fastllm::Data &data0, const fastllm::Data &data1) {
+    static int GetMultiCudaSplitUnit(const q4core::Data &data0, const q4core::Data &data1) {
         int unit = GetMultiCudaSplitUnit(data0, 0);
-        if (data1.dataType == fastllm::DataType::FP8_E4M3 && data1.blockM > 0) {
+        if (data1.dataType == q4core::DataType::FP8_E4M3 && data1.blockM > 0) {
             unit = LcmInt(unit, data1.blockM);
         }
         if (IsGGUFTensor(data1)) {
@@ -1139,7 +1132,7 @@ namespace fastllm {
         return std::max(1, unit);
     }
 
-    static int GetGGUFHeadSplitUnit(const fastllm::Data &data, int widthPerHead) {
+    static int GetGGUFHeadSplitUnit(const q4core::Data &data, int widthPerHead) {
         if (!IsGGUFTensor(data)) {
             return 1;
         }
@@ -1148,7 +1141,7 @@ namespace fastllm {
         return std::max(1, blockSize / gcd);
     }
 
-    static bool IsTensorParallelRowWeight(const fastllm::Data &weight) {
+    static bool IsTensorParallelRowWeight(const q4core::Data &weight) {
         if (weight.tpLinearType == TP_LINEAR_ROW) {
             return true;
         }
@@ -1162,7 +1155,7 @@ namespace fastllm {
                HasSuffix(weight.name, ".mlp.up_proj.weight");
     }
 
-    static bool IsTensorParallelColumnWeight(const fastllm::Data &weight) {
+    static bool IsTensorParallelColumnWeight(const q4core::Data &weight) {
         if (weight.tpLinearType == TP_LINEAR_COLUMN) {
             return true;
         }
@@ -1170,7 +1163,7 @@ namespace fastllm {
                HasSuffix(weight.name, ".mlp.down_proj.weight");
     }
 
-    static void SyncReplicatedLocalShapeFromRoot(fastllm::Data &data, const std::vector <int> &devices) {
+    static void SyncReplicatedLocalShapeFromRoot(q4core::Data &data, const std::vector <int> &devices) {
         if (!data.multiDeviceData || !data.IsTensorParallelReplicated()) {
             return;
         }
@@ -1185,7 +1178,7 @@ namespace fastllm {
         }
     }
 
-    static void SyncShardedLocalShapeFromRoot(fastllm::Data &data, const std::vector <int> &devices) {
+    static void SyncShardedLocalShapeFromRoot(q4core::Data &data, const std::vector <int> &devices) {
         if (!data.multiDeviceData || !data.IsTensorParallelSharded() || data.dims.empty()) {
             return;
         }
@@ -1196,7 +1189,7 @@ namespace fastllm {
                 other *= data.dims[i];
             }
         }
-        AssertInFastLLM(other > 0, "Tensor parallel local shape sync failed.\n");
+        Q4Check(other > 0, "Tensor parallel local shape sync failed.\n");
         long long totalRange = 0;
         for (auto &it : data.tpRanges) {
             for (auto &range : it.second) {
@@ -1220,7 +1213,7 @@ namespace fastllm {
                 localDims[axis] = localAxis;
             } else {
                 long long localCount = local->Count(0);
-                AssertInFastLLM(localCount % other == 0,
+                Q4Check(localCount % other == 0,
                                 "Tensor parallel local shape sync failed: local count mismatch.\n");
                 localDims[axis] = (int)(localCount / other);
             }
@@ -1230,7 +1223,7 @@ namespace fastllm {
         }
     }
 
-    static void CopyShardedLayout(fastllm::Data &output, const fastllm::Data &input, const std::vector <int> &devices) {
+    static void CopyShardedLayout(q4core::Data &output, const q4core::Data &input, const std::vector <int> &devices) {
         output.multiDeviceData = true;
         output.tpLayout = TP_LAYOUT_SHARDED;
         output.tpAxis = input.tpAxis;
@@ -1265,13 +1258,13 @@ namespace fastllm {
     }
 
     static PagedCacheManager* GetOrCreateLocalPagedCacheManager(PagedCacheManager &rootManager,
-                                                                const fastllm::Data &localInput,
+                                                                const q4core::Data &localInput,
                                                                 int deviceId) {
         Data localDesc(rootManager.dataType, localInput.dims);
         localDesc.dataDevice = DataDevice::CUDA;
         localDesc.dataDeviceIds = {deviceId};
         int maxPages = rootManager.maxPages > 0 ? rootManager.maxPages : (rootManager.dims.empty() ? 0 : rootManager.dims[0]);
-        AssertInFastLLM(maxPages > 0, "Local paged cache manager maxPages is invalid.\n");
+        Q4Check(maxPages > 0, "Local paged cache manager maxPages is invalid.\n");
         return AllocatePagedCacheManager(
             GetLocalPagedCacheManagerIndex(&rootManager, deviceId),
             rootManager.type,
@@ -1281,14 +1274,14 @@ namespace fastllm {
         );
     }
 
-    static void AppendPagedCacheLocal(PagedCacheManager &pagedKVCache, fastllm::Data &cache, const fastllm::Data &input) {
+    static void AppendPagedCacheLocal(PagedCacheManager &pagedKVCache, q4core::Data &cache, const q4core::Data &input) {
         int numHeads = input.dims[0];
         int seqLen = input.dims[1];
         int headDim = input.dims[2];
         int pageLen = pagedKVCache.dims[1];
         auto directCopyPage = [&](int pageIdx, int inputOffset, int copyLen, int pageOffset) {
             if (input.dataType != pagedKVCache.dataType) {
-                FastllmCudaPagedCacheCopy(
+                Q4CudaPagedCacheCopy(
                     (uint8_t*)pagedKVCache.cudaData, pageIdx, pageLen,
                     numHeads, headDim, pagedKVCache.dataType,
                     (uint8_t*)input.cudaData, input.dataType, seqLen,
@@ -1299,7 +1292,7 @@ namespace fastllm {
             if (input.dataType != DataType::FLOAT16 &&
                 input.dataType != DataType::FLOAT32 &&
                 input.dataType != DataType::BFLOAT16) {
-                FastllmCudaPagedCacheCopy(
+                Q4CudaPagedCacheCopy(
                     (uint8_t*)pagedKVCache.cudaData, pageIdx, pageLen,
                     numHeads, headDim, pagedKVCache.dataType,
                     (uint8_t*)input.cudaData, input.dataType, seqLen,
@@ -1316,7 +1309,7 @@ namespace fastllm {
             for (int head = 0; head < numHeads; head++) {
                 uint8_t *src = inputData + ((size_t)head * seqLen + inputOffset) * rowBytes;
                 uint8_t *dst = pagedData + (((size_t)pageIdx * pageLen + pageOffset) * numHeads + head) * rowBytes;
-                FastllmCudaMemcpy2DDeviceToDeviceAuto(dst, dstPitch, src, srcPitch, rowBytes, copyLen,
+                Q4CudaMemcpy2DDeviceToDeviceAuto(dst, dstPitch, src, srcPitch, rowBytes, copyLen,
                                                       input.dataDeviceIds.empty() ? 0 : input.dataDeviceIds[0],
                                                       input.dataDeviceIds.empty() ? 0 : input.dataDeviceIds[0]);
             }
@@ -1364,7 +1357,7 @@ namespace fastllm {
         }
     }
 
-    static void SyncRootPagedCacheMeta(fastllm::Data &rootCache, const fastllm::Data &localCache,
+    static void SyncRootPagedCacheMeta(q4core::Data &rootCache, const q4core::Data &localCache,
                                        PagedCacheManager &rootManager) {
         if (rootCache.pageIndex != localCache.pageIndex) {
             if (!rootCache.pageIndex.empty()) {
@@ -1381,7 +1374,7 @@ namespace fastllm {
         rootCache.isPagedKVCache = true;
     }
 
-    static void CopyPagedCacheSliceToDense(fastllm::Data &cache, int startSeq) {
+    static void CopyPagedCacheSliceToDense(q4core::Data &cache, int startSeq) {
         if (cache.pagedKVCacheData == nullptr || cache.dims.size() != 3 || cache.cudaData == nullptr) {
             return;
         }
@@ -1394,7 +1387,7 @@ namespace fastllm {
         }
         startSeq = std::max(0, startSeq);
 
-        fastllm::Data *pagedKVCache = cache.pagedKVCacheData;
+        q4core::Data *pagedKVCache = cache.pagedKVCacheData;
         size_t rowBytes = (size_t)headDim * cache.unitSize;
         size_t srcPitch = (size_t)numHeads * rowBytes;
         size_t dstPitch = rowBytes;
@@ -1419,7 +1412,7 @@ namespace fastllm {
             for (int head = 0; head < numHeads; head++) {
                 uint8_t *src = pagedData + (((size_t)pageIdx * pageLen + pageOffset) * numHeads + head) * rowBytes;
                 uint8_t *dst = denseData + ((size_t)head * cache.strides[0] + (size_t)localStart * cache.strides[1]) * cache.unitSize;
-                FastllmCudaMemcpy2DDeviceToDeviceAuto(dst, dstPitch, src, srcPitch, rowBytes, localLen,
+                Q4CudaMemcpy2DDeviceToDeviceAuto(dst, dstPitch, src, srcPitch, rowBytes, localLen,
                                                       cache.dataDeviceIds.empty() ? 0 : cache.dataDeviceIds[0],
                                                       cache.dataDeviceIds.empty() ? 0 : cache.dataDeviceIds[0]);
             }
@@ -1427,7 +1420,7 @@ namespace fastllm {
         }
     }
 
-    static void EnsureDenseMirrorFromPagedCache(fastllm::Data &cache,
+    static void EnsureDenseMirrorFromPagedCache(q4core::Data &cache,
                                                 const std::vector<int> &oldPageIndex,
                                                 int oldSeqLen) {
         if (!cache.isPagedKVCache || cache.pagedKVCacheData == nullptr || cache.dims.size() != 3) {
@@ -1441,7 +1434,7 @@ namespace fastllm {
                        !std::equal(oldPageIndex.begin(), oldPageIndex.end(), cache.pageIndex.begin());
         int copyStart = rebuild ? 0 : oldSeqLen;
 
-        FastllmCudaSetDevice(deviceId);
+        Q4CudaSetDevice(deviceId);
         cache.dataDevice = DataDevice::CUDA;
         cache.dataDeviceIds = {deviceId};
         if (seqLen > 0 && cache.cudaData == nullptr) {
@@ -1461,38 +1454,38 @@ namespace fastllm {
         }
     }
 
-    static int ReadDataIntValue(const fastllm::Data &data, int index) {
+    static int ReadDataIntValue(const q4core::Data &data, int index) {
         if ((int)data.cpuIntDatas.size() > index) {
             return data.cpuIntDatas[index];
         }
-        AssertInFastLLM(data.dataType == DataType::INT32PARAM || data.dataType == DataType::INT32,
+        Q4Check(data.dataType == DataType::INT32PARAM || data.dataType == DataType::INT32,
                         "ReadDataIntValue: data type should be INT32PARAM or INT32.\n");
         if (data.dataDevice == DataDevice::CPU) {
-            AssertInFastLLM(data.cpuData != nullptr, "ReadDataIntValue: cpuData is nullptr.\n");
+            Q4Check(data.cpuData != nullptr, "ReadDataIntValue: cpuData is nullptr.\n");
             return ((int32_t*)data.cpuData)[index];
         }
-        AssertInFastLLM(data.cudaData != nullptr, "ReadDataIntValue: cudaData is nullptr.\n");
+        Q4Check(data.cudaData != nullptr, "ReadDataIntValue: cudaData is nullptr.\n");
         int deviceId = data.dataDeviceIds.empty() ? 0 : data.dataDeviceIds[0];
         int32_t value = 0;
-        FastllmCudaSetDevice(deviceId);
-        FastllmCudaCopyFromDeviceToHost(&value, (uint8_t*)data.cudaData + index * sizeof(int32_t), sizeof(int32_t));
+        Q4CudaSetDevice(deviceId);
+        Q4CudaCopyFromDeviceToHost(&value, (uint8_t*)data.cudaData + index * sizeof(int32_t), sizeof(int32_t));
         return (int)value;
     }
 
-    static void CopyToPagedCachePosition(PagedCacheManager &pagedKVCache, const fastllm::Data &input,
+    static void CopyToPagedCachePosition(PagedCacheManager &pagedKVCache, const q4core::Data &input,
                                          int pageIdx, int pageOffset) {
-        AssertInFastLLM(input.dims.size() == 3, "CopyToPagedCachePosition: input should be 3D.\n");
-        AssertInFastLLM(input.dataType == pagedKVCache.dataType,
+        Q4Check(input.dims.size() == 3, "CopyToPagedCachePosition: input should be 3D.\n");
+        Q4Check(input.dataType == pagedKVCache.dataType,
                         "CopyToPagedCachePosition: input/cache datatype mismatch.\n");
         int numHeads = input.dims[0];
         int seqLen = input.dims[1];
         int headDim = input.dims[2];
         int pageLen = pagedKVCache.dims[1];
-        AssertInFastLLM(pageIdx >= 0 && pageIdx < pagedKVCache.dims[0],
+        Q4Check(pageIdx >= 0 && pageIdx < pagedKVCache.dims[0],
                         "CopyToPagedCachePosition: invalid page index.\n");
-        AssertInFastLLM(pageOffset >= 0 && pageOffset + seqLen <= pageLen,
+        Q4Check(pageOffset >= 0 && pageOffset + seqLen <= pageLen,
                         "CopyToPagedCachePosition: page range overflow.\n");
-        AssertInFastLLM(pagedKVCache.dims[2] == numHeads && pagedKVCache.dims[3] == headDim,
+        Q4Check(pagedKVCache.dims[2] == numHeads && pagedKVCache.dims[3] == headDim,
                         "CopyToPagedCachePosition: paged cache shape mismatch.\n");
 
         int deviceId = input.dataDeviceIds.empty() ? 0 : input.dataDeviceIds[0];
@@ -1504,12 +1497,12 @@ namespace fastllm {
         for (int head = 0; head < numHeads; head++) {
             uint8_t *src = inputData + (size_t)head * seqLen * rowBytes;
             uint8_t *dst = pagedData + (((size_t)pageIdx * pageLen + pageOffset) * numHeads + head) * rowBytes;
-            FastllmCudaMemcpy2DDeviceToDeviceAuto(dst, dstPitch, src, srcPitch, rowBytes, seqLen, deviceId, deviceId);
+            Q4CudaMemcpy2DDeviceToDeviceAuto(dst, dstPitch, src, srcPitch, rowBytes, seqLen, deviceId, deviceId);
         }
     }
 
-    static void SyncLocalPagedCacheMeta(fastllm::Data &localCache,
-                                        const fastllm::Data &rootCache,
+    static void SyncLocalPagedCacheMeta(q4core::Data &localCache,
+                                        const q4core::Data &rootCache,
                                         PagedCacheManager &localManager) {
         std::vector<int> oldPageIndex = localCache.pageIndex;
         if (oldPageIndex != rootCache.pageIndex) {
@@ -1547,12 +1540,12 @@ namespace fastllm {
         return ret;
     }
 
-    static size_t GetTensorSliceBytes(const fastllm::Data &data, int axis, int len) {
+    static size_t GetTensorSliceBytes(const q4core::Data &data, int axis, int len) {
         long long elements = (long long)len * CountRange(data.dims, axis + 1, (int)data.dims.size());
         return (size_t)((elements * data.unitSize - 1) / data.unitSizeDiv + 1);
     }
 
-    static size_t GetTensorRowBytes(const fastllm::Data &data, int axis) {
+    static size_t GetTensorRowBytes(const q4core::Data &data, int axis) {
         long long elements = (long long)data.dims[axis] * CountRange(data.dims, axis + 1, (int)data.dims.size());
         return (size_t)((elements * data.unitSize - 1) / data.unitSizeDiv + 1);
     }
@@ -1564,7 +1557,7 @@ namespace fastllm {
         if (devices.empty() || total <= 0) {
             return scheme;
         }
-        std::vector <int> points = FastllmMultiCudaGetSplitPoints((std::vector <int>&)devices, ratios, total, std::max(1, unit));
+        std::vector <int> points = Q4MultiCudaGetSplitPoints((std::vector <int>&)devices, ratios, total, std::max(1, unit));
         for (int i = 0; i < (int)devices.size(); i++) {
             scheme[devices[i]];
             if (points[i] < points[i + 1]) {
@@ -1581,7 +1574,7 @@ namespace fastllm {
         if (devices.empty() || kvHeads <= 0 || headDim <= 0) {
             return scheme;
         }
-        std::vector <int> points = FastllmMultiCudaGetSplitPoints((std::vector <int>&)devices, ratios, kvHeads, 1);
+        std::vector <int> points = Q4MultiCudaGetSplitPoints((std::vector <int>&)devices, ratios, kvHeads, 1);
         int group = qHeads / kvHeads;
         int qWidth = qHeads * headDim;
         int kvWidth = kvHeads * headDim;
@@ -1608,7 +1601,7 @@ namespace fastllm {
         if (devices.empty() || mid <= 0) {
             return scheme;
         }
-        std::vector <int> points = FastllmMultiCudaGetSplitPoints((std::vector <int>&)devices, ratios, mid, std::max(1, unit));
+        std::vector <int> points = Q4MultiCudaGetSplitPoints((std::vector <int>&)devices, ratios, mid, std::max(1, unit));
         for (int i = 0; i < (int)devices.size(); i++) {
             int st = points[i], end = points[i + 1];
             scheme[devices[i]];
@@ -1686,7 +1679,7 @@ namespace fastllm {
         return true;
     }
 
-    static void RedistributeShardedTensor(fastllm::Data &data, const std::vector <int> &devices,
+    static void RedistributeShardedTensor(q4core::Data &data, const std::vector <int> &devices,
                                           const DivisionScheme &targetScheme) {
         if (!data.multiDeviceData || !data.IsTensorParallelSharded() || devices.empty()) {
             return;
@@ -1702,7 +1695,7 @@ namespace fastllm {
         auto oldRanges = data.tpRanges;
 
         std::map <int, Data*> newLocalDatas;
-        int oriDevice = FastllmCudaGetDevice();
+        int oriDevice = Q4CudaGetDevice();
         for (int device : devices) {
             int localLen = 0;
             for (auto &range : targetScheme.at(device)) {
@@ -1721,7 +1714,7 @@ namespace fastllm {
             local->tpHeadDim = data.tpHeadDim;
             local->tpSplitUnit = data.tpSplitUnit;
             if (local->Count(0) > 0) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 local->Allocate();
             }
             newLocalDatas[device] = local;
@@ -1753,7 +1746,7 @@ namespace fastllm {
                             size_t spitch = GetTensorRowBytes(*source, axis);
                             size_t dpitch = GetTensorRowBytes(*target, axis);
                             size_t height = (size_t)CountRange(source->dims, 0, axis);
-                            FastllmCudaMemcpy2DDeviceToDeviceAuto(
+                            Q4CudaMemcpy2DDeviceToDeviceAuto(
                                 (uint8_t*)target->cudaData + GetTensorSliceBytes(*target, axis, destOffset), dpitch,
                                 (uint8_t*)source->cudaData + GetTensorSliceBytes(*source, axis, sourceOffset), spitch,
                                 width, height, targetDevice, sourceDevice
@@ -1767,7 +1760,7 @@ namespace fastllm {
             SyncCudaAndCheck(targetDevice, "RedistributeShardedTensor");
         }
 
-        FastllmCudaSetDevice(oriDevice);
+        Q4CudaSetDevice(oriDevice);
         for (auto &it : oldLocalDatas) {
             delete it.second;
         }
@@ -1777,7 +1770,7 @@ namespace fastllm {
         data.cudaData = nullptr;
     }
 
-    static void EnsureEmptyPagedCacheCapacity(PagedCacheManager &manager, fastllm::Data &cache, int seqLen) {
+    static void EnsureEmptyPagedCacheCapacity(PagedCacheManager &manager, q4core::Data &cache, int seqLen) {
         if (seqLen <= 0 || manager.pageLen <= 0) {
             return;
         }
@@ -1804,17 +1797,17 @@ namespace fastllm {
     static bool NeedTpCudaCheck() {
         static int cached = -1;
         if (cached == -1) {
-            const char *env = getenv("FASTLLM_TP_CUDA_CHECK");
+            const char *env = ::q4core::Environment("FASTQ4_TP_CUDA_CHECK");
             cached = (env != nullptr && strcmp(env, "0") != 0) ? 1 : 0;
         }
-        return cached != 0 || GetFastllmEnv().cudaSync;
+        return cached != 0 || GetBackendOptions().cudaSync;
     }
 
     static void SyncCudaAndCheck(int device, const char *where) {
         if (!NeedTpCudaCheck()) {
             return;
         }
-        FastllmCudaSyncDevice(device);
+        Q4CudaSyncDevice(device);
     }
 
     static void SyncCudaAndCheckAll(const std::vector <int> &devices, const char *where) {
@@ -1835,9 +1828,9 @@ namespace fastllm {
                 input(input), weight(weight), output(output), eps(eps), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
+            Q4CudaSetDevice(deviceId);
             output->Allocate(false);
-            FastllmCudaRMSNorm(*input, *weight, *output, eps);
+            Q4CudaRMSNorm(*input, *weight, *output, eps);
             SyncCudaAndCheck(deviceId, "MultiCudaRMSNormOp");
         }
     };
@@ -1859,10 +1852,10 @@ namespace fastllm {
                 copyInput(copyInput), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
+            Q4CudaSetDevice(deviceId);
             output->Allocate();
             if (copyInput && input->cudaData != output->cudaData) {
-                FastllmCudaCopyFromDeviceToDevice(output->cudaData, input->cudaData, input->GetBytes());
+                Q4CudaCopyFromDeviceToDevice(output->cudaData, input->cudaData, input->GetBytes());
             }
 
             for (int i = 0; i < (int)localRanges.size(); i++) {
@@ -1871,7 +1864,7 @@ namespace fastllm {
                 Data localWeight(weight->dataType, {localEnd - localStart}, DataDevice::CUDA,
                                  (uint8_t*)weight->cudaData + weightOffsets[i]);
                 localWeight.dataDeviceIds = {deviceId};
-                FastllmCudaRMSNormPart(*output, localWeight, *output, eps, localStart, localEnd);
+                Q4CudaRMSNormPart(*output, localWeight, *output, eps, localStart, localEnd);
             }
             SyncCudaAndCheck(deviceId, "MultiCudaRMSNormPartOp");
         }
@@ -1894,13 +1887,13 @@ namespace fastllm {
               localStart(localStart), localEnd(localEnd), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
+            Q4CudaSetDevice(deviceId);
             int channels = input->dims.back();
             int outer = (int)(input->Count(0) / input->Count((int)input->dims.size() - 1));
             if (localStart < localEnd) {
-                FastllmCudaRMSNormPartSum2(*input, sumBuffer, localStart, localEnd);
+                Q4CudaRMSNormPartSum2(*input, sumBuffer, localStart, localEnd);
             } else {
-                FastllmCudaMemset0(sumBuffer, sizeof(float) * (size_t)outer);
+                Q4CudaMemset0(sumBuffer, sizeof(float) * (size_t)outer);
             }
             (void)channels;
         }
@@ -1916,8 +1909,8 @@ namespace fastllm {
             : buffer(buffer), count(count), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
-            FastllmNcclAllReduce(buffer, buffer, count, (int)fastllm::DataType::FLOAT32, deviceId);
+            Q4CudaSetDevice(deviceId);
+            Q4NcclAllReduce(buffer, buffer, count, (int)q4core::DataType::FLOAT32, deviceId);
             SyncCudaAndCheck(deviceId, "MultiCudaAllReduceFloatOp");
         }
     };
@@ -1946,10 +1939,10 @@ namespace fastllm {
               copyInput(copyInput), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
+            Q4CudaSetDevice(deviceId);
             output->Allocate();
             if (copyInput && input->cudaData != output->cudaData) {
-                FastllmCudaCopyFromDeviceToDevice(output->cudaData, input->cudaData, input->GetBytes());
+                Q4CudaCopyFromDeviceToDevice(output->cudaData, input->cudaData, input->GetBytes());
             }
 
             for (int i = 0; i < (int)localRanges.size(); i++) {
@@ -1958,7 +1951,7 @@ namespace fastllm {
                 Data localWeight(weight->dataType, {localEnd - localStart}, DataDevice::CUDA,
                                  (uint8_t*)weight->cudaData + weightOffsets[i]);
                 localWeight.dataDeviceIds = {deviceId};
-                FastllmCudaRMSNormPartApply(*output, localWeight, *output, sumBuffer, eps,
+                Q4CudaRMSNormPartApply(*output, localWeight, *output, sumBuffer, eps,
                                             localStart, localEnd, partChannelsGlobal);
             }
             SyncCudaAndCheck(deviceId, "MultiCudaRMSNormPartApplyOp");
@@ -1974,41 +1967,16 @@ namespace fastllm {
                 input0(input0), input1(input1), alpha(alpha), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
-            FastllmCudaAddTo(*input0, *input1, alpha);
+            Q4CudaSetDevice(deviceId);
+            Q4CudaAddTo(*input0, *input1, alpha);
         }
     };
 
-    bool MultiCudaDevice::Malloc(void **ret, size_t size) {
-        *ret = FastllmCudaMalloc(size);
-        return true;
-    }
-
-    bool MultiCudaDevice::Free(void *ret) {
-        FastllmCudaFree(ret);
-        return true;
-    }
-
-    bool MultiCudaDevice::CopyDataFromCPU(void *dst, void *src, size_t size) {
-        FastllmCudaCopyFromHostToDevice(dst, src, size);
-        return true;
-    }
-
-    bool MultiCudaDevice::CopyDataToCPU(void *dst, void *src, size_t size) {
-        FastllmCudaCopyFromDeviceToHost(dst, src, size);
-        return true;
-    }
-
-    bool MultiCudaDevice::CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
-        if (this->ops.find(opType) == this->ops.end()) {
-            if (((BaseDevice*)this->cudaDevice)->ops.find(opType) == ((BaseDevice*)this->cudaDevice)->ops.end()) {
-                return false;
-            } else {
-                return ((BaseDevice*)this->cudaDevice)->CanRun(opType, datas, floatParams, intParams);
-            }
-        } else {
-            return this->ops[opType]->CanRun(opType, datas, floatParams, intParams);
+    bool MultiCudaDevice::CanRun(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+        if (KernelFor(opType)) {
+            return BaseDevice::CanRun(opType, datas, floatParams, intParams);
         }
+        return cudaDevice->CanRun(opType, datas, floatParams, intParams);
     }
 
     static int GetCudaFallbackDevice(const DataDict &datas) {
@@ -2036,30 +2004,30 @@ namespace fastllm {
                 return device;
             }
         }
-        return FastllmCudaGetDevice();
+        return Q4CudaGetDevice();
     }
 
     // 对某一个算子进行形状推理
-    void MultiCudaDevice::Reshape(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
-        if (this->ops.find(opType) == this->ops.end()) {
-            FastllmCudaSetDevice(GetCudaFallbackDevice(datas));
-            ((BaseDevice*)this->cudaDevice)->Reshape(opType, datas, floatParams, intParams);
+    void MultiCudaDevice::Reshape(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+        if (!KernelFor(opType)) {
+            Q4CudaSetDevice(GetCudaFallbackDevice(datas));
+            cudaDevice->Reshape(opType, datas, floatParams, intParams);
         } else {
-            this->ops[opType]->Reshape(opType, datas, floatParams, intParams);
+            BaseDevice::Reshape(opType, datas, floatParams, intParams);
         }
     }
 
     // 对某一个算子进行推理
-    void MultiCudaDevice::Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
-        if (this->ops.find(opType) == this->ops.end()) {
-            FastllmCudaSetDevice(GetCudaFallbackDevice(datas));
-            ((BaseDevice*)this->cudaDevice)->Run(opType, datas, floatParams, intParams);
+    void MultiCudaDevice::Run(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+        if (!KernelFor(opType)) {
+            Q4CudaSetDevice(GetCudaFallbackDevice(datas));
+            cudaDevice->Run(opType, datas, floatParams, intParams);
         } else {
-            this->ops[opType]->Run(opType, datas, floatParams, intParams);
+            BaseDevice::Run(opType, datas, floatParams, intParams);
         }
     }
 
-    void MultiCudaToFloat16::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaToFloat16::Run(Op opType, const DataDict &datas,
                                  const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         if (RunShardedMultiCudaUnaryInplace<CudaToFloat16>(opType, input, floatParams, intParams)) {
@@ -2071,7 +2039,7 @@ namespace fastllm {
         RunCudaUnaryOp<CudaToFloat16>(opType, datas, floatParams, intParams);
     }
 
-    void MultiCudaToFloat32::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaToFloat32::Run(Op opType, const DataDict &datas,
                                  const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         if (RunShardedMultiCudaUnaryInplace<CudaToFloat32>(opType, input, floatParams, intParams)) {
@@ -2083,7 +2051,7 @@ namespace fastllm {
         RunCudaUnaryOp<CudaToFloat32>(opType, datas, floatParams, intParams);
     }
 
-    void MultiCudaConvertToFloat16::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaConvertToFloat16::Run(Op opType, const DataDict &datas,
                                         const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -2096,7 +2064,7 @@ namespace fastllm {
         RunCudaUnaryOp<CudaConvertToFloat16>(opType, datas, floatParams, intParams);
     }
 
-    void MultiCudaConvertToFloat32::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaConvertToFloat32::Run(Op opType, const DataDict &datas,
                                         const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -2109,7 +2077,7 @@ namespace fastllm {
         RunCudaUnaryOp<CudaConvertToFloat32>(opType, datas, floatParams, intParams);
     }
 
-    void MultiCudaToBFloat16::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaToBFloat16::Run(Op opType, const DataDict &datas,
                                   const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         if (RunShardedMultiCudaUnaryInplace<CudaToBFloat16>(opType, input, floatParams, intParams)) {
@@ -2121,7 +2089,7 @@ namespace fastllm {
         RunCudaUnaryOp<CudaToBFloat16>(opType, datas, floatParams, intParams);
     }
 
-    void MultiCudaConvertToBFloat16::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaConvertToBFloat16::Run(Op opType, const DataDict &datas,
                                          const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -2134,7 +2102,7 @@ namespace fastllm {
         RunCudaUnaryOp<CudaConvertToBFloat16>(opType, datas, floatParams, intParams);
     }
 
-    void MultiCudaSoftMaxOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaSoftMaxOp::Run(Op opType, const DataDict &datas,
                                  const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -2144,7 +2112,7 @@ namespace fastllm {
         RunCudaUnaryOp<CudaSoftMaxOp>(opType, datas, floatParams, intParams);
     }
 
-    void MultiCudaSigmoidOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaSigmoidOp::Run(Op opType, const DataDict &datas,
                                  const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -2154,7 +2122,7 @@ namespace fastllm {
         RunCudaUnaryOp<CudaSigmoidOp>(opType, datas, floatParams, intParams);
     }
 
-    void MultiCudaSelectExpertOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaSelectExpertOp::Run(Op opType, const DataDict &datas,
                                       const FloatDict &floatParams, const IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
@@ -2166,50 +2134,24 @@ namespace fastllm {
         RunCudaSelectExpertOp(opType, datas, floatParams, intParams);
     }
 
-    bool MultiCudaLinearAddOp::CanRun(const std::string &opType, const DataDict &datas,
-                                      const FloatDict &floatParams, const IntDict &intParams) {
-        return false;
-    }
-
-    void MultiCudaLinearAddOp::Reshape(const std::string &opType, const DataDict &datas,
-                                       const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-        AssertInFastLLM(weight.dims.size() == 2, "LinearAdd's weight's shape's size should be 2.\n");
-        AssertInFastLLM(input.dims.back() == weight.dims[1], "LinearAdd's weight's shape error.\n");
-        AssertInFastLLM(output.dims.back() == weight.dims[0], "LinearAdd's output's shape doesn't match weight.\n");
-    }
-
-    void MultiCudaLinearAddOp::Run(const std::string &opType, const DataDict &datas,
-                                   const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &bias = *(datas.find("bias")->second);
-        Data &middle = *(datas.find("middle")->second);
-        Data &output = *(datas.find("output")->second);
-        Linear(input, weight, bias, middle);
-        AddTo(output, middle);
-    }
-
-    bool MultiCudaLinearSwigluOp::CanRun(const std::string &opType, const DataDict &datas,
+    bool MultiCudaLinearSwigluOp::CanRun(Op opType, const DataDict &datas,
                                          const FloatDict &floatParams, const IntDict &intParams) {
         return true;
     }
 
-    void MultiCudaLinearSwigluOp::Reshape(const std::string &opType, const DataDict &datas,
+    void MultiCudaLinearSwigluOp::Reshape(Op opType, const DataDict &datas,
                                           const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &middle = *(datas.find("middle")->second);
         Data &output = *(datas.find("output")->second);
-        AssertInFastLLM(weight.dims.size() == 2, "LinearSwiglu's weight's shape's size should be 2.\n");
-        AssertInFastLLM(input.dims.back() == weight.dims[1], "LinearSwiglu's weight's shape error.\n");
+        Q4Check(weight.dims.size() == 2, "LinearSwiglu's weight's shape's size should be 2.\n");
+        Q4Check(input.dims.back() == weight.dims[1], "LinearSwiglu's weight's shape error.\n");
         DoCudaLinearReshape(input, weight, middle);
         DoCudaSwigluReshape(middle, output);
     }
 
-    void MultiCudaLinearSwigluOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaLinearSwigluOp::Run(Op opType, const DataDict &datas,
                                       const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -2219,7 +2161,7 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
 
         int n = input.Count(0) / input.dims.back();
         bool canFuse = devices.size() > 1 &&
@@ -2338,16 +2280,16 @@ namespace fastllm {
                     input(input), weight(weight), bias(bias), output(output), deviceId(deviceId) {}
 
             void Run() {
-                FastllmCudaSetDevice(deviceId);
+                Q4CudaSetDevice(deviceId);
                 int n = input->Count(0) / input->dims.back();
                 int m = input->dims.back();
                 int k = output->dims.back();
-                bool ok = FastllmCudaHalfMatMulFloat16Swiglu(*input, *weight, *bias, *output, n, m, k);
-                AssertInFastLLM(ok, "MultiCudaLinearSwigluOp fused path failed.\n");
+                bool ok = Q4CudaHalfMatMulFloat16Swiglu(*input, *weight, *bias, *output, n, m, k);
+                Q4Check(ok, "MultiCudaLinearSwigluOp fused path failed.\n");
             }
         };
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <q4core::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoLinearSwigluShardOp(
@@ -2361,7 +2303,7 @@ namespace fastllm {
         RunMultiCudaDeviceOpsAndDelete(devices, ops);
     }
 
-    void MultiCudaRMSNormOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaRMSNormOp::Run(Op opType, const DataDict &datas,
                                  const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -2370,12 +2312,12 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1) {
             output.dataType = input.dataType;
             output.Resize(input.dims);
             output.Allocate(false);
-            FastllmCudaRMSNorm(input, weight, output, eps);
+            Q4CudaRMSNorm(input, weight, output, eps);
             return;
         }
 
@@ -2402,7 +2344,7 @@ namespace fastllm {
             }
         }
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <q4core::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoRMSNormOp(
@@ -2419,242 +2361,7 @@ namespace fastllm {
         }
     }
 
-    void MultiCudaRMSNormPartOp::Run(const std::string &opType, const DataDict &datas,
-                                     const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &output = *(datas.find("output")->second);
-        float eps = floatParams.find("eps") != floatParams.end() ? floatParams.find("eps")->second : 1e-5f;
-        int start = intParams.find("start")->second;
-        int end = intParams.find("end")->second;
-
-        std::vector <int> devices;
-        std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        if (devices.size() <= 1 || !input.multiDeviceData) {
-            output.dataType = input.dataType;
-            output.Resize(input.dims);
-            output.Allocate();
-            FastllmCudaRMSNormPart(input, weight, output, eps, start, end);
-            return;
-        }
-
-        EnsureReplicatedMultiCudaTensor(weight, devices, true);
-        size_t weightElementBytes = (size_t)weight.unitSize / weight.unitSizeDiv;
-
-        if (input.IsTensorParallelReplicated()) {
-            EnsureReplicatedMultiCudaTensor(input, devices, true);
-            SyncReplicatedLocalShapeFromRoot(input, devices);
-            if (&input != &output) {
-                output.dataType = input.dataType;
-                output.Resize(input.dims);
-                EnsureReplicatedMultiCudaTensor(output, devices, false);
-                SyncReplicatedLocalShapeFromRoot(output, devices);
-            }
-
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
-            ops.reserve(devices.size());
-            for (int device : devices) {
-                ops.push_back(new MultiCudaDoRMSNormPartOp(
-                    input.multiDeviceDatas[device],
-                    weight.multiDeviceDatas[device],
-                    (&input == &output) ? input.multiDeviceDatas[device] : output.multiDeviceDatas[device],
-                    eps,
-                    {{start, end}},
-                    {0},
-                    (&input != &output),
-                    device
-                ));
-            }
-            RunMultiCudaDeviceOpsAndDelete(devices, ops);
-            return;
-        }
-
-        AssertInFastLLM(input.IsTensorParallelSharded(),
-                        "MultiCudaRMSNormPart only supports tensor-parallel sharded or replicated input.\n");
-        int axis = NormalizeAxis(input.tpAxis, (int)input.dims.size());
-        AssertInFastLLM(axis == (int)input.dims.size() - 1,
-                        "MultiCudaRMSNormPart currently requires the sharded axis to be the last axis.\n");
-
-        SyncShardedLocalShapeFromRoot(input, devices);
-        if (&input != &output) {
-            output.dataType = input.dataType;
-            output.Resize(input.dims);
-            ResetMultiCudaTensor(output);
-            CopyShardedLayout(output, input, devices);
-            SyncShardedLocalShapeFromRoot(output, devices);
-        }
-
-        // 计算 outer(每张卡相同),用于 sumBuffer 长度
-        long long outer = 1;
-        for (int i = 0; i < (int)input.dims.size() - 1; i++) {
-            outer *= input.dims[i];
-        }
-        int partChannelsGlobal = end - start;
-
-        // 决定是否需要跨卡聚合:仅当全局 [start, end) 真的跨越多张卡时才需要 NCCL all-reduce。
-        // 如果某张卡完全不持有 [start, end) 范围内的任何通道,则它的本地 sum2 应为 0;
-        // 如果只有一张卡同时持有完整的 [start, end),则可以走快速路径(等价于单卡 RMSNormPart)。
-        std::vector <int> shardedDevices;
-        bool needAllReduce = false;
-        {
-            int devicesWithRange = 0;
-            int onlyDeviceWithRange = -1;
-            int onlyDeviceLocalCount = 0;
-            for (int device : devices) {
-                if (input.multiDeviceDatas[device] == nullptr) continue;
-                shardedDevices.push_back(device);
-                int localPart = 0;
-                for (auto &range : input.tpRanges[device]) {
-                    int l = std::max(start, range.first);
-                    int r = std::min(end, range.second);
-                    if (l < r) localPart += (r - l);
-                }
-                if (localPart > 0) {
-                    devicesWithRange++;
-                    onlyDeviceWithRange = device;
-                    onlyDeviceLocalCount = localPart;
-                }
-            }
-            if (devicesWithRange > 1) {
-                needAllReduce = true;
-            } else if (devicesWithRange == 1 && onlyDeviceLocalCount == partChannelsGlobal) {
-                needAllReduce = false;
-            } else if (devicesWithRange == 1) {
-                // 唯一持有该范围的卡只持有部分通道,这种情况下也需要 NCCL(0 + local 仍要算全局)
-                needAllReduce = true;
-            }
-        }
-
-        if (!needAllReduce) {
-            // 快速路径:一张卡持有完整 [start, end)。直接走旧逻辑。
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
-            ops.reserve(shardedDevices.size());
-            for (int device : shardedDevices) {
-                Data *localInput = input.multiDeviceDatas[device];
-                Data *localOutput = (&input == &output) ? localInput : output.multiDeviceDatas[device];
-                std::vector <std::pair <int, int> > localRanges;
-                std::vector <size_t> weightOffsets;
-                int localOffset = 0;
-                for (auto &range : input.tpRanges[device]) {
-                    int l = std::max(start, range.first);
-                    int r = std::min(end, range.second);
-                    if (l < r) {
-                        localRanges.push_back({localOffset + (l - range.first),
-                                               localOffset + (r - range.first)});
-                        weightOffsets.push_back((size_t)(l - start) * weightElementBytes);
-                    }
-                    localOffset += range.second - range.first;
-                }
-                ops.push_back(new MultiCudaDoRMSNormPartOp(
-                    localInput,
-                    weight.multiDeviceDatas[device],
-                    localOutput,
-                    eps,
-                    std::move(localRanges),
-                    std::move(weightOffsets),
-                    (&input != &output),
-                    device
-                ));
-            }
-            RunMultiCudaDeviceOpsAndDelete(shardedDevices, ops);
-            return;
-        }
-
-        // 慢路径(正确性优先):两阶段 + NCCL all-reduce
-        // 1) 在每张卡上分配 outer 大小的 float buffer,算本地 sum2
-        // 2) NCCL all-reduce 聚合到全局 sum2
-        // 3) 用全局 sum2 + partChannelsGlobal 在每张卡上 apply normalize
-        FastllmInitNccl(devices);
-        std::map <int, float*> sumBuffers;
-        for (int device : shardedDevices) {
-            FastllmCudaSetDevice(device);
-            sumBuffers[device] = (float*)FastllmCudaMalloc(sizeof(float) * (size_t)outer);
-        }
-
-        // 阶段 A: 每张卡算本地 sum2
-        {
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
-            ops.reserve(shardedDevices.size());
-            for (int device : shardedDevices) {
-                Data *localInput = input.multiDeviceDatas[device];
-                int localStart = 0, localEnd = 0;
-                int localOffset = 0;
-                bool found = false;
-                for (auto &range : input.tpRanges[device]) {
-                    int l = std::max(start, range.first);
-                    int r = std::min(end, range.second);
-                    if (l < r && !found) {
-                        localStart = localOffset + (l - range.first);
-                        localEnd = localOffset + (r - range.first);
-                        found = true;
-                    }
-                    localOffset += range.second - range.first;
-                }
-                if (!found) {
-                    localStart = 0;
-                    localEnd = 0;
-                }
-                ops.push_back(new MultiCudaRMSNormPartSum2Op(
-                    localInput, sumBuffers[device], localStart, localEnd, device));
-            }
-            RunMultiCudaDeviceOpsAndDelete(shardedDevices, ops);
-        }
-
-        // 阶段 NCCL: all-reduce sum buffers (SUM)
-        {
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
-            ops.reserve(shardedDevices.size());
-            for (int device : shardedDevices) {
-                ops.push_back(new MultiCudaAllReduceFloatOp(sumBuffers[device], (int)outer, device));
-            }
-            RunMultiCudaDeviceOpsAndDelete(shardedDevices, ops);
-        }
-
-        // 阶段 B: 用聚合后的 sumBuffer apply normalize
-        {
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
-            ops.reserve(shardedDevices.size());
-            for (int device : shardedDevices) {
-                Data *localInput = input.multiDeviceDatas[device];
-                Data *localOutput = (&input == &output) ? localInput : output.multiDeviceDatas[device];
-                std::vector <std::pair <int, int> > localRanges;
-                std::vector <size_t> weightOffsets;
-                int localOffset = 0;
-                for (auto &range : input.tpRanges[device]) {
-                    int l = std::max(start, range.first);
-                    int r = std::min(end, range.second);
-                    if (l < r) {
-                        localRanges.push_back({localOffset + (l - range.first),
-                                               localOffset + (r - range.first)});
-                        weightOffsets.push_back((size_t)(l - start) * weightElementBytes);
-                    }
-                    localOffset += range.second - range.first;
-                }
-                ops.push_back(new MultiCudaRMSNormPartApplyOp(
-                    localInput,
-                    weight.multiDeviceDatas[device],
-                    localOutput,
-                    sumBuffers[device],
-                    eps,
-                    std::move(localRanges),
-                    std::move(weightOffsets),
-                    partChannelsGlobal,
-                    (&input != &output),
-                    device
-                ));
-            }
-            RunMultiCudaDeviceOpsAndDelete(shardedDevices, ops);
-        }
-
-        // 释放临时 buffer
-        for (auto &kv : sumBuffers) {
-            FastllmCudaSetDevice(kv.first);
-            FastllmCudaFree(kv.second);
-        }
-    }
-
-    void MultiCudaAddToOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaAddToOp::Run(Op opType, const DataDict &datas,
                                const FloatDict &floatParams, const IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
@@ -2662,9 +2369,9 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1) {
-            FastllmCudaAddTo(input0, input1, alpha);
+            Q4CudaAddTo(input0, input1, alpha);
             return;
         }
 
@@ -2678,7 +2385,7 @@ namespace fastllm {
             // replicated tensor destroys the metadata-only sharded root and,
             // for DSpark, fails when adding the sharded Markov bias to the
             // sharded base vocabulary logits.
-            AssertInFastLLM(
+            Q4Check(
                 input0Sharded && input1Sharded &&
                 input0.dims == input1.dims &&
                 input0.tpAxis == input1.tpAxis &&
@@ -2687,12 +2394,12 @@ namespace fastllm {
                 "MultiCuda AddTo requires identical sharded layouts.\n");
             SyncShardedLocalShapeFromRoot(input0, devices);
             SyncShardedLocalShapeFromRoot(input1, devices);
-            std::vector<fastllm::MultiThreadBaseOp*> ops;
+            std::vector<q4core::MultiThreadBaseOp*> ops;
             ops.reserve(devices.size());
             for (int device : devices) {
                 auto lhs = input0.multiDeviceDatas.find(device);
                 auto rhs = input1.multiDeviceDatas.find(device);
-                AssertInFastLLM(
+                Q4Check(
                     lhs != input0.multiDeviceDatas.end() &&
                     rhs != input1.multiDeviceDatas.end() &&
                     lhs->second != nullptr && rhs->second != nullptr &&
@@ -2708,7 +2415,7 @@ namespace fastllm {
         EnsureReplicatedMultiCudaTensor(input0, devices, true);
         EnsureReplicatedMultiCudaTensor(input1, devices, true);
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <q4core::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoAddToOp(
@@ -2734,13 +2441,13 @@ namespace fastllm {
             return;
         }
 
-        AssertInFastLLM(input0.dataType == input1.dataType, "Cat Error: input data types should be same.\n");
-        AssertInFastLLM(input0.dims.size() == input1.dims.size(), "Cat Error: input's shape's size should be same.\n");
+        Q4Check(input0.dataType == input1.dataType, "Cat Error: input data types should be same.\n");
+        Q4Check(input0.dims.size() == input1.dims.size(), "Cat Error: input's shape's size should be same.\n");
         int dimsLen = (int)input0.dims.size();
         axis = NormalizeAxis(axis, dimsLen);
         for (int i = 0; i < dimsLen; i++) {
             if (i != axis) {
-                AssertInFastLLM(input0.dims[i] == input1.dims[i], "Cat Error: input's shape doesn't match.");
+                Q4Check(input0.dims[i] == input1.dims[i], "Cat Error: input's shape doesn't match.");
             }
         }
 
@@ -2774,13 +2481,13 @@ namespace fastllm {
         int input0Device = input0.dataDeviceIds.empty() ? outputDevice : input0.dataDeviceIds[0];
         int input1Device = input1.dataDeviceIds.empty() ? outputDevice : input1.dataDeviceIds[0];
 
-        FastllmCudaMemcpy2DDeviceToDeviceAuto(
+        Q4CudaMemcpy2DDeviceToDeviceAuto(
             (uint8_t*)output.cudaData, outputStride * unitSize,
             (uint8_t*)input0.cudaData, input0Stride * unitSize,
             input0.dims[axis] * inner * unitSize, outer,
             outputDevice, input0Device
         );
-        FastllmCudaMemcpy2DDeviceToDeviceAuto(
+        Q4CudaMemcpy2DDeviceToDeviceAuto(
             (uint8_t*)output.cudaData + input0.dims[axis] * inner * unitSize, outputStride * unitSize,
             (uint8_t*)input1.cudaData, input1Stride * unitSize,
             input1.dims[axis] * inner * unitSize, outer,
@@ -2788,7 +2495,7 @@ namespace fastllm {
         );
     }
 
-    void MultiCudaCatOp::Reshape(const std::string &opType, const DataDict &datas,
+    void MultiCudaCatOp::Reshape(Op opType, const DataDict &datas,
                                  const FloatDict &floatParams, const IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
@@ -2797,26 +2504,26 @@ namespace fastllm {
         DoCudaCatReshape(input0, input1, axis, output);
     }
 
-    void MultiCudaCatOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaCatOp::Run(Op opType, const DataDict &datas,
                              const FloatDict &floatParams, const IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis")->second;
-        int originalDevice = FastllmCudaGetDevice();
+        int originalDevice = Q4CudaGetDevice();
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || (!input0.multiDeviceData && !input1.multiDeviceData)) {
             DoCudaCat(input0, input1, axis, output);
-            FastllmCudaSetDevice(originalDevice);
+            Q4CudaSetDevice(originalDevice);
             return;
         }
 
         if (input0.dims.empty() || input1.dims.empty()) {
             DoCudaCat(input0, input1, axis, output);
-            FastllmCudaSetDevice(originalDevice);
+            Q4CudaSetDevice(originalDevice);
             return;
         }
 
@@ -2840,23 +2547,23 @@ namespace fastllm {
             };
             if (!MultiCudaRunDeviceCallbacks(devices, task)) {
                 for (int device : devices) {
-                    FastllmCudaSetDevice(device);
+                    Q4CudaSetDevice(device);
                     task(0, device);
                     // A nested MultiCUDA call cannot use the dedicated worker
                     // pool.  Complete each local copy before its output can be
                     // consumed by another host thread.
-                    FastllmCudaSyncDevice(device);
+                    Q4CudaSyncDevice(device);
                 }
             }
-            FastllmCudaSetDevice(originalDevice);
+            Q4CudaSetDevice(originalDevice);
             return;
         }
 
-        AssertInFastLLM(sharded0 && sharded1,
+        Q4Check(sharded0 && sharded1,
                         "MultiCudaCat mixed sharded/non-sharded inputs are not supported.\n");
         int tpAxis0 = NormalizeAxis(input0.tpAxis, (int)input0.dims.size());
         int tpAxis1 = NormalizeAxis(input1.tpAxis, (int)input1.dims.size());
-        AssertInFastLLM(tpAxis0 == tpAxis1, "MultiCudaCat requires both sharded inputs use the same tp axis.\n");
+        Q4Check(tpAxis0 == tpAxis1, "MultiCudaCat requires both sharded inputs use the same tp axis.\n");
 
         SyncShardedLocalShapeFromRoot(input0, devices);
         SyncShardedLocalShapeFromRoot(input1, devices);
@@ -2870,7 +2577,7 @@ namespace fastllm {
         output.cudaData = nullptr;
 
         if (axis != tpAxis0) {
-            AssertInFastLLM(input0.tpRanges == input1.tpRanges,
+            Q4Check(input0.tpRanges == input1.tpRanges,
                             "MultiCudaCat requires identical tp ranges when concatenating on a non-sharded axis.\n");
             output.tpRanges = input0.tpRanges;
         } else {
@@ -2897,7 +2604,7 @@ namespace fastllm {
                 (it1 == input1.multiDeviceDatas.end() || it1->second == nullptr)) {
                 continue;
             }
-            AssertInFastLLM(it0 != input0.multiDeviceDatas.end() && it0->second != nullptr &&
+            Q4Check(it0 != input0.multiDeviceDatas.end() && it0->second != nullptr &&
                             it1 != input1.multiDeviceDatas.end() && it1->second != nullptr,
                             "MultiCudaCat requires both sharded inputs to have local tensors on the same devices.\n");
             Data *localOutput = new Data(output.dataType);
@@ -2914,15 +2621,15 @@ namespace fastllm {
         };
         if (!MultiCudaRunDeviceCallbacks(localDevices, task)) {
             for (int device : localDevices) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 task(0, device);
-                FastllmCudaSyncDevice(device);
+                Q4CudaSyncDevice(device);
             }
         }
-        FastllmCudaSetDevice(originalDevice);
+        Q4CudaSetDevice(originalDevice);
     }
 
-    void MultiCudaSplitOp::Reshape(const std::string &opType, const DataDict &datas,
+    void MultiCudaSplitOp::Reshape(Op opType, const DataDict &datas,
                                    const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -2935,7 +2642,7 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void MultiCudaSplitOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaSplitOp::Run(Op opType, const DataDict &datas,
                                const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -2945,7 +2652,7 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData) {
             DoCudaSplitReshape(input, axis, start, end, output);
             DoCudaSplit(input, axis, start, end, output);
@@ -2963,7 +2670,7 @@ namespace fastllm {
             EnsureReplicatedMultiCudaTensor(output, devices, false);
             SyncReplicatedLocalShapeFromRoot(output, devices);
             for (int device : devices) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 DoCudaSplitReshape(*input.multiDeviceDatas[device], axis, start, end, *output.multiDeviceDatas[device]);
                 DoCudaSplit(*input.multiDeviceDatas[device], axis, start, end, *output.multiDeviceDatas[device]);
             }
@@ -2971,7 +2678,7 @@ namespace fastllm {
             return;
         }
 
-        AssertInFastLLM(input.IsTensorParallelSharded(),
+        Q4Check(input.IsTensorParallelSharded(),
                         "MultiCudaSplit only supports tensor-parallel sharded or replicated input.\n");
 
         int tpAxisNorm = NormalizeAxis(input.tpAxis, (int)input.dims.size());
@@ -2989,7 +2696,7 @@ namespace fastllm {
             for (int device : devices) {
                 Data *localInput = input.multiDeviceDatas[device];
                 if (localInput == nullptr) continue;
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 Data *localOutput = new Data(output.dataType);
                 localOutput->dataDevice = DataDevice::CUDA;
                 localOutput->dataDeviceIds = {device};
@@ -3017,7 +2724,7 @@ namespace fastllm {
                 int l = std::max(start, range.first);
                 int r = std::min(end, range.second);
                 if (l < r) {
-                    AssertInFastLLM(localStart == -1, "MultiCudaSplit only supports single-segment local split now.\n");
+                    Q4Check(localStart == -1, "MultiCudaSplit only supports single-segment local split now.\n");
                     localStart = localOffset + (l - range.first);
                     localLen = r - l;
                     output.tpRanges[device].push_back({l - start, r - start});
@@ -3032,27 +2739,27 @@ namespace fastllm {
             localOutput->dataDeviceIds = {device};
             output.multiDeviceDatas[device] = localOutput;
             if (localLen > 0) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 DoCudaSplitReshape(*localInput, axis, localStart, localStart + localLen, *localOutput);
                 DoCudaSplit(*localInput, axis, localStart, localStart + localLen, *localOutput);
             }
         }
     }
 
-    void MultiCudaSwigluOp::Reshape(const std::string &opType, const DataDict &datas,
+    void MultiCudaSwigluOp::Reshape(Op opType, const DataDict &datas,
                                     const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         DoCudaSwigluReshape(input, output);
     }
 
-    void MultiCudaSwigluOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaSwigluOp::Run(Op opType, const DataDict &datas,
                                 const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData) {
             DoCudaSwigluReshape(input, output);
             DoCudaSwiglu(input, output);
@@ -3067,7 +2774,7 @@ namespace fastllm {
             EnsureReplicatedMultiCudaTensor(output, devices, false);
             SyncReplicatedLocalShapeFromRoot(output, devices);
             for (int device : devices) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 DoCudaSwigluReshape(*input.multiDeviceDatas[device], *output.multiDeviceDatas[device]);
                 DoCudaSwiglu(*input.multiDeviceDatas[device], *output.multiDeviceDatas[device]);
             }
@@ -3075,11 +2782,11 @@ namespace fastllm {
             return;
         }
 
-        AssertInFastLLM(input.IsTensorParallelSharded(),
+        Q4Check(input.IsTensorParallelSharded(),
                         "MultiCudaSwiglu only supports tensor-parallel sharded or replicated input.\n");
         SyncShardedLocalShapeFromRoot(input, devices);
         int axis = NormalizeAxis(input.tpAxis, (int)input.dims.size());
-        AssertInFastLLM(axis == (int)input.dims.size() - 1,
+        Q4Check(axis == (int)input.dims.size() - 1,
                         "MultiCudaSwiglu currently requires the sharded axis to be the last axis.\n");
         int mid = input.dims[axis] / 2;
         int unit = 128;
@@ -3148,13 +2855,13 @@ namespace fastllm {
                 localOutput->dataDeviceIds = {device};
                 output.multiDeviceDatas[device] = localOutput;
             }
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             DoCudaSwigluReshape(*localInput, *localOutput);
             DoCudaSwiglu(*localInput, *localOutput);
         }
     }
 
-    void MultiCudaPermuteSelfOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaPermuteSelfOp::Run(Op opType, const DataDict &datas,
                                      const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &axisData = *(datas.find("axis")->second);
@@ -3164,7 +2871,7 @@ namespace fastllm {
         }
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData) {
             DoCudaPermuteSelf(input, axis);
             return;
@@ -3173,7 +2880,7 @@ namespace fastllm {
         if (input.IsTensorParallelReplicated()) {
             SyncReplicatedLocalShapeFromRoot(input, devices);
             for (int device : devices) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 DoCudaPermuteSelf(*input.multiDeviceDatas[device], axis);
             }
             SyncCudaAndCheckAll(devices, "MultiCudaPermuteSelfOp");
@@ -3191,7 +2898,7 @@ namespace fastllm {
         RedistributeShardedTensor(input, devices, BuildContiguousShardScheme(devices, ratios, input.dims[oldTpAxis], 1));
         SyncShardedLocalShapeFromRoot(input, devices);
         for (int device : devices) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             DoCudaPermuteSelf(*input.multiDeviceDatas[device], axis);
         }
         SyncCudaAndCheckAll(devices, "MultiCudaPermuteSelfOp");
@@ -3210,84 +2917,7 @@ namespace fastllm {
         input.tpGlobalDims = input.dims;
     }
 
-    void MultiCudaLlamaRotatePosition2DOp::Run(const std::string &opType, const DataDict &datas,
-                                               const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-
-        std::vector <int> devices;
-        std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        if (devices.size() <= 1 || !input.multiDeviceData) {
-            FastllmCudaLlamaRotatePosition2D(input, positionIds, sinData, cosData, rotaryDim);
-            return;
-        }
-
-        EnsureReplicatedMultiCudaTensor(positionIds, devices, true);
-        EnsureReplicatedMultiCudaTensor(sinData, devices, true);
-        EnsureReplicatedMultiCudaTensor(cosData, devices, true);
-        if (input.IsTensorParallelReplicated()) {
-            SyncReplicatedLocalShapeFromRoot(input, devices);
-        } else {
-            SyncShardedLocalShapeFromRoot(input, devices);
-        }
-        for (int device : devices) {
-            FastllmCudaSetDevice(device);
-            FastllmCudaLlamaRotatePosition2D(*input.multiDeviceDatas[device],
-                                            *positionIds.multiDeviceDatas[device],
-                                            *sinData.multiDeviceDatas[device],
-                                            *cosData.multiDeviceDatas[device],
-                                            rotaryDim);
-        }
-        SyncCudaAndCheckAll(devices, "MultiCudaLlamaRotatePosition2DOp");
-        if (input.IsTensorParallelReplicated()) {
-            SyncReplicatedRootFromReplica(input, devices);
-        }
-    }
-
-    void MultiCudaLlamaRotatePosition2DPartOp::Run(const std::string &opType, const DataDict &datas,
-                                                   const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        int part = intParams.find("part") != intParams.end() ? intParams.find("part")->second : 128;
-
-        std::vector <int> devices;
-        std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        if (devices.size() <= 1 || !input.multiDeviceData) {
-            FastllmCudaLlamaRotatePosition2DPart(input, positionIds, sinData, cosData, rotaryDim, part);
-            return;
-        }
-
-        EnsureReplicatedMultiCudaTensor(positionIds, devices, true);
-        EnsureReplicatedMultiCudaTensor(sinData, devices, true);
-        EnsureReplicatedMultiCudaTensor(cosData, devices, true);
-        if (input.IsTensorParallelReplicated()) {
-            SyncReplicatedLocalShapeFromRoot(input, devices);
-        } else {
-            SyncShardedLocalShapeFromRoot(input, devices);
-        }
-        for (int device : devices) {
-            FastllmCudaSetDevice(device);
-            FastllmCudaLlamaRotatePosition2DPart(*input.multiDeviceDatas[device],
-                                                *positionIds.multiDeviceDatas[device],
-                                                *sinData.multiDeviceDatas[device],
-                                                *cosData.multiDeviceDatas[device],
-                                                rotaryDim, part);
-        }
-        SyncCudaAndCheckAll(devices, "MultiCudaLlamaRotatePosition2DPartOp");
-        if (input.IsTensorParallelReplicated()) {
-            SyncReplicatedRootFromReplica(input, devices);
-        }
-    }
-
-    void MultiCudaRopeEncodingOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaRopeEncodingOp::Run(Op opType, const DataDict &datas,
                                       const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
@@ -3297,9 +2927,9 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData) {
-            FastllmCudaRopeEncoding(input, positionIds, rotaryDim, ropeTheta, ropeScale);
+            Q4CudaRopeEncoding(input, positionIds, rotaryDim, ropeTheta, ropeScale);
             return;
         }
 
@@ -3310,8 +2940,8 @@ namespace fastllm {
             SyncShardedLocalShapeFromRoot(input, devices);
         }
         for (int device : devices) {
-            FastllmCudaSetDevice(device);
-            FastllmCudaRopeEncoding(*input.multiDeviceDatas[device], *positionIds.multiDeviceDatas[device], rotaryDim, ropeTheta, ropeScale);
+            Q4CudaSetDevice(device);
+            Q4CudaRopeEncoding(*input.multiDeviceDatas[device], *positionIds.multiDeviceDatas[device], rotaryDim, ropeTheta, ropeScale);
         }
         SyncCudaAndCheckAll(devices, "MultiCudaRopeEncodingOp");
         if (input.IsTensorParallelReplicated()) {
@@ -3319,46 +2949,7 @@ namespace fastllm {
         }
     }
 
-    void MultiCudaYarnRopeEncodingOp::Run(const std::string &opType, const DataDict &datas,
-                                          const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float factor = floatParams.find("factor") != floatParams.end() ? floatParams.find("factor")->second : 1.0f;
-        float attentionFactor = floatParams.find("attentionFactor") != floatParams.end() ? floatParams.find("attentionFactor")->second : 1.0f;
-        float correctionLow = floatParams.find("correctionLow") != floatParams.end() ? floatParams.find("correctionLow")->second : 0.0f;
-        float correctionHigh = floatParams.find("correctionHigh") != floatParams.end() ? floatParams.find("correctionHigh")->second : 1.0f;
-
-        std::vector<int> devices;
-        std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        if (devices.size() <= 1 || !input.multiDeviceData) {
-            FastllmCudaYarnRopeEncoding(input, positionIds, rotaryDim, ropeTheta, factor,
-                                        attentionFactor, correctionLow, correctionHigh);
-            return;
-        }
-
-        EnsureReplicatedMultiCudaTensor(positionIds, devices, true);
-        if (input.IsTensorParallelReplicated()) {
-            SyncReplicatedLocalShapeFromRoot(input, devices);
-        } else {
-            SyncShardedLocalShapeFromRoot(input, devices);
-        }
-        for (int device : devices) {
-            FastllmCudaSetDevice(device);
-            FastllmCudaYarnRopeEncoding(
-                *input.multiDeviceDatas[device], *positionIds.multiDeviceDatas[device],
-                rotaryDim, ropeTheta, factor, attentionFactor,
-                correctionLow, correctionHigh);
-        }
-        SyncCudaAndCheckAll(devices, "MultiCudaYarnRopeEncodingOp");
-        if (input.IsTensorParallelReplicated()) {
-            SyncReplicatedRootFromReplica(input, devices);
-        }
-    }
-
-    void MultiCudaQwen35InterleavedRopeOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaInterleavedRopeOp::Run(Op opType, const DataDict &datas,
                                                const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
@@ -3371,9 +2962,9 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData) {
-            FastllmCudaQwen35InterleavedRope(input, positionIds, rotaryDim, sectionT, sectionH, sectionW, ropeTheta, ropeScale);
+            Q4CudaInterleavedRope(input, positionIds, rotaryDim, sectionT, sectionH, sectionW, ropeTheta, ropeScale);
             return;
         }
 
@@ -3384,18 +2975,18 @@ namespace fastllm {
             SyncShardedLocalShapeFromRoot(input, devices);
         }
         for (int device : devices) {
-            FastllmCudaSetDevice(device);
-            FastllmCudaQwen35InterleavedRope(
+            Q4CudaSetDevice(device);
+            Q4CudaInterleavedRope(
                 *input.multiDeviceDatas[device], *positionIds.multiDeviceDatas[device],
                 rotaryDim, sectionT, sectionH, sectionW, ropeTheta, ropeScale);
         }
-        SyncCudaAndCheckAll(devices, "MultiCudaQwen35InterleavedRopeOp");
+        SyncCudaAndCheckAll(devices, "MultiCudaInterleavedRopeOp");
         if (input.IsTensorParallelReplicated()) {
             SyncReplicatedRootFromReplica(input, devices);
         }
     }
 
-    void MultiCudaAppendPagedCacheOp::Reshape(const std::string &opType, const DataDict &datas,
+    void MultiCudaAppendPagedCacheOp::Reshape(Op opType, const DataDict &datas,
                                               const FloatDict &floatParams, const IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
@@ -3413,7 +3004,7 @@ namespace fastllm {
         }
     }
 
-    void MultiCudaAppendPagedCacheOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaAppendPagedCacheOp::Run(Op opType, const DataDict &datas,
                                           const FloatDict &floatParams, const IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
@@ -3421,7 +3012,7 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData) {
             AppendPagedCacheLocal(rootManager, cache, input);
             cache.pagedKVCacheData = &rootManager;
@@ -3430,7 +3021,7 @@ namespace fastllm {
             return;
         }
 
-        AssertInFastLLM(input.IsTensorParallelSharded(),
+        Q4Check(input.IsTensorParallelSharded(),
                         "MultiCudaAppendPagedCache only supports sharded input now.\n");
         SyncShardedLocalShapeFromRoot(input, devices);
         EnsureEmptyPagedCacheCapacity(rootManager, cache, input.dims[1]);
@@ -3464,7 +3055,7 @@ namespace fastllm {
             localCache->isPagedKVCache = true;
             EnsureEmptyPagedCacheCapacity(*localManager, *localCache, localInput->dims[1]);
             SyncCudaAndCheck(device, "MultiCudaAppendPagedCacheOp::capacityReady");
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             AppendPagedCacheLocal(*localManager, *localCache, *localInput);
             SyncCudaAndCheck(device, "MultiCudaAppendPagedCacheOp");
         }
@@ -3475,7 +3066,7 @@ namespace fastllm {
         cache.Resize({input.dims[0], rootLocal->dims[1], input.dims[2]});
     }
 
-    void MultiCudaAttentionPagedOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaAttentionPagedOp::Run(Op opType, const DataDict &datas,
                                         const FloatDict &floatParams, const IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
@@ -3487,14 +3078,14 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !q.multiDeviceData) {
             output.Allocate();
-            FastllmCudaHalfPagedAttention(q, k, v, output, group, scale, inited);
+            Q4CudaHalfPagedAttention(q, k, v, output, group, scale, inited);
             return;
         }
 
-        AssertInFastLLM(q.IsTensorParallelSharded(), "MultiCudaAttentionPaged only supports sharded q.\n");
+        Q4Check(q.IsTensorParallelSharded(), "MultiCudaAttentionPaged only supports sharded q.\n");
         SyncShardedLocalShapeFromRoot(q, devices);
         if (k.IsTensorParallelSharded()) {
             SyncShardedLocalShapeFromRoot(k, devices);
@@ -3528,18 +3119,18 @@ namespace fastllm {
             Data *localK = k.multiDeviceDatas[device];
             Data *localV = v.multiDeviceDatas[device];
             Data *localOutput = output.multiDeviceDatas[device];
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             localOutput->Allocate();
             int localGroup = group;
             if (localK != nullptr && !localK->dims.empty() && localK->dims[0] > 0) {
                 localGroup = std::max(1, localQ->dims[0] / localK->dims[0]);
             }
-            FastllmCudaHalfPagedAttention(*localQ, *localK, *localV, *localOutput, localGroup, scale, inited);
+            Q4CudaHalfPagedAttention(*localQ, *localK, *localV, *localOutput, localGroup, scale, inited);
         }
         SyncCudaAndCheckAll(devices, "MultiCudaAttentionPagedOp");
     }
 
-    void MultiCudaAttentionPagedBatchOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaAttentionPagedBatchOp::Run(Op opType, const DataDict &datas,
                                              const FloatDict &floatParams, const IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &kCaches = *(datas.find("kCaches")->second);
@@ -3559,16 +3150,16 @@ namespace fastllm {
 
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !q.multiDeviceData) {
             output.Allocate();
-            FastllmCudaHalfPagedAttentionBatch(q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens,
+            Q4CudaHalfPagedAttentionBatch(q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens,
                                                output, group, scale, attentionType, inited, sync, enableCudaGraph,
                                                flashInferCudaGraph);
             return;
         }
 
-        AssertInFastLLM(q.IsTensorParallelSharded(), "MultiCudaAttentionPagedBatch only supports sharded q.\n");
+        Q4Check(q.IsTensorParallelSharded(), "MultiCudaAttentionPagedBatch only supports sharded q.\n");
         SyncShardedLocalShapeFromRoot(q, devices);
         EnsureReplicatedMultiCudaTensor(qSizes, devices, true);
         EnsureReplicatedMultiCudaTensor(pageSizes, devices, true);
@@ -3642,9 +3233,9 @@ namespace fastllm {
             PagedCacheManager *localVManager = GetOrCreateLocalPagedCacheManager(rootVManager, *localVCache, device);
             SyncLocalPagedCacheMeta(*localKCache, kCaches, *localKManager);
             SyncLocalPagedCacheMeta(*localVCache, vCaches, *localVManager);
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             output.multiDeviceDatas[device]->Allocate();
-            FastllmCudaHalfPagedAttentionBatch(
+            Q4CudaHalfPagedAttentionBatch(
                 *localQ, *localKCache, *localVCache,
                 *qSizes.multiDeviceDatas[device], *pageSizes.multiDeviceDatas[device],
                 *pageIndexs.multiDeviceDatas[device], *lastPageLens.multiDeviceDatas[device],
@@ -3658,127 +3249,19 @@ namespace fastllm {
         }
     }
 
-    void MultiCudaAttentionPagedBatchOp::Reshape(const std::string &opType, const DataDict &datas,
+    void MultiCudaAttentionPagedBatchOp::Reshape(Op opType, const DataDict &datas,
                                                  const FloatDict &floatParams, const IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &vCaches = *(datas.find("vCaches")->second);
         Data &output = *(datas.find("output")->second);
 
-        AssertInFastLLM(vCaches.pagedKVCacheData != nullptr,
+        Q4Check(vCaches.pagedKVCacheData != nullptr,
                         "MultiCudaAttentionPagedBatchOp: vCaches.pagedKVCacheData should not be nullptr.\n");
-        AssertInFastLLM(vCaches.pagedKVCacheData->dims.size() == 4,
+        Q4Check(vCaches.pagedKVCacheData->dims.size() == 4,
                         "MultiCudaAttentionPagedBatchOp: paged KV cache dims should be 4.\n");
 
         output.dataType = q.dataType;
         output.Resize({q.dims[0], q.dims[1], vCaches.pagedKVCacheData->dims[3]});
-    }
-
-    void MultiCudaQKVRMSNormRopeSplitAppendPagedCacheOp::Run(const std::string &opType, const DataDict &datas,
-                                                             const FloatDict &floatParams, const IntDict &intParams) {
-        Data &qkv = *(datas.find("qkv")->second);
-        Data &qNormWeight = *(datas.find("qNormWeight")->second);
-        Data &kNormWeight = *(datas.find("kNormWeight")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &qOutput = *(datas.find("qOutput")->second);
-        Data &pagedKCacheData = *(datas.find("pagedKCacheData")->second);
-        Data &pagedVCacheData = *(datas.find("pagedVCacheData")->second);
-        Data &insertIndexs = *(datas.find("insertIndexs")->second);
-        Data &insertPositions = *(datas.find("insertPositions")->second);
-
-        int q_heads = intParams.find("q_heads")->second;
-        int k_heads = intParams.find("k_heads")->second;
-        int head_dim = intParams.find("head_dim")->second;
-        int rotateDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        int pageLen = intParams.find("pageLen")->second;
-        int batch = intParams.find("batch")->second;
-        float eps = floatParams.find("eps")->second;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
-        int doQKNorm = intParams.find("doQKNorm") != intParams.end() ? intParams.find("doQKNorm")->second : 1;
-
-        std::vector <int> devices;
-        std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        if (devices.size() <= 1 || !qkv.multiDeviceData) {
-            qOutput.Allocate();
-            FastllmCudaQKVRMSNormRopeSplitAppendPagedCache(
-                qkv, qNormWeight, kNormWeight, positionIds,
-                qOutput,
-                (uint8_t*)pagedKCacheData.cudaData, (uint8_t*)pagedVCacheData.cudaData,
-                (int32_t*)insertIndexs.cudaData, (int32_t*)insertPositions.cudaData,
-                nullptr,
-                q_heads, k_heads, head_dim, rotateDim, eps, ropeTheta, ropeScale,
-                pageLen, pagedKCacheData.dims[0], pagedKCacheData.dataType, batch, doQKNorm
-            );
-            return;
-        }
-
-        AssertInFastLLM(qkv.IsTensorParallelSharded(), "MultiCudaQKVRMSNormRopeSplitAppendPagedCache requires sharded qkv.\n");
-        SyncShardedLocalShapeFromRoot(qkv, devices);
-        RedistributeShardedTensor(qkv, devices, BuildPackedQKVShardScheme(devices, ratios, q_heads, k_heads, head_dim));
-        SyncShardedLocalShapeFromRoot(qkv, devices);
-        EnsureReplicatedMultiCudaTensor(qNormWeight, devices, true);
-        EnsureReplicatedMultiCudaTensor(kNormWeight, devices, true);
-        EnsureReplicatedMultiCudaTensor(positionIds, devices, true);
-        EnsureReplicatedMultiCudaTensor(insertIndexs, devices, true);
-        EnsureReplicatedMultiCudaTensor(insertPositions, devices, true);
-
-        qOutput.dataType = qkv.dataType;
-        qOutput.Resize({qkv.dims[0] * q_heads, qkv.dims[1], head_dim});
-        ResetMultiCudaTensor(qOutput);
-        qOutput.multiDeviceData = true;
-        qOutput.tpLayout = TP_LAYOUT_SHARDED;
-        qOutput.tpAxis = 0;
-        qOutput.tpGlobalDims = qOutput.dims;
-        qOutput.cudaData = nullptr;
-
-        PagedCacheManager &rootKManager = *(PagedCacheManager*)&pagedKCacheData;
-        PagedCacheManager &rootVManager = *(PagedCacheManager*)&pagedVCacheData;
-        int group = q_heads / k_heads;
-        int qHeadOffset = 0;
-
-        for (int device : devices) {
-            Data *localQKV = qkv.multiDeviceDatas[device];
-            int per = localQKV->dims.back() / (group + 2);
-            int localKHeads = per / head_dim;
-            int localQHeads = localKHeads * group;
-            int localQBatchHeads = localQHeads * localQKV->dims[0];
-
-            std::vector <int> localQDims = {localQBatchHeads, localQKV->dims[1], head_dim};
-            Data *localQ = new Data(qOutput.dataType, localQDims);
-            localQ->dataDevice = DataDevice::CUDA;
-            localQ->dataDeviceIds = {device};
-            qOutput.multiDeviceDatas[device] = localQ;
-            qOutput.tpRanges[device].push_back({qHeadOffset, qHeadOffset + localQBatchHeads});
-            qHeadOffset += localQBatchHeads;
-
-            Data localKDesc(qkv.dataType, {localKHeads, 1, head_dim});
-            localKDesc.dataDevice = DataDevice::CUDA;
-            localKDesc.dataDeviceIds = {device};
-            PagedCacheManager *localKManager = GetOrCreateLocalPagedCacheManager(rootKManager, localKDesc, device);
-            PagedCacheManager *localVManager = GetOrCreateLocalPagedCacheManager(rootVManager, localKDesc, device);
-
-            FastllmCudaSetDevice(device);
-            localQ->Allocate(false);
-            AssertInFastLLM(localKManager->cudaData != nullptr && localVManager->cudaData != nullptr,
-                            "MultiCudaQKVRMSNormRopeSplitAppendPagedCacheOp: local paged cache manager is not allocated.\n");
-
-            FastllmCudaQKVRMSNormRopeSplitAppendPagedCache(
-                *localQKV,
-                *qNormWeight.multiDeviceDatas[device],
-                *kNormWeight.multiDeviceDatas[device],
-                *positionIds.multiDeviceDatas[device],
-                *localQ,
-                (uint8_t*)localKManager->cudaData,
-                (uint8_t*)localVManager->cudaData,
-                (int32_t*)insertIndexs.multiDeviceDatas[device]->cudaData,
-                (int32_t*)insertPositions.multiDeviceDatas[device]->cudaData,
-                nullptr,
-                localQHeads, localKHeads, head_dim, rotateDim, eps, ropeTheta, ropeScale,
-                pageLen, localKManager->dims[0], localKManager->dataType, batch, doQKNorm
-            );
-        }
-        SyncCudaAndCheckAll(devices, "MultiCudaQKVRMSNormRopeSplitAppendPagedCacheOp");
     }
 
     struct MultiCudaDoMergeMLPOp : MultiThreadBaseOp {
@@ -3795,13 +3278,13 @@ namespace fastllm {
                 output(output), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
-            AssertInFastLLM(input->cudaData != nullptr, "MultiCudaDoMergeMLPOp: local input should be prepared.\n");
+            Q4CudaSetDevice(deviceId);
+            Q4Check(input->cudaData != nullptr, "MultiCudaDoMergeMLPOp: local input should be prepared.\n");
 
             DoCudaLinearReshape(*input, *weight0, *w3);
             DoCudaSwigluReshape(*w3, *w1);
             if (weight0->dataType == DataType::NVFP4_BLOCK_16 &&
-                MultiCudaEnvFlagEnabled("FASTLLM_TP_NVFP4_MLP_SWIGLU", true)) {
+                MultiCudaEnvFlagEnabled("FASTQ4_TP_NVFP4_MLP_SWIGLU", true)) {
                 // CanRun requires the final shape and allocation, including
                 // its owning rank. The block performs the complete fallback
                 // itself when the layout, architecture or bias is unsupported.
@@ -3828,20 +3311,20 @@ namespace fastllm {
                 DoCudaLinear(*w1, *weight1, *bias1, *output);
             }
 
-            FastllmNcclAllReduce(output->cudaData, output->cudaData, output->Count(0), output->dataType, deviceId);
+            Q4NcclAllReduce(output->cudaData, output->cudaData, output->Count(0), output->dataType, deviceId);
         }
     };
 
-    void MultiCudaMLPOp::Reshape(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+    void MultiCudaMLPOp::Reshape(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight0 = *(datas.find("weight0")->second);
         Data &weight1 = *(datas.find("weight1")->second);
 
-        AssertInFastLLM(weight0.dims.size() == 2 && weight1.dims.size() == 2, "MLP's weight's shape's size should be 2.\n");
-        AssertInFastLLM(input.dims.back() == weight0.dims[1], "MLP's weight's shape error.\n");
-        AssertInFastLLM(weight0.dims[0] / 2 == weight1.dims[1], "MLP's weight's shape error.\n");
-        AssertInFastLLM(weight0.dataType == weight1.dataType, "MLP's weight's data type error.\n");
+        Q4Check(weight0.dims.size() == 2 && weight1.dims.size() == 2, "MLP's weight's shape's size should be 2.\n");
+        Q4Check(input.dims.back() == weight0.dims[1], "MLP's weight's shape error.\n");
+        Q4Check(weight0.dims[0] / 2 == weight1.dims[1], "MLP's weight's shape error.\n");
+        Q4Check(weight0.dataType == weight1.dataType, "MLP's weight's data type error.\n");
 
         weight0.weightType = WeightType::LINEAR;
         weight1.weightType = WeightType::LINEAR;
@@ -3866,7 +3349,7 @@ namespace fastllm {
         }
     }
 
-    void MultiCudaMLPOp::Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+    void MultiCudaMLPOp::Run(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight0 = *(datas.find("weight0")->second);
@@ -3880,14 +3363,14 @@ namespace fastllm {
         output.Allocate();
         int mid = weight0.dims[0] / 2;
         int unit = GetMultiCudaSplitUnit(weight0, weight1);
-        AssertInFastLLM((!IsGGUFTensor(weight0) && !IsGGUFTensor(weight1)) || mid % unit == 0,
+        Q4Check((!IsGGUFTensor(weight0) && !IsGGUFTensor(weight1)) || mid % unit == 0,
                         "GGUF MLP tensor parallel requires aligned split unit " + std::to_string(unit) + ".\n");
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, false);
-        std::vector <int> points = FastllmMultiCudaGetSplitPoints(devices, ratios, mid, unit);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, false);
+        std::vector <int> points = Q4MultiCudaGetSplitPoints(devices, ratios, mid, unit);
 
-        FastllmInitNccl(devices);
+        Q4InitNccl(devices);
 
         DivisionScheme divisionScheme, divisionSchemeO;
         for (int i = 0; i < devices.size(); i++) {
@@ -3907,10 +3390,10 @@ namespace fastllm {
         EnsureReplicatedMultiCudaTensor(input, devices, true);
         output.dataDevice = input.dataDevice;
         EnsureReplicatedMultiCudaTensor(output, devices, false);
-        FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
+        Q4CudaSetDevice(devices.empty() ? 0 : devices[0]);
 
         {
-            std::vector<fastllm::MultiThreadBaseOp*> ops;
+            std::vector<q4core::MultiThreadBaseOp*> ops;
             std::vector<int> opDevices;
             for (int i = 0; i < devices.size(); i++) {
                 auto device = devices[i];
@@ -3958,8 +3441,8 @@ namespace fastllm {
                 deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
-            AssertInFastLLM(input->cudaData != nullptr, "MultiCudaDoLinearOp: local input should be prepared.\n");
+            Q4CudaSetDevice(deviceId);
+            Q4Check(input->cudaData != nullptr, "MultiCudaDoLinearOp: local input should be prepared.\n");
             DoCudaLinearReshape(*input, *weight, *output);
             if (deviceId == 0 && n == 1) {
                 output->isFake = true;
@@ -3975,7 +3458,7 @@ namespace fastllm {
             }
 
             if (deviceId != 0 || n > 1) {
-                FastllmCudaMemcpy2DDeviceToDeviceAuto(lastOutput + start * output->unitSize, k * output->unitSize, output->cudaData, 
+                Q4CudaMemcpy2DDeviceToDeviceAuto(lastOutput + start * output->unitSize, k * output->unitSize, output->cudaData,
                     len * output->unitSize, len * output->unitSize, n, 0, deviceId);
             }
         }
@@ -3999,8 +3482,8 @@ namespace fastllm {
                 outputRanges(outputRanges) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
-            AssertInFastLLM(
+            Q4CudaSetDevice(deviceId);
+            Q4Check(
                 input->cudaData != nullptr,
                 "MultiCudaDoOutputGatherLinearOp: local input should be prepared.\n");
             DoCudaLinearReshape(*input, *weight, *output);
@@ -4028,10 +3511,10 @@ namespace fastllm {
             }
             // DoCudaLinear runs on this worker's per-thread stream. Make the
             // local shard visible before issuing a peer copy on the root.
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSyncCurrentThreadStream();
             const size_t elementBytes =
                 output->unitSize / output->unitSizeDiv;
-            AssertInFastLLM(
+            Q4Check(
                 elementBytes > 0,
                 "MultiCudaDoOutputGatherLinearOp: invalid output element size.\n");
             int localStart = 0;
@@ -4040,7 +3523,7 @@ namespace fastllm {
                 if (rangeLen <= 0) {
                     continue;
                 }
-                FastllmCudaMemcpy2DDeviceToDeviceAuto(
+                Q4CudaMemcpy2DDeviceToDeviceAuto(
                     gatheredOutput + (size_t)range.first * elementBytes,
                     (size_t)k * elementBytes,
                     (uint8_t*)output->cudaData +
@@ -4050,319 +3533,24 @@ namespace fastllm {
                     rootDevice, deviceId);
                 localStart += rangeLen;
             }
-            AssertInFastLLM(
+            Q4Check(
                 localStart == len,
                 "MultiCudaDoOutputGatherLinearOp: output ranges do not match "
                 "the local shard.\n");
             if (deviceId != rootDevice) {
                 // Peer copies run on the root; the worker boundary only waits
                 // for deviceId, so finish this stream before returning to it.
-                FastllmCudaSyncCurrentThreadStream();
-                FastllmCudaSetDevice(deviceId);
+                Q4CudaSyncCurrentThreadStream();
+                Q4CudaSetDevice(deviceId);
             }
         }
     };
-
-    struct MultiCudaOutputGatherWorkspace {
-        const Data *weight = nullptr;
-        std::vector<int> devices, inputDims;
-        std::vector<void*> weights;
-        DataType type = DataType::FLOAT32;
-        DivisionScheme ranges;
-        int rows = 0, vocab = 0, width = 0;
-        bool compact = false;
-        struct Rank { Data input, output, linearOutput, packet, gathered, compactWeight; };
-        std::vector<std::unique_ptr<Rank>> ranks;
-        Data result;
-        void *ready = nullptr;
-        ~MultiCudaOutputGatherWorkspace() {
-            if (ready) {
-                int previous = FastllmCudaGetDevice();
-                FastllmCudaSetDevice(devices.front()); FastllmCudaEventDestroy(ready);
-                FastllmCudaSetDevice(previous);
-            }
-        }
-    };
-
-    struct MultiCudaDsparkMarkovWorkspace {
-        const Data *embed = nullptr, *head = nullptr;
-        void *embedPointer = nullptr, *headPointer = nullptr;
-        int rows = 0, vocab = 0, batch = 0;
-        bool sampling = false;
-        std::vector<int> devices;
-        DivisionScheme ranges;
-        struct Rank {
-            Data embed, head, tokens, keys, partials, statistics, counter;
-            unsigned long long seed = 0;
-            int start = 0, count = 0;
-        };
-        std::vector<std::unique_ptr<Rank>> ranks;
-    };
-
-    static std::shared_ptr<MultiCudaDsparkMarkovWorkspace> PrepareDsparkMarkov(
-            MultiCudaOutputGatherWorkspace &projection, MultiCudaDsparkMarkovRequest &request) {
-        auto &embed = request.embed; auto &head = request.head;
-        const int root = projection.devices.front(), rows = projection.rows, vocab = projection.vocab;
-        // Small vocabularies are faster on one device: collective latency
-        // dominates once the full Markov matrix fits in cache.
-        const int batch = request.tokens.dims.size() == 1 ? request.tokens.dims[0] - rows : 0;
-        if (batch < 1 || batch > 65535 || rows % batch || (request.proposalProbs && batch != 1)) return nullptr;
-        const int steps = rows / batch;
-        if (steps < 1 || steps > 8 || vocab < 65536 || projection.devices.size() > 8 ||
-            projection.type != DataType::BFLOAT16) return nullptr;
-        auto valid = [&](const Data &data) {
-            return data.dataType == DataType::BFLOAT16 && data.dataDevice == DataDevice::CUDA &&
-                !data.multiDeviceData && data.cudaData && GetPointerDeviceId(data.cudaData) == root &&
-                data.dims.size() == 2 && data.dims[0] >= vocab && data.dims[1] == 256 &&
-                data.strides.size() == 2 && data.strides[0] == 256 && data.strides[1] == 1;
-        };
-        if (!valid(embed) || !valid(head) || request.tokens.dataType != DataType::INT32 ||
-            request.tokens.dataDevice != DataDevice::CUDA || request.tokens.strides.size() != 1 ||
-            request.tokens.strides[0] != 1 ||
-            request.tokens.dims != std::vector<int>{batch * (steps + 1)} || request.tokens.multiDeviceData ||
-            !request.tokens.cudaData || GetPointerDeviceId(request.tokens.cudaData) != root) return nullptr;
-        if (request.proposalProbs) {
-            const auto &probs = *request.proposalProbs;
-            if (!std::isfinite(request.temperature) || request.temperature <= 0 ||
-                probs.dataType != DataType::FLOAT32 || probs.dataDevice != DataDevice::CUDA ||
-                probs.multiDeviceData || !probs.cudaData || GetPointerDeviceId(probs.cudaData) != root ||
-                probs.dims != std::vector<int>{rows, vocab} || probs.strides.size() != 2 ||
-                probs.strides[0] != vocab || probs.strides[1] != 1) return nullptr;
-        }
-        for (int device : projection.devices) {
-            const auto &ranges = projection.ranges.at(device);
-            if (ranges.size() != 1 || ranges[0].first < 0 || ranges[0].second > vocab ||
-                ranges[0].second <= ranges[0].first) return nullptr;
-        }
-        auto state = std::static_pointer_cast<MultiCudaDsparkMarkovWorkspace>(request.workspace);
-        if (state && (state->embed != &embed || state->head != &head || state->embedPointer != embed.cudaData ||
-            state->headPointer != head.cudaData || state->rows != rows || state->vocab != vocab ||
-            state->batch != batch || state->sampling != (request.proposalProbs != nullptr) ||
-            state->devices != projection.devices || state->ranges != projection.ranges)) return nullptr;
-        auto allocate = [&](Data &data, DataType type, const std::vector<int> &dims, int device) {
-            data.dataType = type; data.UpdateUnitSize(); data.Resize(dims);
-            data.dataDevice = DataDevice::CUDA; data.dataDeviceIds = {device};
-            FastllmCudaSetDevice(device); data.Allocate(false);
-        };
-        if (request.outEmbeds.dims.empty()) {
-            if (FastllmCudaGraphIsCapturingFast()) return nullptr;
-            allocate(request.outEmbeds, DataType::FLOAT32, {batch, steps, 256}, root);
-        }
-        if (request.outEmbeds.dataType != DataType::FLOAT32 || request.outEmbeds.multiDeviceData ||
-            request.outEmbeds.dataDevice != DataDevice::CUDA || request.outEmbeds.strides.size() != 3 ||
-            request.outEmbeds.strides[0] != (uint64_t)steps * 256 ||
-            request.outEmbeds.strides[1] != 256 || request.outEmbeds.strides[2] != 1 ||
-            request.outEmbeds.dims != std::vector<int>{batch, steps, 256} || !request.outEmbeds.cudaData ||
-            GetPointerDeviceId(request.outEmbeds.cudaData) != root) return nullptr;
-        if (!state) {
-            if (FastllmCudaGraphIsCapturingFast()) return nullptr;
-            state = std::make_shared<MultiCudaDsparkMarkovWorkspace>();
-            state->embed = &embed; state->head = &head; state->embedPointer = embed.cudaData;
-            state->headPointer = head.cudaData; state->rows = rows; state->vocab = vocab;
-            state->sampling = request.proposalProbs != nullptr; state->batch = batch;
-            state->devices = projection.devices; state->ranges = projection.ranges;
-            FastllmCudaSetDevice(root); FastllmCudaSyncCurrentThreadStream();
-            for (int device : projection.devices) {
-                auto rank = std::make_unique<MultiCudaDsparkMarkovWorkspace::Rank>();
-                const auto range = projection.ranges.at(device)[0];
-                rank->start = range.first; rank->count = range.second - range.first;
-                // The immutable model embedding and request tokens already live
-                // on root. Only peer ranks need owned copies for graph replay.
-                const size_t rowBytes = 256 * sizeof(uint16_t);
-                if (device != root) {
-                    allocate(rank->embed, DataType::BFLOAT16, embed.dims, device);
-                    allocate(rank->tokens, DataType::INT32, {batch * (steps + 1)}, device);
-                    FastllmCudaMemcpy2DDeviceToDeviceAuto(rank->embed.cudaData, rowBytes, embed.cudaData,
-                        rowBytes, rowBytes, embed.dims[0], device, root);
-                }
-                allocate(rank->head, DataType::BFLOAT16, {rank->count, 256}, device);
-                if (state->sampling) {
-                    static thread_local std::mt19937_64 rng(std::random_device{}());
-                    rank->seed = rng();
-                    allocate(rank->partials, DataType::FLOAT32, {(rank->count + 63) / 64, 4}, device);
-                    allocate(rank->statistics, DataType::FLOAT32, {(int)projection.devices.size(), 4}, device);
-                    allocate(rank->counter, DataType::INT8, {(int)sizeof(unsigned long long)}, device);
-                    FastllmCudaMemset0(rank->counter.cudaData, rank->counter.GetBytes());
-                } else allocate(rank->keys, DataType::INT8, {rows * (int)sizeof(unsigned long long)}, device);
-                FastllmCudaMemcpy2DDeviceToDeviceAuto(rank->head.cudaData, rowBytes,
-                    (const char*)head.cudaData + (size_t)rank->start * rowBytes,
-                    rowBytes, rowBytes, rank->count, device, root);
-                FastllmCudaSetDevice(device); FastllmCudaSyncCurrentThreadStream();
-                state->ranks.push_back(std::move(rank));
-            }
-            request.workspace = state;
-        }
-        FastllmCudaSetDevice(root);
-        return state;
-    }
-
-    bool MultiCudaLinearOutputGatherPersistent(Data &input, Data &weight, Data &output,
-                                               std::shared_ptr<void> &workspace,
-                                               MultiCudaDsparkMarkovRequest *markov, bool draftFp8) {
-        if (markov) markov->completed = false;
-        if (input.multiDeviceData || input.dataDevice != DataDevice::CUDA || !input.cudaData ||
-            input.dims.empty() || weight.dims.size() != 2 || input.dims.back() != weight.dims[1] ||
-            (input.dataType != DataType::FLOAT32 && input.dataType != DataType::BFLOAT16) ||
-            (weight.dataType != DataType::FLOAT32 && weight.dataType != DataType::DATA_GGUF_FORMAT) ||
-            MultiCudaEnvFlagEnabled("FASTLLM_DISABLE_NCCL")) return false;
-        std::vector<int> devices; std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        if (devices.size() < 2 || !MultiCudaDedicatedWorkersEnabled() || !FastllmInitNccl(devices)) return false;
-        const int root = devices.front();
-        if (GetPointerDeviceId(input.cudaData) != root) return false;
-        Data bias;
-        auto ranges = BuildMultiCudaRowSplitScheme(weight, devices, ratios);
-        if (!SplitMultiCudaWeight(weight, bias, devices, ranges, 0, true, true)) return false;
-        std::vector<void*> weights;
-        for (int device : devices) weights.push_back(weight.multiDeviceDatas.at(device)->cudaData);
-        auto state = std::static_pointer_cast<MultiCudaOutputGatherWorkspace>(workspace);
-        if (state && (state->weight != &weight || state->devices != devices || state->inputDims != input.dims ||
-            state->weights != weights || state->type != input.dataType || state->ranges != ranges)) return false;
-        if (!state) {
-            if (FastllmCudaGraphIsCapturingFast()) return false;
-            state = std::make_shared<MultiCudaOutputGatherWorkspace>();
-            state->weight = &weight; state->devices = devices; state->inputDims = input.dims;
-            state->weights = weights; state->type = input.dataType; state->ranges = ranges;
-            state->rows = input.Count(0) / input.dims.back(); state->vocab = weight.dims[0];
-            for (int device : devices) state->width = std::max(state->width, weight.multiDeviceDatas.at(device)->dims[0]);
-            auto allocate = [&](Data &data, const std::vector<int> &dims, int device, DataType type = DataType::FLOAT32) {
-                data.dataType = type; data.UpdateUnitSize(); data.Resize(dims);
-                data.dataDevice = DataDevice::CUDA; data.dataDeviceIds = {device};
-                FastllmCudaSetDevice(device); data.Allocate(false);
-            };
-            bool compact = input.dataType == DataType::BFLOAT16 && weight.dataType == DataType::FLOAT32;
-            for (int device : devices) {
-                auto rank = std::make_unique<MultiCudaOutputGatherWorkspace::Rank>();
-                FastllmCudaSetDevice(device);
-                if (compact && !FastllmCudaTryCompactBFloat16Weight(*weight.multiDeviceDatas.at(device),
-                                                                   rank->compactWeight)) compact = false;
-                state->ranks.push_back(std::move(rank));
-            }
-            // Remember an unsupported checkpoint in the same workspace so the
-            // ordinary FP32 fallback does not retry a weight scan every token.
-            state->compact = compact;
-            if (!compact && weight.dataType != DataType::DATA_GGUF_FORMAT) state->type = DataType::FLOAT32;
-            for (size_t index = 0; index < devices.size(); ++index) {
-                const int device = devices[index];
-                auto &rank = state->ranks[index];
-                if (!compact) rank->compactWeight.FreeSpace();
-                allocate(rank->input, input.dims, device, state->type);
-                allocate(rank->output, {state->rows, weight.multiDeviceDatas.at(device)->dims[0]}, device);
-                if (!compact && state->type == DataType::BFLOAT16)
-                    allocate(rank->linearOutput, rank->output.dims, device, state->type);
-                allocate(rank->packet, {state->rows, state->width}, device);
-                allocate(rank->gathered, {(int)devices.size(), state->rows, state->width}, device);
-                FastllmCudaMemset0(rank->packet.cudaData, rank->packet.GetBytes());
-            }
-            auto dims = input.dims; dims.back() = state->vocab;
-            allocate(state->result, dims, root); state->ready = FastllmCudaEventCreate();
-            workspace = state;
-        }
-        FastllmCudaSetDevice(root);
-        if (state->type != input.dataType) return false;
-        auto markovState = markov ? PrepareDsparkMarkov(*state, *markov) : nullptr;
-        FastllmCudaSetDevice(root);
-        FastllmCudaEventRecordCurrentThread(state->ready);
-        bool queued = MultiCudaRunDeviceCallbacksEnqueueOnly(devices, [&](int index, int device) {
-            auto &rank = *state->ranks[index];
-            if (device == root) FastllmCudaCurrentThreadStreamWaitEvent(state->ready);
-            FastllmNcclBroadcastFrom(input.cudaData, rank.input.cudaData, input.Count(0), input.dataType, root, device);
-            Data &localWeight = *weight.multiDeviceDatas.at(device);
-            if (state->compact) {
-                bool projected = false;
-#ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
-                // Approximation is requested only by the draft caller. Target
-                // verification retains the original compact BF16 projection.
-                if (draftFp8) projected = FastllmCudaTryFp8DraftHead(
-                    rank.input, rank.compactWeight, rank.output);
-#endif
-                AssertInFastLLM(projected || FastllmCudaBFloat16LinearFloat32(
-                    rank.input, rank.compactWeight, rank.output),
-                    "MultiCuda BF16 projection with FP32 output failed.");
-            } else if (state->type == DataType::BFLOAT16) {
-                // Preserve the ordinary GGUF linear's activation/output dtype
-                // before gathering FP32 logits into the persistent buffer.
-                DoCudaLinear(rank.input, localWeight, *GetEmptyData(), rank.linearOutput);
-                FastllmBF16ToFloat(rank.linearOutput.cudaData, rank.output.cudaData, rank.linearOutput.Count(0));
-            } else DoCudaLinear(rank.input, localWeight, *GetEmptyData(), rank.output);
-            if (markovState) {
-                auto &chain = *markovState->ranks[index];
-                const void *embed = device == root ? markov->embed.cudaData : chain.embed.cudaData;
-                int *tokens = device == root ? (int*)markov->tokens.cudaData : (int*)chain.tokens.cudaData;
-                const int batch = markovState->batch, steps = state->rows / batch;
-                FastllmNcclBroadcastFrom(markov->tokens.cudaData, tokens, batch == 1 ? 1 : batch * (steps + 1), DataType::INT32, root, device);
-                if (!markovState->sampling) FastllmCudaMemset0(chain.keys.cudaData, chain.keys.GetBytes());
-                for (int step = 0; step < steps; ++step) {
-                    if (markovState->sampling) {
-                        auto *statistics = (FastllmDsparkSamplePartial*)chain.statistics.cudaData;
-                        AssertInFastLLM(FastllmCudaDsparkMarkovShardSample((float*)rank.output.cudaData,
-                            embed, chain.head.cudaData, tokens, (float*)rank.packet.cudaData,
-                            device == root ? (float*)markov->outEmbeds.cudaData : nullptr,
-                            (FastllmDsparkSamplePartial*)chain.partials.cudaData, statistics + index,
-                            chain.seed, (unsigned long long*)chain.counter.cudaData,
-                            step, chain.start, chain.count, state->width, markov->temperature),
-                            "Markov shard sampling failed.");
-                        // Only 16 bytes per rank and step. Retain NCCL for
-                        // unsupported P2P topologies and uncalibrated devices.
-                        const int elements = (int)devices.size() * 4;
-                        AssertInFastLLM(FastllmCudaCustomAllGatherRows(statistics, elements, elements,
-                            DataType::FLOAT32, device) || FastllmNcclAllGather(statistics + index,
-                            statistics, 4, DataType::FLOAT32, device), "Markov statistics gather failed.");
-                        AssertInFastLLM(FastllmCudaDsparkMarkovShardNormalize((float*)rank.packet.cudaData,
-                            statistics, tokens, (int)devices.size(), step, chain.count,
-                            state->width, markov->temperature), "Markov shard normalization failed.");
-                        continue;
-                    }
-                    auto *keys = (unsigned long long*)chain.keys.cudaData;
-                    AssertInFastLLM(FastllmCudaDsparkMarkovShardScoreBatch((float*)rank.output.cudaData,
-                        embed, chain.head.cudaData, tokens, keys,
-                        step, state->vocab, chain.start, chain.count, batch, steps), "Markov shard scoring failed.");
-                    auto *context = device == root ? static_cast<float *>(markov->outEmbeds.cudaData) : nullptr;
-                    if (FastllmCudaCustomMarkovWinners(keys + step * batch, device, tokens + step, embed,
-                            context ? context + step * 256 : nullptr, batch, steps)) continue;
-                    AssertInFastLLM(FastllmNcclAllReduceMaxUint64(keys + step * batch, batch, device),
-                                    "Markov global argmax failed.");
-                    AssertInFastLLM(FastllmCudaDsparkMarkovShardFinishBatch(keys, embed, tokens,
-                        device == root ? (float*)markov->outEmbeds.cudaData : nullptr, step, batch, steps),
-                        "Markov shard finish failed.");
-                }
-                if (!markovState->sampling) return;
-            }
-            const size_t stride = (size_t)state->width * sizeof(float);
-            if (!markovState) AssertInFastLLM(FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(rank.packet.cudaData, stride,
-                rank.output.cudaData, localWeight.dims[0] * sizeof(float), localWeight.dims[0] * sizeof(float),
-                state->rows), "MultiCuda persistent linear packing failed.");
-            AssertInFastLLM(FastllmNcclAllGather(rank.packet.cudaData, rank.gathered.cudaData,
-                state->rows * state->width, DataType::FLOAT32, device), "MultiCuda persistent linear gather failed.");
-            if (device == root) {
-                for (size_t other = 0; other < devices.size(); ++other) {
-                    int offset = 0;
-                    for (auto range : state->ranges.at(devices[other])) {
-                        const int length = range.second - range.first;
-                        const char *source = (const char*)rank.gathered.cudaData +
-                            other * state->rows * stride + offset * sizeof(float);
-                        char *destination = (char*)(markovState ? markov->proposalProbs->cudaData :
-                            state->result.cudaData) + range.first * sizeof(float);
-                        AssertInFastLLM(FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(destination,
-                            state->vocab * sizeof(float), source, stride, length * sizeof(float), state->rows),
-                            "MultiCuda persistent linear unpacking failed.");
-                        offset += length;
-                    }
-                }
-            }
-        });
-        AssertInFastLLM(queued && !FastllmCudaGetThreadError(), "MultiCuda persistent linear dispatch failed.");
-        FastllmCudaSetDevice(root); MultiCudaCurrentThreadWaitForWorker(root);
-        if (markovState) markov->completed = true;
-        else output.CopyFrom(state->result);
-        return true;
-    }
 
     static bool RunMultiCudaOutputGatherLinear(
             Data &input, Data &weight, Data &bias, Data &output) {
         std::vector<int> devices;
         std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1) {
             return false;
         }
@@ -4381,7 +3569,7 @@ namespace fastllm {
         Data localOutput;
         localOutput.dataDevice = input.dataDevice;
         CopyToMultiDevices(localOutput, devices, false);
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<q4core::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             int len = 0;
@@ -4413,7 +3601,7 @@ namespace fastllm {
                 input(input), weight(weight), bias(bias), output(output), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
+            Q4CudaSetDevice(deviceId);
             DoCudaLinearReshape(*input, *weight, *output);
             if (bias == nullptr) {
                 DoCudaLinear(*input, *weight, *GetEmptyData(), *output);
@@ -4432,7 +3620,7 @@ namespace fastllm {
                 input(input), weight(weight), bias(bias), output(output), deviceId(deviceId), doNcclReduce(doNcclReduce) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
+            Q4CudaSetDevice(deviceId);
             DoCudaLinearReshape(*input, *weight, *output);
             if (bias == nullptr) {
                 DoCudaLinear(*input, *weight, *GetEmptyData(), *output);
@@ -4440,7 +3628,7 @@ namespace fastllm {
                 DoCudaLinear(*input, *weight, *bias, *output);
             }
             if (doNcclReduce) {
-                FastllmNcclAllReduce(output->cudaData, output->cudaData, output->Count(0), output->dataType, deviceId);
+                Q4NcclAllReduce(output->cudaData, output->cudaData, output->Count(0), output->dataType, deviceId);
             }
         }
     };
@@ -4455,7 +3643,7 @@ namespace fastllm {
             return;
         }
 
-        FastllmCudaSetDevice(rootDevice);
+        Q4CudaSetDevice(rootDevice);
         Data temp(root->dataType, root->dims);
         temp.dataDevice = DataDevice::CUDA;
         temp.dataDeviceIds = {rootDevice};
@@ -4467,8 +3655,8 @@ namespace fastllm {
             if (part == nullptr || part->cudaData == nullptr) {
                 continue;
             }
-            FastllmCudaMemcpyBetweenDevices(rootDevice, temp.cudaData, device, part->cudaData, part->GetBytes());
-            FastllmCudaAddTo(*root, temp, 1.0f);
+            Q4CudaMemcpyBetweenDevices(rootDevice, temp.cudaData, device, part->cudaData, part->GetBytes());
+            Q4CudaAddTo(*root, temp, 1.0f);
         }
 
         for (int i = 1; i < devices.size(); i++) {
@@ -4477,7 +3665,7 @@ namespace fastllm {
             if (part == nullptr || part->cudaData == nullptr) {
                 continue;
             }
-            FastllmCudaMemcpyBetweenDevices(device, part->cudaData, rootDevice, root->cudaData, root->GetBytes());
+            Q4CudaMemcpyBetweenDevices(device, part->cudaData, rootDevice, root->cudaData, root->GetBytes());
         }
     }
 
@@ -4492,7 +3680,7 @@ namespace fastllm {
         }
         Data *rootLocal = it->second;
 
-        FastllmCudaSetDevice(rootDevice);
+        Q4CudaSetDevice(rootDevice);
         bool needRealloc = data.dataType != rootLocal->dataType;
         data.dataType = rootLocal->dataType;
         data.UpdateUnitSize();
@@ -4515,7 +3703,7 @@ namespace fastllm {
             data.Allocate();
         }
         if (data.cudaData != nullptr && rootLocal->cudaData != nullptr && data.Count(0) > 0) {
-            FastllmCudaCopyFromDeviceToDevice(data.cudaData, rootLocal->cudaData, data.GetBytes());
+            Q4CudaCopyFromDeviceToDevice(data.cudaData, rootLocal->cudaData, data.GetBytes());
         }
     }
 
@@ -4558,11 +3746,11 @@ namespace fastllm {
             // An exception between begin and finish must not release tensor
             // arguments while worker-stream kernels can still reference them.
             WaitMultiCudaDeviceOps(workers, targetIds);
-            int originalDevice = FastllmCudaGetDevice();
+            int originalDevice = Q4CudaGetDevice();
             for (int device : devices) {
-                FastllmCudaSyncDevice(device);
+                Q4CudaSyncDevice(device);
             }
-            FastllmCudaSetDevice(originalDevice);
+            Q4CudaSetDevice(originalDevice);
         }
     };
 
@@ -4572,21 +3760,21 @@ namespace fastllm {
             Data &gateupOutput, Data &swigluOutput, Data &output) {
         std::vector<int> devices;
         std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || currentMultiCudaDedicatedWorker != nullptr ||
             !input.multiDeviceData || !input.IsTensorParallelReplicated()) {
             return nullptr;
         }
 
-        AssertInFastLLM(
+        Q4Check(
             gateupWeight.dims.size() == 2 && downWeight.dims.size() == 2,
             "Asynchronous MultiCUDA MLP weights should be 2D.\n");
-        AssertInFastLLM(
+        Q4Check(
             !input.dims.empty() &&
                 input.dims.back() == gateupWeight.dims[1] &&
                 gateupWeight.dims[0] / 2 == downWeight.dims[1],
             "Asynchronous MultiCUDA MLP weight shape mismatch.\n");
-        AssertInFastLLM(
+        Q4Check(
             gateupWeight.dataType == downWeight.dataType,
             "Asynchronous MultiCUDA MLP weight type mismatch.\n");
 
@@ -4600,15 +3788,15 @@ namespace fastllm {
 
         const int mid = gateupWeight.dims[0] / 2;
         const int unit = GetMultiCudaSplitUnit(gateupWeight, downWeight);
-        AssertInFastLLM(
+        Q4Check(
             (!IsGGUFTensor(gateupWeight) && !IsGGUFTensor(downWeight)) ||
                 mid % unit == 0,
             "GGUF asynchronous MultiCUDA MLP requires aligned split unit " +
                 std::to_string(unit) + ".\n");
-        std::vector<int> points = FastllmMultiCudaGetSplitPoints(
+        std::vector<int> points = Q4MultiCudaGetSplitPoints(
             devices, ratios, mid, unit);
         if (points.size() != devices.size() + 1 ||
-            !FastllmInitNccl(devices)) {
+            !Q4InitNccl(devices)) {
             return nullptr;
         }
 
@@ -4665,17 +3853,17 @@ namespace fastllm {
             return false;
         }
         WaitMultiCudaDeviceOps(handle->workers, handle->targetIds);
-        int originalDevice = FastllmCudaGetDevice();
+        int originalDevice = Q4CudaGetDevice();
         for (int i = 0; i < (int)handle->devices.size(); ++i) {
-            FastllmCudaSetDevice(handle->devices[i]);
+            Q4CudaSetDevice(handle->devices[i]);
             // NUMA MoE is normally substantially longer than this shared
             // expert, so the event is already complete here.  Make that
             // lifetime boundary explicit instead of leaving a reusable
             // worker event pending on a later caller-stream handoff.
-            FastllmCudaEventSynchronize(
+            Q4CudaEventSynchronize(
                 handle->workers[i]->GetCompletionEvent());
         }
-        FastllmCudaSetDevice(originalDevice);
+        Q4CudaSetDevice(originalDevice);
         SyncReplicatedRootMetaFromDevice0(
             *handle->output, handle->devices);
         handle->finished = true;
@@ -4702,17 +3890,17 @@ namespace fastllm {
                 device(device), repeatFromOutput(repeatFromOutput) {}
 
         void Run() override {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             if (repeatFromOutput) {
                 // For one outer row, the first output copy is also the
                 // broadcast staging area. Subsequent copies only read this
                 // prefix and write disjoint ranges, avoiding temporary replicas.
                 void *send = device == rootDevice ? rootInput->cudaData : localOutput->cudaData;
-                FastllmNcclBroadcastFrom(send, localOutput->cudaData, rootInput->Count(0),
+                Q4NcclBroadcastFrom(send, localOutput->cudaData, rootInput->Count(0),
                                         rootInput->dataType, rootDevice, device);
                 if (repeatTimes > 1) {
                     const int bytes = (int)rootInput->GetBytes();
-                    FastllmCudaRepeat(localOutput->cudaData,
+                    Q4CudaRepeat(localOutput->cudaData,
                         (uint8_t *)localOutput->cudaData + bytes, 1, repeatTimes - 1,
                         bytes, bytes * (repeatTimes - 1), bytes, bytes);
                 }
@@ -4720,7 +3908,7 @@ namespace fastllm {
             }
             void *send = device == rootDevice ? rootInput->cudaData :
                                                 localInput->cudaData;
-            FastllmNcclBroadcastFrom(send, localInput->cudaData,
+            Q4NcclBroadcastFrom(send, localInput->cudaData,
                                      localInput->Count(0),
                                      localInput->dataType,
                                      rootDevice, device);
@@ -4731,7 +3919,7 @@ namespace fastllm {
             int channels = localInput->dims[axis];
             int inner = localInput->strides[axis];
             int unitSize = localInput->unitSize;
-            FastllmCudaRepeat(localInput->cudaData, localOutput->cudaData,
+            Q4CudaRepeat(localInput->cudaData, localOutput->cudaData,
                               outer, repeatTimes,
                               inputStride * unitSize,
                               outputStride * unitSize,
@@ -4751,7 +3939,7 @@ namespace fastllm {
         }
         std::vector<int> devices;
         std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || input.dims.empty() || repeatTimes <= 0 ||
             input.dataDevice != DataDevice::CUDA || input.cudaData == nullptr) {
             return false;
@@ -4792,18 +3980,18 @@ namespace fastllm {
         if (!repeatFromOutput)
             SyncReplicatedLocalShapeFromRoot(input, devices);
         SyncReplicatedLocalShapeFromRoot(output, devices);
-        if (!FastllmInitNccl(devices)) {
+        if (!Q4InitNccl(devices)) {
             return false;
         }
 
-        int originalDevice = FastllmCudaGetDevice();
+        int originalDevice = Q4CudaGetDevice();
         for (int device : devices) {
             Data *localOutput = output.multiDeviceDatas.at(device);
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             if (!repeatFromOutput) input.multiDeviceDatas.at(device)->Allocate(false);
             localOutput->Allocate(false);
         }
-        FastllmCudaSetDevice(originalDevice);
+        Q4CudaSetDevice(originalDevice);
 
         std::vector<MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
@@ -4876,90 +4064,27 @@ namespace fastllm {
             DeviceGetInfos(device, specialId, mallocType);
             if (!specialId.empty() || mallocType == 0 || !seen.insert(device).second) return false;
         }
-        if (!FastllmInitNccl(devices)) return false;
-        const int previousDevice = FastllmCudaGetDevice();
+        if (!Q4InitNccl(devices)) return false;
+        const int previousDevice = Q4CudaGetDevice();
         const int root = devices.front();
         // Keep the original host allocation alive through its synchronous
         // pageable-memory upload. The normal worker handoff orders the root
         // stream's copy before NCCL; all consumers retain that same ordering.
         PrepareMultiCudaReplicatedData(input, devices, false);
         for (int device : devices) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             input.multiDeviceDatas.at(device)->Allocate(false);
         }
-        FastllmCudaSetDevice(root);
-        FastllmCudaCopyFromHostToDevice(input.multiDeviceDatas.at(root)->cudaData,
+        Q4CudaSetDevice(root);
+        Q4CudaCopyFromHostToDevice(input.multiDeviceDatas.at(root)->cudaData,
                                        input.cpuData, input.GetBytes());
         const bool launched = MultiCudaRunDeviceCallbacks(devices, [&](int, int device) {
             Data &local = *input.multiDeviceDatas.at(device);
-            FastllmNcclBroadcastFrom(local.cudaData, local.cudaData,
+            Q4NcclBroadcastFrom(local.cudaData, local.cudaData,
                 (int)local.Count(0), local.dataType, root, device);
         });
-        FastllmCudaSetDevice(previousDevice);
-        AssertInFastLLM(launched, "MultiCuda CPU activation broadcast failed.");
-        return true;
-    }
-
-    static bool MultiCudaV41LocalHeadsValid(const Data &q, const std::vector<int> &devices);
-
-    bool MultiCudaDeepSeekV41SparseAttentionBatch(
-            const std::vector<FastllmCudaV41AttentionRequest> &requests,
-            Data &attnSink, int windowSize, float scale, const std::vector<int> &devices,
-            const std::function<void(int, int)> &before,
-            const std::function<void(int, int)> &after, bool workerOrdered) {
-        if (requests.empty() || devices.size() < 2) return false;
-        for (const auto &r : requests) {
-            if (!r.q || !r.output || !r.q->multiDeviceData || !r.q->IsTensorParallelSharded() ||
-                r.q->tpAxis != 2 || !MultiCudaV41LocalHeadsValid(*r.q, devices)) return false;
-        }
-        const auto &scheme = requests.front().q->tpRanges;
-        for (const auto &r : requests) if (r.q->tpRanges != scheme) return false;
-        auto mutableDevices = devices;
-        if (!attnSink.multiDeviceData && !SplitMultiCudaWeight1D(attnSink, mutableDevices, scheme)) return false;
-        for (const auto &r : requests) {
-            r.output->dataType = DataType::BFLOAT16;
-            PrepareV41ShardedOutput(*r.output, devices, r.q->dims, 2, scheme);
-        }
-        std::vector<int> ok(devices.size(), 0);
-        auto task = [&](int rank, int device) {
-            auto local = [&](const Data *root) -> const Data* {
-                if (!root) return nullptr;
-                auto found = root->multiDeviceDatas.find(device);
-                return found == root->multiDeviceDatas.end() ? nullptr : found->second;
-            };
-            std::vector<FastllmCudaV41AttentionRequest> batch;
-            for (const auto &r : requests) {
-                batch.push_back({local(r.q), local(r.chunkKV), local(r.ringKV), local(r.compressedKV),
-                    local(r.indices), r.output->multiDeviceDatas.at(device), r.startPos});
-                if (!batch.back().q || !batch.back().chunkKV || (r.ringKV && !batch.back().ringKV) ||
-                    (r.compressedKV && !batch.back().compressedKV) || (r.indices && !batch.back().indices)) return;
-            }
-            Data &sink = *attnSink.multiDeviceDatas.at(device);
-            if (before) before(rank, device);
-            if (!FastllmCudaDeepSeekV41SparseAttentionBatch(batch, sink, windowSize, scale)) {
-                if (FastllmCudaGetThreadError()) return;
-                // Preserve existing scalar/MMA support on other SMs and dtypes.
-                for (const auto &r : batch) {
-                    if (!FastllmCudaDeepSeekV41SparseAttention(*r.q, *r.chunkKV, r.ringKV, r.compressedKV,
-                        r.indices, sink, windowSize, r.startPos, scale, *r.output)) return;
-                }
-            }
-            if (after) after(rank, device);
-            ok[rank] = 1;
-        };
-        bool dispatched = workerOrdered && MultiCudaRunDeviceCallbacksEnqueueOnly(devices, task);
-        if (!dispatched) dispatched = MultiCudaRunDeviceCallbacks(devices, task);
-        if (!dispatched) {
-            const int originalDevice = FastllmCudaGetDevice();
-            for (size_t rank = 0; rank < devices.size(); ++rank) {
-                FastllmCudaSetDevice(devices[rank]);
-                task(rank, devices[rank]);
-                FastllmCudaSyncDevice(devices[rank]);
-            }
-            FastllmCudaSetDevice(originalDevice);
-        }
-        AssertInFastLLM(std::all_of(ok.begin(), ok.end(), [](int value) { return value != 0; }),
-                        "DeepSeekV41 batch attention failed on a TP rank.");
+        Q4CudaSetDevice(previousDevice);
+        Q4Check(launched, "MultiCuda CPU activation broadcast failed.");
         return true;
     }
 
@@ -5043,22 +4168,22 @@ namespace fastllm {
                     return false;
             }
         }
-        const int originalDevice = FastllmCudaGetDevice();
+        const int originalDevice = Q4CudaGetDevice();
         std::vector<int> ok(devices.size(), 0);
         auto copy = [&](int rank, int device) {
             const auto &batch = copies[rank];
-            ok[rank] = FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+            ok[rank] = Q4CudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
                 batch.dst.data(), batch.src.data(), batch.bytes.data(), (int)batch.bytes.size());
         };
         if (!MultiCudaRunDeviceCallbacks(devices, copy)) {
             for (size_t rank = 0; rank < devices.size(); ++rank) {
-                FastllmCudaSetDevice(devices[rank]);
+                Q4CudaSetDevice(devices[rank]);
                 copy(rank, devices[rank]);
-                FastllmCudaSyncDevice(devices[rank]);
+                Q4CudaSyncDevice(devices[rank]);
             }
         }
-        FastllmCudaSetDevice(originalDevice);
-        AssertInFastLLM(std::all_of(ok.begin(), ok.end(), [](int value) { return value != 0; }),
+        Q4CudaSetDevice(originalDevice);
+        Q4Check(std::all_of(ok.begin(), ok.end(), [](int value) { return value != 0; }),
                         "MultiCuda replicated batch copy failed.");
         return true;
     }
@@ -5089,7 +4214,7 @@ namespace fastllm {
             for (const auto &output : dst.multiDeviceDatas)
                 if (!output.second || output.second->isFake || overlaps(*output.second)) return false;
         }
-        const int originalDevice = FastllmCudaGetDevice();
+        const int originalDevice = Q4CudaGetDevice();
         if (dst.multiDeviceData && (!dst.IsTensorParallelReplicated() || dst.dataType != src.dataType ||
             dst.multiDeviceDatas.size() != devices.size() ||
             std::any_of(devices.begin(), devices.end(), [&](int device) {
@@ -5101,7 +4226,7 @@ namespace fastllm {
         const size_t rowBytes = (size_t)src.dims[2] * src.unitSize;
         SyncReplicatedRootMetaFromDevice0(dst, devices);
         range = {&dst, &src, 0, (size_t)start * rowBytes, (size_t)rows * rowBytes};
-        FastllmCudaSetDevice(originalDevice);
+        Q4CudaSetDevice(originalDevice);
         return true;
     }
 
@@ -5110,23 +4235,23 @@ namespace fastllm {
         MultiCudaReplicatedCopyRange range;
         if (!MultiCudaPrepareReplicatedRowCopy(dst, src, start, rows, devices, range))
             return false;
-        const int originalDevice = FastllmCudaGetDevice();
+        const int originalDevice = Q4CudaGetDevice();
         std::vector<int> ok(devices.size(), 0);
         auto copy = [&](int rank, int device) {
-            ok[rank] = FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+            ok[rank] = Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
                 dst.multiDeviceDatas.at(device)->cudaData,
                 (const uint8_t*)src.multiDeviceDatas.at(device)->cudaData + range.srcOffset,
                 range.bytes);
         };
         if (!MultiCudaRunDeviceCallbacks(devices, copy)) {
             for (size_t rank = 0; rank < devices.size(); ++rank) {
-                FastllmCudaSetDevice(devices[rank]);
+                Q4CudaSetDevice(devices[rank]);
                 copy(rank, devices[rank]);
-                FastllmCudaSyncDevice(devices[rank]);
+                Q4CudaSyncDevice(devices[rank]);
             }
         }
-        FastllmCudaSetDevice(originalDevice);
-        AssertInFastLLM(std::all_of(ok.begin(), ok.end(), [](int value) { return value != 0; }),
+        Q4CudaSetDevice(originalDevice);
+        Q4Check(std::all_of(ok.begin(), ok.end(), [](int value) { return value != 0; }),
                         "MultiCuda replicated row copy failed.");
         return true;
     }
@@ -5145,20 +4270,20 @@ namespace fastllm {
         PrepareV41ShardedOutput(dst, devices, src.dims, src.tpAxis, src.tpRanges);
         std::vector<int> ok(devices.size(), 0);
         auto copy = [&](int rank, int device) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             Data &output = *dst.multiDeviceDatas.at(device);
             const Data &input = *src.multiDeviceDatas.at(device);
             output.Allocate(false);
-            ok[rank] = !copyData || FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+            ok[rank] = !copyData || Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
                 output.cudaData, input.cudaData, input.GetBytes());
         };
         if (!MultiCudaRunDeviceCallbacks(devices, copy)) {
-            const int originalDevice = FastllmCudaGetDevice();
+            const int originalDevice = Q4CudaGetDevice();
             for (size_t rank = 0; rank < devices.size(); ++rank) {
                 copy(rank, devices[rank]);
-                FastllmCudaSyncDevice(devices[rank]);
+                Q4CudaSyncDevice(devices[rank]);
             }
-            FastllmCudaSetDevice(originalDevice);
+            Q4CudaSetDevice(originalDevice);
         }
         return std::all_of(ok.begin(), ok.end(), [](int value) { return value != 0; });
     }
@@ -5191,598 +4316,48 @@ namespace fastllm {
             dst.cacheUid = local.cacheUid;
             dst.ClearTensorParallelLayout();
             dst.dataDeviceIds.clear();
-            const int originalDevice = FastllmCudaGetDevice();
-            FastllmCudaSetDevice(device);
-            FastllmCudaCopyFromDeviceToHost(dst.cpuData, local.cudaData, local.GetBytes());
-            FastllmCudaSetDevice(originalDevice);
+            const int originalDevice = Q4CudaGetDevice();
+            Q4CudaSetDevice(device);
+            Q4CudaCopyFromDeviceToHost(dst.cpuData, local.cudaData, local.GetBytes());
+            Q4CudaSetDevice(originalDevice);
             return true;
         }
         return false;
     }
 
-    bool MultiCudaDeepSeekV41AddHcPost(Data &input, Data &shared, Data &residual,
-                                      Data &post, Data &comb, Data &output) {
-        std::vector<int> devices;
-        std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        CudaDeepSeekV4HcPostOp cudaPostOp;
-        BaseOperator *postOp = (BaseOperator *)&cudaPostOp;
-        const bool mixed = input.dataType == DataType::FLOAT32 &&
-            shared.dataType == DataType::BFLOAT16 && residual.dataType == DataType::BFLOAT16;
-        DataDict roots = {{"input", mixed ? &shared : &input}, {"residual", &residual},
-                          {"post", &post}, {"comb", &comb}, {"output", &output}};
-        if (devices.size() <= 1 || currentMultiCudaDedicatedWorker != nullptr ||
-            (!mixed && shared.dataType != input.dataType) || shared.Count(0) != input.Count(0) ||
-            !postOp->CanRun("DeepSeekV41HcPost", roots, {}, {})) return false;
-        for (Data *data : {&input, &shared, &residual, &post, &comb}) {
-            if (data->multiDeviceData && !data->IsTensorParallelReplicated()) return false;
-        }
-        const bool upload = input.dataDevice == DataDevice::CPU;
-        if (upload) {
-            if (input.cpuData == nullptr || !IsCompactV41Activation(input)) return false;
-            for (int device : devices) {
-                std::string specialId;
-                int mallocType = 0;
-                DeviceGetInfos(device, specialId, mallocType);
-                if (mallocType == 0 || !specialId.empty()) return false;
-            }
-        }
-        // Keep the host buffer alive until all callbacks have staged their
-        // copies. cudaMemcpy H2D accepts pageable memory and guarantees this;
-        // using an async copy here would require separately owned pinned slots.
-        void *cpuInput = upload ? input.cpuData : nullptr;
-        const size_t inputBytes = upload ? input.GetBytes() : 0;
-        for (Data *data : {&input, &shared, &residual, &post, &comb}) {
-            EnsureReplicatedMultiCudaTensor(*data, devices, !(upload && data == &input));
-            SyncReplicatedLocalShapeFromRoot(*data, devices);
-        }
-        output.dataType = residual.dataType;
-        output.UpdateUnitSize();
-        output.Resize(residual.dims);
-        EnsureReplicatedMultiCudaTensor(output, devices, false);
-        SyncReplicatedLocalShapeFromRoot(output, devices);
-        const bool dispatched = MultiCudaRunDeviceCallbacks(devices, [&](int rank, int device) {
-            Data &localInput = *input.multiDeviceDatas.at(device);
-            Data &localShared = *shared.multiDeviceDatas.at(device);
-            if (upload) {
-                localInput.Allocate(false);
-                FastllmCudaCopyFromHostToDevice(localInput.cudaData, cpuInput, inputBytes);
-            }
-            if (mixed || localInput.dataType == DataType::BFLOAT16) {
-                AssertInFastLLM(FastllmCudaDeepSeekV41MoeHcPost(localInput, localShared,
-                    *residual.multiDeviceDatas.at(device), *post.multiDeviceDatas.at(device),
-                    *comb.multiDeviceDatas.at(device), *output.multiDeviceDatas.at(device)),
-                    "DeepSeekV41 mixed MoE HC post rejected validated tensors.");
-                return;
-            }
-            // Keep the two kernels: AddTo must round to the activation dtype
-            // before HcPost multiplies it by post and adds the residual mix.
-            FastllmCudaAddTo(localInput, localShared, 1.0f);
-            DataDict local = {{"input", &localInput},
-                {"residual", residual.multiDeviceDatas.at(device)},
-                {"post", post.multiDeviceDatas.at(device)},
-                {"comb", comb.multiDeviceDatas.at(device)},
-                {"output", output.multiDeviceDatas.at(device)}};
-            postOp->Run("DeepSeekV41HcPost", local, {}, {});
-        });
-        if (dispatched) SyncReplicatedRootMetaFromDevice0(output, devices);
-        return dispatched;
-    }
-
-    static bool RunMultiCudaV41SharedSwiglu(Data &input, float limit, Data &output, bool quantized) {
-        std::vector<int> devices;
-        std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        if (!input.multiDeviceData || devices.size() <= 1) {
-            return quantized ? FastllmCudaDeepSeekV41SharedSwigluQuantized(input, limit, output) :
-                FastllmCudaDeepSeekV41SharedSwiglu(input, limit, output);
-        }
-        if (input.dims.empty() || input.dims.back() % 2 != 0) return false;
-        std::vector<int> dims = input.dims;
-        dims.back() /= 2;
-        output.dataType = DataType::BFLOAT16;
-        output.UpdateUnitSize();
-        if (input.IsTensorParallelSharded()) {
-            const int axis = NormalizeAxis(input.tpAxis, (int)input.dims.size());
-            if (axis != (int)dims.size() - 1) return false;
-            const int mid = dims.back();
-            // The two local halves must be the gate/up rows for the same
-            // intermediate channels, as in MultiCudaSwigluOp.
-            if (!IsPairedHalfShardScheme(input.tpRanges, devices, mid)) {
-                int unit = 128;
-                while (unit > 1 && mid % unit != 0) unit >>= 1;
-                RedistributeShardedTensor(input, devices,
-                    BuildPairedHalfShardScheme(devices, ratios, mid, unit));
-            }
-            SyncShardedLocalShapeFromRoot(input, devices);
-            DivisionScheme scheme;
-            for (int device : devices) {
-                for (const auto &range : input.tpRanges.at(device)) {
-                    const int l = std::max(0, range.first);
-                    const int r = std::min(mid, range.second);
-                    if (l < r) scheme[device].push_back({l, r});
-                }
-            }
-            PrepareV41ShardedOutput(output, devices, dims, axis, scheme);
-        } else if (input.IsTensorParallelReplicated()) {
-            SyncReplicatedLocalShapeFromRoot(input, devices);
-            output.Resize(dims);
-            EnsureReplicatedMultiCudaTensor(output, devices, false);
-            SyncReplicatedLocalShapeFromRoot(output, devices);
-        } else {
-            return false;
-        }
-        if (quantized) for (int device : devices) {
-            const Data &local = *input.multiDeviceDatas.at(device);
-            // Each local gate/up pair must preserve complete block-32 groups.
-            if (local.dims.empty() || local.dims.back() % 64 != 0) return false;
-        }
-        std::vector<int> ok(devices.size(), 0);
-        const bool dispatched = MultiCudaRunDeviceCallbacks(devices, [&](int rank, int device) {
-            Data &localInput = *input.multiDeviceDatas.at(device);
-            Data &localOutput = *output.multiDeviceDatas.at(device);
-            ok[rank] = quantized ?
-                FastllmCudaDeepSeekV41SharedSwigluQuantized(localInput, limit, localOutput) :
-                FastllmCudaDeepSeekV41SharedSwiglu(localInput, limit, localOutput);
-        });
-        return dispatched && std::all_of(ok.begin(), ok.end(), [](int value) { return value != 0; });
-    }
-
-    bool MultiCudaDeepSeekV41SharedSwiglu(Data &input, float limit, Data &output) {
-        return RunMultiCudaV41SharedSwiglu(input, limit, output, false);
-    }
-
-    bool MultiCudaDeepSeekV41SharedSwigluQuantized(Data &input, float limit, Data &output) {
-        return RunMultiCudaV41SharedSwiglu(input, limit, output, true);
-    }
-
     struct MultiCudaDelegatedCudaOp : MultiThreadBaseOp {
         BaseOperator *cudaOp;
-        std::string opType;
+        Op opType;
         DataDict datas;
         FloatDict floatParams;
         IntDict intParams;
         int device;
 
-        MultiCudaDelegatedCudaOp(BaseOperator *cudaOp, const std::string &opType,
+        MultiCudaDelegatedCudaOp(BaseOperator *cudaOp, Op opType,
                                  const DataDict &datas, const FloatDict &floatParams,
                                  const IntDict &intParams, int device) :
             cudaOp(cudaOp), opType(opType), datas(datas), floatParams(floatParams),
             intParams(intParams), device(device) {}
 
         void Run() override {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             cudaOp->Reshape(opType, datas, floatParams, intParams);
             cudaOp->Run(opType, datas, floatParams, intParams);
         }
     };
 
-    bool MultiCudaDeepSeekV4Op::CanRun(const std::string &opType, const DataDict &datas,
-                                       const FloatDict &floatParams, const IntDict &intParams) {
-        std::vector<int> devices;
-        std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        return cudaOp != nullptr && devices.size() > 1;
-    }
-
-    void MultiCudaDeepSeekV4Op::Run(const std::string &opType, const DataDict &datas,
-                                    const FloatDict &floatParams, const IntDict &intParams) {
-        std::vector<int> devices;
-        std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        AssertInFastLLM(cudaOp != nullptr && devices.size() > 1,
-                        "DeepSeek V4 MultiCuda op requires at least two CUDA devices.\n");
-
-        auto prepareReplicated = [&](const char *name, bool copyData) {
-            auto it = datas.find(name);
-            if (it != datas.end() && it->second != nullptr) {
-                EnsureReplicatedMultiCudaTensor(*it->second, devices, copyData);
-            }
-        };
-        auto prepareOutput = [&](const char *name, bool preserveData) {
-            auto it = datas.find(name);
-            if (it != datas.end() && it->second != nullptr) {
-                EnsureReplicatedMultiCudaTensor(*it->second, devices, preserveData);
-            }
-        };
-
-        if (opType == "DeepSeekV4WoA") {
-            Data &input = *datas.at("input");
-            Data &weight = *datas.at("weight");
-            Data &output = *datas.at("output");
-            int groups = intParams.at("groups");
-            int oRank = intParams.at("oRank");
-            if (!(input.IsTensorParallelSharded() && input.multiDeviceData &&
-                  input.dims.size() == 4 && input.tpAxis == 2)) {
-                // 注意力没有按 head 切分时（例如每卡 head 数不满足 kernel 的 32 对齐，
-                // 模型侧退回复制布局），两张卡各算一份完整的 wo_a。
-                AssertInFastLLM(input.multiDeviceData && input.IsTensorParallelReplicated(),
-                                "DeepSeekV4WoA MultiCuda requires query-head sharding or a replicated input.\n");
-                EnsureReplicatedMultiCudaTensor(input, devices, true);
-                SyncReplicatedLocalShapeFromRoot(input, devices);
-                EnsureReplicatedMultiCudaTensor(weight, devices, true);
-                EnsureReplicatedMultiCudaTensor(output, devices, false);
-                std::vector<MultiThreadBaseOp*> replicatedOps;
-                for (int device : devices) {
-                    DataDict localDatas = {
-                        {"input", input.multiDeviceDatas.at(device)},
-                        {"weight", weight.multiDeviceDatas.at(device)},
-                        {"output", output.multiDeviceDatas.at(device)}
-                    };
-                    replicatedOps.push_back(new MultiCudaDelegatedCudaOp(
-                        cudaOp, opType, localDatas, floatParams, intParams, device));
-                }
-                RunMultiCudaDeviceOpsAndDelete(devices, replicatedOps);
-                SyncReplicatedRootMetaFromDevice0(output, devices);
-                return;
-            }
-            int heads = input.dims[2];
-            int headsPerGroup = heads / groups;
-            AssertInFastLLM(groups > 0 && heads % groups == 0 && headsPerGroup > 0,
-                            "DeepSeekV4WoA MultiCuda got invalid group layout.\n");
-
-            DivisionScheme weightScheme, outputScheme;
-            std::map<int, int> localGroups;
-            for (int device : devices) {
-                auto rangeIt = input.tpRanges.find(device);
-                AssertInFastLLM(rangeIt != input.tpRanges.end() && !rangeIt->second.empty(),
-                                "DeepSeekV4WoA MultiCuda is missing a local head range.\n");
-                int count = 0;
-                for (const auto &range : rangeIt->second) {
-                    AssertInFastLLM(range.first % headsPerGroup == 0 && range.second % headsPerGroup == 0,
-                                    "DeepSeekV4WoA MultiCuda head ranges must align to groups.\n");
-                    int groupStart = range.first / headsPerGroup;
-                    int groupEnd = range.second / headsPerGroup;
-                    weightScheme[device].push_back({groupStart * oRank, groupEnd * oRank});
-                    outputScheme[device].push_back({groupStart * oRank, groupEnd * oRank});
-                    count += groupEnd - groupStart;
-                }
-                localGroups[device] = count;
-            }
-            Data emptyBias;
-            // GGUF stores WoA as [groups, rank, columns]. The generic TP
-            // splitter takes a matrix: flatten the two output axes before
-            // splitting, otherwise it copies rank columns instead of columns.
-            if (weight.dataType == DATA_GGUF_FORMAT && weight.dims.size() == 3) {
-                AssertInFastLLM(!weight.multiDeviceData &&
-                    weight.dims == std::vector<int>({groups, oRank, headsPerGroup * input.dims[3]}),
-                    "DeepSeekV4WoA MultiCuda got invalid GGUF group dimensions.\n");
-                weight.Resize({groups * oRank, headsPerGroup * input.dims[3]});
-            }
-            AssertInFastLLM(SplitMultiCudaWeight(weight, emptyBias, devices, weightScheme, 0),
-                            "DeepSeekV4WoA MultiCuda failed to split wo_a.\n");
-            std::vector<int> outputDims = {input.dims[0], input.dims[1], groups * oRank};
-            output.dataType = weight.dataType == DATA_GGUF_FORMAT ? input.dataType : DataType::BFLOAT16;
-            PrepareV41ShardedOutput(output, devices, outputDims, 2, outputScheme);
-
-            std::vector<MultiThreadBaseOp*> ops;
-            for (int device : devices) {
-                DataDict localDatas = {
-                    {"input", input.multiDeviceDatas.at(device)},
-                    {"weight", weight.multiDeviceDatas.at(device)},
-                    {"output", output.multiDeviceDatas.at(device)}
-                };
-                IntDict localIntParams = intParams;
-                localIntParams["groups"] = localGroups[device];
-                ops.push_back(new MultiCudaDelegatedCudaOp(cudaOp, opType, localDatas,
-                                                           floatParams, localIntParams, device));
-            }
-            RunMultiCudaDeviceOpsAndDelete(devices, ops);
-            return;
-        }
-
-        std::vector<std::string> outputNames;
-        if (opType == "DeepSeekV4HcPre") {
-            for (const char *name : {"input", "hcFn", "hcScale", "hcBase"}) {
-                prepareReplicated(name, true);
-            }
-            outputNames = {"output", "post", "comb"};
-            for (const auto &name : outputNames) {
-                prepareOutput(name.c_str(), false);
-            }
-        } else if (opType == "DeepSeekV4HcPost" || opType == "DeepSeekV41HcPost") {
-            for (const char *name : {"input", "residual", "post", "comb"}) {
-                prepareReplicated(name, true);
-            }
-            outputNames = {"output"};
-            prepareOutput("output", false);
-        } else if (opType == "ScaleQRatory") {
-            Data &q = *datas.at("q");
-            if (!q.multiDeviceData) {
-                EnsureReplicatedMultiCudaTensor(q, devices, true);
-            }
-        } else if (opType == "DeepSeekV4RotaryQuant") {
-            Data &input = *datas.at("input");
-            EnsureReplicatedMultiCudaTensor(input, devices, true);
-            SyncReplicatedLocalShapeFromRoot(input, devices);
-            AssertInFastLLM(input.IsTensorParallelReplicated(),
-                            "DeepSeekV4RotaryQuant MultiCuda requires replicated KV input.\n");
-            const int originalDevice = FastllmCudaGetDevice();
-            const bool validatePointerRange = NeedTpCudaCheck();
-            for (int device : devices) {
-                auto localIt = input.multiDeviceDatas.find(device);
-                AssertInFastLLM(
-                    localIt != input.multiDeviceDatas.end() && localIt->second != nullptr &&
-                    localIt->second->cudaData != nullptr &&
-                    localIt->second->dims == input.dims &&
-                    localIt->second->expansionBytes >= localIt->second->GetBytes(),
-                    "DeepSeekV4RotaryQuant MultiCuda got an invalid local KV replica.\n");
-                if (!validatePointerRange) {
-                    continue;
-                }
-                FastllmCudaSetDevice(device);
-                AssertInFastLLM(
-                    GetPointerDeviceId(localIt->second->cudaData) == device &&
-                    FastllmCudaValidatePointerRange(
-                        localIt->second->cudaData,
-                        localIt->second->GetBytes(), device),
-                    "DeepSeekV4RotaryQuant MultiCuda KV pointer exceeds its CUDA allocation.\n");
-            }
-            FastllmCudaSetDevice(originalDevice);
-        } else if (opType == "DeepSeekV4BuildCompressedKVFromRaw") {
-            for (const char *name : {"kv", "score", "ape", "normWeight"}) {
-                prepareReplicated(name, true);
-            }
-            outputNames = {"cache"};
-            prepareOutput("cache", true);
-        } else if (opType == "DeepSeekV4StoreWindowKVCache" ||
-                   opType == "DeepSeekV4UpdateWindowKVCache") {
-            prepareReplicated("input", true);
-            outputNames = {"cache"};
-            prepareOutput("cache", opType == "DeepSeekV4UpdateWindowKVCache");
-        } else {
-            ErrorInFastLLM("Unsupported DeepSeek V4 MultiCuda op: " + opType + ".\n");
-        }
-
-        std::vector<MultiThreadBaseOp*> ops;
-        for (int device : devices) {
-            DataDict localDatas;
-            for (const auto &it : datas) {
-                if (it.second == nullptr) {
-                    localDatas[it.first] = nullptr;
-                    continue;
-                }
-                auto localIt = it.second->multiDeviceDatas.find(device);
-                AssertInFastLLM(localIt != it.second->multiDeviceDatas.end() && localIt->second != nullptr,
-                                "DeepSeek V4 MultiCuda op is missing local tensor " + it.first + ".\n");
-                localDatas[it.first] = localIt->second;
-            }
-            IntDict localIntParams = intParams;
-            localIntParams["multiCudaDispatch"] = 1;
-            ops.push_back(new MultiCudaDelegatedCudaOp(cudaOp, opType, localDatas,
-                                                       floatParams, localIntParams, device));
-        }
-        RunMultiCudaDeviceOpsAndDelete(devices, ops);
-        for (const auto &name : outputNames) {
-            SyncReplicatedRootMetaFromDevice0(*datas.at(name), devices);
-        }
-    }
-
-    // ==================== DeepSeek-V4.1 ====================
-    //
-    // V4.1 的多卡切分方案（详见 docs/deepseek_v41.md）：
-    //   * 只有 query head 维度被切分：wq_b 按行切 -> q 的 head 维分片 -> 稀疏注意力
-    //     与 wo_a 按 head 分片 -> wo_b 按列切并 all-reduce；
-    //   * 跨层共享的压缩 KV、indexer key、滑窗 KV 以及两级 indexer 的候选块 / top-k
-    //     结果全部**复制**：它们与 head 无关，切分后必须 all-gather 才能供后续层
-    //     （甚至后续 index source 层）使用，而复制的额外算力远小于通信代价，
-    //     并且能保证每张卡看到逐位一致的 top-k 集合。
-    //   * Engram 表在 CPU，查表结果按 token 复制到每张卡。
-    static bool MultiCudaV41LocalHeadsValid(const Data &q, const std::vector<int> &devices) {
-        for (int device : devices) {
-            auto it = q.multiDeviceDatas.find(device);
-            if (it == q.multiDeviceDatas.end() || it->second == nullptr ||
-                it->second->dims.size() != 4 || it->second->dims[2] <= 0) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    void MultiCudaDeepSeekV41Op::Reshape(const std::string &opType, const DataDict &datas,
-                                         const FloatDict &floatParams, const IntDict &intParams) {
-    }
-
-    bool MultiCudaDeepSeekV41Op::CanRun(const std::string &opType, const DataDict &datas,
-                                        const FloatDict &floatParams, const IntDict &intParams) {
-        std::vector<int> devices;
-        std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        return cudaOp != nullptr && devices.size() > 1;
-    }
-
-    void MultiCudaDeepSeekV41Op::Run(const std::string &opType, const DataDict &datas,
-                                     const FloatDict &floatParams, const IntDict &intParams) {
-        std::vector<int> devices;
-        std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        AssertInFastLLM(cudaOp != nullptr && devices.size() > 1,
-                        "DeepSeek V4.1 MultiCuda op requires at least two CUDA devices.\n");
-
-        auto dispatch = [&](const std::vector<std::pair<std::string, Data*> > &perDeviceRoots,
-                            const IntDict &extraInts) {
-            std::vector<MultiThreadBaseOp*> ops;
-            ops.reserve(devices.size());
-            for (int device : devices) {
-                DataDict localDatas;
-                for (const auto &it : perDeviceRoots) {
-                    if (it.second == nullptr) {
-                        continue;
-                    }
-                    auto localIt = it.second->multiDeviceDatas.find(device);
-                    AssertInFastLLM(localIt != it.second->multiDeviceDatas.end() && localIt->second != nullptr,
-                                    "DeepSeek V4.1 MultiCuda op is missing local tensor " + it.first + ".\n");
-                    localDatas[it.first] = localIt->second;
-                }
-                IntDict localIntParams = intParams;
-                for (const auto &it : extraInts) {
-                    localIntParams[it.first] = it.second;
-                }
-                localIntParams["multiCudaDispatch"] = 1;
-                ops.push_back(new MultiCudaDelegatedCudaOp(cudaOp, opType, localDatas,
-                                                           floatParams, localIntParams, device));
-            }
-            RunMultiCudaDeviceOpsAndDelete(devices, ops);
-        };
-
-        // ---- 注意力：q / attn_sink / output 按 query head 分片，KV 侧全部复制 ----
-        if (opType == "DeepSeekV41SparseAttention") {
-            Data &q = *datas.at("q");
-            Data &output = *datas.at("output");
-            Data &attnSink = *datas.at("attnSink");
-            const bool headSharded = q.multiDeviceData && q.IsTensorParallelSharded() &&
-                                     q.dims.size() == 4 && q.tpAxis == 2;
-            std::vector<std::pair<std::string, Data*> > roots;
-            for (const char *name : {"chunkKV", "ringKV", "compressedKV", "cmpIdx"}) {
-                auto it = datas.find(name);
-                if (it == datas.end() || it->second == nullptr) {
-                    continue;
-                }
-                EnsureReplicatedMultiCudaTensor(*it->second, devices, true);
-                SyncReplicatedLocalShapeFromRoot(*it->second, devices);
-                roots.push_back({name, it->second});
-            }
-            if (!headSharded) {
-                // q 没有分片（例如上游 Linear 退回到复制布局）时，两张卡各算全量注意力。
-                EnsureReplicatedMultiCudaTensor(q, devices, true);
-                SyncReplicatedLocalShapeFromRoot(q, devices);
-                EnsureReplicatedMultiCudaTensor(attnSink, devices, true);
-                EnsureReplicatedMultiCudaTensor(output, devices, false);
-                roots.push_back({"q", &q});
-                roots.push_back({"attnSink", &attnSink});
-                roots.push_back({"output", &output});
-                dispatch(roots, {});
-                SyncReplicatedRootMetaFromDevice0(output, devices);
-                return;
-            }
-            AssertInFastLLM(MultiCudaV41LocalHeadsValid(q, devices),
-                            "DeepSeekV41SparseAttention MultiCuda needs a valid nonempty head shard on every rank.\n");
-            if (!attnSink.multiDeviceData) {
-                AssertInFastLLM(SplitMultiCudaWeight1D(attnSink, devices, q.tpRanges),
-                                "DeepSeekV41SparseAttention MultiCuda failed to split attn_sink.\n");
-            }
-            output.dataType = DataType::BFLOAT16;
-            PrepareV41ShardedOutput(output, devices, q.dims, 2, q.tpRanges);
-            roots.push_back({"q", &q});
-            roots.push_back({"attnSink", &attnSink});
-            roots.push_back({"output", &output});
-            dispatch(roots, {});
-            return;
-        }
-
-        // ---- RotaryQuant：q / attnOut 是 head 分片的，其余（kv、latent、indexer q）复制 ----
-        if (opType == "DeepSeekV41RotaryQuant") {
-            Data &input = *datas.at("input");
-            if (input.multiDeviceData && input.IsTensorParallelSharded()) {
-                AssertInFastLLM(input.dims.size() == 4 && input.tpAxis == 2,
-                                "DeepSeekV41RotaryQuant MultiCuda only supports head-sharded 4D input.\n");
-                SyncShardedLocalShapeFromRoot(input, devices);
-                dispatch({{"input", &input}}, {});
-                return;
-            }
-            EnsureReplicatedMultiCudaTensor(input, devices, true);
-            SyncReplicatedLocalShapeFromRoot(input, devices);
-            dispatch({{"input", &input}}, {});
-            SyncReplicatedRootMetaFromDevice0(input, devices);
-            return;
-        }
-
-        if (opType == "DeepSeekV41QuantizeActivation") {
-            Data &input = *datas.at("input"), &output = *datas.at("output");
-            if (input.multiDeviceData && input.IsTensorParallelSharded()) {
-                SyncShardedLocalShapeFromRoot(input, devices);
-                for (int device : devices) {
-                    AssertInFastLLM(input.multiDeviceDatas.at(device)->dims.back() % 32 == 0,
-                                    "DeepSeekV41 activation shards must preserve block-32 boundaries.\n");
-                }
-                output.dataType = input.dataType;
-                PrepareV41ShardedOutput(output, devices, input.dims, input.tpAxis, input.tpRanges);
-                dispatch({{"input", &input}, {"output", &output}}, {});
-                return;
-            }
-        }
-
-        // ---- 其余算子：全部复制 ----
-        std::vector<std::string> inputNames, inoutNames, outputNames;
-        if (opType == "DeepSeekV41HcMix") {
-            inputNames = {"input", "hcFn", "hcScale", "hcBase"};
-            outputNames = {"pre", "post", "comb"};
-        } else if (opType == "DeepSeekV41HcApplyPre") {
-            inputNames = {"input", "pre"};
-            outputNames = {"output"};
-        } else if (opType == "DeepSeekV41HcPost") {
-            inputNames = {"input", "residual", "post", "comb"};
-            outputNames = {"output"};
-        } else if (opType == "DeepSeekV41EngramApply") {
-            inputNames = {"kv", "qWeight", "kWeight", "mask"};
-            inoutNames = {"hidden"};
-        } else if (opType == "DeepSeekV41Compress") {
-            inputNames = {"kv", "score", "normWeight"};
-            outputNames = {"output"};
-        } else if (opType == "DeepSeekV41IndexerScore") {
-            inputNames = {"q", "weights", "k"};
-            outputNames = {"output"};
-        } else if (opType == "DeepSeekV41CandidateBlocks") {
-            inputNames = {"score"};
-            outputNames = {"output"};
-        } else if (opType == "DeepSeekV41IndexerTopK") {
-            inputNames = {"score", "candidates"};
-            outputNames = {"output"};
-        } else if (opType == "DeepSeekV41WindowStore") {
-            inputNames = {"chunk"};
-            inoutNames = {"ring"};
-        } else if (opType == "DeepSeekV41QuantizeKV" || opType == "DeepSeekV41QuantizeActivation") {
-            inputNames = {"input"};
-            outputNames = {"output"};
-        } else {
-            ErrorInFastLLM("Unsupported DeepSeek V4.1 MultiCuda op: " + opType + ".\n");
-        }
-
-        std::vector<std::pair<std::string, Data*> > roots;
-        auto addTensor = [&](const std::string &name, bool copyData) {
-            auto it = datas.find(name);
-            if (it == datas.end() || it->second == nullptr) {
-                return;
-            }
-            EnsureReplicatedMultiCudaTensor(*it->second, devices, copyData);
-            if (copyData) {
-                SyncReplicatedLocalShapeFromRoot(*it->second, devices);
-            }
-            roots.push_back({name, it->second});
-        };
-        for (const auto &name : inputNames) {
-            addTensor(name, true);
-        }
-        for (const auto &name : inoutNames) {
-            addTensor(name, true);
-        }
-        for (const auto &name : outputNames) {
-            addTensor(name, false);
-        }
-        dispatch(roots, {});
-        for (const auto &name : inoutNames) {
-            SyncReplicatedRootMetaFromDevice0(*datas.at(name), devices);
-        }
-        for (const auto &name : outputNames) {
-            auto it = datas.find(name);
-            if (it != datas.end() && it->second != nullptr) {
-                SyncReplicatedRootMetaFromDevice0(*it->second, devices);
-            }
-        }
-    }
-
     // CatDirect：复制布局下逐卡把 input1 追加到本卡的 input0 上。
-    void MultiCudaCatDirectOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaCatDirectOp::Run(Op opType, const DataDict &datas,
                                    const FloatDict &floatParams, const IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         std::vector<int> devices;
         std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input0.multiDeviceData || !input0.IsTensorParallelReplicated()) {
-            FastllmCudaSetDevice(GetCudaFallbackDevice(datas));
+            Q4CudaSetDevice(GetCudaFallbackDevice(datas));
             CudaCatDirectOp cudaOp;
-            ((::fastllm::BaseOperator*)(&cudaOp))->Run(opType, datas, floatParams, intParams);
+            ((::q4core::BaseOperator*)(&cudaOp))->Run(opType, datas, floatParams, intParams);
             return;
         }
         EnsureReplicatedMultiCudaTensor(input1, devices, true);
@@ -5796,14 +4371,14 @@ namespace fastllm {
                 {"input0", input0.multiDeviceDatas.at(device)},
                 {"input1", input1.multiDeviceDatas.at(device)}
             };
-            ops.push_back(new MultiCudaDelegatedCudaOp((::fastllm::BaseOperator*)(&cudaOp), opType, localDatas,
+            ops.push_back(new MultiCudaDelegatedCudaOp((::q4core::BaseOperator*)(&cudaOp), opType, localDatas,
                                                        floatParams, intParams, device));
         }
         RunMultiCudaDeviceOpsAndDelete(devices, ops);
         SyncReplicatedRootMetaFromDevice0(input0, devices);
     }
 
-    void MultiCudaMulOp::Run(const std::string &opType, const DataDict &datas,
+    void MultiCudaMulOp::Run(Op opType, const DataDict &datas,
                              const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -5813,31 +4388,31 @@ namespace fastllm {
         if (RunReplicatedMultiCudaUnary<CudaMulOp>(opType, input, output, floatParams, intParams)) {
             return;
         }
-        FastllmCudaSetDevice(GetCudaFallbackDevice(datas));
+        Q4CudaSetDevice(GetCudaFallbackDevice(datas));
         CudaMulOp cudaMulOp;
-        ((::fastllm::BaseOperator*)(&cudaMulOp))->Reshape(opType, datas, floatParams, intParams);
-        ((::fastllm::BaseOperator*)(&cudaMulOp))->Run(opType, datas, floatParams, intParams);
+        ((::q4core::BaseOperator*)(&cudaMulOp))->Reshape(opType, datas, floatParams, intParams);
+        ((::q4core::BaseOperator*)(&cudaMulOp))->Run(opType, datas, floatParams, intParams);
     }
 
     template <typename CudaOpType>
-    static void RunCudaUnaryOp(const std::string &opType, const DataDict &datas,
+    static void RunCudaUnaryOp(Op opType, const DataDict &datas,
                                const FloatDict &floatParams, const IntDict &intParams) {
         CudaOpType cudaOp;
         ((BaseOperator*)(&cudaOp))->Run(opType, datas, floatParams, intParams);
     }
 
-    static void RunCudaSelectExpertOp(const std::string &opType, const DataDict &datas,
+    static void RunCudaSelectExpertOp(Op opType, const DataDict &datas,
                                       const FloatDict &floatParams, const IntDict &intParams) {
         CudaSelectExpertOp cudaOp;
         ((BaseOperator*)(&cudaOp))->Run(opType, datas, floatParams, intParams);
     }
 
     template <typename CudaOpType>
-    static bool RunShardedMultiCudaUnaryInplace(const std::string &opType, Data &input,
+    static bool RunShardedMultiCudaUnaryInplace(Op opType, Data &input,
                                                 const FloatDict &floatParams, const IntDict &intParams) {
         std::vector<int> devices;
         std::map<int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData || !input.IsTensorParallelSharded()) {
             return false;
         }
@@ -5845,9 +4420,9 @@ namespace fastllm {
         SyncShardedLocalShapeFromRoot(input, devices);
         for (int device : devices) {
             auto it = input.multiDeviceDatas.find(device);
-            AssertInFastLLM(it != input.multiDeviceDatas.end() && it->second != nullptr,
+            Q4Check(it != input.multiDeviceDatas.end() && it->second != nullptr,
                             "Sharded MultiCuda unary op is missing a local tensor.\n");
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             DataDict localDatas = {{"input", it->second}};
             RunCudaUnaryOp<CudaOpType>(opType, localDatas, floatParams, intParams);
         }
@@ -5860,11 +4435,11 @@ namespace fastllm {
     }
 
     template <typename CudaOpType>
-    static bool RunReplicatedMultiCudaUnaryInplace(const std::string &opType, Data &input,
+    static bool RunReplicatedMultiCudaUnaryInplace(Op opType, Data &input,
                                                    const FloatDict &floatParams, const IntDict &intParams) {
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData || !input.IsTensorParallelReplicated()) {
             return false;
         }
@@ -5872,7 +4447,7 @@ namespace fastllm {
         EnsureReplicatedMultiCudaTensor(input, devices, true);
         SyncReplicatedLocalShapeFromRoot(input, devices);
         for (int device : devices) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             DataDict localDatas = {
                 {"input", input.multiDeviceDatas[device]}
             };
@@ -5891,12 +4466,12 @@ namespace fastllm {
     }
 
     template <typename CudaOpType>
-    static bool RunReplicatedMultiCudaUnary(const std::string &opType, Data &input, Data &output,
+    static bool RunReplicatedMultiCudaUnary(Op opType, Data &input, Data &output,
                                             const FloatDict &floatParams, const IntDict &intParams,
                                             bool syncRootPayload) {
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData || !input.IsTensorParallelReplicated()) {
             return false;
         }
@@ -5914,7 +4489,7 @@ namespace fastllm {
         }
 
         for (int device : devices) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             Data *localOutput = (&input == &output) ? input.multiDeviceDatas[device] : output.multiDeviceDatas[device];
             DataDict localDatas = {
                 {"input", input.multiDeviceDatas[device]},
@@ -5931,11 +4506,11 @@ namespace fastllm {
     }
 
     template <typename CudaOpType>
-    static bool RunShardedMultiCudaUnary(const std::string &opType, Data &input, Data &output,
+    static bool RunShardedMultiCudaUnary(Op opType, Data &input, Data &output,
                                          const FloatDict &floatParams, const IntDict &intParams) {
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.multiDeviceData || !input.IsTensorParallelSharded()) {
             return false;
         }
@@ -5989,7 +4564,7 @@ namespace fastllm {
         ops.reserve(devices.size());
         for (int device : devices) {
             auto it = input.multiDeviceDatas.find(device);
-            AssertInFastLLM(it != input.multiDeviceDatas.end() && it->second != nullptr,
+            Q4Check(it != input.multiDeviceDatas.end() && it->second != nullptr,
                             "Sharded MultiCuda unary op is missing a local tensor.\n");
             Data *localOutput = nullptr;
             if (reuseOutput) {
@@ -6014,12 +4589,12 @@ namespace fastllm {
         return true;
     }
 
-    static bool RunReplicatedMultiCudaSelectExpert(const std::string &opType, Data &logits, Data *gateBias,
+    static bool RunReplicatedMultiCudaSelectExpert(Op opType, Data &logits, Data *gateBias,
                                                    Data &index, Data &score,
                                                    const FloatDict &floatParams, const IntDict &intParams) {
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !logits.multiDeviceData || !logits.IsTensorParallelReplicated()) {
             return false;
         }
@@ -6039,13 +4614,13 @@ namespace fastllm {
         SyncReplicatedLocalShapeFromRoot(score, devices);
 
         struct MultiCudaRunSelectExpertOp : MultiThreadBaseOp {
-            const std::string *opType;
+            Op opType;
             Data *logits, *gateBias, *index, *score;
             const FloatDict *floatParams;
             const IntDict *intParams;
             int deviceId;
 
-            MultiCudaRunSelectExpertOp(const std::string *opType, Data *logits, Data *gateBias,
+            MultiCudaRunSelectExpertOp(Op opType, Data *logits, Data *gateBias,
                                        Data *index, Data *score,
                                        const FloatDict *floatParams, const IntDict *intParams,
                                        int deviceId) :
@@ -6053,7 +4628,7 @@ namespace fastllm {
                     floatParams(floatParams), intParams(intParams), deviceId(deviceId) {}
 
             void Run() {
-                FastllmCudaSetDevice(deviceId);
+                Q4CudaSetDevice(deviceId);
                 DataDict localDatas = {
                     {"logits", logits},
                     {"index", index},
@@ -6062,14 +4637,14 @@ namespace fastllm {
                 if (gateBias != nullptr) {
                     localDatas["gateBias"] = gateBias;
                 }
-                RunCudaSelectExpertOp(*opType, localDatas, *floatParams, *intParams);
+                RunCudaSelectExpertOp(opType, localDatas, *floatParams, *intParams);
             }
         };
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<q4core::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaRunSelectExpertOp(
-                &opType,
+                opType,
                 logits.multiDeviceDatas[device],
                 gateBias == nullptr ? nullptr : gateBias->multiDeviceDatas[device],
                 index.multiDeviceDatas[device],
@@ -6090,7 +4665,7 @@ namespace fastllm {
     static bool RunMultiCudaReplicatedLinear(Data &input, Data &weight, Data &bias, Data &output) {
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.IsTensorParallelReplicated()) {
             return false;
         }
@@ -6104,7 +4679,7 @@ namespace fastllm {
         SyncReplicatedLocalShapeFromRoot(bias, devices);
         SyncReplicatedLocalShapeFromRoot(output, devices);
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <q4core::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoLinearShardOp(
@@ -6124,7 +4699,7 @@ namespace fastllm {
     static bool RunMultiCudaRowLinear(Data &input, Data &weight, Data &bias, Data &output) {
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1) {
             return false;
         }
@@ -6184,7 +4759,7 @@ namespace fastllm {
             output.cudaData = nullptr;
         }
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <q4core::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoLinearShardOp(
@@ -6207,12 +4782,12 @@ namespace fastllm {
                                          bool deferReduction = false) {
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
         if (devices.size() <= 1 || !input.IsTensorParallelSharded()) {
             return false;
         }
-        bool useNccl = !deferReduction && FastllmInitNccl(devices);
-        if (const char *disableNccl = getenv("FASTLLM_DISABLE_NCCL")) {
+        bool useNccl = !deferReduction && Q4InitNccl(devices);
+        if (const char *disableNccl = ::q4core::Environment("FASTQ4_DISABLE_NCCL")) {
             if (strcmp(disableNccl, "1") == 0 || strcasecmp(disableNccl, "true") == 0) {
                 useNccl = false;
             }
@@ -6224,7 +4799,7 @@ namespace fastllm {
         DoCudaLinearReshape(input, weight, output);
         EnsureReplicatedMultiCudaTensor(output, devices, false);
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <q4core::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoLinearReduceOp(
@@ -6273,7 +4848,7 @@ namespace fastllm {
         if (!data.IsTensorParallelReplicated() || data.multiDeviceDatas.size() < 2 ||
             data.dataType != DataType::BFLOAT16 ||
             data.Count(0) > (uint64_t)std::numeric_limits<int>::max()) return false;
-        if (const char *disabled = getenv("FASTLLM_DISABLE_NCCL")) {
+        if (const char *disabled = ::q4core::Environment("FASTQ4_DISABLE_NCCL")) {
             if (!strcmp(disabled, "1") || !strcasecmp(disabled, "true")) return false;
         }
         // FP16 ToDataType uses round-toward-zero, while the custom
@@ -6287,20 +4862,20 @@ namespace fastllm {
                 reinterpret_cast<uintptr_t>(local->cudaData) % 16 != 0) return false;
             // Require both policies: the reference FP32 path must also use
             // the rank-ordered custom sum, preserving its reduction order.
-            if (!FastllmCudaCustomAllReduceCanRun(count, data.dataType, entry.first) ||
-                !FastllmCudaCustomAllReduceCanRun(count, DataType::FLOAT32, entry.first)) return false;
+            if (!Q4CudaCustomAllReduceCanRun(count, data.dataType, entry.first) ||
+                !Q4CudaCustomAllReduceCanRun(count, DataType::FLOAT32, entry.first)) return false;
             devices.push_back(entry.first);
         }
         std::vector<char> reduced(devices.size(), 0);
         const bool dispatched = MultiCudaRunDeviceCallbacks(devices, [&](int rank, int device) {
                 void *ptr = data.multiDeviceDatas.at(device)->cudaData;
-                reduced[rank] = FastllmCudaCustomAllReduce(ptr, ptr, count, data.dataType, device);
+                reduced[rank] = Q4CudaCustomAllReduce(ptr, ptr, count, data.dataType, device);
             });
-        AssertInFastLLM(dispatched && !FastllmCudaGetThreadError(),
+        Q4Check(dispatched && !Q4CudaGetThreadError(),
                         "Custom FP32-accumulated reduction dispatch failed.\n");
         const bool complete = std::all_of(reduced.begin(), reduced.end(), [](char ok) { return ok != 0; });
         const bool untouched = std::none_of(reduced.begin(), reduced.end(), [](char ok) { return ok != 0; });
-        AssertInFastLLM(complete || untouched, "Partial custom FP32-accumulated reduction.\n");
+        Q4Check(complete || untouched, "Partial custom FP32-accumulated reduction.\n");
         if (!complete) return false;
         SyncReplicatedRootMetaFromDevice0(data, devices);
         return true;
@@ -6316,28 +4891,28 @@ namespace fastllm {
                 local->Count(0) != data.Count(0)) return false;
             devices.push_back(entry.first);
         }
-        bool useNccl = FastllmInitNccl(devices);
-        if (const char *disabled = getenv("FASTLLM_DISABLE_NCCL")) {
+        bool useNccl = Q4InitNccl(devices);
+        if (const char *disabled = ::q4core::Environment("FASTQ4_DISABLE_NCCL")) {
             if (!strcmp(disabled, "1") || !strcasecmp(disabled, "true")) useNccl = false;
         }
         if (useNccl) {
             if (!MultiCudaRunDeviceCallbacks(devices, [&](int rank, int device) {
                     Data &local = *data.multiDeviceDatas.at(device);
-                    FastllmNcclAllReduce(local.cudaData, local.cudaData, local.Count(0),
+                    Q4NcclAllReduce(local.cudaData, local.cudaData, local.Count(0),
                                         local.dataType, device);
                 })) return false;
         } else {
             // Peer-copy fallback cannot reuse a partial until its producer
             // finishes. It intentionally stays synchronous without NCCL.
-            for (int device : devices) FastllmCudaSyncDevice(device);
+            for (int device : devices) Q4CudaSyncDevice(device);
             ReduceReplicatedOutputOnRoot(data, devices);
-            for (int device : devices) FastllmCudaSyncDevice(device);
+            for (int device : devices) Q4CudaSyncDevice(device);
         }
         SyncReplicatedRootMetaFromDevice0(data, devices);
         return true;
     }
 
-    bool MultiCudaLinearOp::CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+    bool MultiCudaLinearOp::CanRun(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
         if (intParams.find("exType") != intParams.end()) {
             return false;
         }
@@ -6361,7 +4936,7 @@ namespace fastllm {
         return weight.dims[0] > 10000 || weight.dims[1] > 10000;
     }
 
-    void MultiCudaLinearOp::Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+    void MultiCudaLinearOp::Run(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -6372,7 +4947,7 @@ namespace fastllm {
             intParams.find("forceOutputGather") != intParams.end() &&
             intParams.find("forceOutputGather")->second != 0;
         if (forceOutputGather) {
-            AssertInFastLLM(
+            Q4Check(
                 RunMultiCudaOutputGatherLinear(
                     input, weight, bias, output),
                 "MultiCuda output-gather linear failed.\n");
@@ -6414,12 +4989,12 @@ auto st = std::chrono::system_clock::now();
         int k = output.dims.back();
 
         int unit = GetMultiCudaSplitUnit(weight, 0);
-        AssertInFastLLM(!IsGGUFTensor(weight) || weight.dims[0] % unit == 0,
+        Q4Check(!IsGGUFTensor(weight) || weight.dims[0] % unit == 0,
                         "GGUF row split requires aligned split unit " + std::to_string(unit) + ".\n");
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        std::vector <int> points = FastllmMultiCudaGetSplitPoints(devices, ratios, weight.dims[0], unit);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, true);
+        std::vector <int> points = Q4MultiCudaGetSplitPoints(devices, ratios, weight.dims[0], unit);
 
         DivisionScheme divisionScheme;
         for (int i = 0; i < devices.size(); i++) {
@@ -6432,7 +5007,7 @@ auto st = std::chrono::system_clock::now();
         EnsureReplicatedMultiCudaTensor(input, devices, true);
         curOutput.dataDevice = input.dataDevice;
         CopyToMultiDevices(curOutput, devices, false);
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<q4core::MultiThreadBaseOp*> ops;
         for (int i = 0; i < devices.size(); i++) {
             auto device = devices[i];
             int start = points[i], len = points[i + 1] - points[i];
@@ -6449,17 +5024,6 @@ auto st = std::chrono::system_clock::now();
 // printf("n = %d, m = %d, k = %d, spend %f s, gops = %f\n", n, m, k, spend, gops);
     }
     
-    void MultiCudaMergeAttention::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &weight1 = *(datas.find("weight1")->second);
-        Data &output = *(datas.find("output")->second);
-        std::vector <int> dims = input.dims;
-        dims.back() = weight1.dims[0];
-        output.dataType = input.dataType;
-        output.Resize(dims);
-    }
-
     struct MultiCudaDoMergeAttentionOp : MultiThreadBaseOp {
         uint8_t *oriCudaInput;
         Data *input, *weight0, *bias0, *weight1, *bias1;
@@ -6492,8 +5056,8 @@ auto st = std::chrono::system_clock::now();
                 output(output), batch(batch), deviceId(deviceId) {}
 
         void Run() {
-            FastllmCudaSetDevice(deviceId);
-            AssertInFastLLM(input->cudaData != nullptr,
+            Q4CudaSetDevice(deviceId);
+            Q4Check(input->cudaData != nullptr,
                             "MultiCudaDoMergeAttentionOp: local input should be prepared.\n");
 
             if (batch > 1) {
@@ -6549,8 +5113,8 @@ auto st = std::chrono::system_clock::now();
                     RMSNorm(*k, *kNorm, eps, *k);                    
                 }
 
-                FastllmCudaLlamaRotatePosition2D(*q, *positionIds, *sinData, *cosData, rotDim);
-                FastllmCudaLlamaRotatePosition2D(*k, *positionIds, *sinData, *cosData, rotDim);
+                Q4CudaLlamaRotatePosition2D(*q, *positionIds, *sinData, *cosData, rotDim);
+                Q4CudaLlamaRotatePosition2D(*k, *positionIds, *sinData, *cosData, rotDim);
 
                 int total = 0;
                 q->Reshape({-1, q->dims[2], q->dims[3]});
@@ -6612,10 +5176,10 @@ auto st = std::chrono::system_clock::now();
                     DoCudaLinear(*qkv, *weight1, *bias1, *output);
                 }
                 if (deviceId != 0) {
-                    // FastllmCudaCopyFromDeviceToDevice(partOutput, output->cudaData, output->GetBytes());
+                    // Q4CudaCopyFromDeviceToDevice(partOutput, output->cudaData, output->GetBytes());
                 }
 
-                FastllmNcclAllReduce(output->cudaData, output->cudaData, output->Count(0), output->dataType, deviceId);
+                Q4NcclAllReduce(output->cudaData, output->cudaData, output->Count(0), output->dataType, deviceId);
             } else {
                 int bsz = input->dims[0], seqlen = input->dims[1];
 
@@ -6643,8 +5207,8 @@ auto st = std::chrono::system_clock::now();
                     RMSNorm(*k, *kNorm, eps, *k);                    
                 }
                 
-                FastllmCudaLlamaRotatePosition2D(*q, *positionIds, *sinData, *cosData, rotDim);
-                FastllmCudaLlamaRotatePosition2D(*k, *positionIds, *sinData, *cosData, rotDim);
+                Q4CudaLlamaRotatePosition2D(*q, *positionIds, *sinData, *cosData, rotDim);
+                Q4CudaLlamaRotatePosition2D(*k, *positionIds, *sinData, *cosData, rotDim);
 
                 DoCudaPermuteSelf(*q, {0, 2, 1, 3});
                 DoCudaPermuteSelf(*k, {0, 2, 1, 3});
@@ -6681,164 +5245,13 @@ auto st = std::chrono::system_clock::now();
                 }
                 
                 if (deviceId != 0) {
-                    // FastllmCudaCopyFromDeviceToDevice(partOutput, output->cudaData, output->GetBytes());
+                    // Q4CudaCopyFromDeviceToDevice(partOutput, output->cudaData, output->GetBytes());
                 }
 
-                FastllmNcclAllReduce(output->cudaData, output->cudaData, output->Count(0), output->dataType, deviceId);
+                Q4NcclAllReduce(output->cudaData, output->cudaData, output->Count(0), output->dataType, deviceId);
             }
         }
     };
-
-    void MultiCudaMergeAttention::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &weight0 = *(datas.find("weight0")->second);
-        Data &bias0 = *(datas.find("bias0")->second);
-        Data &weight1 = *(datas.find("weight1")->second);
-        Data &bias1 = *(datas.find("bias1")->second);
-        Data &qNorm = *(datas.find("qNorm")->second);
-        Data &kNorm = *(datas.find("kNorm")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sinData")->second);
-        Data &cosData = *(datas.find("cosData")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &qkv = *(datas.find("qkv")->second);
-        Data &q = *(datas.find("q")->second);
-        Data &k = *(datas.find("k")->second);
-        Data &v = *(datas.find("v")->second);
-        int qNum = intParams.find("qNum")->second;
-        int kvNum = intParams.find("kvNum")->second;
-        int headDim = intParams.find("headDim")->second;
-        int rotDim = intParams.find("rotDim")->second;
-        int doQKNorm = intParams.find("doQKNorm")->second;
-        float attentionScale = floatParams.find("attentionScale")->second;
-        float eps = floatParams.find("eps") != floatParams.end() ? floatParams.find("eps")->second : 1e-5;
-        Data **keys = (Data**)(datas.find("keys")->second);
-        Data **values = (Data**)(datas.find("values")->second);
-        Data **masks = (Data**)(datas.find("masks")->second);
-        int batch = intParams.find("keys___batch")->second;
-        output.Allocate();
-// auto st = std::chrono::system_clock::now();
-        int group = qNum / kvNum;
-        int vDim = weight1.dims[1] / qNum;
-        std::vector <int> devices;
-        std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, true);
-        int headUnit = GetGGUFHeadSplitUnit(weight1, group * vDim);
-        AssertInFastLLM(!IsGGUFTensor(weight1) || kvNum % headUnit == 0,
-                        "GGUF attention tensor parallel requires aligned head unit " + std::to_string(headUnit) + ".\n");
-        std::vector <int> points = FastllmMultiCudaGetSplitPoints(devices, ratios, kvNum, headUnit);
-
-        FastllmInitNccl(devices);
-        
-        DivisionScheme divisionScheme, divisionSchemeO;
-        for (int i = 0; i < devices.size(); i++) {
-            int st = points[i], end = points[i + 1];
-            int deviceId = devices[i];
-            int qgap = qNum * headDim, qkgap = (qNum + kvNum) * headDim;
-            divisionScheme[deviceId].push_back(std::make_pair(st * group * headDim, end * group * headDim));
-            divisionScheme[deviceId].push_back(std::make_pair(qgap + st * headDim, qgap + end * headDim));
-            divisionScheme[deviceId].push_back(std::make_pair(qkgap + st * headDim, qkgap + end * headDim));
-
-            divisionSchemeO[deviceId].push_back(std::make_pair(st * group * vDim, end * group * vDim));
-        }
-        SplitMultiCudaWeight(weight0, bias0, devices, divisionScheme, 0);
-        SplitMultiCudaWeight(weight1, bias1, devices, divisionSchemeO, 1);
-        if (doQKNorm) {
-            EnsureReplicatedMultiCudaTensor(qNorm, devices, true);
-            EnsureReplicatedMultiCudaTensor(kNorm, devices, true);
-        }
-
-        EnsureReplicatedMultiCudaTensor(qkv, devices, false);
-        EnsureReplicatedMultiCudaTensor(q, devices, false);
-        EnsureReplicatedMultiCudaTensor(k, devices, false);
-        EnsureReplicatedMultiCudaTensor(v, devices, false);
-        EnsureReplicatedMultiCudaTensor(positionIds, devices, true);
-        EnsureReplicatedMultiCudaTensor(sinData, devices, true);
-        EnsureReplicatedMultiCudaTensor(cosData, devices, true);
-        for (int i = 0; i < batch; i++) {
-            CopyToMultiDevices(*keys[i], devices, true);
-            CopyToMultiDevices(*values[i], devices, true);
-            if (masks[i] != nullptr) {
-                RefreshReplicatedMultiCudaTensor(*masks[i], devices);
-            }
-        }
-        std::map <int, std::vector <Data*> > curKeys, curValues, curMasks;
-        for (int device : devices) {
-            for (int i = 0; i < batch; i++) {
-                curKeys[device].push_back(keys[i]->multiDeviceDatas[device]);
-                curValues[device].push_back(values[i]->multiDeviceDatas[device]);
-                curMasks[device].push_back(masks[i] == nullptr ? nullptr : masks[i]->multiDeviceDatas[device]);
-            }
-        }
-
-        EnsureReplicatedMultiCudaTensor(input, devices, true);
-        output.dataDevice = input.dataDevice;
-        EnsureReplicatedMultiCudaTensor(output, devices, false);
-        FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
-
-        for (int i = 0; i < devices.size(); i++) {
-            int device = devices[i];
-            FastllmCudaSetDevice(device);
-            int bsz = batch, seqlen = input.dims[1];
-            if (bsz > 1) {
-                seqlen = 1;
-            }
-            
-            int unitLen = 128;
-            for (int i = 0; i < bsz; i++) {
-                Data &pastKey = *keys[i]->multiDeviceDatas[device];
-                Data &pastValue = *values[i]->multiDeviceDatas[device];
-                while ((pastKey.dims.size() == 0 && (pastKey.expansionDims.size() == 0 || seqlen > pastKey.expansionDims[1]))
-                    || (pastKey.dims.size() > 0 && pastKey.dims[1] + seqlen > pastKey.expansionDims[1])) {
-                    std::vector <int> newDims;
-                    if (pastKey.Count(0) == 0 || pastKey.dims.size() == 0) {
-                        newDims = std::vector <int> {kvNum, ((seqlen - 1) / unitLen + 1) * unitLen, headDim};
-                    } else {
-                        newDims = pastKey.dims;
-                        newDims[1] += ((seqlen - 1) / unitLen + 1) * unitLen;
-                    }
-                    pastKey.Expansion(newDims);
-                }
-                while ((pastValue.dims.size() == 0 && (pastValue.expansionDims.size() == 0 || seqlen > pastValue.expansionDims[1]))
-                    || (pastValue.dims.size() > 0 && pastValue.dims[1] + seqlen > pastValue.expansionDims[1])) {
-                    std::vector <int> newDims;
-                    if (pastValue.Count(0) == 0 || pastValue.dims.size() == 0) {
-                        newDims = std::vector <int> {kvNum, ((seqlen - 1) / unitLen + 1) * unitLen, headDim};
-                    } else {
-                        newDims = pastValue.dims;
-                        newDims[1] += ((seqlen - 1) / unitLen + 1) * unitLen;
-                    }
-                    pastValue.Expansion(newDims);
-                }
-            }
-        }
-        FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
-        
-        for (int i = 0; i < devices.size(); i++) {
-            auto device = devices[i];
-            ops.push_back(new MultiCudaDoMergeAttentionOp (
-                (uint8_t*)input.cudaData,
-                input.multiDeviceDatas[device], 
-                weight0.multiDeviceDatas[device], bias0.multiDeviceDatas[device], 
-                weight1.multiDeviceDatas[device], bias1.multiDeviceDatas[device], 
-                doQKNorm, qNorm.multiDeviceDatas[device], kNorm.multiDeviceDatas[device], eps,
-                qkv.multiDeviceDatas[device], q.multiDeviceDatas[device], k.multiDeviceDatas[device], v.multiDeviceDatas[device], 
-                qNum, kvNum, headDim, rotDim, attentionScale, 
-                positionIds.multiDeviceDatas[device], sinData.multiDeviceDatas[device], cosData.multiDeviceDatas[device], 
-                curKeys[device].data(), curValues[device].data(), curMasks[device].data(), 
-                output.multiDeviceDatas[device], batch, device));
-        }
-        RunMultiCudaDeviceOpsAndDelete(devices, ops);
-        SyncReplicatedRootFromReplica(output, devices);
-        for (int i = 0; i < batch; i++) {
-            keys[i]->dims = keys[i]->multiDeviceDatas[devices[0]]->dims;
-            keys[i]->expansionDims = keys[i]->multiDeviceDatas[devices[0]]->expansionDims;
-            values[i]->dims = values[i]->multiDeviceDatas[devices[0]]->dims;
-            values[i]->expansionDims = values[i]->multiDeviceDatas[devices[0]]->expansionDims;
-        }
-    }
 
     struct MultiCudaEpLocalExpertTable {
         int weightsBatch = 0;
@@ -6870,11 +5283,11 @@ auto st = std::chrono::system_clock::now();
         std::map<int, void*> inputReadyEvents;
 
         ~MultiCudaMoeEpPersistentWorkspace() {
-            int originalDevice = FastllmCudaGetDevice();
+            int originalDevice = Q4CudaGetDevice();
             for (auto &entry : inputReadyEvents) {
                 if (entry.second != nullptr) {
-                    FastllmCudaSetDevice(entry.first);
-                    FastllmCudaEventDestroy(entry.second);
+                    Q4CudaSetDevice(entry.first);
+                    Q4CudaEventDestroy(entry.second);
                 }
             }
             inputReadyEvents.clear();
@@ -6883,7 +5296,7 @@ auto st = std::chrono::system_clock::now();
             w3.clear();
             output.clear();
             packet.clear();
-            FastllmCudaSetDevice(originalDevice);
+            Q4CudaSetDevice(originalDevice);
         }
 
         static std::unique_ptr<Data> AllocateCudaBuffer(DataType type,
@@ -6893,7 +5306,7 @@ auto st = std::chrono::system_clock::now();
             data->Resize(dims);
             data->dataDevice = DataDevice::CUDA;
             data->dataDeviceIds = {device};
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             data->Allocate(false);
             return data;
         }
@@ -6929,10 +5342,10 @@ auto st = std::chrono::system_clock::now();
                 initialized = true;
             }
             if (inputReadyEvents.find(rootDevice) == inputReadyEvents.end()) {
-                FastllmCudaSetDevice(rootDevice);
-                inputReadyEvents[rootDevice] = FastllmCudaEventCreate();
+                Q4CudaSetDevice(rootDevice);
+                inputReadyEvents[rootDevice] = Q4CudaEventCreate();
             }
-            FastllmCudaSetDevice(rootDevice);
+            Q4CudaSetDevice(rootDevice);
             return inputReadyEvents[rootDevice] != nullptr;
         }
     };
@@ -7073,7 +5486,7 @@ auto st = std::chrono::system_clock::now();
             bool hasDown = downIt != weights[slot + 1]->multiDeviceDatas.end() && downIt->second != nullptr;
             if (!hasGate || !hasDown || (gguf ?
                 (!IsGGUFTensor(*gateIt->second) || !IsGGUFTensor(*downIt->second) ||
-                 !FastllmCudaV41GGUFSupported(gateIt->second->ggmlType, downIt->second->ggmlType) ||
+                 !Q4CudaV41GGUFSupported(gateIt->second->ggmlType, downIt->second->ggmlType) ||
                  gateIt->second->ggmlType != weights[2]->ggmlType ||
                  downIt->second->ggmlType != weights[3]->ggmlType ||
                  gateIt->second->dims != weights[2]->dims || downIt->second->dims != weights[3]->dims) :
@@ -7099,274 +5512,11 @@ auto st = std::chrono::system_clock::now();
         return result;
     }
 
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-    // This cache owns all ranks together: a collective backend must never fall
-    // back independently on one rank. Prepare outside capture and retain the
-    // existing Marlin cache so larger batches continue to use that backend.
-    struct Dsv41MegaGroup {
-        int experts = 0;
-        std::vector<int> devices;
-        std::array<void *, 8> workspaces{}, draftFence{};
-        std::array<FastllmDsv41MegaLayer *, 8> layers{};
-        bool sharedReady = false;
-        ~Dsv41MegaGroup() {
-            const int previous = FastllmCudaGetDevice();
-            for (int r = 0; r < (int)devices.size(); ++r) {
-                FastllmCudaSetDevice(devices[r]);
-                FastllmDsv41MegaDestroy(layers[r]);
-                if (workspaces[r]) FastllmCudaDirectFree(workspaces[r]);
-                if (draftFence[r]) FastllmCudaDirectFree(draftFence[r]);
-            }
-            FastllmCudaSetDevice(previous);
-        }
-    };
-    static std::mutex &Dsv41MegaMutex() { static std::mutex m; return m; }
-    static std::map<const Data *, std::unique_ptr<Dsv41MegaGroup>> &Dsv41MegaGroups() {
-        static std::map<const Data *, std::unique_ptr<Dsv41MegaGroup>> groups;
-        return groups;
-    }
-    static Dsv41MegaGroup *PrepareDsv41Mega(Data **weights, int count,
-                                          const std::vector<int> &devices, int experts = 384) {
-        if (!MultiCudaEnvFlagEnabled("FASTLLM_DSV41_SM100_MEGA") || devices.size() != 8 ||
-            (experts != 384 && experts != 128) || count != 2 + 2 * experts || !weights || !weights[2])
-            return nullptr;
-        std::lock_guard<std::mutex> lock(Dsv41MegaMutex());
-        auto &entry = Dsv41MegaGroups()[weights[2]];
-        if (entry) {
-            return entry->experts == experts && entry->devices == devices ? entry.get() : nullptr;
-        }
-        if (FastllmCudaGraphIsCapturingFast() || !FastllmDsv41MegaCanPrepare(devices.data(), devices.size()))
-            return nullptr;
-        std::array<std::array<const void *, 48>, 8> gate{}, down{};
-        std::array<const Data *, 8> localKeys{};
-        for (int e = 0; e < experts; ++e) for (int part = 0; part < 2; ++part) {
-            Data *root = weights[2 + e * 2 + part];
-            if (!root) return nullptr;
-            auto it = root->multiDeviceDatas.find(devices[e % 8]);
-            if (it == root->multiDeviceDatas.end() || !it->second) return nullptr;
-            Data *w = it->second;
-            const std::vector<int> shape = part ? std::vector<int>{5120, 2304} : std::vector<int>{4608, 5120};
-            const size_t elements = (size_t)shape[0] * shape[1];
-            if (w->dataType != NVFP4 || w->dims != shape || w->blockM != 32 || w->blockK != 1 ||
-                w->IsRepacked || !w->cudaData || !w->directMemory || !w->scales.empty() ||
-                w->expansionBytes < elements / 2 + elements / 32) return nullptr;
-            (part ? down : gate)[e % 8][e / 8] = w->cudaData;
-            if (e < 8 && part == 0) localKeys[e] = w;
-        }
-        const int previous = FastllmCudaGetDevice();
-        auto state = std::make_unique<Dsv41MegaGroup>();
-        state->devices = devices;
-        state->experts = experts;
-        try {
-            // Drain outstanding TP work before cold cudaMalloc; never allocate
-            // while only some ranks have entered a peer collective.
-            for (int device : devices) { FastllmCudaSetDevice(device); ForceDeviceSync(); }
-            const size_t bytes = FastllmDsv41MegaWorkspaceBytes();
-            for (int r = 0; r < 8; ++r) {
-                FastllmCudaSetDevice(devices[r]);
-                state->workspaces[r] = FastllmCudaDirectMalloc(bytes);
-                if (experts == 128) {
-                    state->draftFence[r] = FastllmCudaDirectMalloc(sizeof(uint64_t));
-                    FastllmCudaMemset0(state->draftFence[r], sizeof(uint64_t));
-                }
-                FastllmDsv41MegaInitWorkspace(state->workspaces[r], devices.data(), r);
-            }
-            for (int r = 0; r < 8; ++r) {
-                FastllmCudaSetDevice(devices[r]);
-                state->layers[r] = FastllmDsv41MegaCreate(gate[r].data(), down[r].data(),
-                    state->workspaces.data(), r, experts == 384 ? localKeys[r] : nullptr, experts);
-            }
-            entry = std::move(state);
-            printf("DSV41_MEGA backend=builtin-sm100 ep=8 source_rows=1..%d shared=tp workspace_per_gpu=%zu layer=%s\n",
-                FastllmDsv41MegaMaxRows, bytes, weights[2]->name.c_str());
-            fflush(stdout);
-        } catch (...) { FastllmCudaSetDevice(previous); throw; }
-        FastllmCudaSetDevice(previous);
-        return entry.get();
-    }
-#endif
-
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-    // Assemble the two MXFP8 shared expert matrices once. All ranks agree on
-    // placement and exact UE8M0 scales before any rank enters the collective.
-    static bool PrepareDsv41Shared(Dsv41MegaGroup &group, Data &gate, Data &down, bool rootWeights = false) {
-        std::lock_guard<std::mutex> lock(Dsv41MegaMutex());
-        if (group.sharedReady) return true;
-        if (FastllmCudaGraphIsCapturingFast()) return false;
-        std::array<std::vector<uint8_t>, 2> scales;
-        Data *weights[] = {&gate, &down};
-        std::array<std::array<const void *, 8>, 2> sources{};
-        for (int part = 0; part < 2; ++part) {
-            Data &w = *weights[part];
-            const auto expected = part ? std::vector<int>{5120,2304} : std::vector<int>{4608,5120};
-            if (w.dims != expected || w.dataType != FP8_E4M3 || w.blockK != 32 || w.blockM != 32 ||
-                w.isFake || w.IsRepacked) return false;
-            if (rootWeights && !w.multiDeviceData) {
-                if (w.dataDevice != CUDA || w.dataDeviceIds != std::vector<int>{group.devices.front()} ||
-                    !w.cudaData) return false;
-                sources[part].fill(w.cudaData);
-            } else {
-                if (!w.multiDeviceData) PrepareMultiCudaReplicatedData(w, group.devices, true);
-                if (!w.IsTensorParallelReplicated()) return false;
-                for (int r = 0; r < 8; ++r) {
-                    const auto found = w.multiDeviceDatas.find(group.devices[r]);
-                    if (found == w.multiDeviceDatas.end() || !found->second || !found->second->cudaData ||
-                        found->second->dims != expected || found->second->IsRepacked) return false;
-                    sources[part][r] = found->second->cudaData;
-                }
-            }
-            const auto &f = w.scales.empty() && w.multiDeviceData ?
-                w.multiDeviceDatas.at(group.devices.front())->scales : w.scales;
-            if (f.size() != size_t(expected[0]/32)*(expected[1]/32)) return false;
-            scales[part].reserve(f.size());
-            for (float value : f) {
-                int exponent = 0;
-                if (std::frexp(value, &exponent) != 0.5f || exponent < -125 || exponent > 128) return false;
-                scales[part].push_back(uint8_t(exponent + 126));
-            }
-        }
-        const bool ok = MultiCudaRunDeviceCallbacks(group.devices, [&](int r, int device) {
-            FastllmDsv41MegaEnableShared(group.layers[r], sources[0][r], scales[0].data(), sources[1][r], scales[1].data());
-        });
-        AssertInFastLLM(ok, "DSV41 shared MegaMoE packing failed");
-        group.sharedReady = true;
-        printf("DSV41_MEGA shared=mxfp8 ep=8 layer=%s\n", gate.name.c_str());
-        fflush(stdout);
-        return true;
-    }
-    std::vector<FastllmDsv41MegaLayer *> MultiCudaDsv41SharedLayers(const Data *key,
-            const std::vector<int> &devices) {
-        std::lock_guard<std::mutex> lock(Dsv41MegaMutex());
-        auto it = Dsv41MegaGroups().find(key);
-        if (it == Dsv41MegaGroups().end() || !it->second || !it->second->sharedReady ||
-            it->second->devices != devices) return {};
-        return {it->second->layers.begin(), it->second->layers.end()};
-    }
-    bool MultiCudaDsv41DraftExperts(Data &input, Data &ids, Data &scores, Data &residual, Data &post,
-            Data &comb, Data &output, std::vector<Data *> &weights, const std::vector<int> &devices) {
-        if (weights.size() != 258 || !weights[0] || !weights[1] || devices.size() != 8 ||
-            input.dims.size() != 2 || input.dims[1] != 5120) return false;
-        const int rows = input.dims[0];
-        // Each EP owner has capacity for 32 rows. Split larger packed drafts
-        // across all owners; their disjoint inputs and outputs are peer-visible.
-        const bool striped = rows > FastllmDsv41MegaMaxRows / 8;
-        if (rows < 1 || rows > FastllmDsv41MegaMaxRows ||
-            ids.dims != std::vector<int>({rows, 3}) || scores.dims != ids.dims ||
-            input.dataType != BFLOAT16 || ids.dataType != INT32 || scores.dataType != FLOAT32 ||
-            residual.dataType != BFLOAT16 || post.dataType != FLOAT32 || comb.dataType != FLOAT32 ||
-            residual.Count(0) != size_t(rows)*4*5120 || post.Count(0) != size_t(rows)*4 ||
-            comb.Count(0) != size_t(rows)*16) return false;
-        for (const Data *v : {&input, &ids, &scores, &residual, &post, &comb}) {
-            if (v->dataDevice != CUDA || !v->cudaData || v->multiDeviceData ||
-                v->dataDeviceIds != std::vector<int>{devices.front()} || !IsContiguousCopyData(*v)) return false;
-        }
-        if (striped && !FastllmInitNccl(devices)) return false;
-        auto *g = PrepareDsv41Mega(weights.data(), weights.size(), devices, 128);
-        if (!g || !PrepareDsv41Shared(*g, *weights[0], *weights[1], true)) return false;
-        output.dataType = BFLOAT16;
-        output.UpdateUnitSize();
-        output.Resize(residual.dims);
-        output.ToDevice(CUDA, {devices.front()}, false);
-        output.Allocate(false);
-        // Match the TP draft's fork/join streams during eager execution and capture.
-        const bool async = MultiCudaSetPersistentAsyncDispatch(true);
-        const bool ordered = MultiCudaSetWorkerOrderedCapture(false);
-        struct RestoreDispatch {
-            bool async, ordered;
-            ~RestoreDispatch() {
-                MultiCudaSetWorkerOrderedCapture(ordered);
-                MultiCudaSetPersistentAsyncDispatch(async);
-            }
-        } restore{async, ordered};
-        AssertInFastLLM(MultiCudaRunDeviceCallbacks(devices, [&](int r, int device) {
-            FastllmCudaGraphRecordCollective();
-            const int start = striped ? r * (rows / 8) + std::min(r, rows % 8) : 0;
-            const int count = striped ? rows / 8 + (r < rows % 8) : (r == 0 ? rows : 0);
-            auto fence = [&] {
-                AssertInFastLLM(FastllmNcclAllReduceMaxUint64(g->draftFence[r], 1, device),
-                                "DSpark distributed draft row fence failed");
-            };
-            // The rank graphs replay independently. Publish root activations before
-            // peer reads and join all peer stores before the next root mHC.
-            if (striped) fence();
-            FastllmDsv41MegaDraftPost(g->layers[r],
-                static_cast<const uint16_t *>(input.cudaData) + size_t(start) * 5120,
-                static_cast<const int *>(ids.cudaData) + start * 3,
-                static_cast<const float *>(scores.cudaData) + start * 3,
-                static_cast<const uint16_t *>(residual.cudaData) + size_t(start) * 4 * 5120,
-                static_cast<const float *>(post.cudaData) + start * 4,
-                static_cast<const float *>(comb.cudaData) + start * 16,
-                static_cast<uint16_t *>(output.cudaData) + size_t(start) * 4 * 5120, count);
-            if (striped) fence();
-        }), "DSpark MegaMoE dispatch failed");
-        return true;
-    }
-
-    bool MultiCudaDsv41CombinedExperts(Data &input, Data &ids, Data &scores, std::vector<Data *> &routed,
-            Data &gate, Data &down, Data &output, const std::vector<int> &devices, bool runDecode) {
-        if (devices.size() != 8 || input.dims.size() != 2 || input.dims[1] != 5120 ||
-            input.dataType != BFLOAT16 || ids.dataType != INT32 || scores.dataType != FLOAT32 ||
-            MultiCudaEnvFlagEnabled("FASTLLM_DISABLE_NCCL")) return false;
-        const int rows = input.dims[0];
-        if (!(rows == 1 || (rows >= 8 && rows <= FastllmDsv41MegaMaxRows && rows%8 == 0)) ||
-            ids.Count(0) != size_t(rows)*6 || scores.Count(0) != ids.Count(0)) return false;
-        for (Data *v : {&input,&ids,&scores}) {
-            if (!v->IsTensorParallelReplicated()) return false;
-            for (int device : devices) {
-                const auto local = v->multiDeviceDatas.find(device);
-                if (local == v->multiDeviceDatas.end() || !local->second || !local->second->cudaData ||
-                    local->second->Count(0) != v->Count(0)) return false;
-            }
-        }
-        auto *g = PrepareDsv41Mega(routed.data(), routed.size(), devices);
-        // Warm immutable packed weights eagerly, while leaving prompt-token
-        // arithmetic on the original prefill implementation.
-        if (!g || !PrepareDsv41Shared(*g, gate, down) || !runDecode || !FastllmInitNccl(devices)) return false;
-        output.dataType = BFLOAT16;
-        output.UpdateUnitSize();
-        output.Resize(input.dims);
-        output.dataDevice = CUDA;
-        output.dataDeviceIds = {devices.front()};
-        EnsureReplicatedMultiCudaTensor(output, devices, false);
-        SyncReplicatedLocalShapeFromRoot(output, devices);
-        const int count = rows == 1 ? 5120 : rows/8*5120;
-        AssertInFastLLM(MultiCudaRunDeviceCallbacks(devices, [&](int rank, int device) {
-            Data &result = *output.multiDeviceDatas.at(device);
-            result.dataType = BFLOAT16;
-            result.UpdateUnitSize();
-            result.Allocate(false);
-            auto *out = static_cast<uint16_t *>(result.cudaData);
-            auto *local = rows == 1 ? out : out + rank*count;
-            FastllmCudaGraphRecordCollective();
-            FastllmDsv41MegaRunShared(g->layers[rank], input.multiDeviceDatas.at(device)->cudaData,
-                static_cast<int32_t *>(ids.multiDeviceDatas.at(device)->cudaData),
-                static_cast<float *>(scores.multiDeviceDatas.at(device)->cudaData), local, rows, nullptr);
-            if (rows == 1) {
-                FastllmNcclBroadcast(out, count, BFLOAT16, devices.front(), device);
-                AssertInFastLLM(!FastllmCudaGetThreadError(), "DSV41 shared expert broadcast failed");
-            } else {
-                AssertInFastLLM(FastllmNcclAllGather(local, out, count, BFLOAT16, device),
-                    "DSV41 shared expert all-gather failed");
-            }
-        }), "DSV41 combined experts dispatch failed");
-        return true;
-    }
-#endif
-
     void MultiCudaReleaseMoeWeightCaches(const Data *layerKey) {
         if (layerKey == nullptr) {
             return;
         }
 
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-        std::unique_ptr<Dsv41MegaGroup> retiredMega;
-        {
-            std::lock_guard<std::mutex> lock(Dsv41MegaMutex());
-            auto &groups = Dsv41MegaGroups();
-            auto it = groups.find(layerKey);
-            if (it != groups.end()) { retiredMega = std::move(it->second); groups.erase(it); }
-        }
-#endif
 
         // Persistent worker threads cannot have their thread_local maps erased
         // from the model-destruction thread. Bump a generation so each worker
@@ -7417,10 +5567,6 @@ auto st = std::chrono::system_clock::now();
         Data *joinOutput = nullptr;
         int parallelJoinLayer = -1;
         bool sharedJoined = false;
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-        FastllmDsv41MegaLayer *megaLayer = nullptr;
-        bool megaOwnsRows = false;
-#endif
         Data *output;
         Data *pairedReduceInput;
         int rootDeviceId;
@@ -7472,30 +5618,18 @@ auto st = std::chrono::system_clock::now();
 
         bool RunNative(const Data &routedInput, const MultiCudaEpLocalExpertTable &table,
                        const int32_t *ids, const float *scores, int topk) {
-            if (!deepSeekV41 || FastllmCudaRuntimeArch() != 75) return false;
+            if (!deepSeekV41 || Q4CudaRuntimeArch() != 75) return false;
             Data routeIndex(INT32, {routedInput.dims[0], topk}, CUDA, const_cast<int32_t *>(ids));
             Data routeScore(FLOAT32, routeIndex.dims, CUDA, const_cast<float *>(scores));
             routeIndex.cudaDataBorrowed = routeScore.cudaDataBorrowed = true;
             routeIndex.dataDeviceIds = routeScore.dataDeviceIds = {deviceId};
-            return FastllmCudaMergeMOEV41NativeResident(routedInput, *output,
+            return Q4CudaMergeMOEV41NativeResident(routedInput, *output,
                 const_cast<Data **>(table.globalWeights.data()), wBatch, routeIndex, routeScore, swigluLimit);
         }
 
         bool RunMarlin(const Data &routedInput, Data **localWeights, int localCount,
                        const int32_t *indices, const float *scores, int topk) {
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-            if (megaLayer) {
-                const int rows = routedInput.Count(0) / routedInput.dims.back();
-                megaOwnsRows = rows >= 16 && rows % expertOwnerCount == 0 && doNcclReduce &&
-                    (!deferRankReduction || ownedTokenRows) && !reduceToRoot && !pairedReduceInput && !joinOutput &&
-                    output->dataType == FLOAT32;
-                FastllmCudaGraphRecordCollective();
-                FastllmDsv41MegaRun(megaLayer, routedInput.cudaData, indices, scores,
-                    (float *)output->cudaData, rows, nullptr, megaOwnsRows);
-                return true;
-            }
-#endif
-            if (joinOutput && FastllmCudaV41MarlinExpertParallelShared(
+            if (joinOutput && Q4CudaV41MarlinExpertParallelShared(
                     routedInput, *w1, *output, localWeights, localCount, indices, scores, topk,
                     expertOwnerRank, expertOwnerCount, swigluLimit, prequantizedInput,
                     *joinSharedPartial, *joinOutput, parallelJoinLayer)) {
@@ -7503,10 +5637,10 @@ auto st = std::chrono::system_clock::now();
                 return true;
             }
             return routedInput.dataType == DataType::FLOAT16 ?
-                FastllmCudaHalfMergeMOEVllmMarlinBatch1ExpertParallel(
+                Q4CudaHalfMergeMOEVllmMarlinBatch1ExpertParallel(
                     routedInput, *w1, *output, localWeights, localCount, indices, scores, topk,
                     expertOwnerRank, expertOwnerCount) :
-                FastllmCudaBFloat16MergeMOEVllmMarlinBatch1ExpertParallel(
+                Q4CudaBFloat16MergeMOEVllmMarlinBatch1ExpertParallel(
                     routedInput, *w1, *output, localWeights, localCount, indices, scores, topk,
                     expertOwnerRank, expertOwnerCount, deepSeekV41, swigluLimit, prequantizedInput);
         }
@@ -7517,20 +5651,20 @@ auto st = std::chrono::system_clock::now();
             if (joinOutput && !sharedJoined) {
                 // A rejected Marlin epilogue still uses the established routed
                 // fallback followed by the same rounded join and one collective.
-                if (parallelJoinLayer >= 0) FastllmCudaGraphMarkParallelJoin(parallelJoinLayer);
-                AssertInFastLLM(output->dataType == DataType::FLOAT32 &&
+                if (parallelJoinLayer >= 0) Q4CudaGraphMarkParallelJoin(parallelJoinLayer);
+                Q4Check(output->dataType == DataType::FLOAT32 &&
                     output->Count(0) == joinOutput->Count(0) &&
-                    FastllmCudaDeepSeekV41MoeJoinBFloat16(
+                    Q4CudaMoeJoinBFloat16(
                         (const float *)output->cudaData, (const float *)joinSharedPartial->cudaData,
                         joinOutput->cudaData, output->Count(0)), "MoE shared epilogue fallback failed.");
             }
         }
 
         void RunRouted() {
-            FastllmCudaSetDevice(deviceId);
+            Q4CudaSetDevice(deviceId);
             constexpr bool useVllmMarlin = true;
             if (inputReadyEvent != nullptr) {
-                FastllmCudaCurrentThreadStreamWaitEvent(inputReadyEvent);
+                Q4CudaCurrentThreadStreamWaitEvent(inputReadyEvent);
             }
 
             output->Resize(input->dims);
@@ -7561,7 +5695,7 @@ auto st = std::chrono::system_clock::now();
                     return;
                 }
                 void *send = deviceId == rootDeviceId ? broadcastSource->cudaData : input->cudaData;
-                FastllmNcclBroadcastFrom(send, input->cudaData, input->Count(0),
+                Q4NcclBroadcastFrom(send, input->cudaData, input->Count(0),
                                          (int)input->dataType, rootDeviceId, deviceId);
             };
             bool fusedSharedPartial = false;
@@ -7572,7 +5706,7 @@ auto st = std::chrono::system_clock::now();
                 }
                 auto gateupIt = weights[0]->multiDeviceDatas.find(deviceId);
                 auto downIt = weights[1]->multiDeviceDatas.find(deviceId);
-                AssertInFastLLM(
+                Q4Check(
                     gateupIt != weights[0]->multiDeviceDatas.end() &&
                     gateupIt->second != nullptr &&
                     downIt != weights[1]->multiDeviceDatas.end() &&
@@ -7590,7 +5724,7 @@ auto st = std::chrono::system_clock::now();
                 }
                 DoCudaLinearReshape(*w1, *downIt->second, *w2);
                 DoCudaLinear(*w1, *downIt->second, *GetEmptyData(), *w2);
-                FastllmCudaAddTo(*output, *w2, sharedScale);
+                Q4CudaAddTo(*output, *w2, sharedScale);
                 fusedSharedPartial = true;
             };
             bool ran = false;
@@ -7608,7 +5742,7 @@ auto st = std::chrono::system_clock::now();
                 size_t routeOffset = (hiddenBytes + alignof(int32_t) - 1) &
                                      ~(size_t)(alignof(int32_t) - 1);
                 size_t packetBytes = routeOffset + routeBytes * 2;
-                AssertInFastLLM(packetBytes <= (size_t)std::numeric_limits<int>::max(),
+                Q4Check(packetBytes <= (size_t)std::numeric_limits<int>::max(),
                                 "GPU expert-parallel route packet is too large.\n");
 
                 static thread_local Data fallbackGpuRoutePacket(DataType::INT8);
@@ -7622,7 +5756,7 @@ auto st = std::chrono::system_clock::now();
                 }
                 gpuRoutePacket.Allocate(false);
                 if (deviceId == rootDeviceId) {
-                    FastllmCudaPackMoeEpPacket(
+                    Q4CudaPackMoeEpPacket(
                         gpuRoutePacket.cudaData, broadcastSource->cudaData, hiddenBytes,
                         (const int32_t*)broadcastIndexSource->cudaData,
                         (const float*)broadcastScoreSource->cudaData, routeCount);
@@ -7631,7 +5765,7 @@ auto st = std::chrono::system_clock::now();
                 // A single raw-byte collective carries the hidden state and
                 // both GPU routing tensors.  Every rank consumes the packet in
                 // place, so route data never crosses the CPU boundary.
-                FastllmNcclBroadcastFrom(gpuRoutePacket.cudaData, gpuRoutePacket.cudaData,
+                Q4NcclBroadcastFrom(gpuRoutePacket.cudaData, gpuRoutePacket.cudaData,
                                          (int)packetBytes, (int)DataType::INT8,
                                          rootDeviceId, deviceId);
                 Data packetInput(input->dataType, input->dims, DataDevice::CUDA,
@@ -7649,22 +5783,11 @@ auto st = std::chrono::system_clock::now();
                     Data packetScore(DataType::FLOAT32, score->dims, DataDevice::CUDA,
                                      const_cast<float *>(gpuRouteScore));
                     packetIndex.dataDeviceIds = packetScore.dataDeviceIds = {deviceId};
-                    ok = FastllmCudaMergeMOEV41GGUFResident(
+                    ok = Q4CudaMergeMOEV41GGUFResident(
                         packetInput, *w1, *w2, *w3, *output,
                         localExpertTable->globalWeights.data(), wBatch,
                         packetIndex, packetScore, 0.f, swigluLimit, true);
                 }
-#ifdef FASTLLM_ENABLE_DSV4_MOE_DEEPGEMM_SM120
-                if (!deepSeekV41 && MultiCudaDsv4DeepGemmMoeEnabled() &&
-                    input->dataType == DataType::BFLOAT16) {
-                    ok = FastllmCudaBFloat16MergeMOEDeepGemmSm120ExpertParallel(
-                        packetInput, *output,
-                        localExpertTable->localWeights.data(),
-                        (int)localExpertTable->localWeights.size(),
-                        gpuRouteIndex, gpuRouteScore, topk,
-                        expertOwnerRank, expertOwnerCount, swigluLimit);
-                }
-#endif
                 if (!ok) ok = RunNative(packetInput, *localExpertTable, gpuRouteIndex, gpuRouteScore, topk);
                 if (!ok && useVllmMarlin) {
                     ok = RunMarlin(packetInput, localExpertTable->localWeights.data(),
@@ -7672,18 +5795,18 @@ auto st = std::chrono::system_clock::now();
                 }
                 if (!ok && !deepSeekV41) {
                     ok = input->dataType == DataType::FLOAT16 ?
-                        FastllmCudaHalfMergeMOENVFP4Batch1ExpertParallel(
+                        Q4CudaHalfMergeMOENVFP4Batch1ExpertParallel(
                             packetInput, *w1, *output, localExpertTable->localWeights.data(),
                             (int)localExpertTable->localWeights.size(),
                             gpuRouteIndex, gpuRouteScore,
                             topk, expertOwnerRank, expertOwnerCount) :
-                        FastllmCudaBFloat16MergeMOENVFP4Batch1ExpertParallel(
+                        Q4CudaBFloat16MergeMOENVFP4Batch1ExpertParallel(
                             packetInput, *w1, *output, localExpertTable->localWeights.data(),
                             (int)localExpertTable->localWeights.size(),
                             gpuRouteIndex, gpuRouteScore,
                             topk, expertOwnerRank, expertOwnerCount);
                 }
-                AssertInFastLLM(ok, "GPU expert-parallel packed route kernel failed.\n");
+                Q4Check(ok, "GPU expert-parallel packed route kernel failed.\n");
                 if (ok) {
                     addSharedExpertPartial(packetInput);
                 }
@@ -7721,14 +5844,14 @@ auto st = std::chrono::system_clock::now();
                     fallbackHostIndex.resize(topk);
                     fallbackHostScore.resize(topk);
                     if (deviceIndex->dataDevice == DataDevice::CUDA) {
-                        FastllmCudaCopyFromDeviceToHost(fallbackHostIndex.data(), deviceIndex->cudaData,
+                        Q4CudaCopyFromDeviceToHost(fallbackHostIndex.data(), deviceIndex->cudaData,
                                                        (size_t)topk * sizeof(int32_t));
                     } else {
                         memcpy(fallbackHostIndex.data(), deviceIndex->cpuData,
                                (size_t)topk * sizeof(int32_t));
                     }
                     if (deviceScore->dataDevice == DataDevice::CUDA) {
-                        FastllmCudaCopyFromDeviceToHost(fallbackHostScore.data(), deviceScore->cudaData,
+                        Q4CudaCopyFromDeviceToHost(fallbackHostScore.data(), deviceScore->cudaData,
                                                        (size_t)topk * sizeof(float));
                     } else {
                         memcpy(fallbackHostScore.data(), deviceScore->cpuData,
@@ -7761,7 +5884,7 @@ auto st = std::chrono::system_clock::now();
                 if (localIndex.empty()) {
                     output->Allocate(false);
                     broadcastInput();
-                    FastllmCudaMemset0(output->cudaData, output->GetBytes());
+                    Q4CudaMemset0(output->cudaData, output->GetBytes());
                     ran = true;
                 } else {
                     static thread_local Data filteredIndex(DataType::INT32);
@@ -7785,9 +5908,9 @@ auto st = std::chrono::system_clock::now();
                     // ids/scores stay host-side until this point and are copied
                     // only to the rank that owns the selected experts.
                     broadcastInput();
-                    FastllmCudaCopyFromHostToDevice(filteredIndex.cudaData, localIndex.data(),
+                    Q4CudaCopyFromHostToDevice(filteredIndex.cudaData, localIndex.data(),
                                                     localIndex.size() * sizeof(int32_t));
-                    FastllmCudaCopyFromHostToDevice(filteredScore.cudaData, localScore.data(), localScore.size() * sizeof(float));
+                    Q4CudaCopyFromHostToDevice(filteredScore.cudaData, localScore.data(), localScore.size() * sizeof(float));
                     DoCudaMergeMOE(*input, *output, filteredIndex, filteredScore, *w1, *w2, *w3,
                                    localTable.localWeights.data(), nullptr, sharedScale, gateType,
                                    (int)localTable.localWeights.size(), swigluLimit, deepSeekV41);
@@ -7804,19 +5927,6 @@ auto st = std::chrono::system_clock::now();
                 int topk = deviceIndex->dims[1];
                 bool deepGemmOk = RunNative(*input, *localExpertTable,
                     (const int32_t *)deviceIndex->cudaData, (const float *)deviceScore->cudaData, topk);
-#ifdef FASTLLM_ENABLE_DSV4_MOE_DEEPGEMM_SM120
-                if (!deepSeekV41 && MultiCudaDsv4DeepGemmMoeEnabled() &&
-                    input->dataType == DataType::BFLOAT16) {
-                    deepGemmOk =
-                        FastllmCudaBFloat16MergeMOEDeepGemmSm120ExpertParallel(
-                            *input, *output,
-                            localExpertTable->localWeights.data(),
-                            (int)localExpertTable->localWeights.size(),
-                            (const int32_t *)deviceIndex->cudaData,
-                            (const float *)deviceScore->cudaData, topk,
-                            expertOwnerRank, expertOwnerCount, swigluLimit);
-                }
-#endif
                 if (deepGemmOk) {
                     ran = true;
                 } else if (useVllmMarlin) {
@@ -7825,14 +5935,14 @@ auto st = std::chrono::system_clock::now();
                         (const float *)deviceScore->cudaData, topk);
                 } else if (!deepSeekV41) {
                     ran = input->dataType == DataType::FLOAT16 ?
-                        FastllmCudaHalfMergeMOENVFP4Batch1ExpertParallel(
+                        Q4CudaHalfMergeMOENVFP4Batch1ExpertParallel(
                             *input, *w1, *output,
                             localExpertTable->localWeights.data(),
                             (int)localExpertTable->localWeights.size(),
                             (const int32_t *)deviceIndex->cudaData,
                             (const float *)deviceScore->cudaData, topk,
                             expertOwnerRank, expertOwnerCount) :
-                        FastllmCudaBFloat16MergeMOENVFP4Batch1ExpertParallel(
+                        Q4CudaBFloat16MergeMOENVFP4Batch1ExpertParallel(
                             *input, *w1, *output,
                             localExpertTable->localWeights.data(),
                             (int)localExpertTable->localWeights.size(),
@@ -7854,20 +5964,6 @@ auto st = std::chrono::system_clock::now();
                     curWeights[i] = it == weights[i]->multiDeviceDatas.end() ? nullptr : it->second;
                 }
                 broadcastInput();
-#ifdef FASTLLM_ENABLE_DSV4_MOE_DEEPGEMM_SM120
-                if (!deepSeekV41 && MultiCudaDsv4DeepGemmMoeEnabled() &&
-                    !expertParallel && directGpuRouteAvailable &&
-                    input->dataType == DataType::BFLOAT16) {
-                    const int topk = deviceIndex->dims[1];
-                    ran = FastllmCudaBFloat16MergeMOEDeepGemmSm120TensorParallel(
-                        *input, *output, curWeights.data(), wBatch,
-                        (const int32_t *)deviceIndex->cudaData,
-                        (const float *)deviceScore->cudaData, topk, swigluLimit);
-                    if (ran) {
-                        addSharedExpertPartial(*input);
-                    }
-                }
-#endif
                 if (!ran) {
                     DoCudaMergeMOE(*input, *output, *deviceIndex, *deviceScore,
                                    *w1, *w2, *w3,
@@ -7875,43 +5971,31 @@ auto st = std::chrono::system_clock::now();
                 }
             }
             if (output->GetBytes() != partOutputBytes) {
-                ErrorInFastLLM("Error: multicuda MergeMOE local output bytes mismatch. localBytes = " +
+                Q4Error("Error: multicuda MergeMOE local output bytes mismatch. localBytes = " +
                                std::to_string(output->GetBytes()) + ", partBytes = " +
                                std::to_string(partOutputBytes) + ".\n");
             }
 
             // The caller joins the shared branch before the joint collective.
             if (ownedTokenRows) {
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-                if (megaOwnsRows) return;
-#endif
                 // General expert kernels produce partials for every token.
                 // Reduce just the slice this rank will join to its shared expert.
                 const int count = output->Count(0) / expertOwnerCount;
                 auto *data = static_cast<float *>(output->cudaData);
-                AssertInFastLLM(FastllmNcclReduceScatter(data, data + expertOwnerRank * count,
+                Q4Check(Q4NcclReduceScatter(data, data + expertOwnerRank * count,
                     count, FLOAT32, deviceId), "DeepSeek V4.1 routed reduce-scatter failed");
                 return;
             }
             if (deferRankReduction) return;
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-            if (megaOwnsRows) {
-                const int count = output->Count(0) / expertOwnerCount;
-                auto *values = static_cast<float *>(output->cudaData);
-                AssertInFastLLM(FastllmNcclAllGather(values + expertOwnerRank * count, values,
-                    count, FLOAT32, deviceId), "DeepSeek V4.1 routed row gather failed");
-                return;
-            }
-#endif
             if (doNcclReduce) {
                 if (pairedReduceInput != nullptr) {
-                    AssertInFastLLM(
+                    Q4Check(
                         !reduceToRoot &&
                         pairedReduceInput->dataType == output->dataType &&
                         pairedReduceInput->Count(0) == output->Count(0) &&
                         pairedReduceInput->cudaData != nullptr,
                         "Paired MoE reduction received incompatible local tensors.\n");
-                    if (FastllmCudaCustomAllReducePairAdd(
+                    if (Q4CudaCustomAllReducePairAdd(
                             output->cudaData, pairedReduceInput->cudaData,
                             output->cudaData, output->Count(0),
                             output->dataType, deviceId)) {
@@ -7921,31 +6005,31 @@ auto st = std::chrono::system_clock::now();
                     // Exact fallback: preserve the established collective and
                     // rounding order when peer-access custom AR is disabled or
                     // unavailable on this topology.
-                    FastllmNcclAllReduce(
+                    Q4NcclAllReduce(
                         pairedReduceInput->cudaData,
                         pairedReduceInput->cudaData,
                         pairedReduceInput->Count(0),
                         pairedReduceInput->dataType, deviceId);
-                    FastllmNcclAllReduce(
+                    Q4NcclAllReduce(
                         output->cudaData, output->cudaData,
                         output->Count(0), output->dataType, deviceId);
-                    FastllmCudaAddTo(*output, *pairedReduceInput, 1.0f);
+                    Q4CudaAddTo(*output, *pairedReduceInput, 1.0f);
                     return;
                 }
                 if (reduceToRoot) {
-                    FastllmNcclReduce(output->cudaData, output->cudaData, output->Count(0),
+                    Q4NcclReduce(output->cudaData, output->cudaData, output->Count(0),
                                       output->dataType, rootDeviceId, deviceId);
                 } else {
-                    FastllmNcclAllReduce(output->cudaData, output->cudaData, output->Count(0),
+                    Q4NcclAllReduce(output->cudaData, output->cudaData, output->Count(0),
                                          output->dataType, deviceId);
                 }
                 return;
             }
 
             if (deviceId == rootDeviceId) {
-                FastllmCudaCopyFromDeviceToDevice(partOutput, output->cudaData, output->GetBytes());
+                Q4CudaCopyFromDeviceToDevice(partOutput, output->cudaData, output->GetBytes());
             } else {
-                FastllmCudaMemcpyBetweenDevices(rootDeviceId, partOutput, deviceId, output->cudaData, output->GetBytes());
+                Q4CudaMemcpyBetweenDevices(rootDeviceId, partOutput, deviceId, output->cudaData, output->GetBytes());
             }
         }
 
@@ -8100,12 +6184,12 @@ auto st = std::chrono::system_clock::now();
                 }
             }
 
-            FastllmCudaCopyFromHostToDevice(partOutput, output->cpuData, output->GetBytes());
+            Q4CudaCopyFromHostToDevice(partOutput, output->cpuData, output->GetBytes());
         }
     };
 
-    void MultiCudaMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void MultiCudaMergeMOE::Run(Op opType, const q4core::DataDict &datas,
+                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &index = *(datas.find("index")->second);
@@ -8133,34 +6217,34 @@ auto st = std::chrono::system_clock::now();
         int topk = index.dims[1];        
         std::vector <int> devices;
         std::map <int, int> ratios;
-        FastllmGetMulticudaDeviceAndRatio(devices, ratios, false);
+        Q4GetMulticudaDeviceAndRatio(devices, ratios, false);
         int wBatch = intParams.find("weights___batch") != intParams.end() ? intParams.find("weights___batch")->second : (topk + 1) * 2;
         bool hasSharedExpert = weights[0] != nullptr && sharedScale != 0.0f;
         auto expertParallelIt = intParams.find("expertParallel");
         bool useExpertParallel =
             devices.size() > 1 &&
             ((expertParallelIt != intParams.end() && expertParallelIt->second != 0) ||
-             MultiCudaEnvFlagEnabled("FASTLLM_MULTICUDA_MOE_EXPERT_PARALLEL"));
+             MultiCudaEnvFlagEnabled("FASTQ4_MULTICUDA_MOE_EXPERT_PARALLEL"));
         const bool deferRankReduction = intParams.count("deferRankReduction") &&
             intParams.at("deferRankReduction");
         const bool ownedRows = intParams.count("v41OwnedTokenRows") && intParams.at("v41OwnedTokenRows");
         const bool validRows = ownedRows ? (devices.size() == 8 && n >= 16 && n <= 256 && n % 8 == 0) :
                                           (n >= 1 && n <= 8);
-        AssertInFastLLM(!deferRankReduction || (deepSeekV41 && validRows && useExpertParallel &&
+        Q4Check(!deferRankReduction || (deepSeekV41 && validRows && useExpertParallel &&
             input.multiDeviceData && input.IsTensorParallelReplicated() &&
             input.dataType == DataType::BFLOAT16 && !hasSharedExpert && !pairedReduceInput),
             "Deferred MoE reduction requires native BF16 small-batch EP replicas.\n");
         if (useExpertParallel && hasSharedExpert && !weights[0]->multiDeviceData) {
-            AssertInFastLLM(weights[1] != nullptr && weights[0]->dims.size() == 2 &&
+            Q4Check(weights[1] != nullptr && weights[0]->dims.size() == 2 &&
                             weights[1]->dims.size() == 2 &&
                             weights[0]->dims[0] % 2 == 0,
                             "Expert-parallel shared expert has invalid weights.\n");
             Data empty;
             int mid = weights[0]->dims[0] / 2;
             int unit = GetMultiCudaSplitUnit(*weights[0], *weights[1]);
-            AssertInFastLLM(mid % unit == 0,
+            Q4Check(mid % unit == 0,
                             "Expert-parallel shared expert split is not aligned.\n");
-            std::vector<int> points = FastllmMultiCudaGetSplitPoints(
+            std::vector<int> points = Q4MultiCudaGetSplitPoints(
                 devices, ratios, mid, unit);
             DivisionScheme gateupScheme, downScheme;
             for (int i = 0; i < (int)devices.size(); ++i) {
@@ -8196,10 +6280,10 @@ auto st = std::chrono::system_clock::now();
                     int k = weights[i]->dims[0];
                     int unit = weights[i + 1] == nullptr ? GetMultiCudaSplitUnit(*weights[i], 0)
                                                          : GetMultiCudaSplitUnit(*weights[i], *weights[i + 1]);
-                    AssertInFastLLM((!IsGGUFTensor(*weights[i]) && (weights[i + 1] == nullptr || !IsGGUFTensor(*weights[i + 1]))) ||
+                    Q4Check((!IsGGUFTensor(*weights[i]) && (weights[i + 1] == nullptr || !IsGGUFTensor(*weights[i + 1]))) ||
                                     (k / 2) % unit == 0,
                                     "GGUF MoE tensor parallel requires aligned split unit " + std::to_string(unit) + ".\n");
-                    std::vector <int> points = FastllmMultiCudaGetSplitPoints(devices, ratios, k / 2, unit);
+                    std::vector <int> points = Q4MultiCudaGetSplitPoints(devices, ratios, k / 2, unit);
                     DivisionScheme divisionScheme, divisionSchemeO;
                     int mid = weights[i]->dims[0] / 2;
                     for (int i = 0; i < devices.size(); i++) {
@@ -8216,10 +6300,6 @@ auto st = std::chrono::system_clock::now();
             }
         }
 
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-        Dsv41MegaGroup *mega = deepSeekV41 && useExpertParallel && !hasSharedExpert &&
-            topk == 6 && swigluLimit == 10.f ? PrepareDsv41Mega(weights, wBatch, devices) : nullptr;
-#endif
 
         // Routed expert outputs are BF16, but their local/EP sum stays FP32
         // until the model adds the shared expert and rounds once.
@@ -8274,7 +6354,7 @@ auto st = std::chrono::system_clock::now();
                                       supportedCollectiveType && rootInCollective &&
                                       !hasSpecialCollectiveDevice && input.Count(0) > 0;
         if (useHybridEpCollectives) {
-            useHybridEpCollectives = FastllmInitNccl(devices);
+            useHybridEpCollectives = Q4InitNccl(devices);
         }
 
         if (useHybridEpCollectives) {
@@ -8346,20 +6426,20 @@ auto st = std::chrono::system_clock::now();
                 hostIndex.resize(routeTopk);
                 hostScore.resize(routeTopk);
                 if (index.dataDevice == DataDevice::CUDA) {
-                    FastllmCudaCopyFromDeviceToHost(hostIndex.data(), index.cudaData,
+                    Q4CudaCopyFromDeviceToHost(hostIndex.data(), index.cudaData,
                                                    (size_t)routeTopk * sizeof(int32_t));
                 } else {
                     memcpy(hostIndex.data(), index.cpuData, (size_t)routeTopk * sizeof(int32_t));
                 }
                 if (score.dataDevice == DataDevice::CUDA) {
-                    FastllmCudaCopyFromDeviceToHost(hostScore.data(), score.cudaData,
+                    Q4CudaCopyFromDeviceToHost(hostScore.data(), score.cudaData,
                                                    (size_t)routeTopk * sizeof(float));
                 } else {
                     memcpy(hostScore.data(), score.cpuData, (size_t)routeTopk * sizeof(float));
                 }
             }
 
-            std::vector<fastllm::MultiThreadBaseOp*> ops;
+            std::vector<q4core::MultiThreadBaseOp*> ops;
             std::vector<MultiCudaDoMergeMOEOp> localOps;
             ops.reserve(devices.size());
             localOps.reserve(devices.size());
@@ -8369,8 +6449,8 @@ auto st = std::chrono::system_clock::now();
             void *inputReadyEvent = nullptr;
             if (persistentWorkspace != nullptr) {
                 inputReadyEvent = persistentWorkspace->inputReadyEvents[inputRootDevice];
-                FastllmCudaSetDevice(inputRootDevice);
-                FastllmCudaEventRecordCurrentThread(inputReadyEvent);
+                Q4CudaSetDevice(inputRootDevice);
+                Q4CudaEventRecordCurrentThread(inputReadyEvent);
             }
             for (int deviceIndex = 0; deviceIndex < (int)devices.size(); ++deviceIndex) {
                 int device = devices[deviceIndex];
@@ -8415,9 +6495,9 @@ auto st = std::chrono::system_clock::now();
                 if (!submittedAsync) {
                     RunMultiCudaDeviceOps(devices, ops);
                 }
-                FastllmCudaSetDevice(inputRootDevice);
+                Q4CudaSetDevice(inputRootDevice);
                 if (completionEvent != nullptr) {
-                    FastllmCudaCurrentThreadStreamWaitEvent(completionEvent);
+                    Q4CudaCurrentThreadStreamWaitEvent(completionEvent);
                 }
                 BindMultiCudaMoeEpBorrowedOutput(
                     output, *persistentWorkspace->output[inputRootDevice], inputRootDevice);
@@ -8426,7 +6506,7 @@ auto st = std::chrono::system_clock::now();
 
                 // Synchronous fallback: output owns a per-call allocation and must be complete
                 // before the caller can release or move it.
-                FastllmCudaSyncDevice(inputRootDevice);
+                Q4CudaSyncDevice(inputRootDevice);
             }
             output.ClearTensorParallelLayout();
             return;
@@ -8449,7 +6529,7 @@ auto st = std::chrono::system_clock::now();
             CopyToMultiDevices(input, devices, false);
         }
 
-        FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
+        Q4CudaSetDevice(devices.empty() ? 0 : devices[0]);
         if (index.dataType != DataType::INT32) {
             index.ToDevice(DataDevice::CPU);
             ToDataType(index, DataType::INT32);
@@ -8509,17 +6589,17 @@ auto st = std::chrono::system_clock::now();
                              (output.dataType == DataType::FLOAT16 || output.dataType == DataType::BFLOAT16 ||
                               output.dataType == DataType::FLOAT32) &&
                              output.Count(0) > 0;
-        if (const char *disableNccl = getenv("FASTLLM_DISABLE_NCCL")) {
+        if (const char *disableNccl = ::q4core::Environment("FASTQ4_DISABLE_NCCL")) {
             if (strcmp(disableNccl, "1") == 0 || strcasecmp(disableNccl, "true") == 0) {
                 useNcclReduce = false;
             }
         }
         if (useNcclReduce) {
-            useNcclReduce = FastllmInitNccl(devices);
+            useNcclReduce = Q4InitNccl(devices);
         }
-        AssertInFastLLM(!deferRankReduction || (useNcclReduce && !temporaryInputReplication),
+        Q4Check(!deferRankReduction || (useNcclReduce && !temporaryInputReplication),
             "Deferred MoE reduction requires persistent CUDA TP collectives.\n");
-        AssertInFastLLM(
+        Q4Check(
             pairedReduceInput == nullptr || useNcclReduce,
             "Paired MoE reduction requires CUDA TP collectives.\n");
 
@@ -8529,7 +6609,7 @@ auto st = std::chrono::system_clock::now();
             EnsureReplicatedMultiCudaTensor(output, devices, false);
             SyncReplicatedLocalShapeFromRoot(output, devices);
             if (pairedReduceInput != nullptr) {
-                AssertInFastLLM(
+                Q4Check(
                     !useExpertParallel &&
                     pairedReduceInput->multiDeviceData &&
                     pairedReduceInput->IsTensorParallelReplicated() &&
@@ -8540,7 +6620,7 @@ auto st = std::chrono::system_clock::now();
                     *pairedReduceInput, devices);
             }
 
-            std::vector<fastllm::MultiThreadBaseOp*> ops;
+            std::vector<q4core::MultiThreadBaseOp*> ops;
             int rootDeviceId = devices.empty() ? 0 : devices[0];
             size_t outputBytes = output.GetBytes();
             for (int i = 0; i < devices.size(); i++) {
@@ -8561,20 +6641,14 @@ auto st = std::chrono::system_clock::now();
                 op->expertOwnerCount = (int)devices.size();
                 op->deferRankReduction = deferRankReduction;
                 op->ownedTokenRows = ownedRows;
-                AssertInFastLLM(!op->ownedTokenRows || (deepSeekV41 && useExpertParallel && deferRankReduction &&
+                Q4Check(!op->ownedTokenRows || (deepSeekV41 && useExpertParallel && deferRankReduction &&
                     n % devices.size() == 0), "Invalid DeepSeek V4.1 owned-token partition");
-#ifdef FASTLLM_ENABLE_DSV41_SM100_MEGA
-                // Eager prefills also contain small row counts. Keep their canonical Marlin arithmetic.
-                if (mega && (ownedRows || FastllmCudaGraphIsCapturingFast()) &&
-                    n >= 16 && n <= FastllmDsv41MegaMaxRows && input.dataType == BFLOAT16)
-                    op->megaLayer = mega->layers[i];
-#endif
                 auto joinShared = datas.find("v41JoinSharedPartial");
                 auto joinOut = datas.find("v41JoinOutput");
                 if (joinShared != datas.end() && joinOut != datas.end()) {
                     const Data &shared = *joinShared->second;
                     Data &joined = *joinOut->second;
-                    AssertInFastLLM(deepSeekV41 && useExpertParallel && deferRankReduction &&
+                    Q4Check(deepSeekV41 && useExpertParallel && deferRankReduction &&
                         shared.IsTensorParallelReplicated() && joined.IsTensorParallelReplicated() &&
                         shared.dataType == DataType::FLOAT32 && joined.dataType == DataType::BFLOAT16 &&
                         shared.dims == input.dims && joined.dims == input.dims &&
@@ -8614,11 +6688,11 @@ auto st = std::chrono::system_clock::now();
         }
 
         output.Allocate();
-        FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
+        Q4CudaSetDevice(devices.empty() ? 0 : devices[0]);
         size_t outputBytes = output.GetBytes();
-        uint8_t *partOutput = (uint8_t*)FastllmCudaMalloc(outputBytes * devices.size());
+        uint8_t *partOutput = (uint8_t*)Q4CudaMalloc(outputBytes * devices.size());
 
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<q4core::MultiThreadBaseOp*> ops;
         std::vector<int> opDevices;
         int rootDeviceId = devices.empty() ? 0 : devices[0];
         for (int i = 0; i < devices.size(); i++) {
@@ -8649,7 +6723,7 @@ auto st = std::chrono::system_clock::now();
         std::vector<uint64_t> dedicatedTargetIds;
         bool usingDedicatedWorkers = SubmitMultiCudaDeviceOps(opDevices, ops, dedicatedWorkers, dedicatedTargetIds);
         bool runOnTemporaryThreads = !usingDedicatedWorkers && currentMultiCudaDedicatedWorker != nullptr;
-        auto *pool = (usingDedicatedWorkers || runOnTemporaryThreads) ? nullptr : fastllm::GetAlivePool();
+        auto *pool = (usingDedicatedWorkers || runOnTemporaryThreads) ? nullptr : q4core::GetAlivePool();
         if (runOnTemporaryThreads) {
             RunMultiCudaDeviceOpsOnTemporaryThreads(ops);
         } else if (!usingDedicatedWorkers) {
@@ -8673,12 +6747,12 @@ auto st = std::chrono::system_clock::now();
                 if (inputReplicated) {
                     Data *localInput = input.multiDeviceDatas[device];
                     cpuInputBuf.resize(localInput->GetBytes());
-                    FastllmCudaSetDevice(device);
-                    FastllmCudaCopyFromDeviceToHost(cpuInputBuf.data(), localInput->cudaData, localInput->GetBytes());
+                    Q4CudaSetDevice(device);
+                    Q4CudaCopyFromDeviceToHost(cpuInputBuf.data(), localInput->cudaData, localInput->GetBytes());
                 } else {
                     cpuInputBuf.resize(input.GetBytes());
-                    FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
-                    FastllmCudaCopyFromDeviceToHost(cpuInputBuf.data(), input.cudaData, input.GetBytes());
+                    Q4CudaSetDevice(devices.empty() ? 0 : devices[0]);
+                    Q4CudaCopyFromDeviceToHost(cpuInputBuf.data(), input.cudaData, input.GetBytes());
                 }
                 MultiCudaCpuDoMergeMOEOp op(
                     cpuInputBuf.data(), partOutput + outputBytes * i,
@@ -8705,9 +6779,9 @@ auto st = std::chrono::system_clock::now();
         for (int i = 0; i < (int)ops.size(); i++) {
             delete ops[i];
         }
-        FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
-        FastllmReduce((uint8_t*)output.cudaData, partOutput, output.Count(0), devices.size(), output.dataType);
-        FastllmCudaFree(partOutput);
+        Q4CudaSetDevice(devices.empty() ? 0 : devices[0]);
+        Q4Reduce((uint8_t*)output.cudaData, partOutput, output.Count(0), devices.size(), output.dataType);
+        Q4CudaFree(partOutput);
 
         if (inputReplicated) {
             RefreshReplicatedMultiCudaTensor(output, devices);

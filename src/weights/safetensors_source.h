@@ -1,7 +1,7 @@
 #pragma once
 #include "exl3_source.h"
 
-namespace fastllm {
+namespace q4core {
 template<class Item>
 void NormalizeSafeTensorSources(const std::string &quantization,
                                std::map<std::string, Item> &items) {

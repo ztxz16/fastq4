@@ -1,5 +1,5 @@
-#ifndef FASTLLM_NCCL_SUBMIT_RENDEZVOUS_H
-#define FASTLLM_NCCL_SUBMIT_RENDEZVOUS_H
+#ifndef FASTQ4_NCCL_SUBMIT_RENDEZVOUS_H
+#define FASTQ4_NCCL_SUBMIT_RENDEZVOUS_H
 
 #include <algorithm>
 #include <atomic>
@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 
 // One instance per NCCL communicator group, with one host caller per rank.
 // These are host submission boundaries, not GPU completion barriers. Capture
@@ -122,5 +122,5 @@ private:
     std::string error;
 };
 
-} // namespace fastllm
+} // namespace q4core
 #endif

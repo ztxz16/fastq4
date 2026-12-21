@@ -1,19 +1,20 @@
 //
 // Created by huangyuyang on 6/3/25.
 //
-// This is the code compatible with GGUF in Fastllm
+// This is the code compatible with GGUF in fastq4
 // Most code copy from 
 // https://github.com/ggml-org/llama.cpp
 // https://github.com/ikawrakow/ik_llama.cpp
 
-#ifndef FASTLLM_GGUF_H
-#define FASTLLM_GGUF_H
+#ifndef FASTQ4_GGUF_H
+#define FASTQ4_GGUF_H
 
 #include <regex>
 
 #include "utils.h"
-#include "fastllm.h"
-#include "basellm.h"
+#include "core/runtime.h"
+namespace json11 { class Json; }
+namespace q4core { class ModelRuntime; }
 
 #ifdef __aarch64__
 #include "arm_neon.h"
@@ -2140,7 +2141,7 @@ static void mul_mat_q5_k_r4_q8_k(int n, const void * vx, size_t bx, const DataIn
 template <int nrc_y>
 static void mul_mat_q6_k_r4_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x);
 
-namespace fastllm {
+namespace q4core {
     // Packed host lookup rows must have a decoder and a whole number of blocks.
     // Repacked matmul-only types deliberately have no row decoder.
     bool GGUFSupportsHostEmbedding(ggml_type type, int64_t columns);
@@ -2230,17 +2231,9 @@ namespace fastllm {
         }
     };
 
-    void LoadDeepSeekV41UpstreamGGUFConfig(basellm *model, const json11::Json &params);
-    void RestoreQwenGGUFVisionPatch(basellm &model, const std::string &prefix);
-    void ConfigureQwen4GGUFVision(basellm &model, const std::string &path, int hiddenSize);
+    void RestoreQwenGGUFVisionPatch(ModelRuntime &model, const std::string &prefix);
+    void ConfigureQwen4GGUFVision(ModelRuntime &model, const std::string &path, int hiddenSize);
     void PrepareQwen4GGUFTasks(const json11::Json &params, std::vector<ReadGGUFTask> &tasks);
-    void PrepareDeepSeekV41UpstreamGGUFTasks(basellm *model, const json11::Json &params,
-                                            std::vector<ReadGGUFTask> &tasks);
-
-    // Append validated auxiliary weights and install parameters before InitParams.
-    void AppendDeepSeekV41GGUFAux(basellm *model, const json11::Json &target,
-                                 const std::string &path, bool vision,
-                                 std::vector<ReadGGUFTask> &tasks);
 
     void WeightImportGGUFTensor(Data* weight, ggml_tensor *tensor, std::string &fileName, uint64_t offset, 
                                 GGUFWeightReplaceRule::GGUFWeightReplaceType replaceType = GGUFWeightReplaceRule::GGUFWeightReplaceType::GGUFWeightReplaceDirect);
@@ -2257,7 +2250,6 @@ namespace fastllm {
 
     void AppendGGUFTasks(std::string arch, const std::string &fileName, std::vector <ReadGGUFTask> &tasks);
 
-    void ReadGGUF(basellm *model, const std::string &fileName, std::vector <ReadGGUFTask> &tasks);
 }
 
-#endif // FASTLLM_GGUF_H
+#endif // FASTQ4_GGUF_H

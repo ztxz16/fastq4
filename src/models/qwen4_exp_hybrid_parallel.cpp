@@ -1,17 +1,19 @@
 // Cross-device host expert cooperation; independent of layer prefill pipelining.
+#include "core/environment.h"
+#include "devices/cuda/moe_api.cuh"
 #include "qwen4_exp_execution.h"
 #include "qwen4_exp_hybrid.h"
 #include "qwen4_exp_tp.h"
 #include "models/qwen4_paged_cache.h"
 #include "utils.h"
 #include "devices/numas/numasdevice.h"
-namespace fastllm {
+namespace q4core {
     void Qwen4ExpModel::HybridTpState::Init(Qwen4ExpModel &model, const std::vector<int> &devices) {
         hostMoeLayers.assign(model.block_cnt, false);
         for (int layer = 0; layer < model.block_cnt; ++layer) {
             const auto device = model.SelectMoeDeviceForLayer(layer);
             const bool host = device == "cpu" || device == "numa" || device.rfind("numa:", 0) == 0;
-            AssertInFastLLM(host || device.empty() || device == "cuda" ||
+            Q4Check(host || device.empty() || device == "cuda" ||
                                 device.rfind("cuda:", 0) == 0,
                             "Qwen4 TP requires CUDA or CPU/NUMA experts in every layer.");
             hostMoeLayers[layer] = host;
@@ -19,7 +21,7 @@ namespace fastllm {
         hostMoe =
             std::any_of(hostMoeLayers.begin(), hostMoeLayers.end(), [](bool host) { return host; });
         if (hostMoe && model.MoeCudaCacheRequested())
-            expertParallel = FastllmCudaCreateMoeExpertParallel(devices.size());
+            expertParallel = Q4CudaCreateMoeExpertParallel(devices.size());
     }
     std::vector<std::vector<int>>
     Qwen4ExpModel::HybridWorkerCpuSets(const std::vector<int> &devices) const {
@@ -48,7 +50,7 @@ namespace fastllm {
         if (hybridOwnedPp) return false;
         if (threadTpRank >= 0) {
             return threadTpRank == 0 && threadTpOwner && threadTpOwner->hybrid.expertParallel &&
-                   FastllmCudaMoeExpertParallelReadback(*threadTpOwner->hybrid.expertParallel,
+                   Q4CudaMoeExpertParallelReadback(*threadTpOwner->hybrid.expertParallel,
                                                         threadTpRank, input, index, score);
         }
         if (threadTpState || !hybridPeer)
@@ -64,8 +66,8 @@ namespace fastllm {
         if (hybridOwnedPp) return false;
         if (threadTpState || threadTpRank >= 0 || input.dataDevice != CUDA ||
             input.dims.size() != 2 || input.dims[0] < 1 ||
-            input.dims[0] > FASTLLM_CUDA_MOE_CACHE_MAX_BATCH || !MoeCudaCacheRequested() ||
-            FastllmCudaGraphIsCapturingFast())
+            input.dims[0] > FASTQ4_CUDA_MOE_CACHE_MAX_BATCH || !MoeCudaCacheRequested() ||
+            Q4CudaGraphIsCapturingFast())
             return false;
         if (!hybridPeer) {
             std::vector<CudaPrefillStage> stages;
@@ -90,7 +92,7 @@ namespace fastllm {
         affinity.reset(
             new HybridPeerState::CallerAffinity(bind ? model.hybridPeer.get() : nullptr));
 #endif
-        const char *fullGraph = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
+        const char *fullGraph = ::q4core::Environment("FASTQ4_QWEN38_HYBRID_GRAPH");
         const bool verifierPolicy = targetVerifier && fullGraph && std::string(fullGraph) == "1";
         // One scope spans the complete target forward, including all PLE and
         // device ranges. Draft proposals and small prefill chunks are not
@@ -104,14 +106,14 @@ namespace fastllm {
                 // can be managed by the common per-device scope.
                 std::vector<CudaPrefillStage> stages;
                 if (BuildCudaPrefillStages(model.deviceMap, model.block_cnt, stages)) {
-                    const int previous = FastllmCudaGetDevice();
+                    const int previous = Q4CudaGetDevice();
                     for (const auto &stage : stages) {
-                        FastllmCudaSetDevice(stage.device);
+                        Q4CudaSetDevice(stage.device);
                         for (int layer = stage.firstLayer; layer < stage.endLayer; ++layer)
                             if (deviceSteps.Begin(stage.device, model.weights[layer].data(),
                                     model.weights[layer].size(), model.num_experts_per_tok)) break;
                     }
-                    FastllmCudaSetDevice(previous);
+                    Q4CudaSetDevice(previous);
                     return;
                 }
             }
@@ -128,4 +130,4 @@ namespace fastllm {
     }
     Qwen4ExpModel::HybridExecutionScope::~HybridExecutionScope() = default;
 
-} // namespace fastllm
+} // namespace q4core

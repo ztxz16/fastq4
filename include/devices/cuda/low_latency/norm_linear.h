@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fastllm::cuda::low_latency {
+namespace q4core::cuda::low_latency {
 
 // All strides count elements. Inputs/weights are row-major BF16, gamma is FP32,
 // output is FP32 containing BF16-rounded projections. No weight repacking.
@@ -57,4 +57,4 @@ bool CanRunNormLinear(const NormLinearPlan &, const NormLinearBindings &);
 // demand. Invalid bindings return cudaErrorInvalidValue before any launch.
 // Pointers must reside on the prepared device (mirror may be peer accessible).
 cudaError_t RunNormLinear(const NormLinearPlan &, const NormLinearBindings &, cudaStream_t);
-} // namespace fastllm::cuda::low_latency
+} // namespace q4core::cuda::low_latency

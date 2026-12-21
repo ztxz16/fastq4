@@ -1,8 +1,8 @@
 #pragma once
-#include "fastllm.h"
+#include "core/tensor.h"
 
-namespace fastllm::cuda::low_latency {
-// FastLLM Data adapter only. Raw operator plans never depend on Data/model state.
+namespace q4core::cuda::low_latency {
+// fastq4 Data adapter only. Raw operator plans never depend on Data/model state.
 inline bool DenseData(const Data &data, int device) {
     if (data.dataDevice != DataDevice::CUDA || !data.cudaData || data.multiDeviceData || data.IsRepacked ||
         data.dataDeviceIds != std::vector<int>{device} || uintptr_t(data.cudaData) % 16 ||

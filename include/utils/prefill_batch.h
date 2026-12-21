@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 // Placement is independent of batching and KV layout. The caller supplies a
 // valid resident/session owner and retains the result for the request's life.
 // Affinity never consumes a round-robin turn or migrates an existing cache.
@@ -22,35 +22,6 @@ public:
         return affinity >= 0 ? affinity : next.fetch_add(1, std::memory_order_relaxed) % groups;
     }
 };
-
-// Estimate queued prefill time in token units. A token at 64K history adds
-// one token-equivalent of attention work. Integrate over the uncached suffix.
-inline size_t PDPrefillQueueWork(size_t queued, size_t input, size_t remaining) {
-    remaining = std::min(input, remaining);
-    const double meanContext = double(input - remaining) + double(remaining) / 2;
-    const double work = double(remaining) * (1 + meanContext / 65536);
-    const size_t limit = std::numeric_limits<size_t>::max();
-    return work >= double(limit - queued) ? limit : queued + size_t(work);
-}
-
-// The owner can reuse its prefix. Moving a new request requires recomputing it.
-inline int ChoosePDPrefillGroup(int owner, const std::vector<size_t> &available,
-        size_t required, const std::vector<size_t> &queuedWork,
-        size_t inputTokens, size_t cachedTokens) {
-    if (available.empty() || available.size() != queuedWork.size() ||
-        owner < 0 || size_t(owner) >= available.size())
-        throw std::invalid_argument("invalid PD prefill placement inputs");
-    auto cost = [&](int group) {
-        const size_t cached = group == owner ? std::min(cachedTokens, inputTokens) : 0;
-        return PDPrefillQueueWork(queuedWork[group], inputTokens, inputTokens - cached);
-    };
-    int best = available[owner] >= required ? owner : -1;
-    for (int group = 0; group < int(available.size()); ++group) {
-        if (available[group] < required) continue;
-        if (best < 0 || cost(group) < cost(best)) best = group;
-    }
-    return best;
-}
 
 // Per-replica admission policy. Resource accounting and cache ownership stay
 // in the scheduler; deadlines belong to requests, never to a sliding batch.

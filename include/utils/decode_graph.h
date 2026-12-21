@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 
 // A serving call can forbid capture (including operator autotuning) without
 // changing the process-wide CUDA Graph option or another model's policy.

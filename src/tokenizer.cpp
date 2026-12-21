@@ -2,9 +2,11 @@
 // Created by tylunasli on 8/8/25.
 //
 
+#include "core/weights.h"
+#include "json11.hpp"
 #include "utils.h"
 
-#include "fastllm.h"
+#include "core/operators.h"
 
 #include <cstring>
 #include <cmath>
@@ -12,7 +14,7 @@
 #include <thread>
 #include <algorithm>
 
-namespace fastllm {
+namespace q4core {
     namespace {
         // HY v4 and JoyAI publish the same three regex splits before ByteLevel BPE.
         bool UsesSplitBPE(const std::string &pre) {
@@ -849,13 +851,13 @@ namespace fastllm {
     }
 
     int Tokenizer::GetTokenId(const std::string &s) {
-        AssertInFastLLM(stringToTokenDict.find(s) != stringToTokenDict.end(), 
+        Q4Check(stringToTokenDict.find(s) != stringToTokenDict.end(),
                         "Tokenizer.GetTokenId error: can't find token \"" + s + "\"");
         return stringToTokenDict[s];
     }
 
     std::string Tokenizer::GetToken(int id) {
-        AssertInFastLLM(tokenToStringDict.find(id) != tokenToStringDict.end(), 
+        Q4Check(tokenToStringDict.find(id) != tokenToStringDict.end(),
                         "Tokenizer.GetToken error: can't find tokenid \"" + std::to_string(id) + "\"");
         return this->DecodeTokens(std::vector <int> {id}).c_str();
     }

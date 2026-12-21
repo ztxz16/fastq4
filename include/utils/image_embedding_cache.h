@@ -1,6 +1,7 @@
-#ifndef FASTLLM_IMAGE_EMBEDDING_CACHE_H
-#define FASTLLM_IMAGE_EMBEDDING_CACHE_H
+#ifndef FASTQ4_IMAGE_EMBEDDING_CACHE_H
+#define FASTQ4_IMAGE_EMBEDDING_CACHE_H
 
+#include "core/environment.h"
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -11,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 
 // CPU-only, model-owned storage. Copies into the request output so cache eviction
 // cannot invalidate a Data tensor or leave shared GPU allocations alive.
@@ -19,7 +20,7 @@ class ImageEmbeddingCache {
 public:
     static size_t CapacityFromEnv() {
         const size_t fallback = size_t(512) << 20;
-        const char *value = std::getenv("FASTLLM_IMAGE_EMBEDDING_CACHE_BYTES");
+        const char *value = ::q4core::Environment("FASTQ4_IMAGE_EMBEDDING_CACHE_BYTES");
         if (value == nullptr || *value == '\0') {
             return fallback;
         }
@@ -110,5 +111,5 @@ private:
     mutable std::mutex mutex;
 };
 
-} // namespace fastllm
+} // namespace q4core
 #endif

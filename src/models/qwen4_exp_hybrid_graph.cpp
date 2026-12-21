@@ -1,4 +1,5 @@
 // Hybrid graph boundaries, expert overlap and output joins.
+#include "core/environment.h"
 #include "qwen4_exp_tp.h"
 #include <cstdlib>
 #include <cstring>
@@ -6,30 +7,32 @@
 #include "qwen4_exp_execution.h"
 #include "models/qwen4_paged_cache.h"
 #include "utils.h"
-#include "fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-moe-policy.h"
-#include "devices/cuda/fastllm-cuda-moe-activation.h"
-#include "devices/cuda/fastllm-moe-prefetch.h"
-#include "fastllm-cuda-mtp.cuh"
-namespace fastllm {
+#include "cuda_common.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/moe_api.cuh"
+#include "devices/cuda/cuda-moe-policy.h"
+#include "devices/cuda/cuda-moe-activation.h"
+#include "devices/cuda/moe-prefetch.h"
+#include "cuda-mtp.cuh"
+namespace q4core {
     bool Qwen4RemoteResidentExpert(const std::vector<Data *> &weights, int device) {
         if (weights.size() <= 2 || !weights[2] || weights[2]->dataDevice != CUDA ||
             weights[2]->dataDeviceIds.size() != 1 || weights[2]->dataDeviceIds.front() == device) return false;
-        const char *option = std::getenv("FASTLLM_QWEN38_REMOTE_GRAPH");
+        const char *option = ::q4core::Environment("FASTQ4_QWEN38_REMOTE_GRAPH");
         return option && std::strcmp(option, "1") == 0;
     }
 
     bool Qwen4ExpModel::UseFullHybridGraph() const {
-        if (!stagedNVFP4Layers.empty() && executionMode == ExecutionMode::Hybrid && GetFastllmEnv().cudaGraph)
+        if (!stagedNVFP4Layers.empty() && executionMode == ExecutionMode::Hybrid && GetBackendOptions().cudaGraph)
             return true;
         // Match the measured Qwen3.8 Flash Next architecture. An environment
         // left by another model must not enable this path for other Qwen variants.
-        const char *enabled = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
+        const char *enabled = ::q4core::Environment("FASTQ4_QWEN38_HYBRID_GRAPH");
         return executionMode == ExecutionMode::Hybrid && threadTpRank < 0 &&
             block_cnt == 48 && embed_dim == 2560 && num_experts == 512 &&
             num_experts_per_tok == 10 && hcCount == 4 &&
             indexerCompressRatio == 4 && indexerHeadDim == 128 &&
-            GetFastllmEnv().cudaGraph && enabled && std::strcmp(enabled, "1") == 0;
+            GetBackendOptions().cudaGraph && enabled && std::strcmp(enabled, "1") == 0;
         return false;
     }
 
@@ -51,7 +54,7 @@ namespace fastllm {
         const bool tpHostMoe =
             threadTpRank >= 0 && threadTpOwner != nullptr && threadTpOwner->hybrid.hostMoe;
         const bool cacheShape = hiddenStates.dims.size() == 3 && hiddenStates.dims[1] > 0 &&
-            hiddenStates.dims[1] <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
+            hiddenStates.dims[1] <= FASTQ4_CUDA_MOE_CACHE_MAX_BATCH &&
             (hiddenStates.dims[1] == 1 || mtpTargetGraph);
         bool moeCudaCache = false, hybridMoe = false;
         if (!tpHostMoe) {
@@ -61,7 +64,7 @@ namespace fastllm {
             for (auto &table : this->weights) {
                 if (table.empty()) continue;
                 moeCudaCache |= cacheShape && MoeCudaCacheAvailable(table);
-                hybridMoe |= FastllmCudaUseMoeHybrid(table.data(), table.size());
+                hybridMoe |= Q4CudaUseMoeHybrid(table.data(), table.size());
                 if (moeCudaCache && hybridMoe) break;
             }
         }
@@ -89,7 +92,7 @@ namespace fastllm {
                                  !threadTpOwner->mtpGpuExperts;
         const bool hybridExperts =
             !mtpMoeWeights.empty() &&
-            FastllmCudaUseMoeHybrid(mtpMoeWeights.data(), mtpMoeWeights.size());
+            Q4CudaUseMoeHybrid(mtpMoeWeights.data(), mtpMoeWeights.size());
         policy.device = threadTpRank < 0 && sequence <= 4 && mtpMoeWeights.size() > 2 &&
                         mtpMoeWeights[2] && mtpMoeWeights[2]->dataDevice == DataDevice::CUDA &&
                         !hybridExperts;
@@ -117,7 +120,7 @@ namespace fastllm {
             // dense submission, before the ordinary TP reduction.
             auto &previous = graphState->hybridBoundaries[layer - 1];
             if (previous.moe.result.peerOutput)
-                FastllmCudaAddTo(previous.output, *previous.moe.result.peerOutput, 1.0f);
+                Q4CudaAddTo(previous.output, *previous.moe.result.peerOutput, 1.0f);
             if (previous.moe.result.sharedDeferred)
                 AddTo(previous.output, previous.moe.result.sharedOutput);
             model.ThreadTpAllReduce(previous.output);
@@ -140,7 +143,7 @@ namespace fastllm {
         if (model.IsLinearAttentionLayer(layer)) {
             model.RunLinearAttention(layer, input, pastKeyValues[layer].first, pastKeyValues[layer].second,
                                      output, verificationCapture, mtpTargetGraph);
-            if (FastllmCudaGetThreadError())
+            if (Q4CudaGetThreadError())
                 return;
         } else if (hybridEagerAttention) {
             // Padding the dense KV length changes GEMM reduction shapes.
@@ -153,7 +156,7 @@ namespace fastllm {
                 verificationCapture ? &verificationCapture->qsaRawKeys[layer] : nullptr);
         } else if (!runFullAttentionGraph(layer, input, pastKeyValues[layer].first,
                                           pastKeyValues[layer].second, output)) {
-            FastllmCudaSetThreadError();
+            Q4CudaSetThreadError();
             return;
         }
         const std::string mlpHyperPrefix =
@@ -169,7 +172,7 @@ namespace fastllm {
     void Qwen4ExpModel::DecodeGraphExecution::RunHybridFinalBody() {
         auto &last = graphState->hybridBoundaries[graphEndLayer - 1];
         if (last.moe.result.peerOutput)
-            FastllmCudaAddTo(last.output, *last.moe.result.peerOutput, 1.0f);
+            Q4CudaAddTo(last.output, *last.moe.result.peerOutput, 1.0f);
         if (last.moe.result.sharedDeferred)
             AddTo(last.output, last.moe.result.sharedOutput);
         model.ThreadTpAllReduce(last.output);
@@ -216,7 +219,7 @@ namespace fastllm {
                     if (boundary.moe.result.sharedDeferred) return false;
                     residentKeys.push_back(8 * joinedKeyOffset + layer);
                 }
-            } else if (auto *current = FastllmCudaNativeMoeGraphOwner(weights.data(), weights.size(), graphSequence)) {
+            } else if (auto *current = Q4CudaNativeMoeGraphOwner(weights.data(), weights.size(), graphSequence)) {
                 if (!boundary.moe.result.sharedDeferred || boundary.output.dataType != FLOAT32 ||
                     (owner && current != owner)) return false;
                 owner = current;
@@ -247,7 +250,7 @@ namespace fastllm {
         auto &full = graphState->hybridFullGraphs[fullVariant];
         if (full.disabled) return false;
         if (!full.graph) {
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSyncCurrentThreadStream();
             std::vector<const void *> children;
             std::vector<void *> handles;
             bool ok = true;
@@ -274,10 +277,10 @@ namespace fastllm {
                 const auto shape = boundary.output.dims;
                 const void *storage = boundary.output.cudaData;
                 void *child = nullptr;
-                void *handle = FastllmCudaCreateNativeMoeFullGraph(input, boundary.moe.index,
+                void *handle = Q4CudaCreateNativeMoeFullGraph(input, boundary.moe.index,
                     boundary.moe.score, boundary.output, model.weights[layer].data(), model.weights[layer].size(),
                     layer, graphState->segments[sharedKeys[index]].graph, &child);
-                AssertInFastLLM(storage == boundary.output.cudaData,
+                Q4Check(storage == boundary.output.cudaData,
                     "Qwen4 full hybrid graph replaced a captured MoE output");
                 boundary.output.Reshape(shape);
                 if (handle) handles.push_back(handle);
@@ -286,20 +289,20 @@ namespace fastllm {
             }
             children.push_back(graphState->segments[finalKey].graph);
             if (ok) ok = full.graph.Compose(children, std::move(handles));
-            else for (void *handle : handles) FastllmCudaReleaseNativeMoeFullGraph(handle);
+            else for (void *handle : handles) Q4CudaReleaseNativeMoeFullGraph(handle);
             if (!ok) {
                 full.disabled = true;
-                FastllmCudaClearThreadError(); FastllmCudaClearGraphError();
-                std::fprintf(stderr, "[Fastllm] Qwen4 hybrid full graph unavailable for layers %d..%d.\n",
+                Q4CudaClearThreadError(); Q4CudaClearGraphError();
+                std::fprintf(stderr, "[fastq4] Qwen4 hybrid full graph unavailable for layers %d..%d.\n",
                     graphStartLayer, graphEndLayer);
                 return false;
             }
-            std::fprintf(stderr, "[Fastllm] Qwen4 hybrid full graph ready: cuda:%d layers %d..%d rows=%d remainder=%d "
+            std::fprintf(stderr, "[fastq4] Qwen4 hybrid full graph ready: cuda:%d layers %d..%d rows=%d remainder=%d "
                 "resident=%d staged=%d.\n", device, graphStartLayer, graphEndLayer, graphSequence,
                 wholeGraphRemainder, residentLayers, stagedLayers);
         }
         if (graphState->hostExperts) graphState->hostExperts->WakeForReplay();
-        AssertInFastLLM(full.graph.Launch(), "Qwen4 hybrid full graph replay failed");
+        Q4Check(full.graph.Launch(), "Qwen4 hybrid full graph replay failed");
         if (graphState->hostExperts) graphState->hostExperts->Finish();
         return true;
     }
@@ -364,14 +367,14 @@ namespace fastllm {
                     sharedGraph();
                     boundary.moe.result.sharedOutput.Reshape(boundary.input.dims);
                     boundary.moe.result.sharedDeferred = true;
-                    AssertInFastLLM(graphState->hostExperts->Launch(layer), "NVFP4 expert graph launch failed");
+                    Q4Check(graphState->hostExperts->Launch(layer), "NVFP4 expert graph launch failed");
                     continue;
                 }
                 // Keep the fallback join and shared-output type stable until
                 // graph-state reset. No downstream segment has seen this
                 // layer's output yet, even if Prepare allocated it.
                 boundary.stagingUnavailable = true;
-                FastllmCudaClearLastError();
+                Q4CudaClearLastError();
                 boundary.output.FreeSpace();
             }
             const bool remoteResident = model.threadTpRank < 0 && Qwen4RemoteResidentExpert(weights, device);
@@ -389,7 +392,7 @@ namespace fastllm {
                     captureResident ? std::function<void()>([] {}) : std::function<void()>(sharedGraph));
                 // EP writes directly into this stable boundary. Resident
                 // experts retain their established result conversion/copy.
-                AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(boundary.output, moeOutput, device) &&
+                Q4Check(Qwen4PrepareDecodeGraphTensor(boundary.output, moeOutput, device) &&
                                     (previous == nullptr || previous == boundary.output.cudaData),
                                 "Qwen4 hybrid MoE graph boundary changed storage.");
             };
@@ -400,7 +403,7 @@ namespace fastllm {
                 const int residentKey = 8 * joinedKeyOffset + layer;
                 runCapturedSegment(residentKey, runMoe);
                 if (remoteResident && !boundary.remoteGraphReported && graphState->segments[residentKey].captured) {
-                    std::fprintf(stderr, "[Fastllm] Qwen4 remote expert graph ready: cuda:%d -> cuda:%d layer=%d rows=%d.\n",
+                    std::fprintf(stderr, "[fastq4] Qwen4 remote expert graph ready: cuda:%d -> cuda:%d layer=%d rows=%d.\n",
                         device, weights[2]->dataDeviceIds.front(), layer, graphSequence);
                     boundary.remoteGraphReported = true;
                 }
@@ -417,4 +420,4 @@ namespace fastllm {
         });
         if (graphState->hostExperts) graphState->hostExperts->Finish();
     }
-} // namespace fastllm
+} // namespace q4core

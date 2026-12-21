@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
     inline constexpr int QsaScoreTileElements = (48 << 20) / sizeof(float);
 
     // Sparse attention can stage V at the aligned end of the float arena.

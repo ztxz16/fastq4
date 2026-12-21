@@ -2,7 +2,7 @@
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
-namespace fastllm {
+namespace q4core {
 #ifdef __AVX2__
     static inline __m256 FP8E4M3ToFloat_AVX2(__m128i bytes) {
         const __m256i words = _mm256_cvtepu8_epi32(bytes);

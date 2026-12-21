@@ -1,7 +1,7 @@
-#ifndef FASTLLM_CUDA_CHUNKED_PREFILL_H
-#define FASTLLM_CUDA_CHUNKED_PREFILL_H
+#ifndef FASTQ4_CUDA_CHUNKED_PREFILL_H
+#define FASTQ4_CUDA_CHUNKED_PREFILL_H
 
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
 #include "executor.h"
 #include "utils/persistent_worker_group.h"
 
@@ -11,7 +11,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace fastllm {
+namespace q4core {
     struct CudaPrefillStage {
         int device;
         int firstLayer;
@@ -29,7 +29,7 @@ namespace fastllm {
         for (const auto &entry : deviceMap) {
             if (entry.second <= 0) return false;
         }
-        const int deviceCount = FastllmCudaGetDeviceCount();
+        const int deviceCount = Q4CudaGetDeviceCount();
         std::set<int> seen;
         for (int layer = 0; layer < layers; ++layer) {
             const std::string name = SelectDeviceFromMap(deviceMap, layer + 1, layers);
@@ -66,7 +66,7 @@ namespace fastllm {
         void Run(const std::vector<int> &devices, int chunks,
                  DataType type, const std::vector<int> &maxShape,
                  const ForwardChunk &forward) {
-            const int deviceCount = FastllmCudaGetDeviceCount();
+            const int deviceCount = Q4CudaGetDeviceCount();
             if (devices.size() < 2 || chunks < 2 || maxShape.empty() ||
                 std::any_of(maxShape.begin(), maxShape.end(), [](int dim) { return dim <= 0; }) ||
                 std::any_of(devices.begin(), devices.end(),
@@ -76,16 +76,16 @@ namespace fastllm {
             }
             DeviceScope callerDevice;
             CheckCudaError();
-            FastllmCudaSetDevice(devices.front());
+            Q4CudaSetDevice(devices.front());
             // The legacy capability cache has process-wide lazy initialization.
             // Resolve it on the caller before any worker can access it.
             getCudaInfos();
             std::vector<std::array<std::unique_ptr<Slot>, 2>> slots(devices.size());
             for (int rank = 0; rank < (int)devices.size(); ++rank) {
-                FastllmCudaSetDevice(devices[rank]);
+                Q4CudaSetDevice(devices[rank]);
                 // Join earlier serial work, including lazy weight preparation,
                 // before transferring ownership to the persistent worker.
-                FastllmCudaSyncCurrentThreadStream();
+                Q4CudaSyncCurrentThreadStream();
                 for (auto &slot : slots[rank]) {
                     slot.reset(new Slot(devices[rank],
                         rank + 1 < (int)devices.size() ? devices[rank + 1] : -1));
@@ -107,7 +107,7 @@ namespace fastllm {
             workers.Run(devices, [&](int rank) {
                 const int device = devices[rank];
                 try {
-                    FastllmCudaClearThreadError();
+                    Q4CudaClearThreadError();
                     ExecutorScope executor(device);
                     const bool last = rank + 1 == (int)devices.size();
                     for (int chunk = 0; chunk < chunks; ++chunk) {
@@ -121,7 +121,7 @@ namespace fastllm {
                             if (cancelled) break;
                         }
                         if (!last && chunk >= 2) {
-                            FastllmCudaCurrentThreadStreamWaitEvent(slot.consumedEvent);
+                            Q4CudaCurrentThreadStreamWaitEvent(slot.consumedEvent);
                         }
                         if (rank > 0) {
                             Slot &source = *slots[rank - 1][chunk % 2];
@@ -132,14 +132,14 @@ namespace fastllm {
                                 });
                                 if (cancelled) break;
                             }
-                            FastllmCudaCurrentThreadStreamWaitEvent(source.readyEvent);
+                            Q4CudaCurrentThreadStreamWaitEvent(source.readyEvent);
                             slot.hidden.Resize(source.hidden.dims);
                             slot.hidden.Allocate(false);
                             CheckCudaError();
                             CopyActivation(source, slot);
                             // Release the source as soon as the copy completes;
                             // this rank computes from its own destination buffer.
-                            FastllmCudaEventRecordCurrentThread(source.consumedEvent);
+                            Q4CudaEventRecordCurrentThread(source.consumedEvent);
                             CheckCudaError();
                             {
                                 std::lock_guard<std::mutex> lock(mutex);
@@ -149,14 +149,14 @@ namespace fastllm {
                         }
                         forward(rank, chunk, slot.hidden);
                         CheckCudaError();
-                        AssertInFastLLM(!slot.hidden.isFake && !slot.hidden.cudaDataBorrowed &&
+                        Q4Check(!slot.hidden.isFake && !slot.hidden.cudaDataBorrowed &&
                             slot.hidden.dataType == type &&
                             slot.hidden.dataDevice == DataDevice::CUDA &&
                             slot.hidden.dataDeviceIds == std::vector<int>({device}) &&
                             slot.hidden.GetBytes() <= slot.capacity,
                             "CUDA prefill callback changed activation placement or capacity.");
                         if (!last) {
-                            FastllmCudaEventRecordCurrentThread(slot.readyEvent);
+                            Q4CudaEventRecordCurrentThread(slot.readyEvent);
                             CheckCudaError();
                             {
                                 std::lock_guard<std::mutex> lock(mutex);
@@ -167,7 +167,7 @@ namespace fastllm {
                     }
                     // Buffer/state ownership returns to the caller only after
                     // every worker stream is drained, including the final chunk.
-                    FastllmCudaSyncCurrentThreadStream();
+                    Q4CudaSyncCurrentThreadStream();
                     CheckCudaError();
                 } catch (...) {
                     {
@@ -178,8 +178,8 @@ namespace fastllm {
                     // All waits reference events already recorded by a peer;
                     // cancellation never leaves a wait on an unrecorded event.
                     try {
-                        FastllmCudaSetDevice(device);
-                        FastllmCudaSyncCurrentThreadStream();
+                        Q4CudaSetDevice(device);
+                        Q4CudaSyncCurrentThreadStream();
                     } catch (...) {}
                     throw;
                 }
@@ -191,20 +191,20 @@ namespace fastllm {
 
     private:
         static void CheckCudaError() {
-            if (FastllmCudaGetThreadError()) {
+            if (Q4CudaGetThreadError()) {
                 throw std::runtime_error("CUDA error in chunked prefill pipeline.");
             }
         }
 
         struct DeviceScope {
-            int previous = FastllmCudaGetDevice();
-            ~DeviceScope() { FastllmCudaSetDevice(previous); }
+            int previous = Q4CudaGetDevice();
+            ~DeviceScope() { Q4CudaSetDevice(previous); }
         };
 
         struct ExecutorScope {
-            void *previous = GetExecutor();
+            Executor *previous = GetExecutor();
             explicit ExecutorScope(int device) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 static thread_local std::unique_ptr<Executor> executor(new Executor());
                 executor->SetFirstDevice("cuda:" + std::to_string(device));
                 executor->ClearProfiler();
@@ -224,58 +224,58 @@ namespace fastllm {
 
             Slot(int device, int consumer) : device(device), consumer(consumer) {
                 if (consumer >= 0) {
-                    readyEvent = FastllmCudaEventCreate();
+                    readyEvent = Q4CudaEventCreate();
                     CheckCudaError();
                     DeviceScope restore;
-                    FastllmCudaSetDevice(consumer);
+                    Q4CudaSetDevice(consumer);
                     try {
-                        consumedEvent = FastllmCudaEventCreate();
+                        consumedEvent = Q4CudaEventCreate();
                         CheckCudaError();
                     } catch (...) {
-                        FastllmCudaEventDestroy(readyEvent);
+                        Q4CudaEventDestroy(readyEvent);
                         throw;
                     }
                 }
             }
             ~Slot() {
                 DeviceScope restore;
-                FastllmCudaSetDevice(device);
-                if (readyEvent) FastllmCudaEventDestroy(readyEvent);
+                Q4CudaSetDevice(device);
+                if (readyEvent) Q4CudaEventDestroy(readyEvent);
                 hidden.FreeSpace();
                 if (consumedEvent) {
-                    FastllmCudaSetDevice(consumer);
-                    FastllmCudaEventDestroy(consumedEvent);
+                    Q4CudaSetDevice(consumer);
+                    Q4CudaEventDestroy(consumedEvent);
                 }
-                if (pinned) FastllmCudaHostFree(pinned);
+                if (pinned) Q4CudaHostFree(pinned);
             }
         };
 
         static void CopyActivation(Slot &source, Slot &destination) {
             const size_t bytes = source.hidden.GetBytes();
-            AssertInFastLLM(bytes <= destination.capacity,
+            Q4Check(bytes <= destination.capacity,
                            "CUDA prefill activation exceeds the allocated slot.");
-            if (source.usePeerCopy && FastllmCudaMemcpyPeerAsyncCurrentThread(destination.device, destination.hidden.cudaData,
+            if (source.usePeerCopy && Q4CudaMemcpyPeerAsyncCurrentThread(destination.device, destination.hidden.cudaData,
                     source.device, source.hidden.cudaData, bytes)) return;
             source.usePeerCopy = false;
 
             // Reuse the existing pinned-host transfer APIs on systems without
             // peer copies. The source event also orders this thread's source-
             // device stream; the producer's compute stream is never modified.
-            if (!source.pinned) source.pinned = FastllmCudaHostMalloc(source.capacity);
+            if (!source.pinned) source.pinned = Q4CudaHostMalloc(source.capacity);
             CheckCudaError();
             if (!source.pinned) throw std::bad_alloc();
             {
                 DeviceScope restore;
-                FastllmCudaSetDevice(source.device);
-                FastllmCudaCurrentThreadStreamWaitEvent(source.readyEvent);
-                if (!FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(
+                Q4CudaSetDevice(source.device);
+                Q4CudaCurrentThreadStreamWaitEvent(source.readyEvent);
+                if (!Q4CudaCopyFromDeviceToHostAsyncCurrentThread(
                         source.pinned, source.hidden.cudaData, bytes)) {
                     throw std::runtime_error("CUDA prefill device-to-host copy failed.");
                 }
-                FastllmCudaSyncCurrentThreadStream();
+                Q4CudaSyncCurrentThreadStream();
                 CheckCudaError();
             }
-            if (!FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
+            if (!Q4CudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
                     destination.hidden.cudaData, source.pinned, bytes)) {
                 throw std::runtime_error("CUDA prefill host-to-device copy failed.");
             }

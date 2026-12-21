@@ -1,15 +1,15 @@
-// Included by fastllm-linear-fp16.cu to share its projection and conversion primitives.
-namespace fastllm::qwen4 {
+// Included by linear-fp16.cu to share its projection and conversion primitives.
+namespace q4core::qwen4 {
 namespace {
 static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data &down,
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection,
                  const Data *scales, const Data *affine) {
-    const int arch = FastllmCudaRuntimeArch();
+    const int arch = Q4CudaRuntimeArch();
     const auto &devices = normalized.dataDeviceIds;
     const bool packedUp = up.dataType == DATA_GGUF_FORMAT && up.ggmlType == GGML_TYPE_Q8_0 &&
         arch == 75 && scales && up.dataDevice == CUDA && up.dataDeviceIds == devices &&
-        !up.multiDeviceData && GetSm75HcKind(up.cudaData, FastllmCudaGetDevice()) == Sm75HcKind::Up8192x256;
-    if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
+        !up.multiDeviceData && GetSm75HcKind(up.cudaData, Q4CudaGetDevice()) == Sm75HcKind::Up8192x256;
+    if (devices.size() != 1 || devices.front() != Q4CudaGetDevice() ||
         (mixedType != FLOAT32 && mixedType != FLOAT16) || groups <= 0 || !DenseOn(normalized, devices) || normalized.dataType != FLOAT32 ||
         !DenseOn(down, devices) || !DenseOn(inject, devices) ||
         down.dataType != FLOAT16 || inject.dataType != FLOAT16 ||
@@ -49,19 +49,19 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
             (width & 7) != 0 || (!tcReady && (count > 8 || width > 8192)) || (rank & 7) != 0) return false;
         auto dims = normalized.dims;
         dims.back() = groups;
-        if (!PrepareOutput(injection, FLOAT32, dims, FastllmCudaGetDevice())) return false;
+        if (!PrepareOutput(injection, FLOAT32, dims, Q4CudaGetDevice())) return false;
         dims.back() = width / groups;
-        if (!PrepareOutput(mixed, mixedType, dims, FastllmCudaGetDevice())) return false;
+        if (!PrepareOutput(mixed, mixedType, dims, Q4CudaGetDevice())) return false;
 
         Data lowRank;
         auto lrDims = normalized.dims;
         lrDims.back() = rank;
         // The SM75 tensor-core down projection produces FP32 activations.
         const DataType lrType = tcReady && arch >= 80 ? FLOAT16 : FLOAT32;
-        if (!PrepareOutput(lowRank, lrType, lrDims, FastllmCudaGetDevice())) return false;
-        AssertInFastLLM(Qwen4HyperProjectReference(source, down, inject, lowRank, injection, groups),
+        if (!PrepareOutput(lowRank, lrType, lrDims, Q4CudaGetDevice())) return false;
+        Q4Check(Qwen4HyperProjectReference(source, down, inject, lowRank, injection, groups),
                         "Qwen HC decode projection failed");
-        AssertInFastLLM(Qwen4RunProjectedMix(nullptr, nullptr, normalized, lowRank, up, mixed, groups),
+        Q4Check(Qwen4RunProjectedMix(nullptr, nullptr, normalized, lowRank, up, mixed, groups),
                         "Qwen HC decode mix failed");
         return true;
     }
@@ -71,7 +71,7 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
 #else
     const int rows = int(count);
     auto allocate = [&](Data &output, DataType type, std::vector<int> shape) {
-        AssertInFastLLM(PrepareOutput(output, type, shape, FastllmCudaGetDevice()),
+        Q4Check(PrepareOutput(output, type, shape, Q4CudaGetDevice()),
                         "Qwen HC output allocation failed.");
     };
     auto dims = normalized.dims;
@@ -84,13 +84,13 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     // Overlap independent projections without padding the 256-column GEMM.
     const bool parallel = arch == 75 && scales && rows >= 512 && width == 8192 && rank == 256;
     HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, parallel};
-    AssertInFastLLM(RunHyperProject(&operation, 3), "Qwen HC down/injection projection failed.");
+    Q4Check(RunHyperProject(&operation, 3), "Qwen HC down/injection projection failed.");
     if (arch == 75 && scales && TrySm75UpMix(normalized, *scales, *affine, lowRank, up, mixed))
         return true;
     if (packedUp) {
         Data scratch;
         auto *u = HyperPrefillWeight(up, scratch, devices.front());
-        AssertInFastLLM(u && Qwen4RunProjectedMix(scales, affine, normalized, lowRank, *u, mixed, groups),
+        Q4Check(u && Qwen4RunProjectedMix(scales, affine, normalized, lowRank, *u, mixed, groups),
                         "Qwen HC Q8 up projection fallback failed.");
         return true;
     }
@@ -108,12 +108,12 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
             view(scaleTile, *scales, groups);
             view(lowTile, lowRank, rank);
             view(outTile, mixed, width / groups);
-            AssertInFastLLM(Qwen4RunProjectedMix(&scaleTile, affine, residualTile, lowTile, up, outTile, groups),
+            Q4Check(Qwen4RunProjectedMix(&scaleTile, affine, residualTile, lowTile, up, outTile, groups),
                             "Qwen HC tiled up projection or grouped residual mix failed.");
         }
         return true;
     }
-    AssertInFastLLM(Qwen4RunProjectedMix(scales, affine, normalized, lowRank, up, mixed, groups),
+    Q4Check(Qwen4RunProjectedMix(scales, affine, normalized, lowRank, up, mixed, groups),
                     "Qwen HC up projection or grouped residual mix failed.");
     return true;
 #endif
@@ -125,7 +125,7 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
     if (TryPackedHyperMix(normalized, down, up, &inject, groups, mixedType, mixed, &injection)) return true;
     if (normalized.dims.empty() || normalized.dims.back() <= 0) return false;
     const auto rows = normalized.Count(0) / normalized.dims.back();
-    const int arch = FastllmCudaRuntimeArch();
+    const int arch = Q4CudaRuntimeArch();
     const uint64_t tcMaxN = (arch == 75) ? 32ULL : (uint64_t)HyperProjectTcMaxN();
     return (independentDecode || (halfNormalized ? (arch >= 80 ? (rows >= 2) : (arch == 70 ? (rows >= 8) : (rows >= 32))) : (rows <= tcMaxN))) &&
         RunHyperMix(normalized, halfNormalized, down, inject, up, groups, mixedType, mixed, injection, nullptr, nullptr);
@@ -135,15 +135,15 @@ bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Dat
                          Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection, DataType mixedType) {
     if (down.dataType == DATA_GGUF_FORMAT && up.dataType == DATA_GGUF_FORMAT &&
         down.ggmlType == GGML_TYPE_Q8_0 && up.ggmlType == GGML_TYPE_Q8_0 &&
-        inject.dataType == FLOAT16 && FastllmCudaRuntimeArch() == 75) {
-        const int device = FastllmCudaGetDevice();
+        inject.dataType == FLOAT16 && Q4CudaRuntimeArch() == 75) {
+        const int device = Q4CudaGetDevice();
         Data wd, wu;
         auto *d = HyperPrefillWeight(down, wd, device);
         auto *u = GetSm75HcKind(up.cudaData, device) == Sm75HcKind::Up8192x256
             ? &up : HyperPrefillWeight(up, wu, device);
         // A factored norm contains scales, not a dense activation. Neither the
         // scales nor the repacked weights can be used by generic GGUF Linear.
-        AssertInFastLLM(d && u && RunHyperMix(residual, &projection, *d, inject, *u, groups, mixedType,
+        Q4Check(d && u && RunHyperMix(residual, &projection, *d, inject, *u, groups, mixedType,
                                              mixed, injection, &scales, &affine),
                         "Qwen HC Q8 factored projection failed.");
         return true;

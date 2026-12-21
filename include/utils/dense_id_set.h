@@ -1,5 +1,5 @@
-#ifndef FASTLLM_DENSE_ID_SET_H
-#define FASTLLM_DENSE_ID_SET_H
+#ifndef FASTQ4_DENSE_ID_SET_H
+#define FASTQ4_DENSE_ID_SET_H
 
 #include <algorithm>
 #include <cassert>
@@ -7,7 +7,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
     // Repeated, short-lived sets over a bounded dense ID space. Clearing normally
     // costs O(1), and inserts never allocate a node. Not shared between threads.
     template<class Stamp = uint32_t> class DenseIdSet {

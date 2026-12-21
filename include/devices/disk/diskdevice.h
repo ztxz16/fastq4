@@ -1,13 +1,12 @@
-#ifndef FASTLLM_DISKDEVICE_H
-#define FASTLLM_DISKDEVICE_H
+#ifndef FASTQ4_DISKDEVICE_H
+#define FASTQ4_DISKDEVICE_H
 
 #include "device.h"
 #include "devices/cpu/cpudevice.h"
-#include "devices/cpu/kimi_k3_ops.h"
 #include <future>
 #include <stdexcept>
 
-namespace fastllm {
+namespace q4core {
     // The scheduler can discard a failed forward without closing the model.
     class DiskEmbeddingReadError : public std::runtime_error {
     public:
@@ -138,18 +137,14 @@ namespace fastllm {
         bool Launch(const std::function<bool()> &launch);
     };
 
-    class DiskDevice : BaseDevice {
+    class DiskDevice : public BaseDevice {
     public:
         DiskDevice();
 
-        bool Malloc(void **ret, size_t size);
-        bool Free(void *ret);
 
-        bool CopyDataToCPU(void *dst, void *src, size_t size);
-        bool CopyDataFromCPU(void *dst, void *src, size_t size);
     };
 
-    class DiskMergeMOE : CpuMergeMOE {
+    class DiskMergeMOE : public CpuMergeMOE {
         enum class CachedMode { Cpu, GpuPrefill, GpuDecode };
         bool RunCached(const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams,
                        CachedMode mode = CachedMode::Cpu);
@@ -166,27 +161,17 @@ namespace fastllm {
                               std::vector<Data *> &weights,
                               const std::function<void()> &sharedExpert = {});
 
-        bool CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
-        void Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
-    };
-
-    class DiskKimiK3RoutedExpertsOp : public CpuKimiK3RoutedExpertsOp {
-    public:
-        bool CanRun(const std::string &opType, const DataDict &datas,
-                    const FloatDict &floatParams,
-                    const IntDict &intParams) override;
-        void Run(const std::string &opType, const DataDict &datas,
-                 const FloatDict &floatParams,
-                 const IntDict &intParams) override;
+        bool CanRun(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
+        void Run(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
     };
 
     class DiskLinearOp : public BaseOperator {
     public:
-        void Reshape(const std::string &opType, const DataDict &datas,
+        void Reshape(Op opType, const DataDict &datas,
                      const FloatDict &floatParams, const IntDict &intParams) override;
-        bool CanRun(const std::string &opType, const DataDict &datas,
+        bool CanRun(Op opType, const DataDict &datas,
                     const FloatDict &floatParams, const IntDict &intParams) override;
-        void Run(const std::string &opType, const DataDict &datas,
+        void Run(Op opType, const DataDict &datas,
                  const FloatDict &floatParams, const IntDict &intParams) override;
     };
 
@@ -194,11 +179,11 @@ namespace fastllm {
     public:
         explicit DiskEmbeddingOp(bool direct) : direct(direct) {}
 
-        void Reshape(const std::string &opType, const DataDict &datas,
+        void Reshape(Op opType, const DataDict &datas,
                      const FloatDict &floatParams, const IntDict &intParams) override;
-        bool CanRun(const std::string &opType, const DataDict &datas,
+        bool CanRun(Op opType, const DataDict &datas,
                     const FloatDict &floatParams, const IntDict &intParams) override;
-        void Run(const std::string &opType, const DataDict &datas,
+        void Run(Op opType, const DataDict &datas,
                  const FloatDict &floatParams, const IntDict &intParams) override;
 
     private:

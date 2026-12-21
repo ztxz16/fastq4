@@ -4,7 +4,7 @@
 #include <cmath>
 #include <limits>
 
-namespace fastllm::cuda::low_latency {
+namespace q4core::cuda::low_latency {
 namespace {
 bool Span(int64_t rows, int64_t width, int64_t stride, size_t unit, size_t &bytes) {
     if (rows < 1 || width < 1 || stride < width) return false;
@@ -133,4 +133,4 @@ cudaError_t RunNormLinear(const NormLinearPlan &p, const NormLinearBindings &b, 
     return cudaLaunchKernel(p.kernel_, dim3(p.blocks_,(s.rows+p.tile_-1)/p.tile_), dim3(256),
                             args,p.shared_,stream);
 }
-} // namespace fastllm::cuda::low_latency
+} // namespace q4core::cuda::low_latency

@@ -1,8 +1,8 @@
 #include "numa.h"
 #include "numaif.h"
-#include "fastllm.h"
+#include "core/operators.h"
 
-namespace fastllm {
+namespace q4core {
     struct MachineNumaInfo {
         int numaCnt = 1;
         int threads = -1;

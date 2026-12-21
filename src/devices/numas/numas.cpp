@@ -1,4 +1,7 @@
 // Include kernel policy flags before older numaif.h defines policy-name macros.
+#include "core/runtime.h"
+#include "core/environment.h"
+#include "devices/cpu/alivethreadpool.h"
 #include <linux/mempolicy.h>
 #include "numas.h"
 #include <fstream>
@@ -8,9 +11,9 @@
 #include <mutex>
 #include <sys/mman.h>
 #include <unordered_map>
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
 
-namespace fastllm {
+namespace q4core {
     static bool ReadSysfsInt(const std::string &path, int &value) {
         std::ifstream input(path);
         input >> value;
@@ -140,7 +143,7 @@ namespace fastllm {
                     nodes.push_back(firstMemoryNode);
                     cpus.push_back(allowedCpus);
                 }
-                const char *value = std::getenv("FT_NUMAS");
+                const char *value = ::q4core::Environment("FT_NUMAS");
                 const int requested = value ? std::atoi(value) : 0;
                 if (requested > 0 && requested < (int)nodes.size()) {
                     nodes.resize(requested);
@@ -316,13 +319,13 @@ namespace fastllm {
     void* allocate_pinned_numa(size_t size, int node) {
         void *ptr = allocate_aligned_numa(size, node);
         if (ptr) {
-            FastllmCudaHostRegister(ptr, size);
+            Q4CudaHostRegister(ptr, size);
         }
         return ptr;
     }
 
     void free_pinned_numa(void *ptr, size_t size) {
-        FastllmCudaHostUnregister(ptr);
+        Q4CudaHostUnregister(ptr);
         free_aligned_numa(ptr, size);
     }
 
@@ -376,10 +379,10 @@ namespace fastllm {
         int defaultThreads = 0;
         for (const auto &cpus : cpuIds)
             defaultThreads += std::max(1, (int)cpus.size() / 2 - 2);
-        const char *ftThreads = std::getenv("FT_THREADS");
+        const char *ftThreads = ::q4core::Environment("FT_THREADS");
         const int requested = ftThreads ? std::atoi(ftThreads) : 0;
         threads = requested > 0 ? requested :
-            GetFastllmEnv().numaThreads > 0 ? numaCnt * GetFastllmEnv().numaThreads : defaultThreads;
+            GetBackendOptions().numaThreads > 0 ? numaCnt * GetBackendOptions().numaThreads : defaultThreads;
         SetThreads(threads);
     }
 
@@ -395,7 +398,7 @@ namespace fastllm {
 
         for (int i = 0; i < this->numaCnt; i++) {
             std::vector<int> workerCpuIds = machineNumaInfo->cpuIds[i];
-            if (std::getenv("FASTLLM_NUMAS_DISABLE_LLC_SPREAD") == nullptr) {
+            if (::q4core::Environment("FASTQ4_NUMAS_DISABLE_LLC_SPREAD") == nullptr) {
                 workerCpuIds = SpreadCpusAcrossLastLevelCaches(workerCpuIds);
             }
             for (int j = 0; j < per; j++) {
@@ -408,7 +411,7 @@ namespace fastllm {
             }
         }
 
-        std::vector<fastllm::BindCPUOp*> ops;
+        std::vector<q4core::BindCPUOp*> ops;
         ops.resize(this->threads);
         for (int i = 0; i < this->numaCnt; i++) {
             for (int j = 0; j < this->numaToCpuDict[i].size(); j++) {

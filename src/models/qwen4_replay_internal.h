@@ -4,14 +4,16 @@
 #include "models/qwen4_prefill_capture.h"
 #include "qwen4_ple_history.h"
 #include "devices/cpu/alivethreadpool.h"
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/qwen4_ops.cuh"
+#include "devices/cuda/gdn_api.cuh"
 #include "gguf.h"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include "../../app/replay.h"
 #include "devices/cuda/mapped-experts.h"
-#include "devices/cuda/fastllm-dflash-graph.h"
+#include "devices/cuda/dflash-graph.h"
 #include "devices/cuda/fastq4-verify.h"
 #include "devices/cuda/fastq4-state.h"
 #include "utils/dflash_sampling.h"
@@ -23,7 +25,7 @@ cudaError_t fastq4Filter(const float *, float *, int, const uint8_t *, int);
 cudaError_t fastq4Confidence(const float *, int, int *, float *);
 cudaError_t fastq4Greedy(const float *, int, void *, int *, const uint8_t *, int);
 
-namespace fastllm {
+namespace q4core {
 struct FastQ4Replay {
     using Model = Qwen4ExpModel;
     using Graph = Model::BatchGraph;
@@ -87,7 +89,7 @@ struct FastQ4Replay {
     void saveTail(bool save);
     void propose(int count);
     struct Verification : Binding {
-        std::vector<FastllmCudaQwen4LinearUpdate> updates;
+        std::vector<Q4CudaQwen4LinearUpdate> updates;
         Data entries;
         fastq4::VerifyLayout layout{};
         void *residual = nullptr, *historyIn = nullptr, *historyIds = nullptr;
@@ -135,7 +137,7 @@ struct FastQ4Replay {
     void prepareFlashSampling(const std::vector<int> &prompt);
     using Candidates = fastq4::VerifyCandidates;
     Candidates *hostCandidates = nullptr;
-    FastllmDFlashKvView caches[5]{};
+    Q4DFlashKvView caches[5]{};
     void prepareFlash(Model::RequestState &state);
     void appendFlash(Data &projected, int start, int n);
     static float uniformDraw();
@@ -151,7 +153,7 @@ struct FastQ4Replay {
     };
     struct Input {
         Sampling sampling;
-        int32_t token, history[2], packet[1 + FastllmQwen4PagedDecodeMeta::words], answer;
+        int32_t token, history[2], packet[1 + Q4Qwen4PagedDecodeMeta::words], answer;
     };
     Input *host = nullptr;
     int *device = nullptr;
@@ -212,7 +214,7 @@ struct FastQ4Replay {
         }
         ~Window() {
             if (exec) cudaGraphExecDestroy(exec);
-            if (!pins.empty()) FastllmCudaGraphMemoryPoolRelease(pins);
+            if (!pins.empty()) Q4CudaGraphMemoryPoolRelease(pins);
         }
     };
     struct ReadTask final : MultiThreadBaseOp {
@@ -249,4 +251,4 @@ struct FastQ4Replay {
     void prefill(const std::vector<int> &ids, const Window &w);
 };
 
-} // namespace fastllm
+} // namespace q4core

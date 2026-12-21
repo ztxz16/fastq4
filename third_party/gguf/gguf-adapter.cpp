@@ -1,14 +1,15 @@
+#include "model_runtime.h"
 #include "gguf.h"
 #include "executor.h"
 #include <climits>
 
-namespace fastllm {
-    void RestoreQwenGGUFVisionPatch(basellm &model, const std::string &prefix) {
+namespace q4core {
+    void RestoreQwenGGUFVisionPatch(ModelRuntime &model, const std::string &prefix) {
         const std::string name = prefix + "patch_embed.proj.weight";
         auto &weights = model.weight.weight;
         auto a = weights.find(name + ".gguf_part0"), b = weights.find(name + ".gguf_part1");
         if (a == weights.end() && b == weights.end()) return;
-        AssertInFastLLM(a != weights.end() && b != weights.end() &&
+        Q4Check(a != weights.end() && b != weights.end() &&
                         a->second.dataType == b->second.dataType && a->second.dims == b->second.dims &&
                         a->second.dims.size() == 4, "Incompatible Qwen GGUF temporal patch slices.");
         Data &first = a->second, &second = b->second;
@@ -27,27 +28,27 @@ namespace fastllm {
         model.MoveSpecialWeightToCudaIfNeeded(name, out);
     }
 
-    void ConfigureQwen4GGUFVision(basellm &model, const std::string &path, int hiddenSize) {
+    void ConfigureQwen4GGUFVision(ModelRuntime &model, const std::string &path, int hiddenSize) {
         json11::Json metadata;
         ReadGGUFMetaData(path, metadata);
         const auto &params = metadata["params"];
-        AssertInFastLLM(params["general.architecture"].string_value() == "clip" &&
+        Q4Check(params["general.architecture"].string_value() == "clip" &&
                         params["clip.projector_type"].string_value() == "qwen3vl_merger" &&
                         params["clip.vision.projection_dim"].int_value() == hiddenSize,
                         "Expected a Qwen vision merger matching the target hidden size.");
         for (const auto &enabled : params["clip.vision.is_deepstack_layers"].array_items())
-            AssertInFastLLM(!enabled.bool_value() && enabled.int_value() == 0, "Qwen4 deepstack vision is unsupported.");
+            Q4Check(!enabled.bool_value() && enabled.int_value() == 0, "Qwen4 deepstack vision is unsupported.");
         for (const auto &field : {std::pair<const char *, const char *>{"depth", "block_count"},
                                   {"hidden_size", "embedding_length"}, {"intermediate_size", "feed_forward_length"},
                                   {"num_heads", "attention.head_count"}, {"out_hidden_size", "projection_dim"},
                                   {"patch_size", "patch_size"}, {"spatial_merge_size", "spatial_merge_size"}}) {
             const int value = params[std::string("clip.vision.") + field.second].int_value();
-            AssertInFastLLM(value > 0, std::string("Invalid projector field: ") + field.second);
+            Q4Check(value > 0, std::string("Invalid projector field: ") + field.second);
             model.weight.AddDict(std::string("vision_config.") + field.first, std::to_string(value));
         }
         const int patch = params["clip.vision.patch_size"].int_value();
         const int pixels = params["clip.vision.image_size"].int_value();
-        AssertInFastLLM(pixels >= patch && pixels % patch == 0, "Invalid Qwen4 vision position grid.");
+        Q4Check(pixels >= patch && pixels % patch == 0, "Invalid Qwen4 vision position grid.");
         const int64_t grid = pixels / patch;
         model.weight.AddDict("vision_config.num_position_embeddings", std::to_string(grid * grid));
         for (const auto &entry : {std::pair<const char *, const char *>{"<|image_pad|>", "image_token_id"},
@@ -88,7 +89,7 @@ namespace fastllm {
             } else {
                 continue;
             }
-            AssertInFastLLM(rows > 0 && tail > 0 && columns > 0 && task.tensor.dims.size() == 2 &&
+            Q4Check(rows > 0 && tail > 0 && columns > 0 && task.tensor.dims.size() == 2 &&
                             task.tensor.ne[0] == columns && task.tensor.ne[1] == rows + tail,
                             "Invalid fused Qwen4 GGUF projection: " + task.tensor.name);
             auto setRows = [](ggml_tensor &t, int64_t n) {

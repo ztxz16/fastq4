@@ -8,7 +8,7 @@
 #include <mutex>
 #include <stdexcept>
 
-namespace fastllm {
+namespace q4core {
 class CudaWorkspaceExhausted : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;

@@ -6,9 +6,9 @@
 #include "devices/cuda/qwen4-hc-prefill-sm89.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
-#include "devices/cuda/fastllm-cuda-conv.cuh"
-#include "devices/cuda/fastllm-cuda-device-scope.h"
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda-conv.cuh"
+#include "devices/cuda/cuda-device-scope.h"
+#include "devices/cuda/cuda_common.cuh"
 #include "utils.h"
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -20,7 +20,7 @@
 #include <memory>
 #include <mutex>
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 namespace sm89_hc {
 
 constexpr int kHc = 4;
@@ -244,7 +244,7 @@ __global__ void SplitK4ReduceSiluVec4Kernel(
     const float4 p3 = LdCsF4(partials + size_t(vec4Count) * 3 + i);
     auto act = [](float v) -> half {
         const float h = __half2float(__float2half_rn(v));
-        return fastllm::cuda_conv::SiluHalfRZ(__fmul_rn(h, 0.25f));
+        return q4core::cuda_conv::SiluHalfRZ(__fmul_rn(h, 0.25f));
     };
     const half2 h0 = __halves2half2(act((p0.x + p1.x) + (p2.x + p3.x)),
                                     act((p0.y + p1.y) + (p2.y + p3.y)));
@@ -413,7 +413,7 @@ static const DownPlan *GetDownPlan(DeviceState &st, int rows, std::unique_ptr<Do
     const auto it = st.plans.find(rows);
     if (it != st.plans.end()) return it->second.get();
     // cuBLASLt plan selection belongs to the eager warmup pass.
-    if (FastllmCudaGraphIsCapturingFast()) return nullptr;
+    if (Q4CudaGraphIsCapturingFast()) return nullptr;
     if (!st.lt && cublasLtCreate(&st.lt) != CUBLAS_STATUS_SUCCESS) return nullptr;
     auto plan = std::make_unique<DownPlan>();
     if (!InitDownPlan(*plan, st.lt, rows)) return nullptr;
@@ -458,9 +458,9 @@ bool CanUseSm89HcPrefill(int rows, int fullWidth, int groups, int device) {
         return false;
     std::vector<int> devs{device};
     CudaDeviceScope guard(devs);
-    return FastllmCudaRuntimeArch() == 89 &&
+    return Q4CudaRuntimeArch() == 89 &&
            DecodeFusion::Current().hasLocalKernels() &&
-           (FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
+           (FastQ4FixedPrefillCapture() || !Q4CudaGraphIsCapturingFast()) &&
            Qwen4HasKernelImage<sm89_hc::UpMixKernel<true>, 89>();
 }
 
@@ -550,9 +550,9 @@ bool TrySm89HcPrefill(const Data &input, const Data *block, const Data *previous
     const size_t totalScratch = offWorkspace + kLtWorkspaceBytes;
 
     void *scratchRaw = nullptr;
-    if (FastllmCudaTryMalloc(&scratchRaw, totalScratch) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS || !scratchRaw)
+    if (Q4CudaTryMalloc(&scratchRaw, totalScratch) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS || !scratchRaw)
         return false;
-    std::unique_ptr<void, decltype(&FastllmCudaFree)> scratchGuard(scratchRaw, FastllmCudaFree);
+    std::unique_ptr<void, decltype(&Q4CudaFree)> scratchGuard(scratchRaw, Q4CudaFree);
 
     half *normH = static_cast<half *>(scratchRaw);
     half *lowRank = reinterpret_cast<half *>(static_cast<uint8_t *>(scratchRaw) + offLow);
@@ -609,7 +609,7 @@ bool TrySm89HcPrefill(const Data &input, const Data *block, const Data *previous
         const DownPlan &plan = *(cnt == kTileRows ? fullPlan : tailPlan);
         if (!RunDownBatchedSplitK4Silu(st.lt, plan, cnt, downWPtr, normH, lowRank,
                                       static_cast<uint8_t *>(scratchRaw) + offWorkspace, stream)) {
-            AssertInFastLLM(first == 0 && !hasBlock, "SM89 HC down cuBLASLt failed after residual update.");
+            Q4Check(first == 0 && !hasBlock, "SM89 HC down cuBLASLt failed after residual update.");
             return false;
         }
 
@@ -627,8 +627,8 @@ bool TrySm89HcPrefill(const Data &input, const Data *block, const Data *previous
                 mixedBase + size_t(first) * (kWidth / 2), cnt);
         }
     }
-    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "SM89 fused HC prefill kernel launch failed.");
+    Q4Check(cudaGetLastError() == cudaSuccess, "SM89 fused HC prefill kernel launch failed.");
     return true;
 }
 
-} // namespace fastllm::qwen4
+} // namespace q4core::qwen4

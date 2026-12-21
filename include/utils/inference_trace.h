@@ -3,6 +3,7 @@
 // Opt-in serving diagnostics. No model data or generated text is recorded.
 // Callers must gate construction with Enabled()/CurrentStep() so the disabled
 // path does not allocate records, read clocks, or submit CUDA timing events.
+#include "core/environment.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,7 +27,7 @@
 #include <vector>
 #include <unistd.h>
 
-namespace fastllm { namespace inference_trace {
+namespace q4core { namespace inference_trace {
 
 using Clock = std::chrono::steady_clock;
 inline double Milliseconds(Clock::time_point begin, Clock::time_point end) {
@@ -77,17 +78,17 @@ class Sink {
 public:
     std::atomic<unsigned long long> stepIds{0}, forwardIds{0};
     Sink() {
-        const char *path = std::getenv("FASTLLM_INFERENCE_TRACE");
+        const char *path = ::q4core::Environment("FASTQ4_INFERENCE_TRACE");
         if (!path || !*path) return;
         file = std::fopen(path, "a");
         if (!file) {
-            std::fprintf(stderr, "[Fastllm] Cannot open inference trace: %s\n", path);
+            std::fprintf(stderr, "[fastq4] Cannot open inference trace: %s\n", path);
             return;
         }
         std::setvbuf(file, nullptr, _IOFBF, 1 << 20);
         lastFlush = Clock::now();
         healthy.store(true);
-        std::fprintf(stderr, "[Fastllm] Inference trace enabled: %s\n", path);
+        std::fprintf(stderr, "[fastq4] Inference trace enabled: %s\n", path);
     }
     ~Sink() { if (file) std::fclose(file); }
     bool Enabled() const { return healthy.load(std::memory_order_relaxed); }
@@ -102,7 +103,7 @@ public:
         }
         if (!ok) {
             healthy.store(false, std::memory_order_relaxed);
-            std::fprintf(stderr, "[Fastllm] Inference trace write failed; logging disabled.\n");
+            std::fprintf(stderr, "[fastq4] Inference trace write failed; logging disabled.\n");
         }
     }
 };
@@ -114,7 +115,7 @@ inline bool Enabled() { return Output().Enabled(); }
 // descheduling / blocking. No CUDA calls or synchronization are introduced.
 inline unsigned DetailInterval() {
     static const unsigned interval = [] {
-        const char *value = std::getenv("FASTLLM_INFERENCE_TRACE_DETAIL_EVERY");
+        const char *value = ::q4core::Environment("FASTQ4_INFERENCE_TRACE_DETAIL_EVERY");
         if (!value || !*value) return 0u;
         unsigned parsed = 0;
         auto result = std::from_chars(value, value + std::strlen(value), parsed);
@@ -306,7 +307,7 @@ public:
             Output().Emit(out.str());
             PreviousStepEmitMs() = Milliseconds(end, Clock::now());
         } catch (...) {
-            std::fprintf(stderr, "[Fastllm] Failed to serialize inference step trace.\n");
+            std::fprintf(stderr, "[fastq4] Failed to serialize inference step trace.\n");
         }
     }
 };
@@ -379,10 +380,10 @@ public:
             out << "]}\n";
             Output().Emit(out.str());
         } catch (...) {
-            std::fprintf(stderr, "[Fastllm] Failed to serialize inference forward trace.\n");
+            std::fprintf(stderr, "[fastq4] Failed to serialize inference forward trace.\n");
         }
         step.forwardEmitMs += Milliseconds(end, Clock::now());
     }
 };
 
-}} // namespace fastllm::inference_trace
+}} // namespace q4core::inference_trace

@@ -1,6 +1,6 @@
 #include <cuda_runtime.h>
 
-extern "C" int FastllmCudaRuntimeArch() {
+extern "C" int Q4CudaRuntimeArch() {
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) return 0;
     // Arch is immutable. Avoid a CUDA property query in each decoder layer.

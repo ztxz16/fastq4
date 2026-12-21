@@ -1,7 +1,7 @@
 #pragma once
-#include "fastllm.h"
+#include "core/tensor.h"
 
-namespace fastllm {
+namespace q4core {
 bool CanUseResidentGdnPrompt(const Data &qkv, int keyHeads, int valueHeads,
                           int keyDim, int valueDim, int tokens);
 bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, const Data &decay,

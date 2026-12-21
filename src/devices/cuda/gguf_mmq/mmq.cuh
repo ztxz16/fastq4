@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "fastllm-gguf-mmq-common.cuh"
+#include "gguf-mmq-common.cuh"
 #include "vecdotq.cuh"
 #include "mma.cuh"
 #include "iqk_cuda_common.h"

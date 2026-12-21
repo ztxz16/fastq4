@@ -3,13 +3,16 @@
 //
 
 #define _USE_MATH_DEFINES
+#include "core/runtime.h"
+#include "core/environment.h"
+#include "core/pages.h"
+#include "devices/cpu/alivethreadpool.h"
 #include "devices/cpu/cpudevice.h"
 #include "exl3.h"
 #include "devices/cpu/deepseekv41-reference-math.h"
 #include "executor.h"
 #include "devices/numas/numasdevice.h"
 #include "devices/cpu/computeutils.h"
-#include "devices/cpu/kimi_k3_ops.h"
 
 #include <cstring>
 #include <cstdlib>
@@ -26,41 +29,41 @@
 #include "avxMath.h"
 #endif
 
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
 
 #include "utils.h"
 #include "gguf.h"
 
-namespace fastllm {
+namespace q4core {
     extern CPUInstructInfo cpuInstructInfo;
     void Float32ToBFloat16(float *float32, uint16_t *bfloat16, int len);
     void BFloat16ToFloat32(uint16_t *bfloat16, float *float32, int len);
     extern bool Float32ToBFloat16_AVX512BF16_RNE(float *float32, uint16_t *bfloat16, int len);
-    extern bool FastllmGemmBFloat16IQ4XS_AVX512BF16(
+    extern bool Q4GemmBFloat16IQ4XS_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end);
-    extern bool FastllmGemmBFloat16NVFP4Block16_AVX512BF16(
+    extern bool Q4GemmBFloat16NVFP4Block16_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end, bool planar);
-    extern bool FastllmGemmBFloat16NVFP4Block16E4M3Packed_AVX512BF16(
+    extern bool Q4GemmBFloat16NVFP4Block16E4M3Packed_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end);
-    extern bool FastllmGemmBFloat16NVFP4Block16E4M3Packed_AVX2(
+    extern bool Q4GemmBFloat16NVFP4Block16E4M3Packed_AVX2(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end);
-    extern bool FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16(
+    extern bool Q4GemmBFloat16NVFP4Block16E8M0_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end);
-    extern bool FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16(
+    extern bool Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end);
-    extern bool FastllmGemmBFloat16NVFP4Block16_AVX2(
+    extern bool Q4GemmBFloat16NVFP4Block16_AVX2(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end);
-    extern bool FastllmGemmFloat32NVFP4Block16_AVX512BF16(
+    extern bool Q4GemmFloat32NVFP4Block16_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end, bool planar);
-    extern bool FastllmGemmFloat32NVFP4Block16E8M0_AVX512BF16(
+    extern bool Q4GemmFloat32NVFP4Block16E8M0_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end);
 
@@ -324,7 +327,7 @@ namespace fastllm {
                 tasks.fp16.emplace_back(linearInput, (uint16_t*)weight.cpuData, linearOutput,
                                         inputColumns, outputRows, st, end);
             } else {
-                ErrorInFastLLM("Unsupported weight dtype in DeepSeek CPU MoE task.\n");
+                Q4Error("Unsupported weight dtype in DeepSeek CPU MoE task.\n");
             }
         }
     }
@@ -398,8 +401,8 @@ namespace fastllm {
             float swigluLimit, bool quantizeShared) {
         const int n = input.dims[0], dim = input.dims[1];
         if (n < 2 || n > 512 || dim%32 || output.dataType != DataType::BFLOAT16 ||
-            !cpuInstructInfo.hasAVX512BF16 || std::getenv("FASTLLM_DSV4_DISABLE_CPU_MOE_FAST") ||
-            std::getenv("FASTLLM_DSV41_DISABLE_BATCHED_MOE")) return false;
+            !cpuInstructInfo.hasAVX512BF16 || ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_MOE_FAST") ||
+            ::q4core::Environment("FASTQ4_DSV41_DISABLE_BATCHED_MOE")) return false;
         const bool shared = weights[0] != nullptr;
         const int selected = topk+int(shared), mid = weights[2]->dims[0]/2;
         if (mid%32) return false;
@@ -429,7 +432,7 @@ namespace fastllm {
         else Float32ToBFloat16((float *)input.cpuData,original.data(),original.size());
         // Small prompts cost less than the additional thread-pool round trips.
         const bool parallelRows = n >= 256 && !V41ReferenceMathEnabled() &&
-            std::getenv("FASTLLM_DSV41_DISABLE_PARALLEL_MOE_ROWS") == nullptr;
+            ::q4core::Environment("FASTQ4_DSV41_DISABLE_PARALLEL_MOE_ROWS") == nullptr;
         const int rowsPerTask = parallelRows ? 8 : n;
         std::vector<MultiThreadV41MoePrefillInputOp> inputTasks;
         for (int first = 0; first < n; first += rowsPerTask)
@@ -499,139 +502,83 @@ namespace fastllm {
 
     static void InvalidateCudaMirror(Data &data) {
         if (data.cudaData != nullptr) {
-            FastllmCudaFree(data.cudaData);
+            Q4CudaFree(data.cudaData);
             data.cudaData = nullptr;
         }
     }
 
     CpuDevice::CpuDevice() {
         this->deviceType = "cpu";
-        this->ops["ToFloat16"] = (BaseOperator*)(new CpuToFloat16());
-        this->ops["ToFloat32"] = (BaseOperator*)(new CpuToFloat32());
-        this->ops["ConvertToFloat16"] = (BaseOperator*)(new CpuConvertToFloat16());
-        this->ops["ConvertToFloat32"] = (BaseOperator*)(new CpuConvertToFloat32());
-        this->ops["ToBFloat16"] = (BaseOperator*)(new CpuToBFloat16());
-        this->ops["ConvertToBFloat16"] = (BaseOperator*)(new CpuConvertToBFloat16());
+        Bind<CpuToFloat16>(Op::ToFloat16);
+        Bind<CpuToFloat32>(Op::ToFloat32);
+        Bind<CpuConvertToFloat16>(Op::ConvertToFloat16);
+        Bind<CpuConvertToFloat32>(Op::ConvertToFloat32);
+        Bind<CpuToBFloat16>(Op::ToBFloat16);
+        Bind<CpuConvertToBFloat16>(Op::ConvertToBFloat16);
 
-        this->ops["Attention"] = (BaseOperator*)(new CpuAttention());
-        this->ops["MergeMOE"] = (BaseOperator*)(new CpuMergeMOE());
-        this->ops["MergeMLA"] = (BaseOperator*)(new CpuMergeMLA());
-        this->ops["MergeMLAPaged"] = (BaseOperator*)(new CpuMergeMLAPaged());
-        this->ops["CopyKVCache"] = (BaseOperator*)(new CpuCopyKVCacheOp());
-        this->ops["Embedding"] = (BaseOperator*)(new CpuEmbedding());
-        this->ops["EmbeddingDirect"] = (BaseOperator*)(new CpuEmbeddingDirect());
-        this->ops["LayerNorm"] = (BaseOperator*)(new CpuLayerNormOp());
-        this->ops["RMSNorm"] = (BaseOperator*)(new CpuRMSNormOp());
-        this->ops["RMSNormPart"] = (BaseOperator*)(new CpuRMSNormPartOp());
-        this->ops["Qwen4GroupedRMSNorm"] = (BaseOperator*)(new CpuQwen4GroupedRMSNormOp());
-        this->ops["Qwen4PLEGate"] = (BaseOperator*)(new CpuQwen4PLEGateOp());
-        this->ops["Qwen4PLECausalConv"] = (BaseOperator*)(new CpuQwen4PLECausalConvOp());
-        this->ops["Qwen4HyperMix"] = (BaseOperator*)(new CpuQwen4HyperMixOp());
-        this->ops["Qwen4HyperProject"] = (BaseOperator*)(new CpuQwen4HyperProjectOp());
-        this->ops["Qwen4HyperPrepare"] = (BaseOperator*)(new CpuQwen4HyperPrepareOp());
-        this->ops["Qwen4HyperInject"] = (BaseOperator*)(new CpuQwen4HyperInjectOp());
-        this->ops["Qwen4HyperCombine"] = (BaseOperator*)(new CpuQwen4HyperCombineOp());
-        this->ops["Qwen4HyperCombineRMSNorm"] = (BaseOperator*)(new CpuQwen4HyperCombineRMSNormOp());
-        this->ops["Qwen4QSASelect"] = (BaseOperator*)(new CpuQwen4QSASelectOp());
-        this->ops["Qwen4QSABuildMask"] = (BaseOperator*)(new CpuQwen4QSABuildMaskOp());
-        this->ops["Qwen4SparseAttention"] = (BaseOperator*)(new CpuQwen4SparseAttentionOp());
-        this->ops["CausalDepthwiseConv1DDecode"] = (BaseOperator*)(new CpuCausalDepthwiseConv1DDecodeOp());
-        this->ops["CausalDepthwiseConv1DPrefill"] = (BaseOperator*)(new CpuCausalDepthwiseConv1DPrefillOp());
-        this->ops["GatedDeltaRuleDecode"] = (BaseOperator*)(new CpuQwen4GatedDeltaRuleDecodeOp());
-        this->ops["GatedDeltaRuleSequence"] = (BaseOperator*)(new CpuQwen4GatedDeltaRuleDecodeOp());
-        this->ops["Qwen4GatedDeltaRuleDecode"] = (BaseOperator*)(new CpuQwen4GatedDeltaRuleDecodeOp());
-        this->ops["Linear"] = (BaseOperator*)(new CpuLinearOp());
-        this->ops["Conv1DPerChannel"] = (BaseOperator*)(new CpuConv1DPerChannel());
-        this->ops["Conv2D"] = (BaseOperator*)(new CpuConv2DOp());
-        this->ops["Split"] = (BaseOperator*)(new CpuSplitOp());
-        this->ops["Repeat"] = (BaseOperator*)(new CpuRepeatOp());
-        this->ops["RepeatAddTo"] = (BaseOperator*)(new CpuRepeatAddToOp());
-        this->ops["Copy"] = (BaseOperator*)(new CpuCopyOp());
-        this->ops["Cat"] = (BaseOperator*)(new CpuCatOp());
-        this->ops["Pad"] = (BaseOperator*)(new CpuPadOp());
-        this->ops["CatDirect"] = (BaseOperator*)(new CpuCatDirectOp());
-        this->ops["MatMul"] = (BaseOperator*)(new CpuMatMulOp());
-        this->ops["MatMulTransB"] = (BaseOperator*)(new CpuMatMulTransBOp());
-        this->ops["SoftMax"] = (BaseOperator*)(new CpuSoftMaxOp());
-        this->ops["Normalize"] = (BaseOperator*)(new CpuNormalizeOp());
-        this->ops["Silu"] = (BaseOperator*)(new CpuSiluOp());
-        this->ops["TanH"] = (BaseOperator*)(new CpuTanHOp());
-        this->ops["Relu"] = (BaseOperator*)(new CpuReluOp());
-        this->ops["Exp"] = (BaseOperator*)(new CpuExpOp());
-        this->ops["Sigmoid"] = (BaseOperator*)(new CpuSigmoidOp());
-        this->ops["SigmoidMulTo"] = (BaseOperator*)(new CpuSigmoidMulToOp());
-        this->ops["Gelu"] = (BaseOperator*)(new CpuGeluOp());
-        this->ops["GeluNew"] = (BaseOperator*)(new CpuGeluNewOp());
-        this->ops["Geglu"] = (BaseOperator*)(new CpuGegluOp());
-        this->ops["Swiglu"] = (BaseOperator*)(new CpuSwigluOp());
-        this->ops["CrossSwiglu"] = (BaseOperator*)(new CpuCrossSwigluOp());
-        this->ops["SwigluGptOss"] = (BaseOperator*)(new CpuSwigluGptOssOp());
-        this->ops["MambaSoftplus"] = (BaseOperator*)(new CpuMambaSoftplusOp());
-        this->ops["Mul"] = (BaseOperator*)(new CpuMulOp());
-        this->ops["MulTo"] = (BaseOperator*)(new CpuMulToOp());
-        this->ops["Add"] = (BaseOperator*)(new CpuAddOp());
-        this->ops["AddTo"] = (BaseOperator*)(new CpuAddToOp());
-        this->ops["AttentionMask"] = (BaseOperator*)(new CpuAttentionMaskOp());
-        this->ops["AttentionExtendedMask"] = (BaseOperator*)(new CpuAttentionExtendedMaskOp());
-        this->ops["AlibiMask"] = (BaseOperator*)(new CpuAlibiMaskOp());
-        this->ops["TransferAttn"] = (BaseOperator*)(new CpuTransferAttnOp());
-        this->ops["ApplyChunkDecayByLastLogG"] = (BaseOperator*)(new CpuApplyChunkDecayByLastLogGOp());
-        this->ops["RecurrentGatedDeltaRule"] = (BaseOperator*)(new CpuRecurrentGatedDeltaRuleOp());
-        this->ops["ChunkGatedDeltaRulePrefill"] = (BaseOperator*)(new CpuChunkGatedDeltaRulePrefillOp());
-        this->ops["CausalMask"] = (BaseOperator*)(new CpuCausalMaskOp());
-        this->ops["TopK"] = (BaseOperator*)(new CpuTopKOp());
-        this->ops["SelectExpert"] = (BaseOperator*)(new CpuSelectExpertOp());
-        this->ops["Permute"] = (BaseOperator*)(new CpuPermuteOp());
-        this->ops["PermuteSelf"] = (BaseOperator*)(new CpuPermuteSelfOp());
-        this->ops["RotatePosition2D"] = (BaseOperator*)(new CpuRotatePosition2DOp());
-        this->ops["NearlyRotatePosition2D"] = (BaseOperator*)(new CpuNearlyRotatePosition2DOp());
-        this->ops["LlamaRotatePosition2D"] = (BaseOperator*)(new CpuLlamaRotatePosition2DOp());
-        this->ops["LlamaRotatePosition2DPart"] = (BaseOperator*)(new CpuLlamaRotatePosition2DPartOp());
-        this->ops["RopeEncoding"] = (BaseOperator*)(new CpuRopeEncodingOp());
-        this->ops["Llama3RopeEncoding"] = (BaseOperator*)(new CpuLlama3RopeEncodingOp());
-        this->ops["YarnRopeEncoding"] = (BaseOperator*)(new CpuYarnRopeEncodingOp());
-        this->ops["Qwen35InterleavedRope"] = (BaseOperator*)(new CpuQwen35InterleavedRopeOp());
-        this->ops["QKVRMSNormRope"] = (BaseOperator*)(new CpuQKVRMSNormRopeOp());
-        this->ops["QKVRMSNormRopeSplitAppendPagedCache"] = (BaseOperator*)(new CpuQKVRMSNormRopeSplitAppendPagedCacheOp());
-        this->ops["RepeatPenalty"] = (BaseOperator*)(new CpuRepeatPenaltyOp());
-        this->ops["ApplyLognAttn"] = (BaseOperator*)(new CpuApplyLognAttnOp());
-        this->ops["CumSumLastDim"] = (BaseOperator*)(new CpuCumSumLastDimOp());
-        this->ops["MakeDecayMask"] = (BaseOperator*)(new CpuMakeDecayMaskOp());
+        Bind<CpuAttention>(Op::Attention);
+        Bind<CpuMergeMOE>(Op::MergeMOE);
+        Bind<CpuEmbedding>(Op::Embedding);
+        Bind<CpuEmbeddingDirect>(Op::EmbeddingDirect);
+        Bind<CpuLayerNormOp>(Op::LayerNorm);
+        Bind<CpuRMSNormOp>(Op::RMSNorm);
+        Bind<CpuQwen4GroupedRMSNormOp>(Op::Qwen4GroupedRMSNorm);
+        Bind<CpuQwen4PLEGateOp>(Op::Qwen4PLEGate);
+        Bind<CpuQwen4PLECausalConvOp>(Op::Qwen4PLECausalConv);
+        Bind<CpuQwen4HyperMixOp>(Op::Qwen4HyperMix);
+        Bind<CpuQwen4HyperProjectOp>(Op::Qwen4HyperProject);
+        Bind<CpuQwen4HyperPrepareOp>(Op::Qwen4HyperPrepare);
+        Bind<CpuQwen4HyperInjectOp>(Op::Qwen4HyperInject);
+        Bind<CpuQwen4HyperCombineOp>(Op::Qwen4HyperCombine);
+        Bind<CpuQwen4HyperCombineRMSNormOp>(Op::Qwen4HyperCombineRMSNorm);
+        Bind<CpuQwen4QSASelectOp>(Op::Qwen4QSASelect);
+        Bind<CpuQwen4QSABuildMaskOp>(Op::Qwen4QSABuildMask);
+        Bind<CpuQwen4SparseAttentionOp>(Op::Qwen4SparseAttention);
+        Bind<CpuCausalDepthwiseConv1DDecodeOp>(Op::CausalDepthwiseConv1DDecode);
+        Bind<CpuCausalDepthwiseConv1DPrefillOp>(Op::CausalDepthwiseConv1DPrefill);
+        Bind<CpuQwen4GatedDeltaRuleDecodeOp>(Op::GatedDeltaRuleDecode);
+        Bind<CpuQwen4GatedDeltaRuleDecodeOp>(Op::GatedDeltaRuleSequence);
+        Bind<CpuLinearOp>(Op::Linear);
+        Bind<CpuSplitOp>(Op::Split);
+        Bind<CpuRepeatOp>(Op::Repeat);
+        Bind<CpuRepeatAddToOp>(Op::RepeatAddTo);
+        Bind<CpuCopyOp>(Op::Copy);
+        Bind<CpuCatOp>(Op::Cat);
+        Bind<CpuPadOp>(Op::Pad);
+        Bind<CpuCatDirectOp>(Op::CatDirect);
+        Bind<CpuMatMulOp>(Op::MatMul);
+        Bind<CpuMatMulTransBOp>(Op::MatMulTransB);
+        Bind<CpuSoftMaxOp>(Op::SoftMax);
+        Bind<CpuSiluOp>(Op::Silu);
+        Bind<CpuExpOp>(Op::Exp);
+        Bind<CpuSigmoidOp>(Op::Sigmoid);
+        Bind<CpuSigmoidMulToOp>(Op::SigmoidMulTo);
+        Bind<CpuGeluOp>(Op::Gelu);
+        Bind<CpuGeluNewOp>(Op::GeluNew);
+        Bind<CpuGegluOp>(Op::Geglu);
+        Bind<CpuSwigluOp>(Op::Swiglu);
+        Bind<CpuMambaSoftplusOp>(Op::MambaSoftplus);
+        Bind<CpuMulOp>(Op::Mul);
+        Bind<CpuMulToOp>(Op::MulTo);
+        Bind<CpuAddToOp>(Op::AddTo);
+        Bind<CpuTransferAttnOp>(Op::TransferAttn);
+        Bind<CpuChunkGatedDeltaRulePrefillOp>(Op::ChunkGatedDeltaRulePrefill);
+        Bind<CpuCausalMaskOp>(Op::CausalMask);
+        Bind<CpuTopKOp>(Op::TopK);
+        Bind<CpuSelectExpertOp>(Op::SelectExpert);
+        Bind<CpuPermuteOp>(Op::Permute);
+        Bind<CpuPermuteSelfOp>(Op::PermuteSelf);
+        Bind<CpuRopeEncodingOp>(Op::RopeEncoding);
+        Bind<CpuInterleavedRopeOp>(Op::InterleavedRope);
+        Bind<CpuCumSumLastDimOp>(Op::CumSumLastDim);
+        Bind<CpuMakeDecayMaskOp>(Op::MakeDecayMask);
 
-        this->ops["SplitBatch"] = (BaseOperator*)(new CpuSplitBatchOp());
-        this->ops["CatBatch"] = (BaseOperator*)(new CpuCatBatchOp());
-        this->ops["MulBatch"] = (BaseOperator*)(new CpuMulBatchOp());
-        this->ops["MatMulBatch"] = (BaseOperator*)(new CpuMatMulBatchOp());
-        this->ops["MatMulTransBBatch"] = (BaseOperator*)(new CpuMatMulTransBBatchOp());
-        this->ops["SoftMaxBatch"] = (BaseOperator*)(new CpuSoftmaxBatchOp());
-        this->ops["CatDirectBatch"] = (BaseOperator*)(new CpuCatDirectBatchOp());
-        this->ops["AppendKVCachebatch"] = (BaseOperator*)(new CpuAppendKVCacheBatchOp());
-        this->ops["AttentionBatch"] = (BaseOperator*)(new CpuAttentionBatchOp());
 
-        this->ops["AttentionPaged"] = (BaseOperator*)(new CpuAttentionPagedOp());
-        this->ops["AttentionPagedBatch"] = (BaseOperator*)(new CpuAttentionPagedBatchOp());
-        this->ops["GeneratePagedBatchParams"] = (BaseOperator*)(new CpuGeneratePagedBatchParamsOp());
-        this->ops["GenerateAppendPagedCacheBatchParams"] = (BaseOperator*)(new CpuGenerateAppendPagedCacheBatchParamsOp());
-        this->ops["AppendPagedCache"] = (BaseOperator*)(new CpuAppendPagedCacheOp());
-        this->ops["AppendPagedCacheBatch"] = (BaseOperator*)(new CpuAppendPagedCacheBatchOp());
-    }
-
-    bool CpuDevice::Malloc(void **ret, size_t size) {
-        *ret = (void*)new uint8_t [size];
-        return true;
-    }
-
-    bool CpuDevice::Free(void *ret) {
-        delete[] (uint8_t*)ret;
-        return true;
-    }
-
-    bool CpuDevice::CopyDataFromCPU(void *dst, void *src, size_t size) {
-        return true;
-    }
-
-    bool CpuDevice::CopyDataToCPU(void *dst, void *src, size_t size) {
-        return true;
+        Bind<CpuAttentionPagedOp>(Op::AttentionPaged);
+        Bind<CpuAttentionPagedBatchOp>(Op::AttentionPagedBatch);
+        Bind<CpuGeneratePagedBatchParamsOp>(Op::GeneratePagedBatchParams);
+        Bind<CpuGenerateAppendPagedCacheBatchParamsOp>(Op::GenerateAppendPagedCacheBatchParams);
+        Bind<CpuAppendPagedCacheOp>(Op::AppendPagedCache);
     }
 
     CPUInstructInfo cpuInstructInfo;
@@ -830,16 +777,16 @@ namespace fastllm {
     // and run a BF16 GEMM" fallback used on CPUs without AVX512-BF16.  It is
     // only profitable while the activation is narrow enough that the decoded
     // weights cannot be amortised over many rows; wider GEMMs keep the old
-    // path.  FASTLLM_NVFP4_BLOCK32_AVX2_MAX_ROWS tunes the crossover and
-    // FASTLLM_DISABLE_NVFP4_BLOCK32_AVX2 restores the previous behaviour.
+    // path.  FASTQ4_NVFP4_BLOCK32_AVX2_MAX_ROWS tunes the crossover and
+    // FASTQ4_DISABLE_NVFP4_BLOCK32_AVX2 restores the previous behaviour.
     static int NVFP4Block32Avx2MaxRows() {
         static const int value = []() {
             if (!cpuInstructInfo.hasAVX2 ||
-                std::getenv("FASTLLM_DISABLE_NVFP4_BLOCK32_AVX2") != nullptr) {
+                ::q4core::Environment("FASTQ4_DISABLE_NVFP4_BLOCK32_AVX2") != nullptr) {
                 return 0;
             }
             const char *env =
-                std::getenv("FASTLLM_NVFP4_BLOCK32_AVX2_MAX_ROWS");
+                ::q4core::Environment("FASTQ4_NVFP4_BLOCK32_AVX2_MAX_ROWS");
             return env != nullptr ? std::max(0, atoi(env)) : 32;
         }();
         return value;
@@ -1052,8 +999,8 @@ namespace fastllm {
         }
     }
 
-    void CpuToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuToFloat16::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::FLOAT16) {
             return;
@@ -1081,14 +1028,14 @@ namespace fastllm {
             int len = data.Count(0);
             BFloat16ToFloat16((uint16_t*)data.cpuData, (uint16_t*)data.cpuData, len);
         } else {
-            ErrorInFastLLM("ToFloat16: unsupport dataType.\n");
+            Q4Error("ToFloat16: unsupport dataType.\n");
         }
         data.expansionBytes = GetConvertedBufferBytes(data);
         InvalidateCudaMirror(data);
     }
 
-    void CpuToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuToFloat32::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::FLOAT32) {
             return;
@@ -1124,14 +1071,14 @@ namespace fastllm {
             }
             delete[] old;
         } else {
-            ErrorInFastLLM("ToFloat32: unsupport dataType.\n");
+            Q4Error("ToFloat32: unsupport dataType.\n");
         }
         data.expansionBytes = GetConvertedBufferBytes(data);
         InvalidateCudaMirror(data);
     }
 
-    void CpuConvertToFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToFloat16::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::FLOAT16;
@@ -1141,8 +1088,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CpuConvertToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToFloat16::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -1155,12 +1102,12 @@ namespace fastllm {
         } else if (input.dataType == DataType::BFLOAT16) {
             BFloat16ToFloat16((uint16_t*)input.cpuData, (uint16_t*)output.cpuData, input.Count(0));
         } else {
-            ErrorInFastLLM("ToFloat16: unsupport dataType.\n");
+            Q4Error("ToFloat16: unsupport dataType.\n");
         }
     }
 
-    void CpuConvertToFloat32::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToFloat32::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::FLOAT32;
@@ -1170,8 +1117,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CpuConvertToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToFloat32::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -1190,12 +1137,12 @@ namespace fastllm {
                 dst[i] = *(float*)&x;
             }
         } else {
-            ErrorInFastLLM("ToFloat32: unsupport dataType.\n");
+            Q4Error("ToFloat32: unsupport dataType.\n");
         }
     }
 
-    void CpuToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuToBFloat16::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::BFLOAT16) {
             return;
@@ -1221,14 +1168,14 @@ namespace fastllm {
             int len = data.Count(0);
             Float16ToBFloat16((uint16_t*)data.cpuData, (uint16_t*)data.cpuData, len);
         } else {
-            ErrorInFastLLM("ToBFloat16: unsupport dataType.\n");
+            Q4Error("ToBFloat16: unsupport dataType.\n");
         }
         data.expansionBytes = GetConvertedBufferBytes(data);
         InvalidateCudaMirror(data);
     }
 
-    void CpuConvertToBFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToBFloat16::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::BFLOAT16;
@@ -1238,8 +1185,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CpuConvertToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToBFloat16::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -1252,27 +1199,27 @@ namespace fastllm {
         } else if (input.dataType == DataType::FLOAT16) {
             Float16ToBFloat16((uint16_t*)input.cpuData, (uint16_t*)output.cpuData, input.Count(0));
         } else {
-            ErrorInFastLLM("ToBFloat16: unsupport dataType.\n");
+            Q4Error("ToBFloat16: unsupport dataType.\n");
         }
     }
 
-    void CpuAttention::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttention::Reshape(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
         Data &output = *(datas.find("output")->second);
         int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : q.dims[0] / k.dims[0];
 
-        AssertInFastLLM(q.dims.size() == 3 && k.dims.size() == 3 && v.dims.size() == 3, "Attention: dims of q, k, v should be 3.\n");
-        AssertInFastLLM(q.dims[2] == k.dims[2], "Attention: q.dims[2] should be equal to k.dims[2].\n");
-        AssertInFastLLM(k.dims[1] == v.dims[1], "Attention: k.dims[1] should be equal to v.dims[1].\n");
-        AssertInFastLLM(k.dims[0] == v.dims[0], "Attention: k.dims[0] should be equal to v.dims[0].\n");
-        AssertInFastLLM(q.dims[0] == k.dims[0] * group, "Attention: q.dims[0] should be equal to k.dims[0] * group.\n");
+        Q4Check(q.dims.size() == 3 && k.dims.size() == 3 && v.dims.size() == 3, "Attention: dims of q, k, v should be 3.\n");
+        Q4Check(q.dims[2] == k.dims[2], "Attention: q.dims[2] should be equal to k.dims[2].\n");
+        Q4Check(k.dims[1] == v.dims[1], "Attention: k.dims[1] should be equal to v.dims[1].\n");
+        Q4Check(k.dims[0] == v.dims[0], "Attention: k.dims[0] should be equal to v.dims[0].\n");
+        Q4Check(q.dims[0] == k.dims[0] * group, "Attention: q.dims[0] should be equal to k.dims[0] * group.\n");
 
-        AssertInFastLLM(q.dataType == k.dataType && q.dataType == v.dataType,
+        Q4Check(q.dataType == k.dataType && q.dataType == v.dataType,
                         "Attention: q, k, v's datatype should be same.\n");
-        AssertInFastLLM(q.dataType == DataType::FLOAT32 ||
+        Q4Check(q.dataType == DataType::FLOAT32 ||
                         q.dataType == DataType::FLOAT16, 
                         "Attention's input's type should be float32.\n");
 
@@ -1392,8 +1339,8 @@ namespace fastllm {
         }
     };
 
-    void CpuAttention::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttention::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -1419,7 +1366,7 @@ namespace fastllm {
 
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadSingleAttentionOp*> ops;
+            std::vector<q4core::MultiThreadSingleAttentionOp*> ops;
             for (int o = 0; o < q0; o++) {
                 ops.push_back(new MultiThreadSingleAttentionOp(qd + o * q.strides[0], kd + (o / group) * k.strides[0], vd + (o / group) * v.strides[0],
                                 maskd != nullptr ? maskd + (o / (q0 / batch)) * maskStride : nullptr,
@@ -1447,7 +1394,7 @@ namespace fastllm {
 
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadSingleAttentionFloat16Op*> ops;
+            std::vector<q4core::MultiThreadSingleAttentionFloat16Op*> ops;
             for (int o = 0; o < q0; o++) {
                 ops.push_back(new MultiThreadSingleAttentionFloat16Op(qd + o * q.strides[0], kd + (o / group) * k.strides[0], vd + (o / group) * v.strides[0],
                                 maskd != nullptr ? maskd + (o / (q0 / batch)) * maskStride : nullptr,
@@ -1463,7 +1410,7 @@ namespace fastllm {
                 }
             }
         } else {
-            ErrorInFastLLM("Attention error: unsupport dataType.\n");
+            Q4Error("Attention error: unsupport dataType.\n");
         }
     }
 
@@ -1484,7 +1431,7 @@ namespace fastllm {
             int threadNum = pool->threads.size();
             int per = n / pool->threads.size();
             int cur = 0;
-            std::vector<fastllm::MultiThreadOnlineQuantizationOp*> ops;
+            std::vector<q4core::MultiThreadOnlineQuantizationOp*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
                 ops.push_back(new MultiThreadOnlineQuantizationOp(
@@ -1802,12 +1749,12 @@ namespace fastllm {
         std::vector <uint16_t> bf16Input;
     } moeFloatSingleVarManager;
 
-    struct FastllmMoeDataManager {
+    struct Q4MoeDataManager {
             std::vector <float, alignedAllocator<float, 64> > gateUpOutput, swigluOutput, downOutput, reduceOutput;
             std::vector <uint8_t, alignedAllocator<uint8_t, 64> > realInput, expandInput, downInput;
             std::vector <float, alignedAllocator<float, 64> > dots3GateUpOutput, dots3SwigluOutput, dots3DownOutput, dots3ReduceOutput;
             std::vector <uint16_t, alignedAllocator<uint16_t, 64> > dots3GatheredInput, dots3DownInput;
-    } fastllmMoeDataManager;
+    } q4MoeDataManager;
 
     // Registration code asks this before choosing between the compact
     // block-32 layout and the block-16 one: the block-32 layout is only worth
@@ -1816,7 +1763,7 @@ namespace fastllm {
         return cpuInstructInfo.hasAVX512BF16 || NVFP4Block32Avx2MaxRows() > 0;
     }
 
-    void FastllmGemm (int n, int m, int k, 
+    void Q4Gemm (int n, int m, int k,
         const void *A, long lda, // A [n * m], lda = bytes for 1 row in A
         const void *B, long ldb, // B [k * m], ldb = bytes for 1 row in B
         void *C, long ldc, // C[n * k], ldc = bytes for 1 row in C
@@ -1824,9 +1771,9 @@ namespace fastllm {
         DataType AType, DataType BType, DataType CType
     ) {
         if (AType == DataType::FP8_E4M3_BLOCK_128 && BType == AType && CType == DataType::FLOAT32) {
-            if (cpuInstructInfo.hasAVX512BF16 && FastllmGemmFP8Block128_AVX512BF16(
+            if (cpuInstructInfo.hasAVX512BF16 && Q4GemmFP8Block128_AVX512BF16(
                     A, lda, B, ldb, C, ldc, n, m, st, end)) return;
-            if (cpuInstructInfo.hasAVX2 && FastllmGemmFP8Block128_AVX2(
+            if (cpuInstructInfo.hasAVX2 && Q4GemmFP8Block128_AVX2(
                     A, lda, B, ldb, C, ldc, n, m, st, end)) return;
             for (int row = 0; row < n; row++) {
                 float *out = (float *)((uint8_t *)C + (size_t)row * ldc);
@@ -1849,7 +1796,7 @@ namespace fastllm {
             return;
         }
         bool finish = false;
-// printf("into fastllm gemm %s %s %s\n", GetDataTypeName(AType).c_str(), GetDataTypeName(BType).c_str(), GetDataTypeName(CType).c_str());
+// printf("into q4core gemm %s %s %s\n", GetDataTypeName(AType).c_str(), GetDataTypeName(BType).c_str(), GetDataTypeName(CType).c_str());
         if (AType >= DataType::DATA_GGUF_FORMAT && AType < DataType::DATA_GGUF_FORMAT_END) {
             if (CType == DataType::FLOAT32) {
                 LinearQ8K_GGUF_Kernel((uint8_t*)A, (uint8_t*)B, nullptr, (float*)C, n, m, ldc / sizeof(float), st, end, AType, BType);
@@ -1963,14 +1910,14 @@ namespace fastllm {
                             bf16A_temp.data() + (size_t)i * m, m);
                     }
                     if (n <= 31 && cpuInstructInfo.hasAVX512BF16 &&
-                        FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16(
+                        Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16(
                             bf16A_temp.data(), m * (long)sizeof(uint16_t),
                             B, ldb, C, ldc, n, m, k, st, end)) {
                         finish = true;
                         return;
                     }
                     if (n <= NVFP4Block32Avx2MaxRows() &&
-                        FastllmGemmBFloat16NVFP4Block32E8M0_AVX2(
+                        Q4GemmBFloat16NVFP4Block32E8M0_AVX2(
                             bf16A_temp.data(), m * (long)sizeof(uint16_t),
                             B, ldb, C, ldc, n, m, k, st, end)) {
                         finish = true;
@@ -2012,11 +1959,11 @@ namespace fastllm {
                         return;
                     }
                     if (cpuInstructInfo.hasAVX512BF16) {
-                        if (scaleE8M0 && FastllmGemmFloat32NVFP4Block16E8M0_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end)) {
+                        if (scaleE8M0 && Q4GemmFloat32NVFP4Block16E8M0_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end)) {
                             finish = true;
                             return;
                         }
-                        if (!scaleE8M0 && FastllmGemmFloat32NVFP4Block16_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end, planar)) {
+                        if (!scaleE8M0 && Q4GemmFloat32NVFP4Block16_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end, planar)) {
                             finish = true;
                             return;
                         }
@@ -2160,14 +2107,14 @@ namespace fastllm {
                     }
                 } else if (BType == NVFP4_BLOCK_32_E8M0) {
                     if (n <= 31 && cpuInstructInfo.hasAVX512BF16 &&
-                        FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16(
+                        Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16(
                             A, lda, B, ldb, C, ldc,
                             n, m, k, st, end)) {
                         finish = true;
                         return;
                     }
                     if (n <= NVFP4Block32Avx2MaxRows() &&
-                        FastllmGemmBFloat16NVFP4Block32E8M0_AVX2(
+                        Q4GemmBFloat16NVFP4Block32E8M0_AVX2(
                             A, lda, B, ldb, C, ldc,
                             n, m, k, st, end)) {
                         finish = true;
@@ -2201,10 +2148,10 @@ namespace fastllm {
                     }
                     if (compactScales) {
                         bool done = cpuInstructInfo.hasAVX512BF16 &&
-                            FastllmGemmBFloat16NVFP4Block16E4M3Packed_AVX512BF16(
+                            Q4GemmBFloat16NVFP4Block16E4M3Packed_AVX512BF16(
                                 A, lda, B, ldb, C, ldc, n, m, k, st, end);
                         if (!done && cpuInstructInfo.hasAVX2) {
-                            done = FastllmGemmBFloat16NVFP4Block16E4M3Packed_AVX2(
+                            done = Q4GemmBFloat16NVFP4Block16E4M3Packed_AVX2(
                                 A, lda, B, ldb, C, ldc, n, m, k, st, end);
                         }
                         if (!done) GemmNVFP4Block16_CPU_Run<true, false, false, true>(
@@ -2213,17 +2160,17 @@ namespace fastllm {
                         return;
                     }
                     if (cpuInstructInfo.hasAVX512BF16) {
-                        if (scaleE8M0 && FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end)) {
+                        if (scaleE8M0 && Q4GemmBFloat16NVFP4Block16E8M0_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end)) {
                             finish = true;
                             return;
                         }
-                        if (!scaleE8M0 && FastllmGemmBFloat16NVFP4Block16_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end, planar)) {
+                        if (!scaleE8M0 && Q4GemmBFloat16NVFP4Block16_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end, planar)) {
                             finish = true;
                             return;
                         }
                     }
                     if (cpuInstructInfo.hasAVX2 && !scaleE8M0 && !planar &&
-                        FastllmGemmBFloat16NVFP4Block16_AVX2(
+                        Q4GemmBFloat16NVFP4Block16_AVX2(
                             A, lda, B, ldb, C, ldc, n, m, k, st, end)) {
                         finish = true;
                         return;
@@ -2249,14 +2196,14 @@ namespace fastllm {
                 } else if (BType >= DataType::DATA_GGUF_FORMAT && BType < DataType::DATA_GGUF_FORMAT_END) {
                     const ggml_type weightType = (ggml_type)((int)BType - (int)DataType::DATA_GGUF_FORMAT);
                     if (weightType == GGML_TYPE_IQ4_XS && cpuInstructInfo.hasAVX512BF16 &&
-                        FastllmGemmBFloat16IQ4XS_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end)) {
+                        Q4GemmBFloat16IQ4XS_AVX512BF16(A, lda, B, ldb, C, ldc, n, m, k, st, end)) {
                         return;
                     }
                     std::vector <float> fp32B_temp((end - st) * m);
                     std::vector <uint16_t> bf16B_temp((end - st) * m);
 
                     auto toFloat = ggml_type_to_float(weightType);
-                    AssertInFastLLM(toFloat != nullptr, "WeightImportGGUFTensor: weight (type " + std::string(ggml_type_name(weightType)) + ") can't convert to fp32.");
+                    Q4Check(toFloat != nullptr, "WeightImportGGUFTensor: weight (type " + std::string(ggml_type_name(weightType)) + ") can't convert to fp32.");
                     toFloat(((uint8_t*)B) + ldb * st, fp32B_temp.data(), (end - st) * m);
                     Float32ToBFloat16(fp32B_temp.data(), bf16B_temp.data(), (end - st) * m);
                     MultiThreadLinearBFloat16BFloat16Op (
@@ -2268,7 +2215,7 @@ namespace fastllm {
         }
         
         if (!finish) {
-            ErrorInFastLLM("FastllmGemm Error: \nAType = " + GetDataTypeName(AType) + "\nBType = " + GetDataTypeName(BType) + "\nCType = " + GetDataTypeName(CType));
+            Q4Error("Q4Gemm Error: \nAType = " + GetDataTypeName(AType) + "\nBType = " + GetDataTypeName(BType) + "\nCType = " + GetDataTypeName(CType));
         }
     }
 
@@ -2330,7 +2277,7 @@ namespace fastllm {
             DataType::FLOAT32 : weight.dataType;
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGemmOp*> ops;
+        std::vector<q4core::MultiThreadGemmOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -2354,7 +2301,7 @@ namespace fastllm {
     }
 
     void MultiThreadGemmOp::Run() {
-            FastllmGemm(
+            Q4Gemm(
                 n, m, k,
                 inputData, GetDataBytes(inputDataType, 1, m),
                 weightData, GetDataBytes(weightDataType, 1, m),
@@ -2397,7 +2344,7 @@ namespace fastllm {
             // 1. 先执行 GEMM，结果写到 gateUpOutputData
             //    gateUpOutputData 已经偏移到了当前 NUMA 分片的起始列 (base)
             //    GEMM 写入列范围 [st, end)，ldc = k * sizeof(float) (整行步长)
-            FastllmGemm(
+            Q4Gemm(
                 n, m, k,
                 inputData, GetDataBytes(inputDataType, 1, m),
                 weightData, GetDataBytes(weightDataType, 1, m),
@@ -2434,7 +2381,7 @@ namespace fastllm {
                     (dstOutputDataType == DataType::INF_INT8_GROUP32 ||
                      dstOutputDataType == q8_0)) {
                 constexpr int groupSize = 32;
-                AssertInFastLLM(
+                Q4Check(
                     globalSt % (groupSize * 2) == 0 &&
                         localCols % (groupSize * 2) == 0 &&
                         interDim % groupSize == 0,
@@ -2484,7 +2431,7 @@ namespace fastllm {
                     } else {
                         // 对于需要整行量化的类型（INF_INT8 等），逐列分块无法处理，
                         // 需要外部在所有列写完后单独调用 ConvertFromFloat32
-                        ErrorInFastLLM("MultiThreadGemmAndCrossSwigluOp: Unsupported destination type " + GetDataTypeName(dstOutputDataType));
+                        Q4Error("MultiThreadGemmAndCrossSwigluOp: Unsupported destination type " + GetDataTypeName(dstOutputDataType));
                     }
                 }
             }
@@ -2683,7 +2630,7 @@ namespace fastllm {
                 );
             }
         } else {
-            ErrorInFastLLM("ConvertFromFloat32 failed with type" + GetDataTypeName(dstDataType));
+            Q4Error("ConvertFromFloat32 failed with type" + GetDataTypeName(dstDataType));
         }
     }
 
@@ -2721,7 +2668,7 @@ namespace fastllm {
         void QuantizeBFloat16RowQ8K(
                 const uint16_t *source, block_q8_K *destination,
                 size_t columns) {
-            AssertInFastLLM(
+            Q4Check(
                 columns % QK_K == 0,
                 "BF16 to Q8_K conversion requires a multiple of QK_K.");
             const size_t blocks = columns / QK_K;
@@ -3179,8 +3126,8 @@ namespace fastllm {
             const float *scores, float swigluLimit, int activationQuantBlock) {
         const int rows = input.dims[0], dim = input.dims[1];
         if (rows < 2 || cpuInstructInfo.hasAVX512BF16 ||
-            std::getenv("FASTLLM_DSV4_DISABLE_CPU_MOE_FAST") ||
-            std::getenv("FASTLLM_DSV41_DISABLE_BATCHED_MOE") ||
+            ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_MOE_FAST") ||
+            ::q4core::Environment("FASTQ4_DSV41_DISABLE_BATCHED_MOE") ||
             topk != 1 || weights[0] != nullptr ||
             weights[1] != nullptr || input.dataType != DataType::BFLOAT16 ||
             output.dataType != DataType::BFLOAT16) return false;
@@ -3288,12 +3235,12 @@ namespace fastllm {
         return true;
     }
 
-    void CpuMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMergeMOE::Run(Op opType, const q4core::DataDict &datas,
+                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         auto **exl3Weights = reinterpret_cast<Data **>(datas.at("weights"));
         const int exl3Count = intParams.at("weights___batch");
         if (exl3Count > 2 && exl3Weights[2] && exl3Weights[2]->dataType == DataType::EXL3) {
-            AssertInFastLLM(!intParams.count("gateType") || intParams.at("gateType") == (int)MoeGateSwiglu,
+            Q4Check(!intParams.count("gateType") || intParams.at("gateType") == (int)MoeGateSwiglu,
                             "EXL3 MoE currently requires SwiGLU.");
             Exl3MoeCPU(*datas.at("input"), *datas.at("output"), *datas.at("index"), *datas.at("score"),
                 exl3Weights, exl3Count, floatParams.count("sharedScale") ? floatParams.at("sharedScale") : 1.0f,
@@ -3307,7 +3254,7 @@ namespace fastllm {
             shared.Run(opType, datas, floatParams, intParams);
             return;
         }
-        fastllm::BaseOperator *op = (fastllm::BaseOperator*)(new CpuLinearOp());
+        q4core::BaseOperator *op = (q4core::BaseOperator*)(new CpuLinearOp());
  // auto ttt = std::chrono::system_clock::now();
  // std::vector <std::pair <std::string, float> > record;
         Data &input = *(datas.find("input")->second);
@@ -3329,7 +3276,7 @@ namespace fastllm {
                               intParams.find("deepSeekV4Mode")->second != 0;
         int activationQuantBlock = intParams.count("activationQuantBlock") ? intParams.at("activationQuantBlock") : 128;
         bool quantizeSharedExpert = intParams.count("quantizeSharedExpert") && intParams.at("quantizeSharedExpert") != 0;
-        AssertInFastLLM(activationQuantBlock == 32 || activationQuantBlock == 128,
+        Q4Check(activationQuantBlock == 32 || activationQuantBlock == 128,
                         "CPU MergeMOE activation block must be 32 or 128.\n");
         bool useGeglu = intParams.find("gateType") != intParams.end() &&
                         intParams.find("gateType")->second == (int)MoeGateGeglu;
@@ -3350,12 +3297,12 @@ namespace fastllm {
         ToDataType(score, DataType::FLOAT32);
         int32_t *indexData = (int32_t*)index.cpuData;
         float *scoreData = (float*)score.cpuData;
-        bool profileDetail = std::getenv("FASTLLM_PROFILE_DETAIL") != nullptr &&
-                             (std::getenv("FASTLLM_PROFILE") != nullptr ||
-                              std::getenv("FASTLLM_PROFILE_DEEPSEEKV4") != nullptr ||
-                              std::getenv("FASTLLM_PROFILE_CPU_MOE") != nullptr);
-        if (profileDetail && std::getenv("FASTLLM_PROFILE_CPU_MOE_BRANCH") != nullptr) {
-            printf("[fastllm-profile-cpu-moe] branch input=%s weight=%s bs=%d topk=%d weights_batch=%d\n",
+        bool profileDetail = ::q4core::Environment("FASTQ4_PROFILE_DETAIL") != nullptr &&
+                             (::q4core::Environment("FASTQ4_PROFILE") != nullptr ||
+                              ::q4core::Environment("FASTQ4_PROFILE_DEEPSEEKV4") != nullptr ||
+                              ::q4core::Environment("FASTQ4_PROFILE_CPU_MOE") != nullptr);
+        if (profileDetail && ::q4core::Environment("FASTQ4_PROFILE_CPU_MOE_BRANCH") != nullptr) {
+            printf("[fastq4-profile-cpu-moe] branch input=%s weight=%s bs=%d topk=%d weights_batch=%d\n",
                    GetDataTypeName(input.dataType).c_str(), GetDataTypeName(weights[2]->dataType).c_str(),
                    input.dims.empty() ? -1 : input.dims[0], topk, weightsBatch);
             fflush(stdout);
@@ -3394,7 +3341,7 @@ namespace fastllm {
                 int threadNum = std::min((int)pool->threads.size(), len);
                 int per = len / threadNum;
                 int cur = 0;
-                std::vector<fastllm::MultiThreadRepackWeightsOp*> ops;
+                std::vector<q4core::MultiThreadRepackWeightsOp*> ops;
                 for (int i = 0; i < threadNum; i++) {
                     int end = cur + per;
                     if (i == threadNum - 1) {
@@ -3487,7 +3434,7 @@ namespace fastllm {
                     results[j].resize(weights[idx * 2 + 1]->dims[0]);
                 }
                 profileExpertCalls += (int)v.size();
-                std::vector<fastllm::MultiThreadBaseOp*> ops;
+                std::vector<q4core::MultiThreadBaseOp*> ops;
                 auto *pool = GetAlivePool();
                 int threads = pool->threads.size();
                 ops.resize(threads);
@@ -3561,10 +3508,10 @@ namespace fastllm {
                         int spatial = weights[idx * 2]->dims[0], mid = spatial / 2;
                         float *outputData = middles[l].data();
                         int curK = weights[idx * 2]->dims[0];
-                        ops[l - st] = new fastllm::MultiThreadMultiOps();
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
-                            useGeglu ? (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
-                                     : (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
+                        ops[l - st] = new q4core::MultiThreadMultiOps();
+                        ((q4core::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
+                            useGeglu ? (q4core::MultiThreadBaseOp*)new q4core::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
+                                     : (q4core::MultiThreadBaseOp*)new q4core::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
                         Data *weightDown = weights[idx * 2 + 1];
                         int groupDown = weightDown->group, groupCntDown = weightDown->groupCnt;
                         if (weightDown->dataType != DataType::INT4_GROUP) {
@@ -3582,7 +3529,7 @@ namespace fastllm {
                         iscales.resize(n * groupDown);
                         izeros.resize(n * groupDown);
 
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new MultiThreadOnlineQuantizationOp(
+                        ((q4core::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new MultiThreadOnlineQuantizationOp(
                                     middles[l].data(), uinputDown.data(), inputConfigs.data(),
                                     1, mid, groupDown, groupCntDown,
                                     inputSums.data(), iscales.data(), izeros.data(), permuteType));
@@ -3699,7 +3646,7 @@ namespace fastllm {
             if (profileDetail) {
                 double total = profileQuantInMs + profilePrepareMs + profileGateMs +
                                profileSwigluQuantMs + profileDownMs + profileReduceMs + profileOutputMs;
-                printf("[fastllm-profile-cpu-moe] lowbit_small outer=%d topk=%d experts=%d quant_in=%.3f prepare=%.3f gate=%.3f swiglu_quant=%.3f down=%.3f reduce=%.3f output=%.3f total=%.3f\n",
+                printf("[fastq4-profile-cpu-moe] lowbit_small outer=%d topk=%d experts=%d quant_in=%.3f prepare=%.3f gate=%.3f swiglu_quant=%.3f down=%.3f reduce=%.3f output=%.3f total=%.3f\n",
                        outer, topk, profileExpertCalls, profileQuantInMs, profilePrepareMs, profileGateMs,
                        profileSwigluQuantMs, profileDownMs, profileReduceMs, profileOutputMs, total);
                 fflush(stdout);
@@ -3753,7 +3700,7 @@ namespace fastllm {
                     middles[j].resize(weights[idx * 2]->dims[0]);
                     results[j].resize(weights[idx * 2 + 1]->dims[0]);
                 }
-                std::vector<fastllm::MultiThreadBaseOp*> ops;
+                std::vector<q4core::MultiThreadBaseOp*> ops;
                 auto *pool = GetAlivePool();
                 int threads = pool->threads.size();
                 ops.resize(threads);
@@ -3865,12 +3812,12 @@ namespace fastllm {
                         int rowCount = mid / QK_K; // 每行有多少个block
                         uinputDown.resize(ggml_row_size(ggml_type_vec_dot_type((ggml_type)weights[idx * 2 + 1]->ggmlType), mid));
 
-                        ops[l - st] = new fastllm::MultiThreadMultiOps();
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
-                            useGeglu ? (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
-                                     : (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial)); 
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new fastllm::MultiThreadFloat32ToQ8KOp(middles[l].data(), (uint8_t*)uinputDown.data(), mid, (ggml_type)weights[idx * 2 + 1]->ggmlType));
-                        /* ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new MultiThreadOnlineQuantizationOp(
+                        ops[l - st] = new q4core::MultiThreadMultiOps();
+                        ((q4core::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
+                            useGeglu ? (q4core::MultiThreadBaseOp*)new q4core::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
+                                     : (q4core::MultiThreadBaseOp*)new q4core::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
+                        ((q4core::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new q4core::MultiThreadFloat32ToQ8KOp(middles[l].data(), (uint8_t*)uinputDown.data(), mid, (ggml_type)weights[idx * 2 + 1]->ggmlType));
+                        /* ((q4core::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new MultiThreadOnlineQuantizationOp(
                                     middles[l].data(), uinputDown.data(), inputConfigs.data(),
                                     1, mid, groupDown, groupCntDown,
                                     inputSums.data(), iscales.data(), izeros.data(), permuteType)); */
@@ -4024,7 +3971,7 @@ namespace fastllm {
                 }
                 fp16ExpertCalls += (int)v.size();
                 profileLap(fp16PrepareMs);
-                std::vector<fastllm::MultiThreadBaseOp*> ops;
+                std::vector<q4core::MultiThreadBaseOp*> ops;
                 auto *pool = GetAlivePool();
                 int threads = pool->threads.size();
                 ops.resize(threads);
@@ -4087,10 +4034,10 @@ namespace fastllm {
                         int spatial = weights[idx * 2]->dims[0], mid = spatial / 2;
                         float *outputData = middles[l].data();
                         int curK = weights[idx * 2]->dims[0];
-                        ops[l - st] = new fastllm::MultiThreadMultiOps();
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
-                            useGeglu ? (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
-                                     : (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
+                        ops[l - st] = new q4core::MultiThreadMultiOps();
+                        ((q4core::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
+                            useGeglu ? (q4core::MultiThreadBaseOp*)new q4core::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
+                                     : (q4core::MultiThreadBaseOp*)new q4core::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
                         pool->PushOp(l - st, ops[l - st]);
                     }
                     for (int l = st; l <= end; l++) {
@@ -4179,7 +4126,7 @@ namespace fastllm {
             }
             if (profileDetail) {
                 double total = fp16PrepareMs + fp16GateMs + fp16SwigluMs + fp16DownMs + fp16ReduceMs + fp16OutputMs;
-                printf("[fastllm-profile-cpu-moe] fp16_small outer=%d topk=%d experts=%d prepare=%.3f gate=%.3f gate_routed=%.3f gate_shared=%.3f swiglu=%.3f down=%.3f down_routed=%.3f down_shared=%.3f reduce=%.3f output=%.3f total=%.3f\n",
+                printf("[fastq4-profile-cpu-moe] fp16_small outer=%d topk=%d experts=%d prepare=%.3f gate=%.3f gate_routed=%.3f gate_shared=%.3f swiglu=%.3f down=%.3f down_routed=%.3f down_shared=%.3f reduce=%.3f output=%.3f total=%.3f\n",
                        outer, topk, fp16ExpertCalls, fp16PrepareMs, fp16GateMs,
                        fp16RoutedGateMs, fp16SharedGateMs, fp16SwigluMs, fp16DownMs,
                        fp16RoutedDownMs, fp16SharedDownMs, fp16ReduceMs, fp16OutputMs, total);
@@ -4203,8 +4150,8 @@ namespace fastllm {
                 TryV41MoePrefill(input,output,weights,routedExpertCount,topk,indexData,scoreData,
                     swigluLimit,quantizeSharedExpert)) return;
 
-            const char *dots3PrefillEnv = std::getenv(
-                "FASTLLM_DOTS3_NOTE_PREFILL_FUSED");
+            const char *dots3PrefillEnv = ::q4core::Environment(
+                "FASTQ4_DOTS3_NOTE_PREFILL_FUSED");
             const bool dots3PrefillEnabled = dots3PrefillEnv != nullptr &&
                 dots3PrefillEnv[0] != '\0' &&
                 std::strcmp(dots3PrefillEnv, "0") != 0 &&
@@ -4240,14 +4187,14 @@ namespace fastllm {
                 std::vector<int> expertIds(routeCount);
                 std::vector<float> routeScores(routeCount);
                 auto &gatheredInputs =
-                    fastllmMoeDataManager.dots3GatheredInput;
+                    q4MoeDataManager.dots3GatheredInput;
                 auto &gateUpOutputs =
-                    fastllmMoeDataManager.dots3GateUpOutput;
+                    q4MoeDataManager.dots3GateUpOutput;
                 auto &swigluOutputs =
-                    fastllmMoeDataManager.dots3SwigluOutput;
-                auto &downInputs = fastllmMoeDataManager.dots3DownInput;
+                    q4MoeDataManager.dots3SwigluOutput;
+                auto &downInputs = q4MoeDataManager.dots3DownInput;
                 auto &downOutputs =
-                    fastllmMoeDataManager.dots3DownOutput;
+                    q4MoeDataManager.dots3DownOutput;
                 gatheredInputs.resize((size_t)routeCount * outputRows);
                 gateUpOutputs.resize((size_t)routeCount * gateUpRows);
                 swigluOutputs.resize((size_t)routeCount * intermediate);
@@ -4289,8 +4236,8 @@ namespace fastllm {
                         (size_t)outputRows * sizeof(uint16_t));
                 }
                 int maxExpertBatch = 5;
-                const char *maxExpertBatchEnv = std::getenv(
-                    "FASTLLM_DOTS3_NOTE_PREFILL_MAX_EXPERT_BATCH");
+                const char *maxExpertBatchEnv = ::q4core::Environment(
+                    "FASTQ4_DOTS3_NOTE_PREFILL_MAX_EXPERT_BATCH");
                 if (maxExpertBatchEnv != nullptr &&
                     maxExpertBatchEnv[0] != '\0') {
                     maxExpertBatch = std::max(
@@ -4328,8 +4275,8 @@ namespace fastllm {
                 for (auto &task : taskStorage) {
                     tasks.push_back(&task);
                 }
-                const char *scheduleEnv = std::getenv(
-                    "FASTLLM_DOTS3_NOTE_PREFILL_LPT_SCHEDULE");
+                const char *scheduleEnv = ::q4core::Environment(
+                    "FASTQ4_DOTS3_NOTE_PREFILL_LPT_SCHEDULE");
                 if (scheduleEnv != nullptr && scheduleEnv[0] != '\0' &&
                     std::strcmp(scheduleEnv, "0") != 0 &&
                     std::strcmp(scheduleEnv, "false") != 0 &&
@@ -4352,7 +4299,7 @@ namespace fastllm {
                 ScheduleDeepSeekV4MoeTasks(tasks, false);
                 const double expertsEnd = profileDetail ? CpuProfileNowMs() : 0.0;
 
-                auto &reduced = fastllmMoeDataManager.dots3ReduceOutput;
+                auto &reduced = q4MoeDataManager.dots3ReduceOutput;
                 reduced.resize((size_t)outer * outputRows);
                 std::fill(reduced.begin(), reduced.end(), 0.0f);
                 for (int o = 0; o < outer; o++) {
@@ -4386,7 +4333,7 @@ namespace fastllm {
                 }
                 if (profileDetail) {
                     const double reduceEnd = CpuProfileNowMs();
-                    printf("[fastllm-profile-cpu-moe] dots3_prefill_fused outer=%d topk=%d routes=%d prepare=%.3f experts=%.3f reduce_output=%.3f total=%.3f\n",
+                    printf("[fastq4-profile-cpu-moe] dots3_prefill_fused outer=%d topk=%d routes=%d prepare=%.3f experts=%.3f reduce_output=%.3f total=%.3f\n",
                            outer, topk, routeCount,
                            prepareEnd - fusedStart,
                            expertsEnd - prepareEnd,
@@ -4465,7 +4412,7 @@ namespace fastllm {
                     results[j].resize(weights[idx * 2 + 1]->dims[0]);
                 }
                 profileLap(profilePrepareMs);
-                std::vector<fastllm::MultiThreadBaseOp*> ops;
+                std::vector<q4core::MultiThreadBaseOp*> ops;
                 auto *pool = GetAlivePool();
                 int threads = pool->curActivateThreadInterval.second -
                               pool->curActivateThreadInterval.first;
@@ -4486,8 +4433,8 @@ namespace fastllm {
                     weights[3]->blockM == 128;
                 int maxParallelExperts = dots3NoteDecodeShape ?
                     std::min(4, (int)v.size()) : (int)v.size();
-                const char *parallelExpertsEnv = std::getenv(
-                    "FASTLLM_CPU_MOE_PARALLEL_EXPERTS");
+                const char *parallelExpertsEnv = ::q4core::Environment(
+                    "FASTQ4_CPU_MOE_PARALLEL_EXPERTS");
                 if (parallelExpertsEnv != nullptr &&
                     parallelExpertsEnv[0] != '\0') {
                     maxParallelExperts = std::max(
@@ -4496,7 +4443,7 @@ namespace fastllm {
                 }
                 bool useDeepSeekV4MoeFast =
                     deepSeekV4Mode && !useGeglu && cpuInstructInfo.hasAVX512BF16 &&
-                    std::getenv("FASTLLM_DSV4_DISABLE_CPU_MOE_FAST") == nullptr;
+                    ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_MOE_FAST") == nullptr;
                 for (const auto &expert : v) {
                     for (int part = 0; part < 2; part++) {
                         DataType type = weights[expert.first * 2 + part]->dataType;
@@ -4632,7 +4579,7 @@ namespace fastllm {
                             LaunchLinearFloat32Float16(expertFloatInput(idx), *weight, outputData, biasData,
                                                        1, m, curK, ops, pool, threadSt, curThread);
                         } else {
-                            ErrorInFastLLM("Unsupported gate dtype in DeepSeek CPU MoE.\n");
+                            Q4Error("Unsupported gate dtype in DeepSeek CPU MoE.\n");
                         }
                         threadSt += curThread;
                     }
@@ -4705,15 +4652,15 @@ namespace fastllm {
                             continue;
                         }
 
-                        ops[l - st] = new fastllm::MultiThreadMultiOps();
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
-                            useGeglu ? (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadGegluOp(outputData, mid, mid, swigluData, 1, spatial, spatial)
-                                     : (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadSwigluOp(outputData, mid, mid, swigluData, 1, spatial, spatial));
+                        ops[l - st] = new q4core::MultiThreadMultiOps();
+                        ((q4core::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
+                            useGeglu ? (q4core::MultiThreadBaseOp*)new q4core::MultiThreadGegluOp(outputData, mid, mid, swigluData, 1, spatial, spatial)
+                                     : (q4core::MultiThreadBaseOp*)new q4core::MultiThreadSwigluOp(outputData, mid, mid, swigluData, 1, spatial, spatial));
                         if (weightDown->dataType == DataType::FP8_E4M3 ||
                             (weightDown->dataType == DataType::NVFP4 && cpuInstructInfo.hasAVX512BF16) ||
                             (weightDown->dataType == DataType::NVFP4_BLOCK_16_E4M3 && cpuInstructInfo.hasAVX512BF16) ||
                             weightDown->dataType == DataType::BFLOAT16) {
-                            ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new fastllm::MultiThreadFloat32ToBFloat16Op(swigluData, (uint16_t*)middles[l].data(), mid));
+                            ((q4core::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new q4core::MultiThreadFloat32ToBFloat16Op(swigluData, (uint16_t*)middles[l].data(), mid));
                         }
                         pool->PushOp(l - st, ops[l - st]);
                     }
@@ -4752,7 +4699,7 @@ namespace fastllm {
                             LaunchLinearFloat32Float16(swigluResults[l].data(), *weightDown, results[l].data(), nullptr,
                                                        1, mid, m, ops, pool, threadSt, curThread);
                         } else {
-                            ErrorInFastLLM("Unsupported down dtype in DeepSeek CPU MoE.\n");
+                            Q4Error("Unsupported down dtype in DeepSeek CPU MoE.\n");
                         }
                         threadSt += curThread;               
                     }
@@ -4849,7 +4796,7 @@ namespace fastllm {
             if (profileDetail) {
                 double total = profilePrepareMs + profileGateMs + profileSwigluQuantMs +
                                profileDownMs + profileReduceMs + profileOutputMs;
-                printf("[fastllm-profile-cpu-moe] quant_small outer=%d topk=%d experts=%d prepare=%.3f gate=%.3f swiglu_quant=%.3f down=%.3f reduce=%.3f output=%.3f total=%.3f\n",
+                printf("[fastq4-profile-cpu-moe] quant_small outer=%d topk=%d experts=%d prepare=%.3f gate=%.3f swiglu_quant=%.3f down=%.3f reduce=%.3f output=%.3f total=%.3f\n",
                        outer, topk, profileExpertCalls, profilePrepareMs, profileGateMs,
                        profileSwigluQuantMs, profileDownMs, profileReduceMs,
                        profileOutputMs, total);
@@ -4894,14 +4841,14 @@ namespace fastllm {
                 DataType startDataType = DataType::BFLOAT16;
                 DataType downInputDataType = DataType::BFLOAT16;
 
-                // 从 fastllmMoeDataManager 获取缓存的 vector，并根据需要调整大小
-                auto& realInput = fastllmMoeDataManager.realInput;
-                auto& expandInput = fastllmMoeDataManager.expandInput;
-                auto& gateUpOutput = fastllmMoeDataManager.gateUpOutput;
-                auto& swigluOutput = fastllmMoeDataManager.swigluOutput;
-                auto& downInput = fastllmMoeDataManager.downInput;
-                auto& downOutput = fastllmMoeDataManager.downOutput;
-                auto& reduceOutput = fastllmMoeDataManager.reduceOutput;
+                // 从 q4MoeDataManager 获取缓存的 vector，并根据需要调整大小
+                auto& realInput = q4MoeDataManager.realInput;
+                auto& expandInput = q4MoeDataManager.expandInput;
+                auto& gateUpOutput = q4MoeDataManager.gateUpOutput;
+                auto& swigluOutput = q4MoeDataManager.swigluOutput;
+                auto& downInput = q4MoeDataManager.downInput;
+                auto& downOutput = q4MoeDataManager.downOutput;
+                auto& reduceOutput = q4MoeDataManager.reduceOutput;
 
                 // 计算所需大小
                 size_t realInputSize = GetDataBytes(startDataType, bs, inputDim);
@@ -5313,354 +5260,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMergeMLA::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qNope = *(datas.find("qNope")->second);
-        Data &output = *(datas.find("output")->second);
-        // int b = qNope.dims[0], s = q_nope.dims[1], h = q_nope.dims[2], d = q_nope.dims[3], c = qNope.dims.back();
-        output.dataType = qNope.dataType;
-        output.Resize(qNope.dims);
-    }
-
-    void CpuMergeMLA::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qNope = *(datas.find("qNope")->second);
-        Data &qPe = *(datas.find("qPe")->second);
-        Data &kvCache = *(datas.find("kvCache")->second);
-        Data &peCache = *(datas.find("peCache")->second);
-        Data &mask = *(datas.find("mask")->second);
-        Data &output = *(datas.find("output")->second);
-        float softmaxScale = floatParams.find("softmaxScale") != floatParams.end() ? floatParams.find("softmaxScale")->second : 1.0f;        
-        int b = qPe.dims[0], s = qPe.dims[1], h = qPe.dims[2], c = qNope.dims.back(), t = kvCache.dims[1], r = qPe.dims[3];
-        output.Allocate();
-
-        // qNope: {b * s, h, c}
-        // qPe: {b, s, h, r}
-        // kvCache : {1, t, r}
-        // peCache : {1, t, c}
-        // output : {b * s, h, c}
-
-        Data score0, score1;
-        if (b == 1 && s == 1 && false) {
-            // FastllmCudaMLA(qNope, qPe, kvCache, peCache, score0, output, softmaxScale);
-        } else {
-            if ((double)b * s * h * t * 2 * 4 > 1e9) {
-                int parth = 1;
-                Data qNopePart, qPePart;
-                std::vector <Data> outputParts;
-                std::vector <Data*> outputPartPointers;
-                outputParts.resize((h - 1) / parth + 1);
-                for (int i = 0; i < outputParts.size(); i++) {
-                    outputPartPointers.push_back(&outputParts[i]);
-                }
-                for (int sth = 0; sth < h; sth += parth) {
-                    int idx = sth / parth;
-                    int curh = std::min(parth, h - sth);
-                    Split(qNope, 1, sth, sth + curh, qNopePart);
-                    Split(qPe, 2, sth, sth + curh, qPePart);
-                    qNopePart.Reshape({b, s * curh, c});
-                    MatMulTransB(qNopePart, peCache, score0);
-                    score0.Reshape({b, s, curh, t});
-                    qPePart.Reshape({b, s * curh, r});
-                    MatMulTransB(qPePart, kvCache, score1);
-                    score1.Reshape({b, s, curh, t});
-                    AddTo(score1, score0);
-                    Mul(score1, softmaxScale, score0);
-                    if (mask.dims.size() > 0) {
-                        score0.Reshape({b * s, curh, t});
-                        ToDataType(mask, qNope.dataType);
-                        AttentionMask(score0, mask, -10000);
-                    }
-
-                    Softmax(score0, score0, -1);
-                    score0.Reshape({b, s * curh, t});
-                    MatMul(score0, peCache, outputParts[idx]);
-                    outputParts[idx].Reshape({b, s, curh, c});
-                }
-                CatBatch(outputPartPointers, 2, output);
-                output.Reshape({b * s, h, c});
-            } else {
-                qNope.Reshape({b, s * h, c});
-                MatMulTransB(qNope, peCache, score0);
-                score0.Reshape({b, s, h, t});
-
-                qPe.Reshape({qPe.dims[0], -1, qPe.dims[3]});
-                MatMulTransB(qPe, kvCache, score1);
-                score1.Reshape({b, s, h, t});
-                AddTo(score1, score0);
-                Mul(score1, softmaxScale, score0);
-
-                if (mask.dims.size() > 0) {
-                    score0.Reshape({b * s, h, t});
-                    ToDataType(mask, qNope.dataType);
-                    AttentionMask(score0, mask, -10000);
-                }
-
-                Softmax(score0, score0, -1);
-                score0.Reshape({b, s * h, t});
-                MatMul(score0, peCache, output);
-            }
-        }
-    }
-
-    void CpuMergeMLAPaged::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qNope = *(datas.find("qNope")->second);
-        Data &output = *(datas.find("output")->second);
-        output.dataType = qNope.dataType;
-        output.Resize(qNope.dims);
-    }
-
-    void CpuMergeMLAPaged::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qNope = *(datas.find("qNope")->second);
-        Data &qPe = *(datas.find("qPe")->second);
-        Data &kvCachePaged = *(datas.find("kvCachePaged")->second);
-        Data &peCachePaged = *(datas.find("peCachePaged")->second);
-        Data &output = *(datas.find("output")->second);
-        float softmaxScale = floatParams.find("softmaxScale") != floatParams.end() ? floatParams.find("softmaxScale")->second : 1.0f;
-        int requestedKvLen = intParams.find("kvLen") != intParams.end() ?
-            intParams.find("kvLen")->second : -1;
-
-        AssertInFastLLM(kvCachePaged.isPagedKVCache && peCachePaged.isPagedKVCache,
-            "CpuMergeMLAPaged: kvCachePaged and peCachePaged must be paged KV cache (isPagedKVCache=true).\n");
-        AssertInFastLLM(kvCachePaged.pageIndex.size() == peCachePaged.pageIndex.size() &&
-            kvCachePaged.lastPageLen == peCachePaged.lastPageLen && kvCachePaged.pageLen == peCachePaged.pageLen,
-            "CpuMergeMLAPaged: kvCachePaged and peCachePaged must share same page layout.\n");
-
-        // qNope 布局固定为 [h, b*s, c]；qPe 可能为 [b, h, s, r] 或 [b, s, h, r]，按 qNope 推断并兼容两种
-        int hNope = qNope.dims[0], bsNope = qNope.dims[1], c = qNope.dims[2];
-        int b, s, h, r = qPe.dims[3];
-        bool qPeLayoutBhs = (qPe.dims[1] == hNope && (int)qPe.dims[0] * (int)qPe.dims[2] == bsNope);
-        bool qPeLayoutBsh = (qPe.dims[2] == hNope && (int)qPe.dims[0] * (int)qPe.dims[1] == bsNope);
-        AssertInFastLLM(qPeLayoutBhs || qPeLayoutBsh, "CpuMergeMLAPaged: qNope shape must be [h, b*s, c] and qPe [b,h,s,r] or [b,s,h,r].\n");
-        if (qPeLayoutBhs) {
-            b = qPe.dims[0]; h = qPe.dims[1]; s = qPe.dims[2];
-        } else {
-            b = qPe.dims[0]; s = qPe.dims[1]; h = qPe.dims[2];
-        }
-        int numPages = (int)kvCachePaged.pageIndex.size();
-        int pageLen = kvCachePaged.pageLen;
-        int fullKvLen = (numPages > 0) ?
-            (numPages - 1) * pageLen + kvCachePaged.lastPageLen : 0;
-        int kvLen = requestedKvLen > 0 ? requestedKvLen : fullKvLen;
-        AssertInFastLLM(
-            kvLen > 0 && kvLen <= fullKvLen && kvLen >= s,
-            "CpuMergeMLAPaged: requested KV length is invalid.\n");
-        numPages = (kvLen + pageLen - 1) / pageLen;
-        int lastPageLen = (kvLen - 1) % pageLen + 1;
-
-        output.Allocate();
-
-        // pagedKVCacheData 为整体数据，形状 [maxPages, pageLen, 1, r] 或 [maxPages, pageLen, 1, c]；真实 kv/pe 由 pageIndex 指向的页拼成
-        AssertInFastLLM(peCachePaged.pagedKVCacheData->dims.size() >= 4 && kvCachePaged.pagedKVCacheData->dims.size() >= 4,
-            "CpuMergeMLAPaged: pagedKVCacheData shape must be [maxPages, pageLen, 1, feat].\n");
-        int ckvDim2 = peCachePaged.pagedKVCacheData->dims[2];
-        int ckvDim3 = peCachePaged.pagedKVCacheData->dims[3];
-        int kpeDim2 = kvCachePaged.pagedKVCacheData->dims[2];
-        int kpeDim3 = kvCachePaged.pagedKVCacheData->dims[3];
-        AssertInFastLLM(ckvDim3 == c && kpeDim3 == r, "CpuMergeMLAPaged: cache feature dim mismatch (pastValue last dim=c, pastKey last dim=r).\n");
-        int unitSizeCkv = peCachePaged.unitSize;
-        int unitSizeKpe = kvCachePaged.unitSize;
-        uint8_t *ckvData = peCachePaged.pagedKVCacheData->cpuData;
-        uint8_t *kpeData = kvCachePaged.pagedKVCacheData->cpuData;
-        size_t ckvPosStride = (size_t)ckvDim2 * ckvDim3 * unitSizeCkv;
-        size_t ckvPageStride = (size_t)pageLen * ckvPosStride;
-        size_t kpePosStride = (size_t)kpeDim2 * kpeDim3 * unitSizeKpe;
-        size_t kpePageStride = (size_t)pageLen * kpePosStride;
-
-        auto getCkvAt = [&](int kvPos) -> const uint8_t* {
-            if (kvPos >= kvLen) return nullptr;
-            int pi = kvPos / pageLen;
-            int posInPage = kvPos % pageLen;
-            if (pi >= numPages) return nullptr;
-            int actualPage = peCachePaged.pageIndex[pi];
-            if (pi == numPages - 1 && posInPage >= lastPageLen) return nullptr;
-            return ckvData + (size_t)actualPage * ckvPageStride + (size_t)posInPage * ckvPosStride;
-        };
-        auto getKpeAt = [&](int kvPos) -> const uint8_t* {
-            if (kvPos >= kvLen) return nullptr;
-            int pi = kvPos / pageLen;
-            int posInPage = kvPos % pageLen;
-            if (pi >= numPages) return nullptr;
-            int actualPage = kvCachePaged.pageIndex[pi];
-            if (pi == numPages - 1 && posInPage >= lastPageLen) return nullptr;
-            return kpeData + (size_t)actualPage * kpePageStride + (size_t)posInPage * kpePosStride;
-        };
-
-        auto dotF32 = [](const float* a, const float* b, int n) {
-            float sum = 0.f;
-#ifdef __AVX__
-            __m256 vsum = _mm256_setzero_ps();
-            int i = 0;
-            for (; i + 7 < n; i += 8) {
-                vsum = _mm256_add_ps(vsum, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
-            }
-            sum = Floatsum(vsum);
-            for (; i < n; i++) sum += a[i] * b[i];
-#else
-            for (int i = 0; i < n; i++) sum += a[i] * b[i];
-#endif
-            return sum;
-        };
-
-        auto dotF16 = [](const uint16_t* a, const uint16_t* b, int n) {
-            float sum = 0.f;
-            for (int i = 0; i < n; i++) sum += half_to_float(a[i]) * half_to_float(b[i]);
-            return sum;
-        };
-
-        const bool causal = true;
-        int base = kvLen - s;
-
-        if (qNope.dataType == DataType::FLOAT32) {
-            float *qNopePtr = (float*)qNope.cpuData;
-            float *qPePtr = (float*)qPe.cpuData;
-            float *outPtr = (float*)output.cpuData;
-            std::fill(outPtr, outPtr + output.Count(0), 0.f);
-
-            for (int bi = 0; bi < b; bi++) {
-                for (int ti = 0; ti < s; ti++) {
-                    for (int hi = 0; hi < h; hi++) {
-                        int ni = bi * s + ti;
-                        int qFlat = hi * (b * s) + ni;
-                        const float *qn = qNopePtr + qFlat * c;
-                        int qPeOff = qPeLayoutBhs ? (bi * h * s + hi * s + ti) * r : (ni * h + hi) * r;
-                        const float *qp = qPePtr + qPeOff;
-                        float *oHead = outPtr + qFlat * c;
-
-                        int sMin = 0, sMax = kvLen - 1;
-                        if (causal && base >= 0) {
-                            sMax = std::min(ti + base, kvLen - 1);
-                        } else if (causal) {
-                            sMax = std::min(ti, kvLen - 1);
-                        }
-
-                        std::vector<float> logits(kvLen, -1e9f);
-                        float m = -1e9f;
-                        for (int j = sMin; j <= sMax; j++) {
-                            const uint8_t *ckvJ = getCkvAt(j);
-                            const uint8_t *kpeJ = getKpeAt(j);
-                            if (!ckvJ || !kpeJ) continue;
-                            float acc = dotF32(qn, (const float*)ckvJ, c) + dotF32(qp, (const float*)kpeJ, r);
-                            logits[j] = acc * softmaxScale;
-                            m = std::max(m, logits[j]);
-                        }
-
-                        float denom = 0.f;
-                        for (int j = sMin; j <= sMax; j++) {
-                            logits[j] = expf(logits[j] - m);
-                            denom += logits[j];
-                        }
-                        if (denom < 1e-9f) denom = 1e-9f;
-                        for (int j = sMin; j <= sMax; j++) logits[j] /= denom;
-
-                        for (int j = sMin; j <= sMax; j++) {
-                            const uint8_t *ckvJ = getCkvAt(j);
-                            if (!ckvJ) continue;
-                            const float *vj = (const float*)ckvJ;
-                            float p = logits[j];
-                            for (int d = 0; d < c; d++) oHead[d] += p * vj[d];
-                        }
-                    }
-                }
-            }
-        } else {
-            uint16_t *qNopePtr = (uint16_t*)qNope.cpuData;
-            uint16_t *qPePtr = (uint16_t*)qPe.cpuData;
-            uint16_t *outPtr = (uint16_t*)output.cpuData;
-            std::fill(outPtr, outPtr + output.Count(0), float_to_half(0.f));
-
-            std::vector<float> fqn(c), fqp(r), fo(c);
-            for (int bi = 0; bi < b; bi++) {
-                for (int ti = 0; ti < s; ti++) {
-                    for (int hi = 0; hi < h; hi++) {
-                        int ni = bi * s + ti;
-                        int qFlat = hi * (b * s) + ni;
-                        int qPeOff = qPeLayoutBhs ? (bi * h * s + hi * s + ti) * r : (ni * h + hi) * r;
-                        Float16ToFloat32(qNopePtr + qFlat * c, fqn.data(), c);
-                        Float16ToFloat32(qPePtr + qPeOff, fqp.data(), r);
-
-                        int sMin = 0, sMax = kvLen - 1;
-                        if (causal && base >= 0) {
-                            sMax = std::min(ti + base, kvLen - 1);
-                        } else if (causal) {
-                            sMax = std::min(ti, kvLen - 1);
-                        }
-
-                        std::vector<float> logits(kvLen, -1e9f);
-                        float m = -1e9f;
-                        for (int j = sMin; j <= sMax; j++) {
-                            const uint8_t *ckvJ = getCkvAt(j);
-                            const uint8_t *kpeJ = getKpeAt(j);
-                            if (!ckvJ || !kpeJ) continue;
-                            float accNope = (unitSizeCkv == 2) ? dotF16(qNopePtr + qFlat * c, (const uint16_t*)ckvJ, c) : dotF32(fqn.data(), (const float*)ckvJ, c);
-                            float accPe = (unitSizeKpe == 2) ? dotF16(qPePtr + qPeOff, (const uint16_t*)kpeJ, r) : dotF32(fqp.data(), (const float*)kpeJ, r);
-                            float acc = accNope + accPe;
-                            logits[j] = acc * softmaxScale;
-                            m = std::max(m, logits[j]);
-                        }
-
-                        float denom = 0.f;
-                        for (int j = sMin; j <= sMax; j++) {
-                            logits[j] = expf(logits[j] - m);
-                            denom += logits[j];
-                        }
-                        if (denom < 1e-9f) denom = 1e-9f;
-                        for (int j = sMin; j <= sMax; j++) logits[j] /= denom;
-
-                        std::fill(fo.begin(), fo.end(), 0.f);
-                        for (int j = sMin; j <= sMax; j++) {
-                            const uint8_t *ckvJ = getCkvAt(j);
-                            if (!ckvJ) continue;
-                            float p = logits[j];
-                            if (unitSizeCkv == 2) {
-                                const uint16_t *vj = (const uint16_t*)ckvJ;
-                                for (int d = 0; d < c; d++) fo[d] += p * half_to_float(vj[d]);
-                            } else {
-                                const float *vj = (const float*)ckvJ;
-                                for (int d = 0; d < c; d++) fo[d] += p * vj[d];
-                            }
-                        }
-                        Float32ToFloat16(fo.data(), outPtr + qFlat * c, c);
-                    }
-                }
-            }
-        }
-    }
-
-    void CpuCopyKVCacheOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                   const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        return;
-    }
-
-    void CpuCopyKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &oldCache = *(datas.find("oldCache")->second);
-        Data &newCache = *(datas.find("newCache")->second);
-
-        int oldBsStart = intParams.find("oldBsStart") != intParams.end() ? intParams.find("oldBsStart")->second : -1;
-        int newBsStart = intParams.find("newBsStart") != intParams.end() ? intParams.find("newBsStart")->second : -1;
-        int bs = intParams.find("bs") != intParams.end() ? intParams.find("bs")->second : -1;
-        int offset = intParams.find("offset") != intParams.end() ? intParams.find("offset")->second : -1;
-
-        int unitSize = oldCache.unitSize;
-        for (int o = 0; o < bs; o++) {
-            uint8_t *cur = newCache.cpuData + (newBsStart + o) * newCache.strides[0] * unitSize;
-            cur += offset * newCache.strides[1] * unitSize;
-            uint8_t *old = oldCache.cpuData + (oldBsStart + o) * oldCache.strides[0] * unitSize;
-            memcpy(cur, old, oldCache.dims[1] * oldCache.dims[2] * unitSize);
-        }
-    }
-
-    void CpuEmbedding::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuEmbedding::Reshape(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
 
-        AssertInFastLLM(weight.dims.size() == 2, "Embedding's weight's dim should be 2.\n");
-        AssertInFastLLM(weight.dataType == DataType::FLOAT32 ||
+        Q4Check(weight.dims.size() == 2, "Embedding's weight's dim should be 2.\n");
+        Q4Check(weight.dataType == DataType::FLOAT32 ||
                         weight.dataType == DataType::FLOAT16 ||
                         weight.dataType == DataType::BFLOAT16 ||
                         (weight.dataType == DataType::DATA_GGUF_FORMAT &&
@@ -5668,7 +5275,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                          weight.ggmlType < GGML_TYPE_COUNT &&
                          ggml_type_to_float((ggml_type)weight.ggmlType) != nullptr),
                         "Embedding requires floating-point or unpacked GGUF weights.\n");
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16, 
                         "Embedding's input's type should be float32 or float16.\n");
 
@@ -5681,8 +5288,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuEmbedding::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuEmbedding::Run(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
@@ -5703,7 +5310,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                     inputData[i] = half_to_float(((uint16_t*)input.cpuData)[i]);
                 }
             } else {
-                ErrorInFastLLM("Embedding error: unsupport dataType.\n");
+                Q4Error("Embedding error: unsupport dataType.\n");
             }
         }
 
@@ -5716,7 +5323,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             } else if (output.dataType == DataType::BFLOAT16) {
                 Float32ToBFloat16(const_cast<float*>(src), (uint16_t*)output.cpuData + offset, embSize);
             } else {
-                ErrorInFastLLM("Embedding error: unsupport output dataType.\n");
+                Q4Error("Embedding error: unsupport output dataType.\n");
             }
         };
 
@@ -5732,7 +5339,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                 } else if (output.dataType == DataType::BFLOAT16) {
                     Float16ToBFloat16(const_cast<uint16_t*>(src), (uint16_t*)output.cpuData + offset, embSize);
                 } else {
-                    ErrorInFastLLM("Embedding error: unsupport FLOAT16 output dataType.\n");
+                    Q4Error("Embedding error: unsupport FLOAT16 output dataType.\n");
                 }
             } else if (srcType == DataType::BFLOAT16) {
                 if (output.dataType == DataType::FLOAT32) {
@@ -5740,10 +5347,10 @@ ops += (long long)lines * inputDim * interDim * 2;
                 } else if (output.dataType == DataType::FLOAT16) {
                     BFloat16ToFloat16(const_cast<uint16_t*>(src), (uint16_t*)output.cpuData + offset, embSize);
                 } else {
-                    ErrorInFastLLM("Embedding error: unsupport BFLOAT16 output dataType.\n");
+                    Q4Error("Embedding error: unsupport BFLOAT16 output dataType.\n");
                 }
             } else {
-                ErrorInFastLLM("Embedding error: unsupport weight dataType.\n");
+                Q4Error("Embedding error: unsupport weight dataType.\n");
             }
         };
 
@@ -5756,7 +5363,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                     << ", inputType = " << (int)input.dataType
                     << ", outputType = " << (int)output.dataType
                     << ", weightType = " << (int)weight.dataType << "\n";
-                ErrorInFastLLM(oss.str());
+                Q4Error(oss.str());
             }
             int token = (int)(tokenValue + 1e-9);
             if (token < 0 || token >= vocabSize) {
@@ -5768,14 +5375,14 @@ ops += (long long)lines * inputDim * interDim * 2;
                     << ", inputType = " << (int)input.dataType
                     << ", outputType = " << (int)output.dataType
                     << ", weightType = " << (int)weight.dataType << "\n";
-                ErrorInFastLLM(oss.str());
+                Q4Error(oss.str());
             }
             return token;
         };
 
         if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
             const auto type = (ggml_type)weight.ggmlType;
-            AssertInFastLLM(weight.cpuData != nullptr &&
+            Q4Check(weight.cpuData != nullptr &&
                             embSize % ggml_blck_size(type) == 0,
                             "Embedding requires resident, block-aligned GGUF rows.\n");
             const size_t rowBytes = ggml_row_size(type, embSize);
@@ -5794,7 +5401,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         } else if (GetLowMemMode() && !weight.fileName.empty()) {
             FILE *fi = fopen(weight.fileName.c_str(), "rb");
             if (fi == nullptr) {
-                ErrorInFastLLM("Embedding error: failed to open low-memory weight file " + weight.fileName + ".\n");
+                Q4Error("Embedding error: failed to open low-memory weight file " + weight.fileName + ".\n");
             }
             if (weight.dataType == DataType::FLOAT32) {
                 std::vector<float> weightRow(embSize);
@@ -5839,17 +5446,17 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuEmbeddingDirect::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuEmbeddingDirect::Reshape(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
 
-        AssertInFastLLM(weight.dims.size() == 2, "EmbeddingDirect's weight's dim should be 2.\n");
-        AssertInFastLLM(weight.dataType == DataType::FLOAT32 ||
+        Q4Check(weight.dims.size() == 2, "EmbeddingDirect's weight's dim should be 2.\n");
+        Q4Check(weight.dataType == DataType::FLOAT32 ||
                         weight.dataType == DataType::FLOAT16 ||
                         weight.dataType == DataType::BFLOAT16, "EmbeddingDirect's weight's type should be float32 or float16 or bfloat16.\n");
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16, 
                         "EmbeddingDirect's input's type should be float32 or float16.\n");
 
@@ -5862,8 +5469,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuEmbeddingDirect::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuEmbeddingDirect::Run(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
@@ -5883,7 +5490,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                     inputData[i] = half_to_float(((uint16_t*)input.cpuData)[i]);
                 }
             } else {
-                ErrorInFastLLM("EmbeddingDirect error: unsupport input dataType.\n");
+                Q4Error("EmbeddingDirect error: unsupport input dataType.\n");
             }
         }
 
@@ -5911,8 +5518,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuLayerNormOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLayerNormOp::Run(Op opType, const q4core::DataDict &datas,
+                             const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &gamma = *(datas.find("gamma")->second);
@@ -6054,7 +5661,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = outer / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadRMSNormFloatOp*> ops;
+        std::vector<q4core::MultiThreadRMSNormFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? outer : cur + per + (cur + per * (threadNum - i) < outer));
             ops.push_back(new MultiThreadRMSNormFloatOp(output + cur * channels, input + cur * channels, weight, end - cur, channels, eps));
@@ -6069,8 +5676,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuRMSNormOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRMSNormOp::Run(Op opType, const q4core::DataDict &datas,
+                      const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
@@ -6133,315 +5740,8 @@ ops += (long long)lines * inputDim * interDim * 2;
                 outputData += channels;
             }
         } else {
-            ErrorInFastLLM("RMSNorm error: unsupport dataType.\n");
+            Q4Error("RMSNorm error: unsupport dataType.\n");
         }
-    }
-
-    void CpuRMSNormPartOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate();
-
-        float eps = floatParams.find("eps") != floatParams.end() ? floatParams.find("eps")->second : 1e-5;
-        int start = intParams.find("start")->second;
-        int end = intParams.find("end")->second;
-        int dimsLen = input.dims.size();
-        int axis = dimsLen - 1;
-        int outer = input.Count(0) / input.Count(axis);
-        int channels = input.dims[axis];
-        int partChannels = end - start;
-
-        if (input.dataType == DataType::FLOAT32) {
-            float *inputData = (float *) input.cpuData;
-            float *outputData = (float *) output.cpuData;
-            float *weightData = (float *) weight.cpuData;
-
-            for (int i = 0; i < outer; i++) {
-                for (int j = 0; j < start; j++) {
-                    outputData[j] = inputData[j];
-                }
-                float mean = 0.f;
-                for (int j = start; j < end; j++) {
-                    mean += inputData[j] * inputData[j];
-                }
-                float scale = 1.0 / sqrt(mean / partChannels + eps);
-                for (int j = start; j < end; j++) {
-                    outputData[j] = inputData[j] * scale * weightData[j - start];
-                }
-                for (int j = end; j < channels; j++) {
-                    outputData[j] = inputData[j];
-                }
-                inputData += channels;
-                outputData += channels;
-            }
-        } else if (input.dataType == DataType::FLOAT16) {
-            uint16_t *inputData = (uint16_t *) input.cpuData;
-            uint16_t *outputData = (uint16_t *) output.cpuData;
-            float *weightData = (float *) weight.cpuData;
-
-            for (int i = 0; i < outer; i++) {
-                for (int j = 0; j < start; j++) {
-                    outputData[j] = inputData[j];
-                }
-                float mean = 0.f;
-                for (int j = start; j < end; j++) {
-                    float x = fp16tofp32.dict[inputData[j]];
-                    mean += x * x;
-                }
-                float scale = 1.0 / sqrt(mean / partChannels + eps);
-                for (int j = start; j < end; j++) {
-                    outputData[j] = float_to_half(fp16tofp32.dict[inputData[j]] * scale * weightData[j - start]);
-                }
-                for (int j = end; j < channels; j++) {
-                    outputData[j] = inputData[j];
-                }
-                inputData += channels;
-                outputData += channels;
-            }
-        } else if (input.dataType == DataType::BFLOAT16) {
-            uint16_t *inputData = (uint16_t *) input.cpuData;
-            uint16_t *outputData = (uint16_t *) output.cpuData;
-            float *weightData = (float *) weight.cpuData;
-
-            for (int i = 0; i < outer; i++) {
-                for (int j = 0; j < start; j++) {
-                    outputData[j] = inputData[j];
-                }
-                float mean = 0.f;
-                for (int j = start; j < end; j++) {
-                    float x = bf16tofp32.dict[inputData[j]];
-                    mean += x * x;
-                }
-                float scale = 1.0 / sqrt(mean / partChannels + eps);
-                for (int j = start; j < end; j++) {
-                    float val = bf16tofp32.dict[inputData[j]] * scale * weightData[j - start];
-                    uint32_t tmp;
-                    memcpy(&tmp, &val, sizeof(tmp));
-                    outputData[j] = (uint16_t)(tmp >> 16);
-                }
-                for (int j = end; j < channels; j++) {
-                    outputData[j] = inputData[j];
-                }
-                inputData += channels;
-                outputData += channels;
-            }
-        } else {
-            ErrorInFastLLM("RMSNormPart error: unsupport dataType.\n");
-        }
-    }
-
-    bool CpuConv1DPerChannel::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        return true;
-    }
-
-    void CpuConv1DPerChannel::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-
-        int inputChannels = intParams.find("inputChannels")->second;
-        int outputChannels = intParams.find("outputChannels")->second;
-        int kernel = intParams.find("kernel")->second;
-        int pad = intParams.find("pad")->second;
-        int stride = intParams.find("stride")->second;
-        
-        AssertInFastLLM(weight.dims.size() == 3, "Conv1D's weight's shape's size should be 3.\n");
-        AssertInFastLLM(input.dims[1] == inputChannels, "Conv1D's input's shape error.\n");
-
-        weight.weightType = WeightType::CONV1D;
-
-        std::vector <int> dims = input.dims;
-        int inputLen = dims[2];
-        int outputLen = (inputLen + pad + pad - kernel) / stride + 1;
-        dims[1] = outputChannels;
-        dims[2] = outputLen;
-
-        output.dataType = input.dataType;
-        output.Resize(dims);
-    }
-
-    void CpuConv1DPerChannel::Run(const std::string &opType, const fastllm::DataDict &datas,
-                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &bias = *(datas.find("bias")->second);
-        output.Allocate(false);
-        int inputChannels = intParams.find("inputChannels")->second;    
-        int outputChannels = intParams.find("outputChannels")->second; 
-        int kernelSize = intParams.find("kernel")->second;
-        int padding = intParams.find("pad")->second; 
-        int stride = intParams.find("stride")->second;
-        int groups = inputChannels;  // 组数等于通道数，实现逐通道卷积
-        
-        // 如果有groups参数，使用它
-        if (intParams.find("groups") != intParams.end()) {
-            groups = intParams.find("groups")->second;
-        }
-        
-        std::vector<int> dims = input.dims;
-        int batchSize = dims[0];        
-        int inputLength = dims[2];      
-        int outputLength = (inputLength + 2 * padding - kernelSize) / stride + 1;
-        float *floatInput = (float*)input.cpuData;
-        float *floatOutput = (float*)output.cpuData;
-
-        float *floatWeight = (float*)weight.cpuData;
-        float *floatBias = bias.dims.size() > 0 ? nullptr : (float*)bias.cpuData;
-
-        std::vector <float> floatInputVector, floatOutputVector;
-        if (input.dataType == DataType::FLOAT16) {
-            floatInputVector.resize(input.Count(0));
-            floatOutputVector.resize(output.Count(0));
-            floatInput = (float*)floatInputVector.data();
-            floatOutput = (float*)floatOutputVector.data();
-            Float16ToFloat32((uint16_t*)input.cpuData, floatInput, (int)floatInputVector.size());
-        }
-        
-        int channelsPerGroup = inputChannels / groups;   // 对于逐通道卷积，这是1
-        int outputChannelsPerGroup = outputChannels / groups;  // 对于逐通道卷积，这也是1
-        
-        // 遍历批次
-        for (int b = 0; b < batchSize; b++) {
-            float *batchInput = floatInput + b * (inputChannels * inputLength);
-            float *batchOutput = floatOutput + b * (outputChannels * outputLength);
-            
-            // 对于逐通道卷积，每个通道独立处理
-            for (int g = 0; g < groups; g++) {
-                // 对于每个组内的输出通道
-                for (int oc = 0; oc < outputChannelsPerGroup; oc++) {
-                    int globalOc = g * outputChannelsPerGroup + oc;
-                    float *curWeight = floatWeight + globalOc * (channelsPerGroup * kernelSize);
-                    float *curOutput = batchOutput + globalOc * outputLength;
-                    
-                    // 遍历输出序列位置
-                    for (int ol = 0; ol < outputLength; ol++) {
-                        int il = ol * stride - padding;
-                        float value = floatBias ? floatBias[globalOc] : 0.0f;
-                        
-                        // 对于逐通道卷积，只处理对应的一个输入通道
-                        for (int ic = 0; ic < channelsPerGroup; ic++) {
-                            int globalIc = g * channelsPerGroup + ic;
-                            float *curInput = batchInput + globalIc * inputLength;
-                            
-                            // 遍历kernel
-                            for (int k = 0; k < kernelSize; k++) {
-                                float inputValue = 0;
-                                int inputPos = il + k;
-                                
-                                // 检查边界
-                                if (inputPos >= 0 && inputPos < inputLength) {
-                                    inputValue = curInput[inputPos];
-                                }
-                                
-                                value += inputValue * curWeight[ic * kernelSize + k];
-                            }
-                        }
-                        
-                        curOutput[ol] = value;
-                    }
-                }
-            }
-        }
-
-        if (input.dataType == DataType::FLOAT16) {
-            Float32ToFloat16(floatOutput, (uint16_t*)output.cpuData, (int)floatOutputVector.size());
-        }
-    }
-
-    bool CpuConv2DOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        return true;
-    }
-
-    void CpuConv2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &bias = *(datas.find("bias")->second);
-
-        output.Allocate(0.0f);
-
-        int inputChannels = intParams.find("inputChannels")->second;
-        int outputChannels = intParams.find("outputChannels")->second;
-        int kernelH = intParams.find("kernelH")->second;
-        int kernelW = intParams.find("kernelW")->second;
-        int padH = intParams.find("padH")->second;
-        int padW = intParams.find("padW")->second;
-        int strideH = intParams.find("strideH")->second;
-        int strideW = intParams.find("strideW")->second;
-        
-        std::vector <int> dims = input.dims;
-        int inputHeight = dims[2], inputWidth = dims[3];
-        int outputHeight = (inputHeight + padH + padH - kernelH) / strideH + 1;
-        int outputWidth = (inputWidth + padW + padW - kernelW) / strideW + 1;
-
-        float *floatInput = (float*)input.cpuData;
-        float *floatWeight = (float*)weight.cpuData;
-        float *floatBias = (float*)bias.cpuData;
-        float *floatOutput = (float*)output.cpuData;
-        for (int oc = 0; oc < outputChannels; oc++) {
-            float *startWeight = (float*)floatWeight + oc * (inputChannels * kernelH * kernelW);
-            for (int oh = 0; oh < outputHeight; oh++) {
-                for (int ow = 0; ow < outputWidth; ow++) {
-                    int ih = oh * strideH - padH;
-                    int iw = ow * strideW - padW;
-                    float value = floatBias[oc];
-                    float *curWeight = startWeight;
-                    for (int c = 0; c < inputChannels; c++) {
-                        float *curInput = (float*)floatInput + c * inputHeight * inputWidth;
-                        for (int h = 0; h < kernelH; h++) {
-                            for (int w = 0; w < kernelW; w++) {
-                                float inputValue = 0;
-                                if (ih + h >= 0 && ih + h < inputHeight && iw + w >= 0 && iw + w < inputWidth) {
-                                    inputValue = curInput[(ih + h) * inputWidth + (iw + w)];
-                                }
-                                value += inputValue * (*(curWeight++));
-                            }
-                        }
-                    }
-
-                    *(floatOutput++) = value;
-                }
-            }
-        }
-    }
-
-    void CpuConv2DOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-
-        int inputChannels = intParams.find("inputChannels")->second;
-        int outputChannels = intParams.find("outputChannels")->second;
-        int kernelH = intParams.find("kernelH")->second;
-        int kernelW = intParams.find("kernelW")->second;
-        int padH = intParams.find("padH")->second;
-        int padW = intParams.find("padW")->second;
-        int strideH = intParams.find("strideH")->second;
-        int strideW = intParams.find("strideW")->second;
-        
-        AssertInFastLLM(weight.dims.size() == 4, "Conv2D's weight's shape's size should be 4.\n");
-        AssertInFastLLM(input.dims[1] == inputChannels, "Conv2D's input's shape error.\n");
-
-        weight.weightType = WeightType::CONV2D;
-
-        std::vector <int> dims = input.dims;
-        int inputHeight = dims[2], inputWidth = dims[3];
-        int outputHeight = (inputHeight + padH + padH - kernelH) / strideH + 1;
-        int outputWidth = (inputWidth + padW + padW - kernelW) / strideW + 1;
-        dims[1] = outputChannels;
-        dims[2] = outputHeight;
-        dims[3] = outputWidth;
-
-        output.dataType = input.dataType;
-        output.Resize(dims);
     }
 
     void DoCpuLinearReshape(Data &input, Data &weight, Data &output) {
@@ -6453,14 +5753,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuLinearOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLinearOp::Reshape(Op opType, const q4core::DataDict &datas,
+                              const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
 
-        AssertInFastLLM(weight.dims.size() == 2, "Linear's weight's shape's size should be 2.\n");
-        AssertInFastLLM(input.dims.back() == weight.dims[1], "Linear's weight's shape error.\n");
+        Q4Check(weight.dims.size() == 2, "Linear's weight's shape's size should be 2.\n");
+        Q4Check(input.dims.back() == weight.dims[1], "Linear's weight's shape error.\n");
 
         DoCpuLinearReshape(input, weight, output);
     }
@@ -6789,7 +6089,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                          weightSums + cur, weightZeros + cur, scales + cur,
                          (bias == nullptr ? (float*)nullptr : bias + cur), configs.data(), inputSums.data()).Run();
         } else {
-            std::vector<fastllm::MultiThreadLinearInt4Op*> ops;
+            std::vector<q4core::MultiThreadLinearInt4Op*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = (i == threadNum - 1 ? k : cur + per + (cur + per * (threadNum - i) < k));
                 ops.push_back(new MultiThreadLinearInt4Op(a, b + cur * m / 2, c + cur, n, m, end - cur, k,
@@ -6813,7 +6113,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                                  int *weightSums, float *weightMins, float *scales, float *bias,
                                  std::vector <float> &inputSums, std::vector <float> &iscales, std::vector <float> &izeros,
                                  std::vector <LowBitConfig> &configs, int startTid, int threadNum, int group, int groupCnt,
-                                 std::vector<fastllm::MultiThreadBaseOp*> &ops, 
+                                 std::vector<q4core::MultiThreadBaseOp*> &ops,
                                  AliveThreadPool *pool) {
         int per = k / threadNum;
         int cur = 0;
@@ -6985,7 +6285,7 @@ ops += (long long)lines * inputDim * interDim * 2;
     }
 
     void MultiThreadFloat32ToQ8KOp::Run() {
-        AssertInFastLLM((void*)input != (void*)output, "MultiThreadFloat32ToQ8KOp's input and output should be diff.\n");
+        Q4Check((void*)input != (void*)output, "MultiThreadFloat32ToQ8KOp's input and output should be diff.\n");
         iqk_quantize_row_q8_K (
             input, output, len, 
             ggml_type_vec_dot_type((ggml_type)ggmlType), (ggml_type)ggmlType
@@ -7058,8 +6358,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    bool CpuLinearOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CpuLinearOp::CanRun(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         if (intParams.find("exType") != intParams.end()) {
             return false;
         }
@@ -7081,7 +6381,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                     GetDataTypeName(weight.dataType).c_str(),
                     GetDataTypeName(output.dataType).c_str());
             fflush(stderr);
-            ErrorInFastLLM("Linear error: unsupported data types input=" + GetDataTypeName(input.dataType) +
+            Q4Error("Linear error: unsupported data types input=" + GetDataTypeName(input.dataType) +
                            ", weight=" + GetDataTypeName(weight.dataType) +
                            ", output=" + GetDataTypeName(output.dataType) + ".\n");
         };
@@ -7128,7 +6428,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                 int threadNum = pool->threads.size();
                 int per = k / threadNum;
                 int cur = 0;
-                std::vector<fastllm::MultiThreadBase3GroupLinearOp*> ops;
+                std::vector<q4core::MultiThreadBase3GroupLinearOp*> ops;
                 for (int i = 0; i < threadNum; i++) {
                     int end = cur + per + (cur + per * (threadNum - i) < k);
                     if (i == threadNum - 1) {
@@ -7262,18 +6562,18 @@ ops += (long long)lines * inputDim * interDim * 2;
 //printf("n = %d, m = %d, k = %d, spend %f s, gops = %f\n", n, m, k, spend, gops);
     }
 
-    void CpuLinearOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLinearOp::Run(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &bias = *(datas.find("bias")->second);
-        AssertInFastLLM(bias.dataType == DataType::FLOAT32, "Linear's bias' type should be float32.\n");
+        Q4Check(bias.dataType == DataType::FLOAT32, "Linear's bias' type should be float32.\n");
         DoCpuLinear(input, weight, bias, output);
     }
 
-    void CpuSplitOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSplitOp::Reshape(Op opType, const q4core::DataDict &datas,
+                             const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -7314,7 +6614,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = outer / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadSliceOp*> ops;
+        std::vector<q4core::MultiThreadSliceOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? outer : cur + per + (cur + per * (threadNum - i) < outer));
             ops.push_back(new MultiThreadSliceOp(output + cur * outputStride, input + cur * inputStride, end - cur, outputStride, inputStride, copyLen));
@@ -7329,8 +6629,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSplitOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSplitOp::Run(Op opType, const q4core::DataDict &datas,
+                         const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -7356,8 +6656,8 @@ ops += (long long)lines * inputDim * interDim * 2;
             inputStride * unitSize, outputStride * unitSize, (end - start) * inner * unitSize, GetAlivePool());
     }
 
-    void CpuRepeatOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRepeatOp::Reshape(Op opType, const q4core::DataDict &datas,
+                            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -7373,8 +6673,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuRepeatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRepeatOp::Run(Op opType, const q4core::DataDict &datas,
+                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -7401,9 +6701,9 @@ ops += (long long)lines * inputDim * interDim * 2;
     }
 
     void CpuRepeatAddToOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams,
+            const q4core::IntDict &intParams) {
         Data &input0 = *datas.find("input0")->second;
         Data &input1 = *datas.find("input1")->second;
         const float alpha = floatParams.find("alpha") != floatParams.end()
@@ -7413,13 +6713,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         const int repeatTimes =
             intParams.find("repeatTimes") != intParams.end()
                 ? intParams.find("repeatTimes")->second : 1;
-        AssertInFastLLM(
+        Q4Check(
             input0.dataType == input1.dataType &&
             (input0.dataType == DataType::FLOAT32 ||
              input0.dataType == DataType::FLOAT16 ||
              input0.dataType == DataType::BFLOAT16),
             "RepeatAddTo requires equal float32, float16 or bfloat16 types.\n");
-        AssertInFastLLM(
+        Q4Check(
             !input0.dims.empty() &&
             input0.dims.size() == input1.dims.size() &&
             repeatTimes > 0,
@@ -7429,7 +6729,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         for (int i = 0; i < (int)input0.dims.size(); i++) {
             const int expected = i == axis
                 ? input1.dims[i] * repeatTimes : input1.dims[i];
-            AssertInFastLLM(
+            Q4Check(
                 input0.dims[i] == expected,
                 "RepeatAddTo shape does not match Repeat(input1).\n");
         }
@@ -7489,8 +6789,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuCopyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCopyOp::Run(Op opType, const q4core::DataDict &datas,
+                        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         if (&input == &output) {
@@ -7531,8 +6831,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuCatOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCatOp::Reshape(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -7548,18 +6848,18 @@ ops += (long long)lines * inputDim * interDim * 2;
             return;
         }
 
-        AssertInFastLLM((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
+        Q4Check((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
                         (input0.dataType == DataType::FLOAT16 && input1.dataType == DataType::FLOAT16) ||
                         (input0.dataType == DataType::BFLOAT16 && input1.dataType == DataType::BFLOAT16),
                         "Cat's input's type should be float32, float16 or bfloat16.\n");
-        AssertInFastLLM(input0.dims.size() == input1.dims.size(), "Cat Error: input's shape's size should be same.");
+        Q4Check(input0.dims.size() == input1.dims.size(), "Cat Error: input's shape's size should be same.");
 
         int dimsLen = input0.dims.size();
         axis = (axis % dimsLen + dimsLen) % dimsLen;
 
         for (int i = 0; i < dimsLen; i++) {
             if (i != axis) {                
-                AssertInFastLLM(input0.dims[i] == input1.dims[i], "Cat Error: input's shape doesn't match.");
+                Q4Check(input0.dims[i] == input1.dims[i], "Cat Error: input's shape doesn't match.");
             }
         }
 
@@ -7570,8 +6870,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuCatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCatOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -7608,13 +6908,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuPadOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPadOp::Reshape(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
         int padSize = intParams.find("padSize") != intParams.end() ? intParams.find("padSize")->second : 0;
-        AssertInFastLLM(padSize >= 0, "Pad Error: padSize should be non-negative.");
+        Q4Check(padSize >= 0, "Pad Error: padSize should be non-negative.");
 
         output.dataType = input.dataType;
         if (input.dims.empty()) {
@@ -7630,13 +6930,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuPadOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPadOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
         int padSize = intParams.find("padSize") != intParams.end() ? intParams.find("padSize")->second : 0;
-        AssertInFastLLM(padSize >= 0, "Pad Error: padSize should be non-negative.");
+        Q4Check(padSize >= 0, "Pad Error: padSize should be non-negative.");
         if (input.dims.empty() || padSize == 0) {
             output.CopyFrom(input);
             return;
@@ -7663,17 +6963,17 @@ ops += (long long)lines * inputDim * interDim * 2;
     }
 
     void DoCpuCatDirect(Data &input0, Data &input1, int axis) {
-        AssertInFastLLM(input0.dataType == input1.dataType &&
+        Q4Check(input0.dataType == input1.dataType &&
                         (input0.dataType == DataType::FLOAT32 ||
                          input0.dataType == DataType::FLOAT16 ||
                          input0.dataType == DataType::BFLOAT16 ||
                          input0.dataType == DataType::INT8),
                         "CatDirect's inputs should have the same float or int8 type.\n");
-        AssertInFastLLM(input0.dataDevice == input1.dataDevice, "CatDirect error: inputs should use same device.\n");
+        Q4Check(input0.dataDevice == input1.dataDevice, "CatDirect error: inputs should use same device.\n");
 
         if (input0.dims.size() == 0) {
             input0.Resize(input1.dims);
-            AssertInFastLLM(input0.expansionDims.size() == input1.dims.size() &&
+            Q4Check(input0.expansionDims.size() == input1.dims.size() &&
                             input1.dims[axis] <= input0.expansionDims[axis],
                             "CatDirect Error: input0's expansion size is not enough.\n");
             int outer = input1.Count(0) / input1.Count(axis);
@@ -7708,8 +7008,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuCatDirectOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCatDirectOp::Run(Op opType, const q4core::DataDict &datas,
+                             const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
 
@@ -7901,28 +7201,28 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuMatMulOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMatMulOp::Reshape(Op opType, const q4core::DataDict &datas,
+                              const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
 
-        AssertInFastLLM(input0.dataDevice == input1.dataDevice, "MatMul error: inputs should use same device.\n");
-        AssertInFastLLM((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
+        Q4Check(input0.dataDevice == input1.dataDevice, "MatMul error: inputs should use same device.\n");
+        Q4Check((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
                         (input0.dataType == DataType::FLOAT16 && input1.dataType == DataType::FLOAT16) ||
                         (input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT16),
                         "MatMul's input's type should be float32 or float16.\n");
-        AssertInFastLLM(input0.dims.size() >= 2 && input1.dims.size() >= 2,
+        Q4Check(input0.dims.size() >= 2 && input1.dims.size() >= 2,
                         "MatMul's input's shape's size should be >= 2.\n");
-        AssertInFastLLM(input0.dims.back() == input1.dims[input1.dims.size() - 2],
+        Q4Check(input0.dims.back() == input1.dims[input1.dims.size() - 2],
                         "MatMul's shape error.\n");
         int input0Spatial = input0.Count(input0.dims.size() - 2);
         int input1Spatial = input1.Count(input1.dims.size() - 2);
         int batch0 = input0.Count(0) / input0Spatial;
         int batch1 = input1.Count(0) / input1Spatial;
         int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : 1;
-        AssertInFastLLM(batch0 == batch1 * group, "MatMul: input0.dims[1] should be equal to input1.dims[0] * group.\n");
-        // AssertInFastLLM(batch0 == batch1, "MatMul's shape error.\n");
+        Q4Check(batch0 == batch1 * group, "MatMul: input0.dims[1] should be equal to input1.dims[0] * group.\n");
+        // Q4Check(batch0 == batch1, "MatMul's shape error.\n");
 
         std::vector <int> dims = input0.dims;
         dims.back() = input1.dims[input1.dims.size() - 1];
@@ -7931,8 +7231,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuMatMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMatMulOp::Run(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -7965,7 +7265,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         if (input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) {
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulSingleOp*> ops;
+            std::vector<q4core::MultiThreadMatMulSingleOp*> ops;
             for (int o = 0; o < batch0; o++) {
                 ops.push_back(new MultiThreadMatMulSingleOp(
                     (float *) input0.cpuData, (float *) input1.cpuData, (float *) output.cpuData,
@@ -7990,7 +7290,7 @@ ops += (long long)lines * inputDim * interDim * 2;
 
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulFloat16SingleOp*> ops;
+            std::vector<q4core::MultiThreadMatMulFloat16SingleOp*> ops;
             for (int o = 0; o < batch0; o++) {
                 ops.push_back(new MultiThreadMatMulFloat16SingleOp(
                     (uint16_t *) fp16InputData.data(), (uint16_t *) input1.cpuData, (uint16_t *) fp16OutputData.data(),
@@ -8010,7 +7310,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         } else if (input0.dataType == DataType::FLOAT16) {
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulFloat16SingleOp*> ops;
+            std::vector<q4core::MultiThreadMatMulFloat16SingleOp*> ops;
             if (batch0 == 1) {
                 int partn = std::max(1, n / threads);
                 for (int o = 0; o < n; o += partn) {
@@ -8043,28 +7343,28 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMatMulTransBOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMatMulTransBOp::Reshape(Op opType, const q4core::DataDict &datas,
+                                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
 
-        AssertInFastLLM(input0.dataDevice == input1.dataDevice, "MatMulTransB error: inputs should use same device.\n");
-        AssertInFastLLM((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
+        Q4Check(input0.dataDevice == input1.dataDevice, "MatMulTransB error: inputs should use same device.\n");
+        Q4Check((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
                         (input0.dataType == DataType::FLOAT16 && input1.dataType == DataType::FLOAT16) ||
                         (input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT16),
                         "MatMulTransB's input's type should be float32 or float16.\n");
-        AssertInFastLLM(input0.dims.size() >= 2 && input1.dims.size() >= 2,
+        Q4Check(input0.dims.size() >= 2 && input1.dims.size() >= 2,
                         "MatMulTransB's input's shape's size should be >= 2.\n");
-        AssertInFastLLM(input0.dims.back() == input1.dims.back(),
+        Q4Check(input0.dims.back() == input1.dims.back(),
                         "MatMulTransB's shape error.\n");
         int input0Spatial = input0.Count(input0.dims.size() - 2);
         int input1Spatial = input1.Count(input1.dims.size() - 2);
         int batch0 = input0.Count(0) / input0Spatial;
         int batch1 = input1.Count(0) / input1Spatial;
         int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : 1;
-        AssertInFastLLM(batch0 == batch1 * group, "MatMulTransB: input0.dims[0] should be equal to input1.dims[0] * group.\n");
-        // AssertInFastLLM(batch0 == batch1, "MatMulTransB's shape error.\n");
+        Q4Check(batch0 == batch1 * group, "MatMulTransB: input0.dims[0] should be equal to input1.dims[0] * group.\n");
+        // Q4Check(batch0 == batch1, "MatMulTransB's shape error.\n");
 
         std::vector <int> dims = input0.dims;
         dims.back() = input1.dims[input1.dims.size() - 2];
@@ -8072,8 +7372,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuMatMulTransBOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMatMulTransBOp::Run(Op opType, const q4core::DataDict &datas,
+                                const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -8106,7 +7406,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         if (input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) {
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulTransBSingleOp*> ops;
+            std::vector<q4core::MultiThreadMatMulTransBSingleOp*> ops;
             for (int o = 0; o < batch0; o++) {
                 ops.push_back(new MultiThreadMatMulTransBSingleOp(
                     (float *) input0.cpuData, (float *) input1.cpuData, (float *) output.cpuData,
@@ -8130,7 +7430,7 @@ ops += (long long)lines * inputDim * interDim * 2;
 
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulTransBFloat16SingleOp*> ops;
+            std::vector<q4core::MultiThreadMatMulTransBFloat16SingleOp*> ops;
             for (int o = 0; o < batch0; o++) {
                 ops.push_back(new MultiThreadMatMulTransBFloat16SingleOp(
                     (uint16_t *) fp16InputData.data(), (uint16_t *) input1.cpuData, (uint16_t *) fp16OutputData.data(),
@@ -8150,7 +7450,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         } else {
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulTransBFloat16SingleOp*> ops;
+            std::vector<q4core::MultiThreadMatMulTransBFloat16SingleOp*> ops;
             if (batch0 == 1) {
                 int partn = std::max(1, n / threads);
                 for (int o = 0; o < n; o += partn) {
@@ -8183,93 +7483,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuNormalizeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSoftMaxOp::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16,
-                        "Normalize error: Data's type should be float32 or float16.\n");
-
-        int dimsLen = input.dims.size();
-        axis = (axis % dimsLen + dimsLen) % dimsLen;
-        int outer = input.Count(0) / input.Count(axis);
-        int channels = input.dims[axis];
-        int inner = input.Count(axis + 1);
-
-        float *inputData = (float*)input.cpuData;
-        float *outputData = (float*)output.cpuData;
-
-        if (input.dataType == DataType::FLOAT16) {
-            int len = input.Count(0);
-            inputData = new float[len];
-            outputData = new float[len];
-            for (int i = 0; i < len; i++) {
-                inputData[i] = fp16tofp32.dict[((uint16_t *) input.cpuData)[i]];
-            }
-        }
-        if (inner == 1) {
-            for (int i = 0; i < outer; i++) {
-                float sum = 0;
-                for (int j = 0; j < channels; j++) {
-                    sum += inputData[j];
-                }
-                for (int j = 0; j < channels; j++) {
-                    inputData[j] /= sum;
-                }
-                inputData += channels;
-                outputData += channels;
-            }
-        } else {
-            /*for (int i = 0; i < outer; i++) {
-                std::vector<float> maxValue(inner, -FLT_MAX);
-                for (int j = 0; j < channels; j++) {
-                    for (int k = 0; k < inner; k++) {
-                        maxValue[k] = std::max(maxValue[k], inputData[j * inner + k]);
-                    }
-                }
-                std::vector<float> sum(inner, 0.0);
-                for (int j = 0; j < channels; j++) {
-                    for (int k = 0; k < inner; k++) {
-                        outputData[j * inner + k] = std::exp(inputData[j * inner + k] - maxValue[k]);
-                        sum[k] += outputData[j * inner + k];
-                    }
-                }
-
-                for (int j = 0; j < channels; j++) {
-                    for (int k = 0; k < inner; k++) {
-                        outputData[j * inner + k] /= sum[k];
-                    }
-                }
-
-                inputData += channels * inner;
-                outputData += channels * inner;
-            }*/
-        }
-
-        if (input.dataType == DataType::FLOAT16) {
-            int len = input.Count(0);
-            inputData -= len;
-            outputData -= len;
-            for (int i = 0; i < len; i++) {
-                ((uint16_t *) output.cpuData)[i] = float_to_half(outputData[i]);
-            }
-
-            delete[] inputData;
-            delete[] outputData;
-        }
-    }
-
-    void CpuSoftMaxOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate();
-        int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
-
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16,
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16,
                         "Softmax error: Data's type should be float32.\n");
 
         int dimsLen = input.dims.size();
@@ -8381,12 +7602,12 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     } fp16SigmoidManager;
 
-    void CpuSiluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSiluOp::Run(Op opType, const q4core::DataDict &datas,
+                        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Silu error: Data's type should be float32, float16 or bfloat16.\n");
@@ -8414,23 +7635,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                 float x = inputData[i];
                 outputData[i] = x / (1.0 + expf(-x));
             }
-        }
-    }
-
-    void CpuTanHOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);                    
-        output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32, "GeluNew error: Data's type should be float32.\n");
-
-        float temp = sqrt(2.0f / M_PI), factor = 0.044715;
-        float *inputData = (float*)input.cpuData;
-        float *outputData = (float*)output.cpuData;
-        int len = input.Count(0);
-        int i = 0;
-        for (; i < len; i++) {
-            outputData[i] = tanhf(inputData[i]);
         }
     }
 
@@ -8467,29 +7671,12 @@ ops += (long long)lines * inputDim * interDim * 2;
         return r;
     }
 
-    void CpuReluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSigmoidOp::Run(Op opType, const q4core::DataDict &datas,
+                        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32, "Relu error: Data's type should be float32.\n");
-
-        float *inputData = (float*)input.cpuData;
-        float *outputData = (float*)output.cpuData;
-        int len = input.Count(0);
-        int i = 0;
-        for (; i < len; i++) {
-            float x = inputData[i];
-            outputData[i] = x > 0 ? x : 0;
-        }
-    }
-
-    void CpuSigmoidOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Sigmoid error: Data's type should be float32, float16 or bfloat16.\n");
@@ -8521,9 +7708,9 @@ ops += (long long)lines * inputDim * interDim * 2;
     }
 
     void CpuSigmoidMulToOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams,
+            const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &gate = *(datas.find("gate")->second);
         const int inputLen = input.Count(0);
@@ -8533,11 +7720,11 @@ ops += (long long)lines * inputDim * interDim * 2;
                    type == DataType::FLOAT16 ||
                    type == DataType::BFLOAT16;
         };
-        AssertInFastLLM(
+        Q4Check(
             supportedType(input.dataType) && supportedType(gate.dataType),
             "SigmoidMulTo error: input and gate should be float32, "
             "float16 or bfloat16.\n");
-        AssertInFastLLM(
+        Q4Check(
             inputLen > 0 && gateLen > 0 &&
             (input.dims == gate.dims || gateLen == 1 ||
              inputLen % gateLen == 0),
@@ -8597,12 +7784,12 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuExpOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuExpOp::Run(Op opType, const q4core::DataDict &datas,
+                        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16, "Exp error: Data's type should be float32 or float16.\n");
 
         float *inputData = (float*)input.cpuData;
@@ -8629,12 +7816,12 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuGeluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGeluOp::Run(Op opType, const q4core::DataDict &datas,
+                        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16,
                         "Gelu error: Data's type should be float32 or float16.\n");
 
@@ -8662,12 +7849,12 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuGeluNewOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGeluNewOp::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32, "GeluNew error: Data's type should be float32.\n");
+        Q4Check(input.dataType == DataType::FLOAT32, "GeluNew error: Data's type should be float32.\n");
 
         float *inputData = (float*)input.cpuData;
         float *outputData = (float*)output.cpuData;
@@ -8739,8 +7926,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         DoCpuSwigluReshape(input, output);
     }
 
-    void CpuGegluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGegluOp::Reshape(Op opType, const q4core::DataDict &datas,
+                             const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         DoCpuGegluReshape(input, output);
@@ -8748,7 +7935,7 @@ ops += (long long)lines * inputDim * interDim * 2;
 
     void DoCpuGeglu(Data &input, Data &output) {
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Geglu error: Data's type should be float32, float16 or bfloat16.\n");
 
@@ -8769,13 +7956,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuGegluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGegluOp::Run(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Geglu error: Data's type should be float32, float16 or bfloat16.\n");
 
@@ -8793,8 +7980,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSwigluOp::Reshape(Op opType, const q4core::DataDict &datas,
+                              const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -8806,7 +7993,7 @@ ops += (long long)lines * inputDim * interDim * 2;
 
     void DoCpuSwiglu(Data &input, Data &output) {
         output.Allocate(false);
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Swiglu error: Data's type should be float32, float16 or bfloat16.\n");
 
@@ -8827,13 +8014,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSwigluOp::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         
         output.Allocate(false);
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Swiglu error: Data's type should be float32, float16 or bfloat16.\n");
 
@@ -8855,90 +8042,20 @@ ops += (long long)lines * inputDim * interDim * 2;
         return;
     }
 
-    void CpuCrossSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-
-        std::vector <int> dims = input.dims;
-        dims[dims.size() - 1] /= 2;
-        output.dataType = input.dataType;
-        output.Resize(dims);
-    }
-
-    void CpuCrossSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        
-        output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32,
-                        "CrossSwiglu error: Data's type should be float32.\n");
-
-        float *inputData = (float*)input.cpuData;
-        float *outputData = (float*)output.cpuData;
-
-        int spatial = input.Count(input.dims.size() - 1), mid = spatial / 2;
-        int outer = input.Count(0) / spatial;
-
-        // CrossSwiglu: 交替存储格式, y[i] = x[i*2+1] * silu(x[i*2])
-        CrossSwigluMultiThread((float*)inputData, mid, mid, (float*)outputData, outer, spatial, mid, GetAlivePool());
-
-        return;
-    }
-
-    void CpuSwigluGptOssOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-
-        std::vector <int> dims = input.dims;
-        dims[dims.size() - 1] /= 2;
-        output.dataType = input.dataType;
-        output.Resize(dims);
-    }
-
-    void CpuSwigluGptOssOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        
-        output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
-                        input.dataType == DataType::BFLOAT16,
-                        "Swiglu error: Data's type should be float32, float16 or bfloat16.\n");
-
-        float *inputData = (float*)input.cpuData;
-        float *outputData = (float*)output.cpuData;
-
-        int spatial = input.Count(input.dims.size() - 1), mid = spatial / 2;
-        int outer = input.Count(0) / spatial;
-
-        if (input.dataType == DataType::FLOAT32) {
-            (SwigluGptOssMultiThread((float*)inputData, spatial / 2, spatial / 2, (float*)outputData, outer, spatial, spatial / 2, GetAlivePool()));
-        } else if (input.dataType == DataType::FLOAT16) {
-            ErrorInFastLLM("Error: Gpt oss swiglu, data type should be f32.");
-            // (SwigluMultiThreadFloat16((uint16_t*)inputData, spatial / 2, spatial / 2, (uint16_t*)outputData, outer, spatial, spatial / 2, GetAlivePool()));
-        } else {
-            printf("Unsupport swiglu type.");
-        }
-        return;
-    }
-
     inline float softplus(float x) {
         return  x > 20.0f ? x : std::log1p(std::exp(x));
     }
 
-    void CpuMambaSoftplusOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMambaSoftplusOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &aLogData = *(datas.find("aLog")->second);
         Data &dtBiasData = *(datas.find("dtBias")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16,
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16,
                         "CpuMambaSoftplusOp error: Data's type should be float32 or float16.\n");
-        AssertInFastLLM(aLogData.dataType == DataType::FLOAT32 && dtBiasData.dataType == DataType::FLOAT32,
+        Q4Check(aLogData.dataType == DataType::FLOAT32 && dtBiasData.dataType == DataType::FLOAT32,
                         "CpuMambaSoftplusOp error: alog's type and dtbias's type should be float32.\n");
 
         int dimsLen = input.dims.size();
@@ -8970,14 +8087,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMulOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
 
         float v = floatParams.find("v") != floatParams.end() ? floatParams.find("v")->second : 1.0;
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Mul error: Data's type should be float32, float16 or bfloat16.\n");
@@ -9006,49 +8123,22 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAddOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate();
-
-        float v = floatParams.find("v") != floatParams.end() ? floatParams.find("v")->second : 1.0;
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16,
-                        "Add error: Data's type should be float32 or float16.\n");
-
-        int len = input.Count(0);
-
-        if (input.dataType == DataType::FLOAT32) {
-            float *inputData = (float *) input.cpuData;
-            float *outputData = (float *) output.cpuData;
-            for (int i = 0; i < len; i++) {
-                outputData[i] = inputData[i] + v;
-            }
-        } else if (input.dataType == DataType::FLOAT16) {
-            uint16_t *inputData = (uint16_t *) input.cpuData;
-            uint16_t *outputData = (uint16_t *) output.cpuData;
-            for (int i = 0; i < len; i++) {
-                outputData[i] = float_to_half(fp16tofp32.dict[inputData[i]] + v);
-            }
-        }
-    }
-
-    void CpuMulToOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMulToOp::Run(Op opType, const q4core::DataDict &datas,
+                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         int input0Len = input0.Count(0);
         int input1Len = input1.Count(0);
-        AssertInFastLLM(input0.dataType == input1.dataType &&
+        Q4Check(input0.dataType == input1.dataType &&
                         (input0.dataType == DataType::FLOAT32 ||
                          input0.dataType == DataType::FLOAT16 ||
                          input0.dataType == DataType::BFLOAT16),
                         "MulTo error: inputs should have the same float32, float16 or bfloat16 type.\n");
-        AssertInFastLLM(input0.dims == input1.dims || input1Len == 1 || input0Len % input1Len == 0, "MulTo error: input's shape should be same.\n");
+        Q4Check(input0.dims == input1.dims || input1Len == 1 || input0Len % input1Len == 0, "MulTo error: input's shape should be same.\n");
 
         int len = input0.Count(0);
         int inner = input1.Count(0);
-        AssertInFastLLM(len % inner == 0, "MulTo error: Data`s shape can`t perform MulTo operation.\n");
+        Q4Check(len % inner == 0, "MulTo error: Data`s shape can`t perform MulTo operation.\n");
         int round = (len / inner);
 
         if (input1Len == 1) {
@@ -9143,7 +8233,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadAddToFloatOp*> ops;
+        std::vector<q4core::MultiThreadAddToFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
             ops.push_back(new MultiThreadAddToFloatOp(output + cur, input + cur, alpha, end - cur));
@@ -9158,8 +8248,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAddToOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAddToOp::Run(Op opType, const q4core::DataDict &datas,
+                         const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         float alpha = floatParams.find("alpha") != floatParams.end() ? floatParams.find("alpha")->second : 1.0;
@@ -9186,9 +8276,9 @@ ops += (long long)lines * inputDim * interDim * 2;
                 oss << input1.dims[i];
             }
             oss << "] alpha=" << alpha;
-            ErrorInFastLLM(oss.str());
+            Q4Error(oss.str());
         }
-        AssertInFastLLM(input0.dims == input1.dims, "AddTo error: input's shape should be same.\n");
+        Q4Check(input0.dims == input1.dims, "AddTo error: input's shape should be same.\n");
 
         int len = input0.Count(0);
 
@@ -9210,16 +8300,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                 input0Data[i] = Float32ToBFloat16RNEBits(val);
             }
         }
-    }
-
-    void CpuRecurrentGatedDeltaRuleOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &last_recurrent_state = *(datas.find("last_recurrent_state")->second);
-        Data &core_attn_out = *(datas.find("core_attn_out")->second);
-        
-        std::vector <int> dims = last_recurrent_state.dims;
-        core_attn_out.dataType = last_recurrent_state.dataType;
-        core_attn_out.Resize({dims[0], dims[1], 1, dims[3]});
     }
 
     struct MultiThreadRecurrentGatedDeltaRuleOp : MultiThreadBaseOp {
@@ -9276,92 +8356,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuRecurrentGatedDeltaRuleOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &q = *(datas.find("q")->second);
-        Data &k = *(datas.find("k")->second);
-        Data &v = *(datas.find("v")->second);
-        Data &g = *(datas.find("g")->second);
-        Data &b = *(datas.find("b")->second);
-        Data &last_recurrent_state = *(datas.find("last_recurrent_state")->second);
-        Data &core_attn_out = *(datas.find("core_attn_out")->second);
-        core_attn_out.Allocate(0.0f);
-        
-        Data &q_t = q, &k_t = k, &v_t = v, &g_t = g, &b_t = b;
-
-        // last_recurrent_state = last_recurrent_state * g_t
-        // kv_mem = (last_recurrent_state * k_t.unsqueeze(-1)).sum(dim=-2)
-        // delta = (v_t - kv_mem) * beta_t
-        // last_recurrent_state = last_recurrent_state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-        // core_attn_out[:, :, i] = (last_recurrent_state * q_t.unsqueeze(-1)).sum(dim=-2)
-        int n0 = last_recurrent_state.dims[0], n1 = last_recurrent_state.dims[1], n2 = last_recurrent_state.dims[2], n3 = last_recurrent_state.dims[3];
-        float *flast = (float*)last_recurrent_state.cpuData;
-        float *fgt = (float*)g_t.cpuData;
-        float *fkt = (float*)k_t.cpuData;
-        float *fvt = (float*)v_t.cpuData;
-        float *fbt = (float*)b_t.cpuData;
-        float *fqt = (float*)q_t.cpuData;
-        float *fatv = (float*)core_attn_out.cpuData;
-
-        int group = v.dims[1] / q.dims[1];
-        std::vector <float> lastVector, gtVector, ktVector, vtVector, btVector, qtVector, atvVector;
-        if (q.dataType == DataType::FLOAT16) {
-            lastVector.resize(last_recurrent_state.Count(0));
-            gtVector.resize(g_t.Count(0));
-            ktVector.resize(k_t.Count(0));
-            vtVector.resize(v_t.Count(0));
-            btVector.resize(b_t.Count(0));
-            qtVector.resize(q_t.Count(0));
-            atvVector.resize(core_attn_out.Count(0));
-
-            flast = (float*)lastVector.data();
-            fgt = (float*)gtVector.data();
-            fkt = (float*)ktVector.data();
-            fvt = (float*)vtVector.data();
-            fbt = (float*)btVector.data();
-            fqt = (float*)qtVector.data();
-            fatv = (float*)atvVector.data();
-
-            Float16ToFloat32((uint16_t*)last_recurrent_state.cpuData, flast, (int)lastVector.size());
-            Float16ToFloat32((uint16_t*)g_t.cpuData, fgt, (int)gtVector.size());
-            Float16ToFloat32((uint16_t*)k_t.cpuData, fkt, (int)ktVector.size());
-            Float16ToFloat32((uint16_t*)v_t.cpuData, fvt, (int)vtVector.size());
-            Float16ToFloat32((uint16_t*)b_t.cpuData, fbt, (int)btVector.size());
-            Float16ToFloat32((uint16_t*)q_t.cpuData, fqt, (int)qtVector.size());
-        }
-
-        int n = n0 * n1;
-        auto pool = GetAlivePool();
-        int threadNum = pool->threads.size();
-        int per = n / threadNum;
-        int cur = 0;
-        std::vector<fastllm::MultiThreadRecurrentGatedDeltaRuleOp*> ops;
-        for (int i = 0; i < threadNum; i++) {
-            int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
-            ops.push_back(new MultiThreadRecurrentGatedDeltaRuleOp(n0, n1, n2, n3, group, flast, fgt, fkt, fvt, fbt, fqt, fatv, cur, end));
-            cur = end;
-        }
-        for (int i = 0; i < threadNum; i++) {
-            pool->PushOp(i, ops[i]);
-        }
-        for (int i = 0; i < threadNum; i++) {
-            pool->Wait(i);
-            delete ops[i];
-        }
-
-        if (q.dataType == DataType::FLOAT16) {
-            Float32ToFloat16(fatv, (uint16_t*)core_attn_out.cpuData, (int)atvVector.size());
-        }
-    }
-
     void CpuChunkGatedDeltaRulePrefillOp::Reshape(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams,
+            const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &v = *(datas.find("v")->second);
         Data &coreAttnOut = *(datas.find("core_attn_out")->second);
-        AssertInFastLLM(q.dims.size() == 5 && v.dims.size() == 5,
+        Q4Check(q.dims.size() == 5 && v.dims.size() == 5,
                         "CPU chunk GDN prefill expects 5-D q and v.\n");
         coreAttnOut.dataType = v.dataType;
         coreAttnOut.Resize({q.dims[0], q.dims[1], q.dims[2],
@@ -9369,9 +8371,9 @@ ops += (long long)lines * inputDim * interDim * 2;
     }
 
     void CpuChunkGatedDeltaRulePrefillOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams,
+            const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -9389,7 +8391,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             attn.dataType == DataType::FLOAT16 &&
             kCumDecay.dataType == DataType::FLOAT16 &&
             state.dataType == DataType::FLOAT32;
-        AssertInFastLLM(
+        Q4Check(
             (q.dataType == DataType::FLOAT32 ||
              q.dataType == DataType::FLOAT16) &&
             k.dataType == q.dataType && v.dataType == q.dataType &&
@@ -9398,7 +8400,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             (state.dataType == q.dataType || mixedFloatState),
             "CPU chunk GDN prefill expects matching float32 or float16 "
             "activations and optionally a float32 state.\n");
-        AssertInFastLLM(
+        Q4Check(
             q.dims.size() == 5 && k.dims.size() == 5 &&
             v.dims.size() == 5 && g.dims.size() == 4 &&
             attn.dims.size() == 5 && kCumDecay.dims.size() == 5 &&
@@ -9411,7 +8413,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         const int chunkSize = q.dims[3];
         const int keyDim = q.dims[4];
         const int valueDim = v.dims[4];
-        AssertInFastLLM(
+        Q4Check(
             state.dims == std::vector<int>({batch, heads, keyDim, valueDim}),
             "CPU chunk GDN prefill state shape mismatch.\n");
 
@@ -9522,8 +8524,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuTransferAttnOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuTransferAttnOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         float *inputData = (float*)input.cpuData;
         int dimsLen = input.dims.size();
@@ -9574,64 +8576,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuApplyChunkDecayByLastLogGOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &g = *(datas.find("g")->second);
-        AssertInFastLLM((input.dataType == DataType::FLOAT32 && g.dataType == DataType::FLOAT32) ||
-                        (input.dataType == DataType::FLOAT16 && g.dataType == DataType::FLOAT16) ||
-                        (input.dataType == DataType::BFLOAT16 && g.dataType == DataType::BFLOAT16),
-                        "ApplyChunkDecayByLastLogG's input's type should be float32, float16 or bfloat16.\n");
-        AssertInFastLLM(input.dims.size() >= 2 && g.dims.size() >= 1,
-                        "ApplyChunkDecayByLastLogG error: invalid dims.\n");
-        int dim = input.dims[input.dims.size() - 2];
-        int channels = input.dims.back();
-        AssertInFastLLM(g.dims.back() == dim && input.Count(0) == g.Count(0) * channels,
-                        "ApplyChunkDecayByLastLogG error: input and g shape mismatch.\n");
-
-        int outer = g.Count(0) / dim;
-        std::vector<float> inputFp32, gFp32;
-        float *inputData = nullptr, *gData = nullptr;
-
-        if (input.dataType == DataType::FLOAT32) {
-            inputData = (float*)input.cpuData;
-            gData = (float*)g.cpuData;
-        } else if (input.dataType == DataType::FLOAT16) {
-            inputFp32.resize(input.Count(0));
-            gFp32.resize(g.Count(0));
-            inputData = inputFp32.data();
-            gData = gFp32.data();
-            Float16ToFloat32((uint16_t*)input.cpuData, inputData, input.Count(0));
-            Float16ToFloat32((uint16_t*)g.cpuData, gData, g.Count(0));
-        } else {
-            inputFp32.resize(input.Count(0));
-            gFp32.resize(g.Count(0));
-            inputData = inputFp32.data();
-            gData = gFp32.data();
-            BFloat16ToFloat32((uint16_t*)input.cpuData, inputData, input.Count(0));
-            BFloat16ToFloat32((uint16_t*)g.cpuData, gData, g.Count(0));
-        }
-
-        for (int o = 0; o < outer; o++) {
-            float last = gData[o * dim + dim - 1];
-            for (int i = 0; i < dim; i++) {
-                float scale = std::exp(last - gData[o * dim + i]);
-                float *cur = inputData + ((size_t)o * dim + i) * channels;
-                for (int c = 0; c < channels; c++) {
-                    cur[c] *= scale;
-                }
-            }
-        }
-
-        if (input.dataType == DataType::FLOAT16) {
-            Float32ToFloat16(inputData, (uint16_t*)input.cpuData, input.Count(0));
-        } else if (input.dataType == DataType::BFLOAT16) {
-            Float32ToBFloat16(inputData, (uint16_t*)input.cpuData, input.Count(0));
-        }
-    }
-
-    void CpuCausalMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCausalMaskOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int base = intParams.find("base") != intParams.end() ? intParams.find("base")->second : 0;
         float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
@@ -9660,121 +8606,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAttentionMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &mask = *(datas.find("mask")->second);
-        float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
-        int spatial = input.Count(2), n = input.dims[0], m = input.dims[1];
-
-        AssertInFastLLM(mask.dataType == DataType::FLOAT32 || mask.dataType == input.dataType, "AttentionMask: mask's datatype should be float32.");
-        if (input.dataType == DataType::FLOAT32) {
-            float *maskData = (float *) mask.cpuData;
-            float *attnData = (float *) input.cpuData;
-            for (int on = 0; on < n; on++) {
-                for (int om = 0; om < m; om++) {
-                    int o = on * m + om;
-                    for (int i = 0; i < spatial; i++) {
-                        if (maskData[on * spatial + i] > 0.99) {
-                            attnData[o * spatial + i] = maskValue;
-                        }
-                    }
-                }
-            }
-        } else if (input.dataType == DataType::FLOAT16 && mask.dataType == DataType::FLOAT32) {
-            float *maskData = (float *) mask.cpuData;
-            uint16_t *attnData = (uint16_t *) input.cpuData;
-            uint16_t hMaskValue = float_to_half(maskValue);
-            for (int on = 0; on < n; on++) {
-                for (int om = 0; om < m; om++) {
-                    int o = on * m + om;
-                    for (int i = 0; i < spatial; i++) {
-                        if (maskData[on * spatial + i] > 0.99) {
-                            attnData[o * spatial + i] = hMaskValue;
-                        }
-                    }
-                }
-            }
-        } else if (input.dataType == DataType::FLOAT16 && mask.dataType == DataType::FLOAT16) {
-            std::vector <float> floatMaskData;
-            floatMaskData.resize(mask.Count(0));
-            Float16ToFloat32((uint16_t*)mask.cpuData, floatMaskData.data(), mask.Count(0));
-            float *maskData = floatMaskData.data();
-            uint16_t *attnData = (uint16_t *) input.cpuData;
-            uint16_t hMaskValue = float_to_half(maskValue);
-            for (int on = 0; on < n; on++) {
-                for (int om = 0; om < m; om++) {
-                    int o = on * m + om;
-                    for (int i = 0; i < spatial; i++) {
-                        if (maskData[on * spatial + i] > 0.99) {
-                            attnData[o * spatial + i] = hMaskValue;
-                        }
-                    }
-                }
-            }
-        } else {
-            ErrorInFastLLM("AttentionMask error: unsupport input's dataType.\n");
-        }
-    }
-
-    void CpuAttentionExtendedMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &mask = *(datas.find("mask")->second);
-        int spatial = input.dims[3], n = input.dims[0], m = input.dims[1] * input.dims[2];
-
-        AssertInFastLLM(mask.dataType == DataType::FLOAT32, "AttentionExtendedMask: mask's datatype should be float32.");
-        if (input.dataType == DataType::FLOAT32) {
-            float *maskData = (float *) mask.cpuData;
-            float *attnData = (float *) input.cpuData;
-            for (int on = 0; on < n; on++) {
-                for (int om = 0; om < m; om++) {
-                    int o = on * m + om;
-                    for (int i = 0; i < spatial; i++) {
-                        attnData[o * spatial + i] += maskData[on * spatial + i];
-                    }
-                }
-            }
-        } else {
-            ErrorInFastLLM("AttentionExtendedMask error: unsupport input's dataType.\n");
-        }
-    }
-
-    void CpuAlibiMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &mask = *(datas.find("mask")->second);
-        float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
-        float *maskData = (float *) mask.cpuData;
-        float *attnData = (float *) input.cpuData;
-        int n = input.dims[0], m = input.dims[1];
-        int spn = input.dims[2], spm = input.dims[3];
-        int spatial = input.Count(2);
-        for (int on = 0; on < n; on++) {
-            for (int om = 0; om < m; om++) {
-                float now = maskData[om];
-                int o = on * m + om;
-                float *inputNow = attnData + o * spatial;
-                for (int i = 0; i < spn; i++) {
-                    int mid = (spm - spn + i);
-                    for (int j = 0; j <= mid; j++) {
-                        inputNow[i * spm + j] += now * j;
-                    }
-                    for (int j = mid + 1; j < spm; j++) {
-                        inputNow[i * spm + j] = maskValue;
-                    }
-                }
-            }
-        }
-    }
-
-    void CpuTopKOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuTopKOp::Reshape(Op opType, const q4core::DataDict &datas,
+                            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32, "TopK error: Data's type should be float32.\n");
+        Q4Check(input.dataType == DataType::FLOAT32, "TopK error: Data's type should be float32.\n");
 
         int dimsLen = input.dims.size();
         std::vector<int> dims = input.dims;
@@ -9784,8 +8622,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuTopKOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuTopKOp::Run(Op opType, const q4core::DataDict &datas,
+                        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate(false);
@@ -9856,14 +8694,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSelectExpertOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSelectExpertOp::Reshape(Op opType, const q4core::DataDict &datas,
+                                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
 
-        AssertInFastLLM(logits.dataType == DataType::FLOAT32, "SelectExpert error: logits's type should be float32.\n");
+        Q4Check(logits.dataType == DataType::FLOAT32, "SelectExpert error: logits's type should be float32.\n");
         
         int dimsLen = logits.dims.size();
         int n = logits.Count(0) / logits.dims[dimsLen - 1]; // number of tokens
@@ -9878,8 +8716,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         score.Resize({n, topk});
     }
 
-    void CpuSelectExpertOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSelectExpertOp::Run(Op opType, const q4core::DataDict &datas,
+                                const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -9950,8 +8788,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuPermuteOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPermuteOp::Reshape(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &axisData = *(datas.find("axis")->second);
@@ -9960,10 +8798,10 @@ ops += (long long)lines * inputDim * interDim * 2;
             axis.push_back(((int32_t *) axisData.cpuData)[i]);
         }
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16, "Permute error: datatype should be float32, float16 or bfloat16.");
-        AssertInFastLLM(axis.size() == input.dims.size(), "Permute error: axis's size should be equal to data's shape's size.");
+        Q4Check(axis.size() == input.dims.size(), "Permute error: axis's size should be equal to data's shape's size.");
         std::vector<int> new_dims;
         for (int i = 0; i < axis.size(); i++) {
             new_dims.push_back(input.dims[axis[i]]);
@@ -10016,8 +8854,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuPermuteOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPermuteOp::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &axisData = *(datas.find("axis")->second);
@@ -10189,7 +9027,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             input.Resize(new_dims);
         } else {
             auto tmp = new Data();
-            fastllm::Permute(input, axis, *tmp);
+            q4core::Permute(input, axis, *tmp);
 
             memcpy(input.cpuData, tmp->cpuData, input.unitSize * input.Count(0));
             input.Resize(tmp->dims);
@@ -10197,8 +9035,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuPermuteSelfOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPermuteSelfOp::Run(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &axisData = *(datas.find("axis")->second);
         std::vector <int> axis;
@@ -10206,119 +9044,12 @@ ops += (long long)lines * inputDim * interDim * 2;
             axis.push_back(((int32_t *) axisData.cpuData)[i]);
         }
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Permute error: datatype should be float32, float16 or bfloat16.");
-        AssertInFastLLM(axis.size() == input.dims.size(), "Permute error: axis's size should be equal to data's shape's size.");
+        Q4Check(axis.size() == input.dims.size(), "Permute error: axis's size should be equal to data's shape's size.");
         DoCpuPermuteSelf(input, axis);
-    }
-
-    void CpuRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 64;
-
-        int len = data.dims[0], bs = data.dims[1];
-        int spatial = data.Count(2);
-        int n = data.dims[2], m = data.dims[3];
-        int stride = (int)sinData.dims[1];
-        for (int l = 0; l < len; l++) {
-            for (int b = 0; b < bs; b++) {
-                for (int part = 0; part < 2; part++) {
-                    int index = (int) ((float *) positionIds.cpuData)[(b * 2 + part) * positionIds.dims.back() + l];
-                    float *sin = ((float*)sinData.cpuData) + stride * index;
-                    float *cos = ((float*)cosData.cpuData) + stride * index;
-                    float *d = (float *) data.cpuData + (l * bs + b) * spatial + part * m / 2;
-                    for (int i = 0; i < n; i++) {
-                        for (int j = 0; j < rotaryDim && j < m / 4; j++) {
-                            float a = d[j], b = d[j + m / 4];
-                            d[j] = a * cos[j] - b * sin[j];
-                            d[j + m / 4] = a * sin[j] + b * cos[j];
-                        }
-
-                        d += m;
-                    }
-                }
-            }
-        }
-    }
-
-    void CpuNearlyRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 64;
-        int positionStride = intParams.find("positionStride") != intParams.end() ? intParams.find("positionStride")->second : 1;
-
-        int len = data.dims[0], bs = data.dims[1];
-        int spatial = data.Count(2);
-        int n = data.dims[2], m = data.dims[3];
-        int stride = (int)sinData.dims[1];
-        positionStride *= positionIds.dims.back();
-        for (int l = 0; l < len; l++) {
-            for (int b = 0; b < bs; b++) {
-                if (data.dataType == DataType::FLOAT32) {
-                    int index = (int) ((float *) positionIds.cpuData)[b * positionStride + l];
-                    float *sin = ((float*)sinData.cpuData) + stride * index;
-                    float *cos = ((float*)cosData.cpuData) + stride * index;
-
-                    float *d = (float *) data.cpuData + (l * bs + b) * spatial;
-                    for (int i = 0; i < n; i++) {
-                        int j = 0;
-                        for (; j < rotaryDim; j += 2) {
-                            float a = d[j], b = d[j + 1];
-                            d[j] = a * cos[j / 2] - b * sin[j / 2];
-                            d[j + 1] = a * sin[j / 2] + b * cos[j / 2];
-                        }
-                        d += m;
-                    }
-                } else if (data.dataType == DataType::FLOAT16) {
-                    int index = (int) ((float *) positionIds.cpuData)[b * positionStride + l];
-                    float *sin = ((float*)sinData.cpuData) + stride * index;
-                    float *cos = ((float*)cosData.cpuData) + stride * index;
-
-                    uint16_t *d = (uint16_t *) data.cpuData + (l * bs + b) * spatial;
-                    for (int i = 0; i < n; i++) {
-                        int j = 0;
-                        for (; j < rotaryDim; j += 2) {
-                            float a = fp16tofp32.dict[d[j]], b = fp16tofp32.dict[d[j + 1]];
-                            d[j] = float_to_half(a * cos[j / 2] - b * sin[j / 2]);
-                            d[j + 1] = float_to_half(a * sin[j / 2] + b * cos[j / 2]);
-                        }
-                        d += m;
-                    }
-                } else if (data.dataType == DataType::BFLOAT16) {
-                    int index = (int) ((float *) positionIds.cpuData)[b * positionStride + l];
-                    float *sin = ((float*)sinData.cpuData) + stride * index;
-                    float *cos = ((float*)cosData.cpuData) + stride * index;
-
-                    uint16_t *d = (uint16_t *) data.cpuData + (l * bs + b) * spatial;
-                    for (int i = 0; i < n; i++) {
-                        int j = 0;
-                        for (; j < rotaryDim; j += 2) {
-                            float a = BFloat16BitsToFloat32(d[j]);
-                            float pair = BFloat16BitsToFloat32(d[j + 1]);
-                            // PyTorch evaluates each BF16 elementwise multiply
-                            // before the add/subtract in apply_rotary_interleaved.
-                            // Preserve those observable rounding boundaries.
-                            float ac = RoundFloat32ToBFloat16RNE(a * cos[j / 2]);
-                            float ps = RoundFloat32ToBFloat16RNE(pair * sin[j / 2]);
-                            float as = RoundFloat32ToBFloat16RNE(a * sin[j / 2]);
-                            float pc = RoundFloat32ToBFloat16RNE(pair * cos[j / 2]);
-                            d[j] = Float32ToBFloat16RNEBits(ac - ps);
-                            d[j + 1] = Float32ToBFloat16RNEBits(as + pc);
-                        }
-                        d += m;
-                    }
-                }
-            }
-        }
     }
 
     struct MultiThreadLlamaRotatePosition2DFloatOp : MultiThreadBaseOp {
@@ -10437,7 +9168,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = (bs * len) / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadLlamaRotatePosition2DFloatOp*> ops;
+        std::vector<q4core::MultiThreadLlamaRotatePosition2DFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? (bs * len) : cur + per + (cur + per * (threadNum - i) < (bs * len)));
             ops.push_back(new MultiThreadLlamaRotatePosition2DFloatOp(
@@ -10453,23 +9184,6 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuLlamaRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-
-        int bs = data.dims[0], len = data.dims[1];
-        int spatial = data.Count(2);
-        int n = data.dims[2], m = data.dims[3];
-        int stride = (int)sinData.dims[1];
-        RunMultiThreadLlamaRotatePosition2DFloat(data.dataType, (float*)data.cpuData, (float*)positionIds.cpuData, 
-            (float*)sinData.cpuData, (float*)cosData.cpuData, bs, len, n, m, stride, spatial, 
-            positionIds.dims.back(), rotaryDim, GetAlivePool());
-    }
-
     static void RunMultiThreadLlamaRotatePosition2DPartFloat(DataType dataType, float *data, float *positionIds, float *sinData, float *cosData, 
             int bs, int len, int n, int m, int stride, int spatial, int posDim, int rotaryDim, int part, AliveThreadPool *pool) {
         if (bs * len == 1) {
@@ -10480,7 +9194,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = (bs * len) / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadLlamaRotatePosition2DPartFloatOp*> ops;
+        std::vector<q4core::MultiThreadLlamaRotatePosition2DPartFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? (bs * len) : cur + per + (cur + per * (threadNum - i) < (bs * len)));
             ops.push_back(new MultiThreadLlamaRotatePosition2DPartFloatOp(
@@ -10494,24 +9208,6 @@ ops += (long long)lines * inputDim * interDim * 2;
             pool->Wait(i);
             delete ops[i];
         }
-    }
-
-    void CpuLlamaRotatePosition2DPartOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        int part = intParams.find("part") != intParams.end() ? intParams.find("part")->second : 128;
-
-        int bs = data.dims[0], len = data.dims[1];
-        int spatial = data.Count(2);
-        int n = data.dims[2], m = data.dims[3];
-        int stride = (int)sinData.dims[1];
-        RunMultiThreadLlamaRotatePosition2DPartFloat(data.dataType, (float*)data.cpuData, (float*)positionIds.cpuData, 
-            (float*)sinData.cpuData, (float*)cosData.cpuData, bs, len, n, m, stride, spatial, 
-            positionIds.dims.back(), rotaryDim, part, GetAlivePool());
     }
 
     struct MultiThreadRopeEncodingFloatOp : MultiThreadBaseOp {
@@ -10593,7 +9289,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = (bs * len) / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadRopeEncodingFloatOp*> ops;
+        std::vector<q4core::MultiThreadRopeEncodingFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? (bs * len) : cur + per + (cur + per * (threadNum - i) < (bs * len)));
             ops.push_back(new MultiThreadRopeEncodingFloatOp(
@@ -10609,8 +9305,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuRopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-	                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRopeEncodingOp::Run(Op opType, const q4core::DataDict &datas,
+	                                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -10657,100 +9353,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuYarnRopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float factor = floatParams.find("factor") != floatParams.end() ? floatParams.find("factor")->second : 1.0f;
-        float attentionFactor = floatParams.find("attentionFactor") != floatParams.end() ? floatParams.find("attentionFactor")->second : 1.0f;
-        float correctionLow = floatParams.find("correctionLow") != floatParams.end() ? floatParams.find("correctionLow")->second : 0.0f;
-        float correctionHigh = floatParams.find("correctionHigh") != floatParams.end() ? floatParams.find("correctionHigh")->second : 1.0f;
-
-        AssertInFastLLM(data.dims.size() == 4,
-                        "YaRN RoPE expects [batch, seq, heads, dim] input.");
-        AssertInFastLLM(positionIds.dataType == DataType::FLOAT32,
-                        "YaRN RoPE expects FLOAT32 position ids.");
-        AssertInFastLLM(data.dataType == DataType::FLOAT32 ||
-                        data.dataType == DataType::FLOAT16 ||
-                        data.dataType == DataType::BFLOAT16,
-                        "YaRN RoPE supports FLOAT32, FLOAT16 and BFLOAT16 input.");
-        AssertInFastLLM(rotaryDim <= data.dims[3],
-                        "YaRN rotary_dim exceeds the input head dimension.");
-
-        const bool mrope = intParams.count("mrope") && intParams.at("mrope");
-        const int sectionH = mrope ? intParams.at("sectionH") : 0;
-        const int sectionW = mrope ? intParams.at("sectionW") : 0;
-        AssertInFastLLM(positionIds.dims.size() == 2 && positionIds.dims.back() >= data.dims[1] &&
-                        (mrope ? (data.dims[0] == 1 && positionIds.dims[0] == 3) : positionIds.dims[0] >= data.dims[0]),
-                        "YaRN position shape does not match input/layout.");
-        int bs = data.dims[0], len = data.dims[1], n = data.dims[2], m = data.dims[3];
-        int spatial = data.Count(2), half = rotaryDim / 2, posStride = positionIds.dims.back();
-        for (int batch = 0; batch < bs; batch++) {
-            for (int token = 0; token < len; token++) {
-                int tokenOffset = (batch * len + token) * spatial;
-                for (int j = 0; j < half; j++) {
-                    int row = mrope ? ((j % 3 == 1 && j < sectionH * 3) ? 1 :
-                              (j % 3 == 2 && j < sectionW * 3) ? 2 : 0) : batch;
-                    float position = (float)(int)((float*)positionIds.cpuData)[row * posStride + token];
-                    float posFreq = powf(ropeTheta, (float)(2 * j) / rotaryDim);
-                    float extrapolation = 1.0f / posFreq;
-                    float interpolation = 1.0f / (factor * posFreq);
-                    float ramp = std::max(0.0f, std::min(1.0f,
-                        (j - correctionLow) / (correctionHigh - correctionLow)));
-                    float extrapolationFactor = 1.0f - ramp;
-                    float invFreq = interpolation * (1.0f - extrapolationFactor) +
-                                    extrapolation * extrapolationFactor;
-                    float angle = position * invFreq;
-                    float curSin = sinf(angle) * attentionFactor;
-                    float curCos = cosf(angle) * attentionFactor;
-                    for (int h = 0; h < n; h++) {
-                        int headOffset = tokenOffset + h * m;
-                        float a = CpuRopeRead(data, headOffset + j);
-                        float b = CpuRopeRead(data, headOffset + j + half);
-                        CpuRopeWrite(data, headOffset + j, a * curCos - b * curSin);
-                        CpuRopeWrite(data, headOffset + j + half, a * curSin + b * curCos);
-                    }
-                }
-            }
-        }
-    }
-
-    void CpuLlama3RopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float factor = floatParams.find("factor") != floatParams.end() ? floatParams.find("factor")->second : 1.0f;
-        float originalMaxPosition = floatParams.find("originalMaxPosition") != floatParams.end() ? floatParams.find("originalMaxPosition")->second : 131072.0f;
-        float lowFreqFactor = floatParams.find("lowFreqFactor") != floatParams.end() ? floatParams.find("lowFreqFactor")->second : 1.0f;
-        float highFreqFactor = floatParams.find("highFreqFactor") != floatParams.end() ? floatParams.find("highFreqFactor")->second : 32.0f;
-
-        int bs = data.dims[0], len = data.dims[1], n = data.dims[2], m = data.dims[3];
-        int spatial = data.Count(2), half = rotaryDim / 2, posStride = positionIds.dims.back();
-        for (int b = 0; b < bs; b++) {
-            for (int l = 0; l < len; l++) {
-                float position = ((float*)positionIds.cpuData)[b * posStride + l];
-                for (int h = 0; h < n; h++) {
-                    int headOffset = (b * len + l) * spatial + h * m;
-                    for (int j = 0; j < half; j++) {
-                        float invFreq = 1.0f / powf(ropeTheta, (float)(2 * j) / rotaryDim);
-                        invFreq = CpuLlama3InvFreq(invFreq, factor, originalMaxPosition, lowFreqFactor, highFreqFactor);
-                        float freq = position * invFreq;
-                        float curSin = sinf(freq), curCos = cosf(freq);
-                        float a = CpuRopeRead(data, headOffset + j);
-                        float bval = CpuRopeRead(data, headOffset + j + half);
-                        CpuRopeWrite(data, headOffset + j, a * curCos - bval * curSin);
-                        CpuRopeWrite(data, headOffset + j + half, a * curSin + bval * curCos);
-                    }
-                }
-            }
-        }
-    }
-
-    static inline int ResolveQwen35InterleavedMRopeIndex(int dim, int sectionH, int sectionW) {
+    static inline int ResolveInterleavedMRopeIndex(int dim, int sectionH, int sectionW) {
         if (dim % 3 == 1 && dim < sectionH * 3) {
             return 1;
         }
@@ -10760,14 +9363,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         return 0;
     }
 
-    struct MultiThreadQwen35InterleavedRopeFloatOp : MultiThreadBaseOp {
+    struct MultiThreadInterleavedRopeFloatOp : MultiThreadBaseOp {
         DataType dataType;
         float *data, *positionIds;
         int bs, len, n, m, spatial, positionStride, rotaryDim, sectionH, sectionW;
         float ropeTheta, ropeScale;
         int st, end;
 
-        MultiThreadQwen35InterleavedRopeFloatOp(
+        MultiThreadInterleavedRopeFloatOp(
             DataType dataType, float *data, float *positionIds,
             int bs, int len, int n, int m, int spatial, int positionStride,
             int rotaryDim, int sectionH, int sectionW,
@@ -10787,7 +9390,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                     float *d = (float *) data + (b * len + l) * spatial;
                     for (int i = 0; i < n; i++) {
                         for (int j = 0; j < half; j++) {
-                            int row = ResolveQwen35InterleavedMRopeIndex(j, sectionH, sectionW);
+                            int row = ResolveInterleavedMRopeIndex(j, sectionH, sectionW);
                             float position = positionIds[row * positionStride + l] / ropeScale;
                             float freq = position / pow(ropeTheta, (float)(2 * j) / rotaryDim);
                             float curSin = sin(freq);
@@ -10806,7 +9409,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                     uint16_t *d = (uint16_t *) data + (b * len + l) * spatial;
                     for (int i = 0; i < n; i++) {
                         for (int j = 0; j < half; j++) {
-                            int row = ResolveQwen35InterleavedMRopeIndex(j, sectionH, sectionW);
+                            int row = ResolveInterleavedMRopeIndex(j, sectionH, sectionW);
                             float position = positionIds[row * positionStride + l] / ropeScale;
                             float freq = position / pow(ropeTheta, (float)(2 * j) / rotaryDim);
                             float curSin = sin(freq);
@@ -10822,13 +9425,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    static void RunMultiThreadQwen35InterleavedRopeFloat(
+    static void RunMultiThreadInterleavedRopeFloat(
         DataType dataType, float *data, float *positionIds,
         int bs, int len, int n, int m, int spatial, int positionStride,
         int rotaryDim, int sectionH, int sectionW,
         float ropeTheta, float ropeScale, AliveThreadPool *pool) {
         if (bs * len == 1) {
-            (MultiThreadQwen35InterleavedRopeFloatOp(
+            (MultiThreadInterleavedRopeFloatOp(
                 dataType, data, positionIds, bs, len, n, m, spatial, positionStride,
                 rotaryDim, sectionH, sectionW, ropeTheta, ropeScale, 0, bs * len)).Run();
             return;
@@ -10837,10 +9440,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = (bs * len) / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadQwen35InterleavedRopeFloatOp*> ops;
+        std::vector<q4core::MultiThreadInterleavedRopeFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? (bs * len) : cur + per + (cur + per * (threadNum - i) < (bs * len)));
-            ops.push_back(new MultiThreadQwen35InterleavedRopeFloatOp(
+            ops.push_back(new MultiThreadInterleavedRopeFloatOp(
                 dataType, data, positionIds, bs, len, n, m, spatial, positionStride,
                 rotaryDim, sectionH, sectionW, ropeTheta, ropeScale, cur, end));
             cur = end;
@@ -10854,8 +9457,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuQwen35InterleavedRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuInterleavedRopeOp::Run(Op opType, const q4core::DataDict &datas,
+                                         const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -10865,224 +9468,24 @@ ops += (long long)lines * inputDim * interDim * 2;
         float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
         float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
 
-        AssertInFastLLM(data.dims.size() == 4, "Qwen3.5 interleaved RoPE expects [batch, seq, heads, dim] input.");
-        AssertInFastLLM(positionIds.dims.size() == 2 && positionIds.dims[0] == 3,
-                        "Qwen3.5 interleaved RoPE expects position ids with shape [3, seq].");
-        AssertInFastLLM(data.dims[0] == 1, "Qwen3.5 interleaved RoPE currently supports batch size 1 only.");
-        AssertInFastLLM(sectionT + sectionH + sectionW == rotaryDim / 2,
-                        "Qwen3.5 interleaved RoPE section sizes must sum to rotary_dim / 2.");
+        Q4Check(data.dims.size() == 4, "Qwen4 interleaved RoPE expects [batch, seq, heads, dim] input.");
+        Q4Check(positionIds.dims.size() == 2 && positionIds.dims[0] == 3,
+                        "Qwen4 interleaved RoPE expects position ids with shape [3, seq].");
+        Q4Check(data.dims[0] == 1, "Qwen4 interleaved RoPE currently supports batch size 1 only.");
+        Q4Check(sectionT + sectionH + sectionW == rotaryDim / 2,
+                        "Qwen4 interleaved RoPE section sizes must sum to rotary_dim / 2.");
 
         int bs = data.dims[0], len = data.dims[1];
         int spatial = data.Count(2);
         int n = data.dims[2], m = data.dims[3];
-        RunMultiThreadQwen35InterleavedRopeFloat(
+        RunMultiThreadInterleavedRopeFloat(
             data.dataType, (float*) data.cpuData, (float*) positionIds.cpuData,
             bs, len, n, m, spatial, positionIds.dims.back(),
             rotaryDim, sectionH, sectionW, ropeTheta, ropeScale, GetAlivePool());
     }
 
-    void CpuQKVRMSNormRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        // CPU fallback: 使用原有的 RMSNorm + RopeEncoding 分步实现
-        Data &qkv = *(datas.find("qkv")->second);
-        Data &qNormWeight = *(datas.find("qNormWeight")->second);
-        Data &kNormWeight = *(datas.find("kNormWeight")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        int q_heads = intParams.find("q_heads")->second;
-        int k_heads = intParams.find("k_heads")->second;
-        int head_dim = intParams.find("head_dim")->second;
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        float eps = floatParams.find("eps")->second;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
-
-        int qdim = q_heads * head_dim;
-        int per = k_heads * head_dim;
-
-        // 拆出 q, k，做 RMSNorm + RoPE，然后写回
-        Data q, k;
-        Split(qkv, -1, 0, qdim, q);
-        Split(qkv, -1, qdim, qdim + per, k);
-
-        q.Reshape({q.dims[0], q.dims[1], q_heads, head_dim});
-        k.Reshape({k.dims[0], k.dims[1], k_heads, head_dim});
-
-        RMSNorm(q, qNormWeight, eps, q);
-        RopeEncoding(q, positionIds, rotaryDim, ropeTheta, ropeScale);
-
-        RMSNorm(k, kNormWeight, eps, k);
-        RopeEncoding(k, positionIds, rotaryDim, ropeTheta, ropeScale);
-
-        // 将结果写回 qkv
-        q.Reshape({q.dims[0], q.dims[1], qdim});
-        k.Reshape({k.dims[0], k.dims[1], per});
-
-        int bs = qkv.dims[0], seqlen = qkv.dims[1], total_dim = qkv.dims[2];
-        int unitSize = qkv.unitSize;
-        for (int b = 0; b < bs; b++) {
-            for (int s = 0; s < seqlen; s++) {
-                int offset = (b * seqlen + s) * total_dim;
-                memcpy((uint8_t*)qkv.cpuData + offset * unitSize,
-                       (uint8_t*)q.cpuData + (b * seqlen + s) * qdim * unitSize,
-                       qdim * unitSize);
-                memcpy((uint8_t*)qkv.cpuData + (offset + qdim) * unitSize,
-                       (uint8_t*)k.cpuData + (b * seqlen + s) * per * unitSize,
-                       per * unitSize);
-            }
-        }
-    }
-
-    void CpuQKVRMSNormRopeSplitAppendPagedCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qkv = *(datas.find("qkv")->second);
-        Data &qNormWeight = *(datas.find("qNormWeight")->second);
-        Data &kNormWeight = *(datas.find("kNormWeight")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &qOutput = *(datas.find("qOutput")->second);
-        Data &pagedKCacheData = *(datas.find("pagedKCacheData")->second);
-        Data &pagedVCacheData = *(datas.find("pagedVCacheData")->second);
-        Data &insertIndexs = *(datas.find("insertIndexs")->second);
-        Data &insertPositions = *(datas.find("insertPositions")->second);
-
-        int q_heads = intParams.find("q_heads")->second;
-        int k_heads = intParams.find("k_heads")->second;
-        int v_heads = k_heads;
-        int head_dim = intParams.find("head_dim")->second;
-        int rotateDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        int pageLen = intParams.find("pageLen")->second;
-        int batch = intParams.find("batch")->second;
-        float eps = floatParams.find("eps")->second;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
-        int doQKNorm = intParams.find("doQKNorm") != intParams.end() ? intParams.find("doQKNorm")->second : 1;
-
-        int qdim = q_heads * head_dim;
-        int kdim = k_heads * head_dim;
-        int vdim = v_heads * head_dim;
-
-        Data q, k, v;
-        Split(qkv, -1, 0, qdim, q);
-        Split(qkv, -1, qdim, qdim + kdim, k);
-        Split(qkv, -1, qdim + kdim, qdim + kdim + vdim, v);
-
-        q.Reshape({q.dims[0], q.dims[1], q_heads, head_dim});
-        k.Reshape({k.dims[0], k.dims[1], k_heads, head_dim});
-
-        if (doQKNorm) {
-            RMSNorm(q, qNormWeight, eps, q);
-            RMSNorm(k, kNormWeight, eps, k);
-        }
-
-        if (intParams.count("useYarn") && intParams.at("useYarn")) {
-            FloatDict params = {{"ropeTheta",ropeTheta},{"factor",floatParams.at("yarnFactor")},
-                {"attentionFactor",floatParams.at("yarnAttentionFactor")},
-                {"correctionLow",floatParams.at("yarnCorrectionLow")},
-                {"correctionHigh",floatParams.at("yarnCorrectionHigh")}};
-            for (Data *tensor : {&q, &k}) static_cast<Executor*>(GetExecutor())->RunOnDevice("cpu", "YarnRopeEncoding",
-                {{"input",tensor},{"positionIds",&positionIds}},params,{{"rotaryDim",rotateDim}});
-        } else {
-            RopeEncoding(q, positionIds, rotateDim, ropeTheta, ropeScale);
-            RopeEncoding(k, positionIds, rotateDim, ropeTheta, ropeScale);
-        }
-
-        int bs = qkv.dims[0];
-        int seqlen = qkv.dims[1];
-        int unitSize = qkv.unitSize;
-
-        qOutput.Allocate();
-
-        for (int b = 0; b < bs; b++) {
-            for (int s = 0; s < seqlen; s++) {
-                for (int h = 0; h < q_heads; h++) {
-                    uint8_t *dst = (uint8_t*)qOutput.cpuData +
-                        ((b * q_heads + h) * seqlen + s) * head_dim * unitSize;
-                    uint8_t *src = (uint8_t*)q.cpuData +
-                        ((b * seqlen + s) * q_heads + h) * head_dim * unitSize;
-                    memcpy(dst, src, head_dim * unitSize);
-                }
-            }
-        }
-
-        uint8_t *pagedKData = (uint8_t*)pagedKCacheData.cpuData;
-        uint8_t *pagedVData = (uint8_t*)pagedVCacheData.cpuData;
-        int32_t *idxData = (int32_t*)insertIndexs.cpuData;
-        int32_t *posData = (int32_t*)insertPositions.cpuData;
-
-        k.Reshape({k.dims[0] * k.dims[1], k_heads, head_dim});
-        v.Reshape({v.dims[0] * v.dims[1], v_heads, head_dim});
-
-        for (int b = 0; b < batch; b++) {
-            int pageIdx = idxData[b];
-            int pageOffset = posData[b];
-            for (int h = 0; h < k_heads; h++) {
-                uint8_t *dst = pagedKData +
-                    ((size_t)pageIdx * pageLen * k_heads * head_dim + pageOffset * k_heads * head_dim + h * head_dim) * unitSize;
-                uint8_t *src = (uint8_t*)k.cpuData +
-                    (b * k_heads * head_dim + h * head_dim) * unitSize;
-                memcpy(dst, src, head_dim * unitSize);
-            }
-            for (int h = 0; h < v_heads; h++) {
-                uint8_t *dst = pagedVData +
-                    ((size_t)pageIdx * pageLen * v_heads * head_dim + pageOffset * v_heads * head_dim + h * head_dim) * unitSize;
-                uint8_t *src = (uint8_t*)v.cpuData +
-                    (b * v_heads * head_dim + h * head_dim) * unitSize;
-                memcpy(dst, src, head_dim * unitSize);
-            }
-        }
-    }
-
-    void CpuRepeatPenaltyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &penalty = *(datas.find("penalty")->second);
-        Data &penaltyScale = *(datas.find("penaltyScale")->second);
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 && penalty.dataType == DataType::FLOAT32 && penaltyScale.dataType == DataType::FLOAT32,
-                        "Repeat Penalty error: Data's type should be float32.\n");
-        float *inputData = (float*)input.cpuData;
-        float *penaltyData = (float*)penalty.cpuData;
-        float *penaltyScaleData = (float*)penaltyScale.cpuData;
-
-        int batch = penalty.dims[0], tokens = penalty.dims[1];
-        int vocabs = input.dims.back();
-        for (int b = 0; b < batch; b++) {
-            float scale = penaltyScaleData[b];
-            for (int i = 0; i < tokens; i++) {
-                int token = (int)(penaltyData[b * tokens + i] + 1e-6);
-                if (token >= 0) {
-                    int id = b * vocabs + token;
-                    inputData[id] = inputData[id] < 0 ? inputData[id] * scale : inputData[id] / scale;
-                }
-            }
-        }
-    }
-
-    void CpuApplyLognAttnOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &lognAttn = *(datas.find("lognAttn")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-
-        float *inputData = (float *) input.cpuData;
-        float *lognData = (float *) lognAttn.cpuData;
-
-        int batch = input.dims[0];
-        int seqLen = input.dims[1];
-        int spatial = input.Count(2);
-        int curPos = (int) ((float *) positionIds.cpuData) [0];
-        for (int b = 0; b < batch; b++) {
-            float *curInput = inputData + b * seqLen * spatial;
-            for (int i = 0; i < seqLen; i++) {
-                float logn = lognData[i + curPos];
-                for (int s = 0; s < spatial; s++) {
-                    curInput[s] *= logn;
-                }
-                curInput += spatial;
-            }
-        }
-    }
-
-    void CpuCumSumLastDimOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCumSumLastDimOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
 
         float *inputData = (float *) input.cpuData;
@@ -11107,12 +9510,12 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMakeDecayMaskOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMakeDecayMaskOp::Reshape(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16, 
                         "CpuMakeDecayMaskOp's input's type should be float32 or float16.\n");
 
@@ -11122,8 +9525,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuMakeDecayMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMakeDecayMaskOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -11165,10 +9568,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSiluOp*> ops;
+        std::vector<q4core::MultiThreadSiluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSiluOp(input + cur, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadSiluOp(input + cur, end - cur, output + cur,
                                                          n, inputStride, outputStride));
             cur = end;
         }
@@ -11186,10 +9589,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGeluOp*> ops;
+        std::vector<q4core::MultiThreadGeluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadGeluOp(input + cur, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadGeluOp(input + cur, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -11207,10 +9610,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGegluOp*> ops;
+        std::vector<q4core::MultiThreadGegluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadGegluOp(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadGegluOp(input + cur, mid, end - cur, output + cur,
                                                           n, inputStride, outputStride));
             cur = end;
         }
@@ -11228,10 +9631,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSwigluGptOssOp*> ops;
+        std::vector<q4core::MultiThreadSwigluGptOssOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSwigluGptOssOp(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadSwigluGptOssOp(input + cur, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -11249,10 +9652,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSwigluOp*> ops;
+        std::vector<q4core::MultiThreadSwigluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSwigluOp(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadSwigluOp(input + cur, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -11270,10 +9673,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadCrossSwigluOp*> ops;
+        std::vector<q4core::MultiThreadCrossSwigluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadCrossSwigluOp(input + cur * 2, mid, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadCrossSwigluOp(input + cur * 2, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -11291,10 +9694,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSwigluFloat16Op*> ops;
+        std::vector<q4core::MultiThreadSwigluFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSwigluFloat16Op(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadSwigluFloat16Op(input + cur, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -11312,10 +9715,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGegluFloat16Op*> ops;
+        std::vector<q4core::MultiThreadGegluFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadGegluFloat16Op(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadGegluFloat16Op(input + cur, mid, end - cur, output + cur,
                                                                  n, inputStride, outputStride));
             cur = end;
         }
@@ -11333,10 +9736,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSwigluBFloat16Op*> ops;
+        std::vector<q4core::MultiThreadSwigluBFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSwigluBFloat16Op(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadSwigluBFloat16Op(input + cur, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -11354,10 +9757,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGegluBFloat16Op*> ops;
+        std::vector<q4core::MultiThreadGegluBFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadGegluBFloat16Op(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new q4core::MultiThreadGegluBFloat16Op(input + cur, mid, end - cur, output + cur,
                                                                   n, inputStride, outputStride));
             cur = end;
         }
@@ -11378,10 +9781,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = n / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSoftmaxOp*> ops;
+        std::vector<q4core::MultiThreadSoftmaxOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
-            ops.push_back(new fastllm::MultiThreadSoftmaxOp(input + cur * m, end - cur, m, lastlen + cur));
+            ops.push_back(new q4core::MultiThreadSoftmaxOp(input + cur * m, end - cur, m, lastlen + cur));
             cur = end;
         }
         for (int i = 0; i < threadNum; i++) {
@@ -11479,23 +9882,23 @@ ops += (long long)lines * inputDim * interDim * 2;
         delete[] temp;
     }
 
-    void CpuAppendPagedCacheOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAppendPagedCacheOp::Reshape(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
         PagedCacheManager &pagedCacheManager = *((PagedCacheManager*)datas.find("pagedCacheManager")->second);
 
-        AssertInFastLLM(cache.dataType == DataType::FLOAT32 ||
+        Q4Check(cache.dataType == DataType::FLOAT32 ||
                         cache.dataType == DataType::FLOAT16 ||
                         cache.dataType == DataType::BFLOAT16, 
                         "CpuAppendPagedCacheOp's cache's type should be float32, float16 or bfloat16.\n");
         
-        AssertInFastLLM(input.dims.size() == 3, 
+        Q4Check(input.dims.size() == 3,
                         "CpuAppendPagedCacheOp's input should have 3 dimensions [numHeads, seqLen, headDim].\n");
         
-        AssertInFastLLM(cache.dataType != DataType::FP8_E4M3,
+        Q4Check(cache.dataType != DataType::FP8_E4M3,
                         "CpuAppendPagedCacheOp doesn't support fp8_e4m3 KV cache.\n");
-        AssertInFastLLM(input.dataType == cache.dataType,
+        Q4Check(input.dataType == cache.dataType,
                         "CpuAppendPagedCacheOp's input and cache should have the same data type.\n");
         
         cache.isPagedKVCache = true;
@@ -11511,13 +9914,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         cache.pageLen = pagedCacheManager.pageLen;
             
         // 检查 pagedKVCacheData 的形状是否匹配
-        AssertInFastLLM(cache.pagedKVCacheData->dims.size() == 4,
+        Q4Check(cache.pagedKVCacheData->dims.size() == 4,
                             "CpuAppendPagedCacheOp's pagedKVCacheData should have 4 dimensions.\n");
-        AssertInFastLLM(cache.pagedKVCacheData->dims[1] == cache.pageLen,
+        Q4Check(cache.pagedKVCacheData->dims[1] == cache.pageLen,
                             "CpuAppendPagedCacheOp's pagedKVCacheData pageLen mismatch.\n");
-        AssertInFastLLM(cache.pagedKVCacheData->dims[2] == numHeads,
+        Q4Check(cache.pagedKVCacheData->dims[2] == numHeads,
                             "CpuAppendPagedCacheOp's pagedKVCacheData numHeads mismatch.\n");
-        AssertInFastLLM(cache.pagedKVCacheData->dims[3] == headDim,
+        Q4Check(cache.pagedKVCacheData->dims[3] == headDim,
                             "CpuAppendPagedCacheOp's pagedKVCacheData headDim mismatch.\n");
         
         // 计算需要多少个新的 pages
@@ -11533,7 +9936,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         // 检查是否有足够的 pages
         int maxPages = cache.pagedKVCacheData->dims[0];
         if (totalNeededPages > maxPages) {
-            ErrorInFastLLM("CpuAppendPagedCacheOp: No more pages available. Need to resize pagedKVCacheData. "
+            Q4Error("CpuAppendPagedCacheOp: No more pages available. Need to resize pagedKVCacheData. "
                            "seqLen = " + std::to_string(seqLen) +
                            ", currentUsedTokens = " + std::to_string(currentUsedTokens) +
                            ", pageLen = " + std::to_string(cache.pageLen) +
@@ -11549,8 +9952,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAppendPagedCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAppendPagedCacheOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
         
@@ -12051,8 +10454,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuAttentionPagedOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionPagedOp::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -12064,15 +10467,15 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuAttentionPagedOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionPagedOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
         if (k.isPagedKVCache && v.isPagedKVCache) {
-            AssertInFastLLM(k.pagedKVCacheData->dataType != DataType::FP8_E4M3 &&
+            Q4Check(k.pagedKVCacheData->dataType != DataType::FP8_E4M3 &&
                             v.pagedKVCacheData->dataType != DataType::FP8_E4M3,
                             "CpuAttentionPagedOp doesn't support fp8_e4m3 KV cache.\n");
             int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : q.dims[0] / k.dims[0];
@@ -12228,73 +10631,13 @@ ops += (long long)lines * inputDim * interDim * 2;
                 }
                 for (auto *op : ops) delete op;
             } else {
-                ErrorInFastLLM("CpuAttentionPagedOp error: unsupport dataType.\n");
+                Q4Error("CpuAttentionPagedOp error: unsupport dataType.\n");
             }
         }
     }
 
-    void CpuAppendPagedCacheBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data **currentCaches = (Data**)(datas.find("currentCaches")->second);
-        Data &insertIndexs = *(datas.find("insertIndexs")->second);
-        Data &insertPositions = *(datas.find("insertPositions")->second);
-        PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
-                        input.dataType == DataType::BFLOAT16,
-                        "CpuAppendPagedCacheBatchOp's input type should be float32, float16 or bfloat16.\n");
-        AssertInFastLLM(input.dims.size() == 3,
-                        "CpuAppendPagedCacheBatchOp's input should have 3 dimensions [numHeads, batch, headDim].\n");
-        AssertInFastLLM(insertIndexs.dims.size() == 1 && insertIndexs.dims[0] == input.dims[0],
-                        "CpuAppendPagedCacheBatchOp's insertIndexs length should match batch.\n");
-        AssertInFastLLM(insertPositions.dims.size() == 1 && insertPositions.dims[0] == input.dims[0],
-                        "CpuAppendPagedCacheBatchOp's insertPositions length should match batch.\n");
-        AssertInFastLLM(((Data*)&manager)->dataType != DataType::FP8_E4M3,
-                        "CpuAppendPagedCacheBatchOp doesn't support fp8_e4m3 KV cache.\n");
-        AssertInFastLLM(((Data*)&manager)->dims.size() == 4,
-                        "CpuAppendPagedCacheBatchOp's pagedCacheManager storage should have 4 dimensions.\n");
-        int batch = input.dims[0];
-        for (int i = 0; i < batch; i++) {
-            Data *currentCache = currentCaches[i];
-            int pageLen = currentCache->pageLen;
-            if (currentCache->pageIndex.empty() || currentCache->lastPageLen >= pageLen) {
-                currentCache->pageIndex.push_back(manager.GetUnusedPageIndex(true));
-                currentCache->lastPageLen = 1;
-            } else {
-                currentCache->lastPageLen++;
-            }
-        }
-    }
-
-    void CpuAppendPagedCacheBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second); // batch, num_heads, head_dim
-        Data &insertIndexs = *(datas.find("insertIndexs")->second);
-        Data &insertPositions = *(datas.find("insertPositions")->second);
-        PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
-
-        int batch = input.dims[0], numHeads = input.dims[1], headDim = input.dims[2];
-        int pageLen = manager.pageLen;
-        int unitSize = input.unitSize;
-        uint8_t *pagedData = (uint8_t*)((Data*)&manager)->cpuData;
-        uint8_t *inputData = (uint8_t*)input.cpuData;
-        int32_t *idxData = (int32_t*)insertIndexs.cpuData;
-        int32_t *posData = (int32_t*)insertPositions.cpuData;
-
-        for (int b = 0; b < batch; b++) {
-            int pageIdx = idxData[b];
-            int pageOffset = posData[b];
-            for (int h = 0; h < numHeads; h++) {
-                uint8_t *dst = pagedData +
-                    (pageIdx * pageLen * numHeads * headDim + pageOffset * numHeads * headDim + h * headDim) * unitSize;
-                uint8_t *src = inputData + (b * numHeads * headDim + h * headDim) * unitSize;
-                memcpy(dst, src, headDim * unitSize);
-            }
-        }
-    }
-
-    void CpuGenerateAppendPagedCacheBatchParamsOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGenerateAppendPagedCacheBatchParamsOp::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
         Data &insertPositions = *(datas.find("insertPositions")->second);
         int batch = intParams.find("pastKeys___batch") != intParams.end() ? intParams.find("pastKeys___batch")->second : 1;
@@ -12307,8 +10650,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         insertPositions.Resize({batch});
     }
 
-    void CpuGenerateAppendPagedCacheBatchParamsOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGenerateAppendPagedCacheBatchParamsOp::Run(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data **pastValues = (Data**)(datas.find("pastValues")->second);
@@ -12318,7 +10661,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         if (batch <= 0 && intParams.find("batch") != intParams.end()) {
             batch = intParams.find("batch")->second;
         }
-        AssertInFastLLM(batch > 0, "CpuGenerateAppendPagedCacheBatchParamsOp: batch must be positive.\n");
+        Q4Check(batch > 0, "CpuGenerateAppendPagedCacheBatchParamsOp: batch must be positive.\n");
 
         insertIndexs.Allocate();
         insertPositions.Allocate();
@@ -12335,7 +10678,7 @@ ops += (long long)lines * inputDim * interDim * 2;
 
         std::vector<int> previewNewPages;
         manager.PreviewUnusedPageIndices(newPageCount, previewNewPages);
-        AssertInFastLLM((int)previewNewPages.size() >= newPageCount,
+        Q4Check((int)previewNewPages.size() >= newPageCount,
                         "CpuGenerateAppendPagedCacheBatchParamsOp: no enough pages for batch append.\n");
 
         int newPageOffset = 0;
@@ -12355,8 +10698,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAttentionPagedBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionPagedBatchOp::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &vCaches = *(datas.find("vCaches")->second);
         Data &output = *(datas.find("output")->second);
@@ -12366,8 +10709,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuAttentionPagedBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionPagedBatchOp::Run(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &kCaches = *(datas.find("kCaches")->second);
         Data &vCaches = *(datas.find("vCaches")->second);
@@ -12436,14 +10779,14 @@ ops += (long long)lines * inputDim * interDim * 2;
             batchOutput.dataType = output.dataType;
             batchOutput.Resize({numHeads, qLen, vHeadDim});
 
-            fastllm::DataDict tempDatas = {
+            q4core::DataDict tempDatas = {
                 {"q", &batchQ}, {"k", &batchK}, {"v", &batchV}, {"output", &batchOutput}
             };
-            fastllm::FloatDict tempFloatParams = {{"scale", scale}};
-            fastllm::IntDict tempIntParams = {{"group", group}, {"attentionType", attentionType}};
+            q4core::FloatDict tempFloatParams = {{"scale", scale}};
+            q4core::IntDict tempIntParams = {{"group", group}, {"attentionType", attentionType}};
 
-            pagedOp.Reshape("AttentionPaged", tempDatas, tempFloatParams, tempIntParams);
-            pagedOp.Run("AttentionPaged", tempDatas, tempFloatParams, tempIntParams);
+            pagedOp.Reshape(Op::AttentionPaged, tempDatas, tempFloatParams, tempIntParams);
+            pagedOp.Run(Op::AttentionPaged, tempDatas, tempFloatParams, tempIntParams);
 
             for (int h = 0; h < numHeads; h++) {
                 memcpy(output.cpuData + ((size_t)h * totalSeqLen + qStart) * vHeadDim * output.unitSize,
@@ -12453,13 +10796,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
 
 
-// ((fastllm::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
-DoCpuPermuteSelf(*((fastllm::Data*)&output), {1, 0, 2});
-((fastllm::Data*)&output)->Resize({1, output.dims[0], output.dims[1] * output.dims[2]});
+// ((q4core::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
+DoCpuPermuteSelf(*((q4core::Data*)&output), {1, 0, 2});
+((q4core::Data*)&output)->Resize({1, output.dims[0], output.dims[1] * output.dims[2]});
     }
 
-    void CpuGeneratePagedBatchParamsOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGeneratePagedBatchParamsOp::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data &qSizes = *(datas.find("qSizes")->second);
@@ -12491,8 +10834,8 @@ DoCpuPermuteSelf(*((fastllm::Data*)&output), {1, 0, 2});
         pageIndexs.Resize({totalPages});
     }
 
-    void CpuGeneratePagedBatchParamsOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGeneratePagedBatchParamsOp::Run(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data &qSizes = *(datas.find("qSizes")->second);

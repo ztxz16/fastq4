@@ -7,13 +7,13 @@
 #include <cstring>
 #include <map>
 
-namespace fastllm {
+namespace q4core {
     struct Exl3SourceRange {
         std::string file;
         uint64_t offset = 0, bytes = 0;
         void Read(uint8_t *destination) const {
             FILE *stream = fopen(file.c_str(), "rb");
-            AssertInFastLLM(stream != nullptr, "EXL3: cannot open " + file);
+            Q4Check(stream != nullptr, "EXL3: cannot open " + file);
 #if defined(_WIN32) || defined(_WIN64)
             _fseeki64(stream, offset, SEEK_SET);
 #else
@@ -21,7 +21,7 @@ namespace fastllm {
 #endif
             size_t got = fread(destination, 1, bytes, stream);
             fclose(stream);
-            AssertInFastLLM(got == bytes, "EXL3: truncated tensor in " + file);
+            Q4Check(got == bytes, "EXL3: truncated tensor in " + file);
         }
     };
     struct Exl3SourcePart {
@@ -50,17 +50,17 @@ namespace fastllm {
         uint8_t *Read(DataType dstType) const override {
             uint8_t *buffer = nullptr;
             if (storedType == EXL3) {
-                AssertInFastLLM(dstType == DataType::EXL3 && !parts.empty(),
+                Q4Check(dstType == DataType::EXL3 && !parts.empty(),
                                 "EXL3: compressed matrices must retain their source type.");
                 buffer = new uint8_t[bytes];
                 size_t offset = 0;
                 for (const auto &part : parts) { part.Read(buffer + offset); offset += part.Bytes(); }
-                AssertInFastLLM(offset == bytes, "EXL3: compressed projection size mismatch.");
+                Q4Check(offset == bytes, "EXL3: compressed projection size mismatch.");
                 return buffer;
             }
             // Mixed-bitrate grouped slices retain the existing floating fallback.
             // Uniform groups and routed experts keep their compressed bytes.
-            AssertInFastLLM(dstType == FLOAT32 || dstType == FLOAT16 || dstType == BFLOAT16,
+            Q4Check(dstType == FLOAT32 || dstType == FLOAT16 || dstType == BFLOAT16,
                             "EXL3: grouped projection requires floating-point storage.");
             const size_t unit = dstType == FLOAT32 ? 4 : 2;
             buffer = new uint8_t[len * unit];
@@ -79,51 +79,51 @@ namespace fastllm {
                 }
                 offset += matrix.size();
             }
-            AssertInFastLLM(offset == len, "EXL3: grouped projection size mismatch.");
+            Q4Check(offset == len, "EXL3: grouped projection size mismatch.");
             return buffer;
         }
 
     };
 
     template<class Item>
-    void NormalizeExl3Sources(std::map<std::string, Item> &itmeDict) {
+    void NormalizeExl3Sources(std::map<std::string, Item> &items) {
         std::map<std::string, std::vector<std::pair<int, Exl3SourcePart>>> grouped;
         std::vector<std::string> remove;
         auto range = [](const Item &item) {
             return Exl3SourceRange{item.fileName, item.data_offsets.at(0), item.bytes};
         };
-        for (const auto &entry : itmeDict) {
+        for (const auto &entry : items) {
             const std::string &name = entry.first;
             if (!StringEndWith(name, ".trellis")) continue;
             const auto &tr = entry.second;
             const std::string prefix = name.substr(0, name.size() - 8);
-            auto su = itmeDict.find(prefix + ".suh"), sv = itmeDict.find(prefix + ".svh");
-            auto marker = itmeDict.find(prefix + ".mul1");
-            AssertInFastLLM(tr.dtype == "I16" && tr.intShape.size() == 3 &&
-                su != itmeDict.end() && sv != itmeDict.end() && marker != itmeDict.end(),
+            auto su = items.find(prefix + ".suh"), sv = items.find(prefix + ".svh");
+            auto marker = items.find(prefix + ".mul1");
+            Q4Check(tr.dtype == "I16" && tr.intShape.size() == 3 &&
+                su != items.end() && sv != items.end() && marker != items.end(),
                 "EXL3: incomplete matrix or unsupported codebook: " + prefix);
             Exl3SourcePart part;
             part.inputs = tr.intShape[0] * 16;
             part.outputs = tr.intShape[1] * 16;
-            AssertInFastLLM(tr.intShape[2] % 8 == 0, "EXL3: invalid trellis packing: " + prefix);
+            Q4Check(tr.intShape[2] % 8 == 0, "EXL3: invalid trellis packing: " + prefix);
             part.twiceBits = tr.intShape[2] / 8;
             part.trellis = range(tr); part.inputScale = range(su->second); part.outputScale = range(sv->second);
-            AssertInFastLLM(su->second.dtype == "F16" && sv->second.dtype == "F16" &&
+            Q4Check(su->second.dtype == "F16" && sv->second.dtype == "F16" &&
                 su->second.intShape == std::vector<int>{part.inputs} &&
                 sv->second.intShape == std::vector<int>{part.outputs} &&
                 tr.bytes + su->second.bytes + sv->second.bytes == part.Bytes(),
                 "EXL3: inconsistent matrix/scales: " + prefix);
-            AssertInFastLLM(marker->second.dtype == "I32" && marker->second.bytes == 4 &&
+            Q4Check(marker->second.dtype == "I32" && marker->second.bytes == 4 &&
                 marker->second.len == 1, "EXL3: invalid mul1 marker: " + prefix);
             uint32_t multiplier = 0; range(marker->second).Read((uint8_t*)&multiplier);
-            AssertInFastLLM(multiplier == 0x83dcd12du, "EXL3: unsupported mul1 multiplier: " + prefix);
+            Q4Check(multiplier == 0x83dcd12du, "EXL3: unsupported mul1 multiplier: " + prefix);
             std::string target = prefix + ".weight";
             int slice = -1;
             const size_t at = prefix.rfind(".wo_a.slice.");
             if (at != std::string::npos) {
                 std::string number = prefix.substr(at + 12);
                 // '.wo_a.slice.' has twelve characters.
-                AssertInFastLLM(!number.empty() && number.find_first_not_of("0123456789") == std::string::npos,
+                Q4Check(!number.empty() && number.find_first_not_of("0123456789") == std::string::npos,
                                 "EXL3: invalid grouped projection suffix: " + prefix);
                 slice = std::stoi(number);
                 target = prefix.substr(0, at) + ".wo_a.weight";
@@ -132,8 +132,8 @@ namespace fastllm {
             for (const char *suffix : {".trellis", ".suh", ".svh", ".mul1", ".scale", ".weight_scale"})
                 remove.push_back(prefix + suffix);
         }
-        AssertInFastLLM(!grouped.empty(), "EXL3 checkpoint contains no supported matrices.");
-        for (const std::string &name : remove) itmeDict.erase(name);
+        Q4Check(!grouped.empty(), "EXL3 checkpoint contains no supported matrices.");
+        for (const std::string &name : remove) items.erase(name);
         for (auto &entry : grouped) {
             auto &parts = entry.second;
             std::sort(parts.begin(), parts.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -145,7 +145,7 @@ namespace fastllm {
             const bool sliced = parts.front().first >= 0;
             if (sliced) {
                 for (size_t i = 0; i < parts.size(); ++i)
-                    AssertInFastLLM(parts[i].first == (int)i && parts[i].second.inputs == first.inputs &&
+                    Q4Check(parts[i].first == (int)i && parts[i].second.inputs == first.inputs &&
                                     parts[i].second.outputs == first.outputs,
                                     "EXL3: incomplete/inconsistent grouped projection: " + entry.first);
                 const bool sameBits = std::all_of(parts.begin(), parts.end(), [&](const auto &p) { return p.second.twiceBits == first.twiceBits; });
@@ -155,7 +155,7 @@ namespace fastllm {
                 tensor.bytes = sameBits ? parts.size() * first.Bytes() : tensor.len * 2;
                 tensor.blockK = first.twiceBits; tensor.blockM = int(parts.size());
             } else {
-                AssertInFastLLM(parts.size() == 1, "EXL3: duplicate matrix " + entry.first);
+                Q4Check(parts.size() == 1, "EXL3: duplicate matrix " + entry.first);
                 tensor.dtype = "EXL3";
                 tensor.intShape = {first.outputs, first.inputs};
                 tensor.len = uint64_t(first.outputs) * first.inputs;
@@ -168,9 +168,9 @@ namespace fastllm {
             source->bytes = tensor.bytes; source->len = tensor.len;
             for (const auto &part : parts) source->parts.push_back(part.second);
             tensor.source = std::move(source);
-            itmeDict[entry.first] = tensor;
+            items[entry.first] = tensor;
         }
-        printf("[Fastllm] EXL3: %zu logical projections, original mul1 trellises retained.\n", grouped.size());
+        printf("[fastq4] EXL3: %zu logical projections, original mul1 trellises retained.\n", grouped.size());
     }
 
 }

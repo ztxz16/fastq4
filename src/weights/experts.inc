@@ -1,8 +1,8 @@
 // Included beside the checkpoint metadata and placement policy in model.cpp.
 // Each source must be a unique writer, already in the requested on-device type.
-// Other formats, TP, adapters and NUMA experts keep their original import path.
+// Other formats, TP and NUMA experts keep their original import path.
 template<class Mapping>
-static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mapping &mapping,
+static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &files, const Mapping &mapping,
                                 std::vector<std::string> &names, int workers, fastq4::Placement *plan) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
@@ -13,6 +13,7 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
     std::vector<Data *> toPack;
     std::vector<unsigned char *> mappedTargets;
     std::vector<std::string> staged;
+    bool importedHostWeights = false;
     const bool single = model.deviceMap.size() == 1 && (!plan || plan->options.tp == 1);
     size_t pendingBytes = 0;
     auto publish = [&] {
@@ -24,17 +25,17 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
         staged.clear();
         pendingBytes = 0;
     };
-    FastllmCudaSetDevice(0);
-    const bool tiled = FastllmCudaRuntimeArch() == 120;
-    const bool compact = FastllmCudaNVFP4E4M3GroupedMoeSupported(0);
+    Q4CudaSetDevice(0);
+    const bool tiled = Q4CudaRuntimeArch() == 120;
+    const bool compact = Q4CudaNVFP4E4M3GroupedMoeSupported(0);
     auto push = [&](const SafeTensorItem &item, void *dst, bool gpu) {
         slices.push_back({item.fileName, item.data_offsets[0], item.bytes, dst, gpu});
         total += item.bytes;
         pendingBytes += item.bytes;
     };
     auto find = [&](const std::string &key) -> const SafeTensorItem * {
-        auto it = files.itmeDict.find(key);
-        return it == files.itmeDict.end() ? nullptr : &it->second;
+        auto it = files.items.find(key);
+        return it == files.items.end() ? nullptr : &it->second;
     };
     for (const auto &name : names) {
         if (model.ngramDevice != "disk" && model.ngramWeights.count(name)) {
@@ -124,6 +125,7 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
             out.dataDeviceIds = {0};
         } else {
             out.dataDevice = DataDevice::CPU;
+            importedHostWeights = true;
             staged.push_back(output);
         }
         if (fp4 && !host) {
@@ -155,27 +157,47 @@ static void LoadResidentWeights(basellm &model, SafeTensors &files, const Mappin
         // and retires matrices. Keep the single-GPU path in one sorted plan.
         if (host && pendingBytes >= (size_t(4) << 30)) publish();
     }
-    if (!total) return;
-    publish();
-    std::vector<fastq4::io::Planar> jobs;
-    for (auto *w : toPack)
-        jobs.push_back({static_cast<uint8_t *>(w->cudaData), w->dims[0], w->dims[1],
-                        w->scales.front(), w->scales.back(), mappedTargets[jobs.size()]});
-    if (fastq4::io::packExperts(jobs)) {
-        for (auto *w : toPack) w->scales.clear();
-    } else {
-        for (auto *w : toPack) {
-            w->dataType = NVFP4_BLOCK_16_E4M3;
-            w->UpdateUnitSize();
-        }
-    }
-    if (plan && plan->mapped)
-        fprintf(stderr,"fastq4 fixed expert storage peer=%d mapped=%.1f MiB slabs=%zu\n",
-                plan->peer, double(plan->mapped)/(1<<20),plan->backing.size());
-    const auto t2 = Clock::now();
+    if (!total) return {};
     names.erase(std::remove_if(names.begin(), names.end(), [&](const auto &n) {
         return consumed.count(n) || IsSafeTensorQuantAuxTensorName(files, n);
     }), names.end());
-    fprintf(stderr, "fastq4 direct import tensors=%zu MiB=%.1f workers=%d seconds=%.3f\n",
-            consumed.size(), total / 1048576., workers, std::chrono::duration<double>(t2-t0).count());
+
+    // No other worker may consume or erase a destination while DMA is in
+    // flight. Only overlap a fully resident, single-device import once all
+    // expert inputs have been removed from the generic reader queue.
+    const bool overlap = single && plan && plan->automatic && !plan->hybrid &&
+        !importedHostWeights && GetThreads() >= 16 &&
+        std::none_of(names.begin(), names.end(), [](const auto &name) {
+            return name.find(".mlp.experts.") != std::string::npos;
+        });
+    if (overlap) workers = std::min(workers, GetThreads() / 2);
+    else publish();
+    if (plan && plan->mapped)
+        fprintf(stderr,"fastq4 fixed expert storage peer=%d mapped=%.1f MiB slabs=%zu\n",
+                plan->peer, double(plan->mapped)/(1<<20),plan->backing.size());
+    // Own the descriptors until all reads and device packing have completed.
+    // The caller joins before publishing any layer or destroying the model.
+    auto finish = [slices = std::move(slices), toPack = std::move(toPack),
+                   mappedTargets = std::move(mappedTargets), count = consumed.size(),
+                   total, workers, t0]() mutable {
+        if (!slices.empty()) fastq4::io::read(slices, workers, 0);
+        std::vector<fastq4::io::Planar> jobs;
+        for (auto *w : toPack)
+            jobs.push_back({static_cast<uint8_t *>(w->cudaData), w->dims[0], w->dims[1],
+                            w->scales.front(), w->scales.back(), mappedTargets[jobs.size()]});
+        if (fastq4::io::packExperts(jobs)) {
+            for (auto *w : toPack) w->scales.clear();
+        } else {
+            for (auto *w : toPack) {
+                w->dataType = NVFP4_BLOCK_16_E4M3;
+                w->UpdateUnitSize();
+            }
+        }
+        const auto elapsed = std::chrono::duration<double>(Clock::now() - t0).count();
+        fprintf(stderr, "fastq4 direct import tensors=%zu MiB=%.1f workers=%d seconds=%.3f\n",
+                count, total / 1048576., workers, elapsed);
+    };
+    if (overlap) return std::async(std::launch::async, std::move(finish));
+    finish();
+    return {};
 }

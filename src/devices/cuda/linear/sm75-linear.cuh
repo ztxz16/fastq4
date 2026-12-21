@@ -1,9 +1,9 @@
 #pragma once
 
-#include "fastllm-cuda.cuh"
+#include "cuda_common.cuh"
 #include <cuda_fp16.h>
 
-namespace fastllm_sm75 {
+namespace q4_sm75 {
 
 bool TryNvfp4DraftHead(const half *input, const uint32_t *weight, const uint8_t *scales,
                        const float *globalScale, half *output, int rows, int columns, int inner);
@@ -17,12 +17,12 @@ public:
     SplitPartials(const SplitPartials &) = delete;
     SplitPartials &operator=(const SplitPartials &) = delete;
     bool Allocate(size_t values) {
-        if (!FastllmCudaGraphMemoryPoolActive() && FastllmCudaGraphIsCapturing()) return false;
-        return FastllmCudaTryMalloc(&data, values * sizeof(float)) == FASTLLM_CUDA_TRY_MALLOC_SUCCESS;
+        if (!Q4CudaGraphMemoryPoolActive() && Q4CudaGraphIsCapturing()) return false;
+        return Q4CudaTryMalloc(&data, values * sizeof(float)) == FASTQ4_CUDA_TRY_MALLOC_SUCCESS;
     }
     float *Get() const { return static_cast<float *>(data); }
     ~SplitPartials() {
-        if (data && !FastllmCudaFreeAfterStream(data, cudaStreamPerThread)) FastllmCudaFree(data);
+        if (data && !Q4CudaFreeAfterStream(data, cudaStreamPerThread)) Q4CudaFree(data);
     }
 };
 
@@ -43,4 +43,4 @@ __device__ __forceinline__ void Mma(float &d0, float &d1, float &d2, float &d3,
 #endif
 }
 
-} // namespace fastllm_sm75
+} // namespace q4_sm75

@@ -1,5 +1,5 @@
-#ifndef FASTLLM_PARALLEL_TOPOLOGY_H
-#define FASTLLM_PARALLEL_TOPOLOGY_H
+#ifndef FASTQ4_PARALLEL_TOPOLOGY_H
+#define FASTQ4_PARALLEL_TOPOLOGY_H
 
 #include <algorithm>
 #include <cstddef>
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace fastllm { namespace parallel {
+namespace q4core { namespace parallel {
 
 struct Group {
     std::string name;
@@ -95,5 +95,5 @@ public:
     int PaddedRows() const { return bucket * localToGlobal.size(); }
 };
 
-}} // namespace fastllm::parallel
+}} // namespace q4core::parallel
 #endif

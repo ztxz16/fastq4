@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 struct MoePrefillExpertCost {
     int routes;
     bool pinned;
@@ -92,4 +92,4 @@ inline MoePrefillSplit PredictSingleGpuPrefillSplit(
     }
     return best;
 }
-} // namespace fastllm
+} // namespace q4core

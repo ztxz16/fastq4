@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <string>
 
-namespace fastllm {
+namespace q4core {
 class Data;
 struct BasaltI8Projection {
     std::string path;

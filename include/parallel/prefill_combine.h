@@ -2,7 +2,7 @@
 
 #include <functional>
 
-namespace fastllm {
+namespace q4core {
 // Produce one contiguous half of the local token rows. If peerHalf is present,
 // add its already-rounded partial result before storing in destination.
 // The caller keeps both local expert buffers alive through submission.

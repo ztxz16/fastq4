@@ -12,7 +12,7 @@
 #include <intrin.h>
 #endif
 
-namespace fastllm {
+namespace q4core {
 // One producer. A batch ends when the last Down tile finishes. An idle
 // helper may still be returning from Drain, or may not have started yet.
 // Only a successful claim permits access to the batch's buffers.
@@ -195,4 +195,4 @@ private:
         if ((spins & 4095) == 4095) std::this_thread::yield();
     }
 };
-} // namespace fastllm
+} // namespace q4core

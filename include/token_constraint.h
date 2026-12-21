@@ -1,9 +1,9 @@
-#ifndef FASTLLM_TOKEN_CONSTRAINT_H
-#define FASTLLM_TOKEN_CONSTRAINT_H
+#ifndef FASTQ4_TOKEN_CONSTRAINT_H
+#define FASTQ4_TOKEN_CONSTRAINT_H
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-namespace fastllm {
+namespace q4core {
 // Immutable byte-DFA/token-mask program. Tokenizers and grammar frontends compile
 // this representation on CPU; inference backends need no parser or schema code.
 struct TokenConstraintProgram {
@@ -18,5 +18,5 @@ struct TokenConstraintProgram {
             sizeof(uint32_t) * masks.size() + tokenBytes.size() + stopTokens.size();
     }
 };
-} // namespace fastllm
+} // namespace q4core
 #endif

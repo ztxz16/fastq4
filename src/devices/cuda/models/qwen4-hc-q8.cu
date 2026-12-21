@@ -1,16 +1,21 @@
+#include "core/runtime.h"
+#include "core/operators.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "qwen4-hc-repack-sm75.cuh"
-#include "devices/cuda/fastllm-fp8-fused.h"
-#include "devices/cuda/fastllm-cuda-launch.cuh"
-#include "devices/cuda/fastllm-cuda-device-scope.h"
+#include "devices/cuda/fp8-fused.h"
+#include "devices/cuda/cuda-launch.cuh"
+#include "devices/cuda/cuda-device-scope.h"
 #define GGML_COMMON_DECL_CUDA
-#include "../fastllm-gguf-dequant.cuh"
+#include "../gguf-dequant.cuh"
 #include "../low_latency/data_layout.h"
-#ifdef FASTLLM_ENABLE_CUTLASS_FP8
+#ifdef FASTQ4_ENABLE_CUTLASS_FP8
 #include <cuda_fp8.h>
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/qwen4_ops.cuh"
 #endif
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+#ifdef FASTQ4_ENABLE_QWEN4_HC_SM120
 #include "devices/cuda/qwen4-hc-prefill-sm120.h"
 #endif
 #include <array>
@@ -62,9 +67,9 @@ __device__ __forceinline__ uint32_t HcI8x2ToHalf2Lo(uint32_t q) {
 }
 
 __device__ __forceinline__ float4 HcLoadBlockVec4(const void *ptr, int blockType, size_t vecIdx) {
-    if (blockType == static_cast<int>(fastllm::DataType::FLOAT32)) {
+    if (blockType == static_cast<int>(q4core::DataType::FLOAT32)) {
         return reinterpret_cast<const float4 *>(ptr)[vecIdx];
-    } else if (blockType == static_cast<int>(fastllm::DataType::FLOAT16)) {
+    } else if (blockType == static_cast<int>(q4core::DataType::FLOAT16)) {
         const ushort4 raw = reinterpret_cast<const ushort4 *>(ptr)[vecIdx];
         return make_float4(
             __half2float(__ushort_as_half(raw.x)),
@@ -155,7 +160,7 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcDownKernel(
         }
     }
     const float4 gW = __ldg(reinterpret_cast<const float4 *>(nw + qs * CN_W) + tid);
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
     if constexpr (NTiles <= 2) {
         float4 vals[TileR];
         for (int t = 0; t < curR; ++t) {
@@ -340,7 +345,7 @@ __global__ void HcTcActLoKernel(
         float * __restrict__ rsOut,
         float * __restrict__ injOut,
         int width, float eps) {
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
     const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     constexpr int QS = 16, TOT_OUT = 260, R = 256, G = 4;
     __shared__ float rs_s[4];
@@ -430,7 +435,7 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcUp256Kernel(
         sc1Arr[b] = __half2float(HcBlock<true>(upQ, baseTile + b, mRow1).d);
     }
     const float nwEpi = __ldg(&nw[epiH * W + cTile8 * 8 + epiC]);
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
 
     if constexpr (InlineAct) {
         if (tid < curR * G) {
@@ -608,7 +613,7 @@ __global__ void __launch_bounds__(256) HcQ8CombineNormFastKernel(
     }
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
 
     const size_t base = size_t(r) * CH + size_t(g) * W;
     float4 v0 = reinterpret_cast<const float4 *>(input + base)[tid];
@@ -688,7 +693,7 @@ __global__ void __launch_bounds__(128, 4) HcQ8DownTcFastKernel(
     if (!isGate) {
         StageHcTile<false>(mySm0, downQ, baseTile, lane);
     }
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
 
     float sc0Arr[BLOCKS_PER_WARP], sc1Arr[BLOCKS_PER_WARP];
     if (!isGate) {
@@ -812,7 +817,7 @@ __global__ void __launch_bounds__(256) HcQ8ActLoFastKernel(
         half * __restrict__ lo_h,
         float * __restrict__ loScaleOut,
         float * __restrict__ injOut) {
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
     const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     constexpr int TOT_OUT = 260, R = 256, G = 4;
     __shared__ float max_s[8];
@@ -886,7 +891,7 @@ __global__ void __launch_bounds__(128, 4) HcQ8UpTc256FastKernel(
     const int col = cTile8 * 8 + epiC;
     const float nwEpi = __ldg(&normW[epiH * W + col]);
 
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
 
     float acc[NTiles][4];
 #pragma unroll
@@ -978,11 +983,11 @@ struct HcQ8Scratch {
     void *buffer = nullptr;
     float *cnp, *cns, *rs, *loScale;
     half *lo, *xh;
-    ~HcQ8Scratch() { if (buffer) FastllmCudaFree(buffer); }
+    ~HcQ8Scratch() { if (buffer) Q4CudaFree(buffer); }
     bool Prepare(size_t rows) {
         size_t floats = rows * (16 * 260 + 16 + 4 + 1);
-        if (FastllmCudaTryMalloc(&buffer, floats * sizeof(float) + rows * 256 * sizeof(half)) !=
-            FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+        if (Q4CudaTryMalloc(&buffer, floats * sizeof(float) + rows * 256 * sizeof(half)) !=
+            FASTQ4_CUDA_TRY_MALLOC_SUCCESS) return false;
         cnp = static_cast<float *>(buffer);
         cns = cnp + rows * 16 * 260;
         rs = cns + rows * 16;
@@ -998,8 +1003,8 @@ struct HcQ8Scratch {
         const size_t floatBytes = ((cnpFloats + rsFloats + loScaleFloats) * sizeof(float) + 15) & ~size_t(15);
         const size_t loBytes = ((rows * 256) * sizeof(half) + 15) & ~size_t(15);
         const size_t xhBytes = rows * 8192 * sizeof(half);
-        if (FastllmCudaTryMalloc(&buffer, floatBytes + loBytes + xhBytes) !=
-            FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+        if (Q4CudaTryMalloc(&buffer, floatBytes + loBytes + xhBytes) !=
+            FASTQ4_CUDA_TRY_MALLOC_SUCCESS) return false;
         cnp = static_cast<float *>(buffer);
         rs = cnp + cnpFloats;
         loScale = rs + rsFloats;
@@ -1022,7 +1027,7 @@ __global__ void HcQ8Project(const float *x, const block_q8_0 *down, const block_
     for (int b = threadIdx.x * 4; b < blocks; b += blockDim.x * 4)
         asm volatile("prefetch.global.L2 [%0];" :: "l"(w + b));
 #endif
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
     x += size_t(row) * channels;
     float sum = 0;
     for (int g = threadIdx.x / 4; g < blocks; g += blockDim.x / 4)
@@ -1055,7 +1060,7 @@ __global__ void HcQ8Mix(const float *x, const float *activated, const block_q8_0
         }
     }
 #endif
-    fastllm::cuda_launch::DependencyStart();
+    q4core::cuda_launch::DependencyStart();
     if (col >= width) return;
     activated += size_t(row) * rank;
     x += size_t(row) * groups * width;
@@ -1077,14 +1082,14 @@ __global__ void HcQ8Mix(const float *x, const float *activated, const block_q8_0
 }
 }
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previousInjection,
                         Data &norm, Data &down, Data &up, Data *inject, Data *residual, Data &mixed,
                         Data *injection, DataType mixedType, int groups, float eps) {
 #if defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+#ifdef FASTQ4_ENABLE_QWEN4_HC_SM120
     if (down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 && (!inject || inject->dataType == FP8_E4M3) &&
         groups == 4 && input.dataDevice == CUDA && input.dataDeviceIds.size() == 1 &&
         !input.dims.empty() && input.dims.back() == 8192 && (mixedType == FLOAT16 || mixedType == FLOAT32) &&
@@ -1103,7 +1108,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
               (injection && residual && DataOverlap(*injection, *residual)))) {
             const int device = input.dataDeviceIds.front();
             CudaDeviceScope guard(input.dataDeviceIds);
-            if (FastllmCudaRuntimeArch() == 120) {
+            if (Q4CudaRuntimeArch() == 120) {
                 auto dims = input.dims;
                 dims.back() /= groups;
                 if (PrepareOutput(mixed, mixedType, dims, device) &&
@@ -1120,12 +1125,12 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
     }
 #endif
     if (down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 && (!inject || inject->dataType == FP8_E4M3)) {
-        if (TryFastllmCudaFp8HyperRead(input, block, previousInjection, norm, down, up, inject,
+        if (TryQ4CudaFp8HyperRead(input, block, previousInjection, norm, down, up, inject,
                                        residual, mixed, injection, mixedType, groups, eps)) {
             return true;
         }
     }
-    if (GetLowMemMode() || FastllmCudaRuntimeArch() < 80) return false;
+    if (GetLowMemMode() || Q4CudaRuntimeArch() < 80) return false;
     auto packed = [](const Data &w) {
         return w.dataType == DATA_GGUF_FORMAT && w.ggmlType == GGML_TYPE_Q8_0 && !w.IsRepacked &&
                !w.multiDeviceData && w.dims.size() == 2;
@@ -1140,7 +1145,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
 
     const int channels = input.dims.back(), rank = down.dims[0], width = channels / groups;
     const uint64_t rows = input.Count(0) / channels;
-    const uint64_t maxPackedRows = (FastllmCudaRuntimeArch() >= 120) ? 64 : 32;
+    const uint64_t maxPackedRows = (Q4CudaRuntimeArch() >= 120) ? 64 : 32;
     if (rows == 0 || rows > maxPackedRows || width != 2048 || channels != 8192 || rank != 256 ||
         down.dims[1] != channels || up.dims != std::vector<int>({channels, rank}) ||
         (inject && inject->dims != std::vector<int>({groups, channels})) ||
@@ -1190,7 +1195,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
 
     // SM120 1-wave Q8_0 HC fast path: eliminates 17x redundant Combine+RMSNorm, register spill,
     // second wave on Down/Up, HcTcActLoKernel launch, and 32-row ceiling.
-    if (FastllmCudaRuntimeArch() >= 120 && rows > 8) {
+    if (Q4CudaRuntimeArch() >= 120 && rows > 8) {
         const int gy = static_cast<int>((rows + 15) / 16);
         const int fastSK = (gy == 1) ? 16 : 8;
         HcQ8Scratch sc;
@@ -1204,7 +1209,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
             static_cast<const float *>(norm.cudaData),
             residual ? static_cast<float *>(residual->cudaData) : nullptr,
             sc.rs, sc.xh, static_cast<int>(rows), eps);
-        AssertInFastLLM(ok1, "HC Q8 SM120 combine+norm launch failed.");
+        Q4Check(ok1, "HC Q8 SM120 combine+norm launch failed.");
 
         const int downGridX = inject ? 17 : 16;
         float *injPtr = injection ? static_cast<float *>(injection->cudaData) : nullptr;
@@ -1224,8 +1229,8 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
                 dim3(static_cast<unsigned>(rows)), dim3(256), 0, cudaStreamPerThread,
                 sc.cnp, sc.lo, sc.loScale, injPtr);
         }
-        AssertInFastLLM(ok2, "HC Q8 SM120 down launch failed.");
-        AssertInFastLLM(okAct, "HC Q8 SM120 act launch failed.");
+        Q4Check(ok2, "HC Q8 SM120 down launch failed.");
+        Q4Check(okAct, "HC Q8 SM120 act launch failed.");
 
         auto launchUpFast = [&](auto *outPtr) -> bool {
             using OutT = std::remove_pointer_t<decltype(outPtr)>;
@@ -1237,7 +1242,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
         const bool ok3 = (mixedType == FLOAT16)
             ? launchUpFast(static_cast<half *>(mixed.cudaData))
             : launchUpFast(static_cast<float *>(mixed.cudaData));
-        AssertInFastLLM(ok3, "HC Q8 SM120 up launch failed.");
+        Q4Check(ok3, "HC Q8 SM120 up launch failed.");
         return true;
     }
 
@@ -1277,7 +1282,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
     else if (nt == 2) ok = launchDown(std::integral_constant<int, 2>{});
     else if (nt == 3) ok = launchDown(std::integral_constant<int, 3>{});
     else ok = launchDown(std::integral_constant<int, 4>{});
-    AssertInFastLLM(ok, "HC Q8 TC down launch failed.");
+    Q4Check(ok, "HC Q8 TC down launch failed.");
 
     if (!inlineAct) {
         ok = cuda_launch::Launch<HcTcActLoKernel>(
@@ -1285,7 +1290,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
             sc.cnp, sc.cns, sc.lo, sc.loScale, sc.rs,
             injection ? static_cast<float *>(injection->cudaData) : nullptr,
             width, eps);
-        AssertInFastLLM(ok, "HC Q8 TC act launch failed.");
+        Q4Check(ok, "HC Q8 TC act launch failed.");
     }
 
     auto launchUp = [&](auto *outPtr) -> bool {
@@ -1328,7 +1333,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
     ok = (mixedType == FLOAT16)
         ? launchUp(static_cast<half *>(mixed.cudaData))
         : launchUp(static_cast<float *>(mixed.cudaData));
-    AssertInFastLLM(ok, "HC Q8 TC up launch failed.");
+    Q4Check(ok, "HC Q8 TC up launch failed.");
     return true;
 #endif
 }
@@ -1348,14 +1353,14 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
         }
         return &w;
     }
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
-    if (w.dataType == FP8_E4M3 && FastllmCudaRuntimeArch() == 120 &&
-        w.blockM == 128 && !w.IsRepacked && !FastllmCudaHasFp8MarlinLayout(w)) return &w;
+#ifdef FASTQ4_ENABLE_QWEN4_HC_SM120
+    if (w.dataType == FP8_E4M3 && Q4CudaRuntimeArch() == 120 &&
+        w.blockM == 128 && !w.IsRepacked && !Q4CudaHasFp8MarlinLayout(w)) return &w;
 #endif
 #ifdef CUDA_NO_TENSOR_CORE
     return nullptr;
 #else
-    if (FastllmCudaRuntimeArch() < 70) return nullptr;
+    if (Q4CudaRuntimeArch() < 70) return nullptr;
     if (w.dataType != DATA_GGUF_FORMAT || w.ggmlType != GGML_TYPE_Q8_0 || w.dims.size() != 2 ||
         w.dims[0] <= 0 || w.dims[1] <= 0 || w.dims[1] % 32 ||
         !PrepareOutput(scratch, FLOAT16, w.dims, device)) return nullptr;
@@ -1371,7 +1376,7 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
 #endif
 }
 
-#ifdef FASTLLM_ENABLE_CUTLASS_FP8
+#ifdef FASTQ4_ENABLE_CUTLASS_FP8
 // The injection has only one output per HC group. Compute it directly to
 // avoid padding the matrix or materializing a dequantized weight.
 static __global__ void BlockFp8Injection(const float *x, const __nv_fp8_e4m3 *w,
@@ -1405,7 +1410,7 @@ static bool TryBlockFp8HyperMix(const Data &x, Data &down, Data &up, Data *injec
         up.dims != std::vector<int>({channels, down.dims[0]}) ||
         (inject && (inject->dims != std::vector<int>({groups, channels}) ||
                     !cuda::low_latency::DenseData(*inject, device) ||
-                    !FastllmCudaCanUnpackBlockFp8LinearWeight(*inject)))) return false;
+                    !Q4CudaCanUnpackBlockFp8LinearWeight(*inject)))) return false;
     for (const Data *read : std::array<const Data *, 4>{&x, &down, &up, inject})
         if (read && (DataOverlap(mixed, *read) || (injection && DataOverlap(*injection, *read)))) return false;
     if (injection && DataOverlap(mixed, *injection)) return false;
@@ -1414,18 +1419,18 @@ static bool TryBlockFp8HyperMix(const Data &x, Data &down, Data &up, Data *injec
     CudaDeviceScope scope(x.dataDeviceIds);
     Data lowRank, logits, floatMix;
     if (!TryBlockFp8Projection(x, down, lowRank) ||
-        !FastllmCudaQwen4HyperPrepare(lowRank, lowRank, groups) ||
+        !Q4CudaQwen4HyperPrepare(lowRank, lowRank, groups) ||
         !TryBlockFp8Projection(lowRank, up, logits)) return false;
     auto dims = x.dims;
     dims.back() /= groups;
     Data &dst = type == FLOAT32 ? mixed : floatMix;
-    if (!PrepareOutput(dst, FLOAT32, dims, device) || !FastllmCudaQwen4HyperMix(x, logits, dst, groups)) return false;
+    if (!PrepareOutput(dst, FLOAT32, dims, device) || !Q4CudaQwen4HyperMix(x, logits, dst, groups)) return false;
     if (type == FLOAT16 && (!PrepareOutput(mixed, type, dims, device) ||
-        !FastllmFloatToHalf(dst.cudaData, mixed.cudaData, int(dst.Count(0))))) return false;
+        !Q4FloatToHalf(dst.cudaData, mixed.cudaData, int(dst.Count(0))))) return false;
     if (inject) {
         dims.back() = groups;
         if (!PrepareOutput(*injection, FLOAT32, dims, device)) return false;
-        const float *scales = FastllmCudaBlockFp8Scales(*inject);
+        const float *scales = Q4CudaBlockFp8Scales(*inject);
         if (!scales) return false;
         BlockFp8Injection<<<int(rows) * groups, 256, 0, cudaStreamPerThread>>>(
             static_cast<const float *>(x.cudaData), static_cast<const __nv_fp8_e4m3 *>(inject->cudaData),
@@ -1443,7 +1448,7 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
     // the in-place HC layout to generic GGUF Linear (which quantizes x).
     const bool q8 = down.dataType == DATA_GGUF_FORMAT && up.dataType == DATA_GGUF_FORMAT &&
         down.ggmlType == GGML_TYPE_Q8_0 && up.ggmlType == GGML_TYPE_Q8_0 &&
-        inject && inject->dataType == FLOAT16 && injection && FastllmCudaRuntimeArch() == 75;
+        inject && inject->dataType == FLOAT16 && injection && Q4CudaRuntimeArch() == 75;
     if (x.dataDevice == CUDA && x.dataDeviceIds.size() == 1 &&
         (q8 || (down.dataType == FLOAT16 && up.dataType == FLOAT16))) {
         const int dev = x.dataDeviceIds[0];
@@ -1456,7 +1461,7 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
             Data wd, wu;
             auto *d = HyperPrefillWeight(down, wd, dev);
             auto *u = HyperPrefillWeight(up, wu, dev);
-            if (q8) AssertInFastLLM(d && u, "Cannot expand Q8 HC weights for the floating-point fallback.");
+            if (q8) Q4Check(d && u, "Cannot expand Q8 HC weights for the floating-point fallback.");
             if (!d || !u) return false;
             Data &xMut = const_cast<Data &>(x);
             Data bias;
@@ -1486,7 +1491,7 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
             }
         }
     }
-#ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
+#ifdef FASTQ4_ENABLE_QWEN4_HC_SM120
     if (!inject && !injection && down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 &&
         x.dims.size() == 3 && x.dims[0] == 1 && x.dataType == FLOAT32 && x.dataDevice == CUDA &&
         x.dataDeviceIds.size() == 1 && (type == FLOAT16 || type == FLOAT32) &&
@@ -1500,12 +1505,12 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
             TrySm120HcNormalizedMix(x, down, up, groups, mixed)) return true;
     }
 #endif
-#ifdef FASTLLM_ENABLE_CUTLASS_FP8
+#ifdef FASTQ4_ENABLE_CUTLASS_FP8
     if (TryBlockFp8HyperMix(x, down, up, inject, groups, type, mixed, injection)) return true;
 #endif
 #ifndef CUDA_NO_TENSOR_CORE
     if (down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 && (!inject || inject->dataType == FP8_E4M3)) {
-        if (TryFastllmCudaFp8HyperMix(x, down, up, inject, groups, type, mixed, injection)) return true;
+        if (TryQ4CudaFp8HyperMix(x, down, up, inject, groups, type, mixed, injection)) return true;
     }
 #endif
     auto packed = [](const Data &w) {
@@ -1544,7 +1549,7 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
     Data activated(FLOAT32, {int(rows), rank});
     activated.ToDevice(CUDA, x.dataDeviceIds, false);
     activated.Allocate(false);
-    AssertInFastLLM(cuda_launch::Launch<HcQ8Project>(dim3(rank + (inject ? groups : 0), rows),
+    Q4Check(cuda_launch::Launch<HcQ8Project>(dim3(rank + (inject ? groups : 0), rows),
         256, 0, cudaStreamPerThread,
         (const float *)x.cudaData, (const block_q8_0 *)down.cudaData,
         inject ? (const block_q8_0 *)inject->cudaData : nullptr, (float *)activated.cudaData,
@@ -1555,7 +1560,7 @@ bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int gr
             (const float *)x.cudaData, (const float *)activated.cudaData, (const block_q8_0 *)up.cudaData,
             out, width, rank, groups);
     };
-    AssertInFastLLM(type == FLOAT16 ? launch((half *)mixed.cudaData) : launch((float *)mixed.cudaData),
+    Q4Check(type == FLOAT16 ? launch((half *)mixed.cudaData) : launch((float *)mixed.cudaData),
                     "HC Q8 mix launch failed.");
     return true;
 }

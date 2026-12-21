@@ -1,0 +1,3239 @@
+#include "devices/cuda/linear_policy.cuh"
+#include "devices/cuda/nvfp4-prefill.h"
+//
+// BFloat16 Linear: 小规模时使用自定义 GEMV kernel，大规模时使用 cublas (仿照 linear-fp16.cu)
+//
+
+#include "devices/cuda/cuda-pdl.cuh"
+#include "cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "linear-bias.cuh"
+#include "../sm75-weight-layout.cuh"
+#include "core/tensor.h"
+#include <thread>
+#include "devices/cuda/cuda-linear-output.h"
+#include "devices/cuda/cuda-decode-dense.h"
+#include "bf16-lt.cuh"
+#include "devices/cuda/cuda-launch.cuh"
+#include <stdexcept>
+#include "../hybrid-prefill.cuh"
+
+#ifdef __CUDACC__
+#include <cuda_bf16.h>
+#endif
+
+#ifndef FASTQ4_HAS_BF16_MMA_SM120
+const Q4Bf16MmaProjections *Q4CudaGetBf16MmaProjections() { return nullptr; }
+#endif
+
+bool Q4CudaBf16ProjectionGemm(const void *input, const void *weight, void *output,
+                                   int rows, int width, int columns, int groups) {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+    if (!input || !weight || !output || rows <= 0 || width <= 0 || columns <= 0 || groups <= 0) return false;
+    auto handle = getQ4CublasFp32ReductionHandle();
+    if (!handle) return false;
+    const float alpha = 1.f, beta = 0.f;
+    cublasStatus_t status;
+    if (groups == 1) {
+        status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, columns, rows, width,
+            &alpha, weight, CUDA_R_16BF, width, input, CUDA_R_16BF, width, &beta,
+            output, CUDA_R_16BF, columns, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    } else {
+        status = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, columns, rows, width,
+            &alpha, weight, CUDA_R_16BF, width, int64_t(columns) * width,
+            input, CUDA_R_16BF, width, int64_t(rows) * width, &beta,
+            output, CUDA_R_16BF, columns, int64_t(rows) * columns, groups,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    }
+    if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) return false;
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("BF16 projection GEMM failed (cuBLAS status " + std::to_string(status) + ")");
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool Q4CudaBf16HeuristicGemm(const void *input, const void *weight, void *output,
+                                   int rows, int width, int columns) {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+    if (q4_bf16_lt::Matmul(input, weight, output, rows, width, columns, CUDA_R_16BF, 0, true)) return true;
+#endif
+    return Q4CudaBf16ProjectionGemm(input, weight, output, rows, width, columns, 1);
+}
+
+Q4CudaLinearGraphScope::Q4CudaLinearGraphScope(std::shared_ptr<void> &workspace) {
+    if (!workspace) workspace = q4_bf16_lt::CreateSerialGraphWorkspace();
+    auto &current = q4_bf16_lt::SerialGraphWorkspace();
+    previous = std::move(current);
+    current = std::static_pointer_cast<q4_bf16_lt::Workspace>(workspace);
+    // Warmup can use eager Lt even if the graph lease pool is full. Capturing
+    // a different GEMV/GEMM fallback would then change its reduction order.
+    if (!current && Q4CudaGraphIsCapturingFast()) Q4CudaSetThreadError();
+}
+
+Q4CudaLinearGraphScope::~Q4CudaLinearGraphScope() {
+    q4_bf16_lt::SerialGraphWorkspace() =
+        std::static_pointer_cast<q4_bf16_lt::Workspace>(std::move(previous));
+}
+
+typedef union __align__(16) _union_bf16_4 {
+    uint2 in;
+    __nv_bfloat16 out[4];
+    __nv_bfloat162 out2[2];
+} union_bf16_4;
+
+typedef union __align__(16) _union_bf16_8 {
+    uint4 in;
+    __nv_bfloat16 out[8];
+    __nv_bfloat162 out2[4];
+} union_bf16_8;
+
+template <int THREAD_PER_BLOCK, int PART, bool GRID_BATCH = false, bool Pdl = false, class Output = __nv_bfloat16>
+__global__ void Q4GemvBf16Bf16Kernel2MultiRow(__nv_bfloat16 *A, __nv_bfloat16 *B, Output *C, __nv_bfloat16 *bias, int m, int k) {
+    __shared__ float sdata[PART][THREAD_PER_BLOCK];
+    unsigned int tid = threadIdx.x;
+    // Large exact batches use grid.y for independent rows. Small batches
+    // share each weight load across PART rows with the same per-row sums
+    // and reduction tree as one-row decode.
+    if constexpr (PART == 1 || GRID_BATCH) {
+        const size_t gridRow = (size_t)blockIdx.y * PART;
+        A += gridRow * m;
+        C += gridRow * k;
+    }
+    union_bf16_8 regA;
+    union_bf16_8 regB;
+
+    int st = blockIdx.x;
+    int p = st;
+#pragma unroll
+    for (int x = 0; x < PART; x++) sdata[x][tid] = 0;
+
+    const __nv_bfloat16 *baseB = B + p * m;
+    uint4 weights[2];
+    if constexpr (Pdl && PART == 7) {
+        static_assert(!GRID_BATCH);
+#pragma unroll
+        for (int tile = 0; tile < 2; ++tile) {
+            const int col = (tile * THREAD_PER_BLOCK + tid) * 8;
+            if (m % 8 == 0 && col < m) weights[tile] = q4core::cuda_pdl::ReadWeight(baseB + col);
+        }
+        q4core::cuda_pdl::Wait();
+    }
+    if constexpr (Pdl && PART == 1) q4core::cuda_launch::DependencyStart();
+    if (m % 8 == 0) {
+#pragma unroll
+        for (int i = tid * 8; i < m; i += THREAD_PER_BLOCK * 8) {
+            if constexpr (Pdl && PART == 7) {
+                const int tile = i / (THREAD_PER_BLOCK * 8);
+                regB.in = tile < 2 ? weights[tile] : *reinterpret_cast<const uint4 *>(baseB + i);
+            } else regB.in = *reinterpret_cast<const uint4 *>(baseB + i);
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                regA.in = *reinterpret_cast<const uint4 *>(A + x * m + i);
+                float sum = 0.0f;
+                if (i < m)
+                    sum += __bfloat162float(regA.out2[0].x) * __bfloat162float(regB.out2[0].x);
+                if (i + 1 < m)
+                    sum += __bfloat162float(regA.out2[0].y) * __bfloat162float(regB.out2[0].y);
+                if (i + 2 < m)
+                    sum += __bfloat162float(regA.out2[1].x) * __bfloat162float(regB.out2[1].x);
+                if (i + 3 < m)
+                    sum += __bfloat162float(regA.out2[1].y) * __bfloat162float(regB.out2[1].y);
+                if (i + 4 < m)
+                    sum += __bfloat162float(regA.out2[2].x) * __bfloat162float(regB.out2[2].x);
+                if (i + 5 < m)
+                    sum += __bfloat162float(regA.out2[2].y) * __bfloat162float(regB.out2[2].y);
+                if (i + 6 < m)
+                    sum += __bfloat162float(regA.out2[3].x) * __bfloat162float(regB.out2[3].x);
+                if (i + 7 < m)
+                    sum += __bfloat162float(regA.out2[3].y) * __bfloat162float(regB.out2[3].y);
+                sdata[x][tid] += sum;
+            }
+        }
+    } else {
+        for (int i = tid; i < m; i += THREAD_PER_BLOCK) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                sdata[x][tid] += __bfloat162float(A[i + x * m]) * __bfloat162float(baseB[i]);
+            }
+        }
+    }
+    __syncthreads();
+    float diff[PART];
+#pragma unroll
+    for (int x = 0; x < PART; x++) diff[x] = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Hopper/Blackwell single-row decode uses the warp tree reduction.
+    constexpr bool warpReduce = true;
+#else
+    constexpr bool warpReduce = PART > 1;
+#endif
+    for (unsigned int s = THREAD_PER_BLOCK / 2; s >= (warpReduce ? 32 : 1); s >>= 1) {
+        if (tid < s) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                float other = sdata[x][tid + s] - diff[x];
+                float sumTmp = sdata[x][tid] + other;
+                diff[x] = (sumTmp - sdata[x][tid]) - other;
+                sdata[x][tid] = sumTmp;
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (warpReduce) {
+        // Complete the same compensated binary tree within warp zero. The
+        // 128/64/32 stages above preserve both each lane's sum and correction;
+        // shuffles replace only the remaining shared-memory exchanges.
+        if (tid < 32) {
+            #pragma unroll
+            for (int x = 0; x < PART; ++x) {
+                float value = sdata[x][tid], correction = diff[x];
+                #pragma unroll
+                for (int step = 16; step; step >>= 1) {
+                    float peer = __shfl_down_sync(0xffffffffu, value, step);
+                    if (tid < step) {
+                        float other = peer - correction;
+                        float sum = value + other;
+                        correction = (sum - value) - other;
+                        value = sum;
+                    }
+                }
+                if (tid == 0) sdata[x][0] = value;
+            }
+        }
+    }
+
+    if (tid == 0) {
+        if (bias != nullptr) {
+#pragma unroll
+            for (int x = 0; x < PART; x++)
+                C[p + k * x] = Output(sdata[x][0] + __bfloat162float(bias[p]));
+        } else {
+#pragma unroll
+            for (int x = 0; x < PART; x++)
+                C[p + k * x] = Output(sdata[x][0]);
+        }
+    }
+    __syncthreads();
+}
+
+void *Q4CudaV41IndexHeadGemvKernel() {
+    return (void *)Q4GemvBf16Bf16Kernel2MultiRow<256, 6>;
+}
+
+// Selected during model initialization, outside CUDA graph capture.
+template<class Output>
+static Q4Bf16MmaProjections::Project GetPdlBf16Gemv() {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    cudaFuncAttributes attributes{};
+    if (cudaFuncGetAttributes(&attributes, Q4GemvBf16Bf16Kernel2MultiRow<256, 1, false, true, Output>) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    if (attributes.ptxVersion >= 90 && attributes.binaryVersion >= 90)
+        return [](const void *input, const void *weight, void *output, int rows, int width, int columns) {
+            if (rows != 1 || width <= 256 || width > 4096 || width % 8 || columns < 1 ||
+                ((reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(input)) & 15)) return false;
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t config{};
+            config.gridDim = columns;
+            config.blockDim = 256;
+            config.stream = cudaStreamPerThread;
+            config.attrs = &attr;
+            config.numAttrs = 1;
+            auto status = cudaLaunchKernelEx(&config, Q4GemvBf16Bf16Kernel2MultiRow<256, 1, false, true, Output>,
+                (__nv_bfloat16 *)input, (__nv_bfloat16 *)weight, (Output *)output, (__nv_bfloat16 *)nullptr, width, columns);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+            return true;
+        };
+#endif
+    return nullptr;
+}
+
+Q4Bf16MmaProjections::Project Q4CudaGetPdlBf16Gemv() {
+    return GetPdlBf16Gemv<__nv_bfloat16>();
+}
+
+Q4Bf16MmaProjections::Project Q4CudaGetPdlBf16FloatGemv() {
+    return GetPdlBf16Gemv<float>();
+}
+
+// The scalar reference has 256 leaves. Each leaf sums two eight-product
+// groups, then a compensated binary tree reduces the 256 partials to BF16.
+__device__ __forceinline__ void Q4Bf16HeadAdd(float &value, float &correction, float peer) {
+    const float add = peer - correction;
+    const float next = value + add;
+    correction = (next - value) - add;
+    value = next;
+}
+
+// One 64-thread group per vocabulary row. A lane owns four reference leaves
+// spaced 64 apart. Keep their partials in registers and share every weight
+// load across the input rows. Only the 64-to-32 stage needs shared memory.
+template <int FixedWidth, int batch, bool Tail = false, bool Pdl = false, bool Capped = false>
+__device__ __forceinline__ void Q4Bf16ExactTile(const __nv_bfloat16 *__restrict__ input,
+        const __nv_bfloat16 *__restrict__ weight, std::conditional_t<Capped, float, __nv_bfloat16> *__restrict__ output, int vocab,
+        int runtimeWidth, int firstColumn, int live = batch, float cap = 0.f) {
+    const int width = FixedWidth ? FixedWidth : runtimeWidth;
+    const int lane = threadIdx.x % 64, group = threadIdx.x / 64;
+    const int column = firstColumn + group;
+    const __nv_bfloat16 *row = weight + size_t(column) * width;
+    if constexpr (Pdl && batch == 1) q4core::cuda_launch::DependencyStart();
+    uint4 firstWeight;
+    if constexpr (Pdl && batch != 1) {
+        if (lane * 8 < width) firstWeight = q4core::cuda_pdl::ReadWeight(row + lane * 8);
+        q4core::cuda_pdl::Wait();
+    }
+    float sums[4][batch], corrections[4][batch] = {};
+    #pragma unroll
+    for (int leaf = 0; leaf < 4; ++leaf) {
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int offset = half * 2048 + (lane + 64 * leaf) * 8;
+            if constexpr (FixedWidth != 4096)
+                if (offset >= width) continue;
+            union_bf16_8 w;
+            if constexpr (Pdl && batch != 1) {
+                w.in = (leaf == 0 && half == 0) ? firstWeight : *reinterpret_cast<const uint4 *>(row + offset);
+            } else w.in = *reinterpret_cast<const uint4 *>(row + offset);
+            float wfp32[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) wfp32[i] = __bfloat162float(w.out[i]);
+            #pragma unroll
+            for (int b = 0; b < batch; ++b) {
+                union_bf16_8 x;
+                x.in = *reinterpret_cast<const uint4 *>(input + (Tail ? min(b, live - 1) : b) * width + offset);
+                float partial = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    partial = fmaf(__bfloat162float(x.out[i]), wfp32[i], partial);
+                if (half == 0) sums[leaf][b] = partial;
+                else sums[leaf][b] += partial;
+            }
+        }
+    }
+    __shared__ float upper[2][batch][32];
+    #pragma unroll
+    for (int b = 0; b < batch; ++b) {
+        Q4Bf16HeadAdd(sums[0][b], corrections[0][b], sums[2][b]);
+        Q4Bf16HeadAdd(sums[1][b], corrections[1][b], sums[3][b]);
+        Q4Bf16HeadAdd(sums[0][b], corrections[0][b], sums[1][b]);
+        if (lane >= 32) upper[group][b][lane - 32] = sums[0][b];
+    }
+    __syncthreads();
+    if (lane < 32) {
+        #pragma unroll
+        for (int b = 0; b < batch; ++b) {
+            float value = sums[0][b], correction = corrections[0][b];
+            Q4Bf16HeadAdd(value, correction, upper[group][b][lane]);
+            #pragma unroll
+            for (int step = 16; step; step >>= 1)
+                Q4Bf16HeadAdd(value, correction, __shfl_down_sync(0xffffffffu, value, step));
+            if (lane == 0 && (!Tail || b < live)) {
+                const auto rounded = __float2bfloat16_rn(value);
+                if constexpr (Capped) output[column] = cap * tanhf(__bfloat162float(rounded) / cap);
+                else output[size_t(b) * vocab + column] = rounded;
+            }
+        }
+    }
+}
+
+template <int FixedWidth, int batch, bool Tail = false, bool Early = false>
+__global__ void Q4Bf16ExactProjection(const __nv_bfloat16 *input, const __nv_bfloat16 *weight,
+        __nv_bfloat16 *output, int vocab, int width = FixedWidth, int live = batch) {
+    Q4Bf16ExactTile<FixedWidth, batch, Tail, Early>(input + size_t(blockIdx.y) * batch * width, weight,
+        output + size_t(blockIdx.y) * batch * vocab, vocab, width, blockIdx.x * 2, live);
+}
+
+// Packed weights can project separate Q, K and V activations in one grid.
+// Each group retains its own row pitch, including when Q is wider than K/V.
+struct Q4Bf16ProjectionInputs {
+    const __nv_bfloat16 *x[3];
+    int ends[3];
+};
+
+template <int Batch, int FixedWidth = 0>
+__global__ void Q4Bf16GroupedProjection(Q4Bf16ProjectionInputs inputs,
+        const __nv_bfloat16 *weight, __nv_bfloat16 *output, int rows, int width, int firstRow) {
+    const int column = blockIdx.x * 2;
+    const int group = (column >= inputs.ends[0]) + (column >= inputs.ends[1]);
+    const int begin = group ? inputs.ends[group - 1] : 0;
+    const int columns = inputs.ends[group] - begin;
+    const int row = firstRow + blockIdx.y * Batch;
+    Q4Bf16ExactTile<FixedWidth, Batch>(inputs.x[group] + size_t(row) * width, weight + size_t(begin) * width,
+        output + size_t(begin) * rows + size_t(row) * columns, columns, width, column - begin);
+}
+
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+// One-row QKV segments and the vocabulary head retain the BF16 GEMV reduction
+// and its final BF16 rounding. Adjacent columns share one CTA.
+template<bool Capped>
+__global__ void Q4Bf16PdlProjection(Q4Bf16ProjectionInputs in, const __nv_bfloat16 *weight,
+        std::conditional_t<Capped, float, __nv_bfloat16> *out, float cap) {
+    const int column = blockIdx.x * 2;
+    const int group = Capped ? 0 : (column >= in.ends[0]) + (column >= in.ends[1]);
+    Q4Bf16ExactTile<2304, 1, false, true, Capped>(in.x[group], weight, out,
+        in.ends[2], 2304, column, 1, cap);
+}
+#endif
+
+bool Q4CudaBf16PdlProjection(const void *q, const void *k, const void *v, const void *weights,
+        void *out, int width, int qEnd, int kEnd, int columns, float cap) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    if (width != 2304 || qEnd <= 0 || kEnd < qEnd || columns < kEnd ||
+        ((qEnd | kEnd | columns) & 1) ||
+        ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+          reinterpret_cast<uintptr_t>(v) | reinterpret_cast<uintptr_t>(weights)) & 15)) return false;
+    const Q4Bf16ProjectionInputs in{{static_cast<const __nv_bfloat16 *>(q),
+        static_cast<const __nv_bfloat16 *>(k), static_cast<const __nv_bfloat16 *>(v)}, {qEnd, kEnd, columns}};
+    const auto *w = static_cast<const __nv_bfloat16 *>(weights);
+    if (cap > 0.f)
+        return q4core::cuda_launch::Launch<Q4Bf16PdlProjection<true>>(
+            columns / 2, 128, 0, cudaStreamPerThread, in, w, static_cast<float *>(out), cap);
+    return q4core::cuda_launch::Launch<Q4Bf16PdlProjection<false>>(
+        columns / 2, 128, 0, cudaStreamPerThread, in, w, static_cast<__nv_bfloat16 *>(out), 0.f);
+#else
+    return false;
+#endif
+}
+
+#include "devices/cuda/bf16-warp-dot.cuh"
+
+struct Q4Bf16ProjectionFork {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t inputReady = nullptr, outputReady = nullptr;
+    ~Q4Bf16ProjectionFork() {
+        if (inputReady) cudaEventDestroy(inputReady);
+        if (outputReady) cudaEventDestroy(outputReady);
+        if (stream) cudaStreamDestroy(stream);
+    }
+};
+
+bool Q4CudaBf16ParallelProjection(const void *input, const void *weight, void *output,
+        int rows, int width, int columns, std::shared_ptr<Q4Bf16ProjectionFork> &storage, const std::function<void()> &siblings) {
+#if !defined(USE_ROCM) && CUBLAS_VERSION >= 11000
+    using namespace q4_bf16_lt;
+    int device;
+    cudaStreamCaptureStatus capture;
+    CheckCuda(cudaGetDevice(&device));
+    CheckCuda(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+    auto *state = GetState(device, capture != cudaStreamCaptureStatusNone, false);
+    if (!state) return false;
+    const Key key{rows, columns, width, Alignment(weight), Alignment(input), Alignment(output), CUDA_R_16BF, 0};
+    auto it = state->plans.find(key);
+    if (it == state->plans.end() || !it->second->valid) return false;
+    auto &p = *it->second;
+    cublasLtMatmulHeuristicResult_t checked{};
+    if (!CheckBlas(cublasLtMatmulAlgoCheck(state->handle, p.op, p.a, p.b, p.c, p.c, &p.algo, &checked)) ||
+        checked.state != CUBLAS_STATUS_SUCCESS || checked.workspaceSize != 0) return false;
+    if (!storage) {
+        if (capture != cudaStreamCaptureStatusNone) return false;
+        auto fork = std::make_shared<Q4Bf16ProjectionFork>();
+        CheckCuda(cudaStreamCreateWithFlags(&fork->stream, cudaStreamNonBlocking));
+        CheckCuda(cudaEventCreateWithFlags(&fork->inputReady, cudaEventDisableTiming));
+        CheckCuda(cudaEventCreateWithFlags(&fork->outputReady, cudaEventDisableTiming));
+        storage = fork;
+    }
+    auto &fork = *storage;
+    CheckCuda(cudaEventRecord(fork.inputReady, cudaStreamPerThread));
+    CheckCuda(cudaStreamWaitEvent(fork.stream, fork.inputReady));
+    bool ok = false;
+    try {
+        ok = Run(*state, p, p.algo, weight, input, output, nullptr, fork.stream);
+        if (ok) siblings();
+    } catch (...) {
+        cudaEventRecord(fork.outputReady, fork.stream);
+        cudaStreamWaitEvent(cudaStreamPerThread, fork.outputReady);
+        throw;
+    }
+    CheckCuda(cudaEventRecord(fork.outputReady, fork.stream));
+    CheckCuda(cudaStreamWaitEvent(cudaStreamPerThread, fork.outputReady));
+    return ok;
+#else
+    return false;
+#endif
+}
+
+__device__ __forceinline__ float SmallKDot(const union_bf16_8 &a, const union_bf16_8 &b, int lane) {
+    float value = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        value += __bfloat162float(a.out[i]) * __bfloat162float(b.out[i]);
+    float correction = 0.0f;
+    #pragma unroll
+    for (int step = 16; step; step >>= 1) {
+        float peer = __shfl_down_sync(0xffffffffu, value, step);
+        if (lane < step) {
+            float other = peer - correction;
+            float sum = value + other;
+            correction = (sum - value) - other;
+            value = sum;
+        }
+    }
+    return value;
+}
+
+// At K=256, one warp computes each dot with the original compensated
+// reduction. Tiling output rows reuses its input vector without changing
+// the per-lane products or BF16 rounding.
+template <int RowsPerWarp = 1, bool Indexed = false>
+__global__ void Q4GemvBf16SmallK(const __nv_bfloat16 *input,
+        const __nv_bfloat16 *weight, __nv_bfloat16 *output,
+        const __nv_bfloat16 *bias, int outputs, const float *ids = nullptr) {
+    if constexpr (Indexed) {
+        const int row = __float2int_rz(*ids);
+        input += (size_t)(row >= 0 && row < outputs ? row : 0) * 256;
+    }
+    Q4Bf16WarpDot256<RowsPerWarp>(input, weight, outputs, []{}, [&](int id, float value) {
+        if (bias) value += __bfloat162float(bias[id]);
+        output[id] = __float2bfloat16_rn(value);
+    });
+}
+
+template <int THREAD_PER_BLOCK, int PART>
+__global__ void Q4GemvFp16Bf16Kernel2MultiRow(half *A, __nv_bfloat16 *B, half *C, half *bias, int m, int k) {
+    __shared__ float sdata[PART][THREAD_PER_BLOCK];
+    unsigned int tid = threadIdx.x;
+    union_half4 regA;
+    union_bf16_4 regB;
+
+    int st = blockIdx.x;
+    int p = st;
+#pragma unroll
+    for (int x = 0; x < PART; x++) sdata[x][tid] = 0;
+
+    const __nv_bfloat16 *baseB = B + p * m;
+    if (m % 4 == 0) {
+#pragma unroll
+        for (int i = tid * 4; i + 3 < m; i += THREAD_PER_BLOCK * 4) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                regA.in = *reinterpret_cast<const uint2 *>(A + i + x * m);
+                regB.in = *reinterpret_cast<const uint2 *>(baseB + i);
+                float sum = 0.0f;
+                if (i < m)
+                    sum += __low2float(regA.out2[0]) * __bfloat162float(regB.out2[0].x);
+                if (i + 1 < m)
+                    sum += __high2float(regA.out2[0]) * __bfloat162float(regB.out2[0].y);
+                if (i + 2 < m)
+                    sum += __low2float(regA.out2[1]) * __bfloat162float(regB.out2[1].x);
+                if (i + 3 < m)
+                    sum += __high2float(regA.out2[1]) * __bfloat162float(regB.out2[1].y);
+                sdata[x][tid] += sum;
+            }
+        }
+    } else {
+        for (int i = tid; i < m; i += THREAD_PER_BLOCK) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                sdata[x][tid] += __half2float(A[i + x * m]) * __bfloat162float(baseB[i]);
+            }
+        }
+    }
+    __syncthreads();
+    float diff[PART];
+#pragma unroll
+    for (int x = 0; x < PART; x++) diff[x] = 0.0f;
+    for (unsigned int s = THREAD_PER_BLOCK / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                float other = sdata[x][tid + s] - diff[x];
+                float sumTmp = sdata[x][tid] + other;
+                diff[x] = (sumTmp - sdata[x][tid]) - other;
+                sdata[x][tid] = sumTmp;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        if (bias != nullptr) {
+#pragma unroll
+            for (int x = 0; x < PART; x++)
+                C[p + k * x] = __float2half_rn(sdata[x][0] + __half2float(__ldg(bias + p)));
+        } else {
+#pragma unroll
+            for (int x = 0; x < PART; x++)
+                C[p + k * x] = __float2half_rn(sdata[x][0]);
+        }
+    }
+    __syncthreads();
+}
+
+template <int THREAD_PER_BLOCK, int PART>
+__device__ __forceinline__ void Q4GemvFp32Bf16Rows(float *A, const __nv_bfloat16 *B, float *C, float *bias, int m, int k) {
+    __shared__ float sdata[PART][THREAD_PER_BLOCK];
+    unsigned int tid = threadIdx.x;
+    float4 regA;
+    union_bf16_4 regB;
+
+    int st = blockIdx.x;
+    int p = st;
+#pragma unroll
+    for (int x = 0; x < PART; x++) sdata[x][tid] = 0;
+
+    const __nv_bfloat16 *baseB = B + p * m;
+    if (m % 4 == 0) {
+#pragma unroll
+        for (int i = tid * 4; i + 3 < m; i += THREAD_PER_BLOCK * 4) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                regA = *reinterpret_cast<const float4 *>(A + i + x * m);
+                regB.in = *reinterpret_cast<const uint2 *>(baseB + i);
+                float sum = 0.0f;
+                if (i < m)
+                    sum += regA.x * __bfloat162float(regB.out2[0].x);
+                if (i + 1 < m)
+                    sum += regA.y * __bfloat162float(regB.out2[0].y);
+                if (i + 2 < m)
+                    sum += regA.z * __bfloat162float(regB.out2[1].x);
+                if (i + 3 < m)
+                    sum += regA.w * __bfloat162float(regB.out2[1].y);
+                sdata[x][tid] += sum;
+            }
+        }
+    } else {
+        for (int i = tid; i < m; i += THREAD_PER_BLOCK) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                sdata[x][tid] += A[i + x * m] * __bfloat162float(baseB[i]);
+            }
+        }
+    }
+    __syncthreads();
+    float diff[PART];
+#pragma unroll
+    for (int x = 0; x < PART; x++) diff[x] = 0.0f;
+    for (unsigned int s = THREAD_PER_BLOCK / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+#pragma unroll
+            for (int x = 0; x < PART; x++) {
+                float other = sdata[x][tid + s] - diff[x];
+                float sumTmp = sdata[x][tid] + other;
+                diff[x] = (sumTmp - sdata[x][tid]) - other;
+                sdata[x][tid] = sumTmp;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        if (bias == nullptr) {
+            for (int x = 0; x < PART; x++) C[p + k * x] = sdata[x][0];
+        } else {
+#pragma unroll
+            for (int x = 0; x < PART; x++) C[p + k * x] = sdata[x][0] + __ldg(bias + p);
+        }
+    }
+    __syncthreads();
+}
+
+template <int THREAD_PER_BLOCK, int PART>
+__global__ void Q4GemvFp32Bf16Kernel2MultiRow(float *A, __nv_bfloat16 *B, float *C, float *bias, int m, int k) {
+    // Exact speculative batches retain the ordinary one-row reduction tree.
+    if constexpr (PART == 1) {
+        A += (size_t)blockIdx.y * m;
+        C += (size_t)blockIdx.y * k;
+    }
+    Q4GemvFp32Bf16Rows<THREAD_PER_BLOCK, PART>(A, B, C, bias, m, k);
+}
+
+// By-value pointer chunks need no device registry or host route readback.
+// They fit the 4 KiB kernel argument limit on older CUDA architectures and
+// are owned by the graph node when captured. Only resident weights qualify.
+struct Q4Bf16ExpertPointers {
+    const __nv_bfloat16 *weights[256];
+};
+
+template <bool DOWN>
+__global__ void Q4MoeFp32Bf16IndexedKernel(
+        float *input, float *output, const int32_t *indices,
+        Q4Bf16ExpertPointers table, int first, int count,
+        int topk, int m, int k) {
+    const int task = blockIdx.y;
+    const int expert = indices[task] - first;
+    if (expert < 0 || expert >= count) return;
+    const int row = DOWN ? task : task / topk;
+    Q4GemvFp32Bf16Rows<256, 1>(input + (size_t)row * m,
+        table.weights[expert], output + (size_t)task * k, nullptr, m, k);
+}
+
+__device__ __forceinline__ float Q4MoeFp32Bf16Dot4(
+        const float *input, const __nv_bfloat16 *weight) {
+    const float4 a = *reinterpret_cast<const float4 *>(input);
+    union_bf16_4 b;
+    b.in = *reinterpret_cast<const uint2 *>(weight);
+    float sum = 0.0f;
+    sum += a.x * __bfloat162float(b.out2[0].x);
+    sum += a.y * __bfloat162float(b.out2[0].y);
+    sum += a.z * __bfloat162float(b.out2[1].x);
+    sum += a.w * __bfloat162float(b.out2[1].y);
+    return sum;
+}
+
+template <int INTER>
+__global__ void Q4MoeFp32Bf16DownWarpKernel(
+        const float *input, float *output, const int32_t *indices,
+        Q4Bf16ExpertPointers table, int first, int count, int hidden) {
+    const int task = blockIdx.y, expert = indices[task] - first;
+    const int col = blockIdx.x * 8 + threadIdx.x / 32;
+    if (expert < 0 || expert >= count || col >= hidden) return;
+    const int lane = threadIdx.x % 32;
+    input += (size_t)task * INTER;
+    const __nv_bfloat16 *weight = table.weights[expert] + (size_t)col * INTER;
+    float sum = Q4MoeFp32Bf16Dot4(input + lane * 4, weight + lane * 4);
+    float diff = 0.0f;
+    // Only 32/64 lanes of the generic 256-thread reduction contain data.
+    // Retain its compensated tree, including the upper 32 partial sums for
+    // INTER=256, while assigning eight independent output columns per CTA.
+    if constexpr (INTER == 256) {
+        const float other = Q4MoeFp32Bf16Dot4(
+            input + (lane + 32) * 4, weight + (lane + 32) * 4);
+        const float next = sum + other;
+        diff = (next - sum) - other;
+        sum = next;
+    }
+    for (int step = 16; step > 0; step >>= 1) {
+        const float peer = __shfl_down_sync(0xffffffffu, sum, step);
+        if (lane < step) {
+            const float other = peer - diff;
+            const float next = sum + other;
+            diff = (next - sum) - other;
+            sum = next;
+        }
+    }
+    if (lane == 0) output[(size_t)task * hidden + col] = sum;
+}
+
+__global__ void Q4MoeFp32Bf16ReduceKernel(
+        const float *parts, const int32_t *indices, const float *scores,
+        float *output, int hidden, int topk, int experts, bool singleRow) {
+    __shared__ int order[16];
+    const int row = blockIdx.y;
+    indices += row * topk;
+    scores += row * topk;
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < topk; ++i) {
+            int j = i;
+            // The multi-row fallback visits experts in ascending id order;
+            // single-row decode instead follows the router's top-k order.
+            while (!singleRow && j > 0 && indices[order[j - 1]] > indices[i]) {
+                order[j] = order[j - 1];
+                --j;
+            }
+            order[j] = i;
+        }
+    }
+    __syncthreads();
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= hidden) return;
+    float sum = 0.0f;
+    bool first = true;
+    for (int j = 0; j < topk; ++j) {
+        const int route = order[j];
+        if (indices[route] < 0 || indices[route] >= experts) continue;
+        const float value = parts[((size_t)row * topk + route) * hidden + col];
+        sum = singleRow && first ? value * scores[route]
+            : fmaf(value, scores[route], sum);
+        first = false;
+    }
+    output[(size_t)row * hidden + col] = sum;
+}
+
+bool Q4CudaFloat32MergeMOEBFloat16Indexed(
+        const q4core::Data &input, const q4core::Data &index,
+        const q4core::Data &score, q4core::Data &gate,
+        q4core::Data &middle, q4core::Data &parts, q4core::Data &output,
+        q4core::Data **weights, int weightsBatch) {
+    using namespace q4core;
+    if (input.dataType != FLOAT32 || input.dims.size() != 2 ||
+        input.dims[0] < 1 || input.dims[1] <= 0 ||
+        index.dataType != INT32 || score.dataType != FLOAT32 ||
+        index.dims.size() != 2 || index.dims[0] != input.dims[0] ||
+        index.dims[1] < 1 || index.dims[1] > 16 || score.dims != index.dims ||
+        weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) ||
+        weights[0] != nullptr || weights[1] != nullptr || weights[2] == nullptr ||
+        weights[2]->dims.size() != 2 || weights[2]->dims[0] <= 0 ||
+        (weights[2]->dims[0] & 1)) return false;
+    const int device = Q4CudaGetDevice();
+    auto resident = [device](const Data &data) {
+        return data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr &&
+            !data.multiDeviceData && !data.lockInCPU && !data.isDiskWeight &&
+            (data.dataDeviceIds.empty() ||
+             (data.dataDeviceIds.size() == 1 && data.dataDeviceIds[0] == device));
+    };
+    if (!resident(input) || !resident(index) || !resident(score)) return false;
+    const int batch = input.dims[0], hidden = input.dims[1];
+    const int topk = index.dims[1], inter = weights[2]->dims[0] / 2;
+    // Each route occupies one grid.y entry. SwiGLU indexes its input with ints.
+    if (batch > 65535 / topk || int64_t(batch) * topk * (2 * inter) > INT_MAX) return false;
+    const int experts = weightsBatch / 2 - 1;
+    std::vector<Q4Bf16ExpertPointers> gateTables((experts + 255) / 256);
+    std::vector<Q4Bf16ExpertPointers> downTables(gateTables.size());
+    for (int e = 0; e < experts; ++e) {
+        const Data *g = weights[2 * (e + 1)], *d = weights[2 * (e + 1) + 1];
+        if (g == nullptr || d == nullptr || g->dataType != BFLOAT16 ||
+            d->dataType != BFLOAT16 || g->dims.size() != 2 || d->dims.size() != 2 ||
+            g->dims[0] != 2 * inter || g->dims[1] != hidden ||
+            d->dims[0] != hidden || d->dims[1] != inter || !resident(*g) || !resident(*d)) return false;
+        gateTables[e / 256].weights[e % 256] = (const __nv_bfloat16 *)g->cudaData;
+        downTables[e / 256].weights[e % 256] = (const __nv_bfloat16 *)d->cudaData;
+    }
+    auto prepare = [&](Data &data, int rows, int cols) {
+        data.dataType = FLOAT32;
+        data.UpdateUnitSize();
+        data.Resize({rows, cols});
+        data.ToDevice(DataDevice::CUDA, std::vector<int>{device}, false);
+        data.Allocate(false);
+    };
+    prepare(gate, batch * topk, 2 * inter);
+    prepare(middle, batch * topk, inter);
+    prepare(parts, batch * topk, hidden);
+    prepare(output, batch, hidden);
+    for (int first = 0; first < experts; first += 256) {
+        Q4MoeFp32Bf16IndexedKernel<false><<<dim3(2 * inter, batch * topk), 256>>>(
+            (float *)input.cudaData, (float *)gate.cudaData, (const int32_t *)index.cudaData,
+            gateTables[first / 256], first, std::min(256, experts - first), topk, hidden, 2 * inter);
+    }
+    Q4CudaSwiglu(gate, middle);
+    for (int first = 0; first < experts; first += 256) {
+        if (inter == 128) {
+            Q4MoeFp32Bf16DownWarpKernel<128><<<dim3((hidden + 7) / 8, batch * topk), 256>>>(
+                (const float *)middle.cudaData, (float *)parts.cudaData, (const int32_t *)index.cudaData,
+                downTables[first / 256], first, std::min(256, experts - first), hidden);
+        } else if (inter == 256) {
+            Q4MoeFp32Bf16DownWarpKernel<256><<<dim3((hidden + 7) / 8, batch * topk), 256>>>(
+                (const float *)middle.cudaData, (float *)parts.cudaData, (const int32_t *)index.cudaData,
+                downTables[first / 256], first, std::min(256, experts - first), hidden);
+        } else {
+            Q4MoeFp32Bf16IndexedKernel<true><<<dim3(hidden, batch * topk), 256>>>(
+                (float *)middle.cudaData, (float *)parts.cudaData, (const int32_t *)index.cudaData,
+                downTables[first / 256], first, std::min(256, experts - first), topk, inter, hidden);
+        }
+    }
+    Q4MoeFp32Bf16ReduceKernel<<<dim3((hidden + 255) / 256, batch), 256>>>(
+        (const float *)parts.cudaData, (const int32_t *)index.cudaData,
+        (const float *)score.cudaData, (float *)output.cudaData,
+        hidden, topk, experts, batch == 1);
+    return true;
+}
+
+template <int THREAD_PER_BLOCK, int PART>
+__global__ void Q4GemvFp32Fp32KernelForBf16(float *A, float *B, float *C, float *bias, int m, int k) {
+    __shared__ float sdata[THREAD_PER_BLOCK];
+    unsigned int tid = threadIdx.x;
+
+    int st = blockIdx.x * PART;
+    int end = st + PART;
+    for (int p = st; p < end; p++) {
+        sdata[tid] = 0;
+        for (int i = tid; i < m; i += THREAD_PER_BLOCK) {
+            sdata[tid] += A[i] * B[p * m + i];
+        }
+        __syncthreads();
+        for (unsigned int s = 1; s < THREAD_PER_BLOCK; s *= 2) {
+            if ((tid & (2 * s - 1)) == 0) {
+                sdata[tid] += sdata[tid + s];
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            C[p] = sdata[0] + (bias ? bias[p] : 0.0f);
+        }
+        __syncthreads();
+    }
+}
+
+// BF16 warp-row GEMV, multi-projection and fused HyperRead.
+
+template <int ROWS>
+__global__ __launch_bounds__(128)
+void Q4GemvFp32Bf16WarpRows(
+        const float * __restrict__ input,
+        const __nv_bfloat16 * __restrict__ weight,
+        float * __restrict__ output,
+        const float * __restrict__ bias,
+        int m, int k) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= k) return;
+    const __nv_bfloat16 *wRow = weight + (size_t)row * m;
+    float acc[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+
+    for (int col = lane * 8; col < m; col += 256) {
+        const uint4 wRaw = *reinterpret_cast<const uint4 *>(wRow + col);
+        const __nv_bfloat162 *w2 = reinterpret_cast<const __nv_bfloat162 *>(&wRaw);
+        const float2 wb0 = __bfloat1622float2(w2[0]);
+        const float2 wb1 = __bfloat1622float2(w2[1]);
+        const float2 wb2 = __bfloat1622float2(w2[2]);
+        const float2 wb3 = __bfloat1622float2(w2[3]);
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const float *xPtr = input + (size_t)r * m + col;
+            const float4 x0 = *reinterpret_cast<const float4 *>(xPtr);
+            const float4 x1 = *reinterpret_cast<const float4 *>(xPtr + 4);
+            float s = acc[r];
+            s = fmaf(x0.x, wb0.x, s); s = fmaf(x0.y, wb0.y, s);
+            s = fmaf(x0.z, wb1.x, s); s = fmaf(x0.w, wb1.y, s);
+            s = fmaf(x1.x, wb2.x, s); s = fmaf(x1.y, wb2.y, s);
+            s = fmaf(x1.z, wb3.x, s); s = fmaf(x1.w, wb3.y, s);
+            acc[r] = s;
+        }
+    }
+    const float bVal = bias ? bias[row] : 0.0f;
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) v += __shfl_xor_sync(0xffffffffu, v, s);
+        if (lane == 0) output[(size_t)r * k + row] = v + bVal;
+    }
+}
+
+template <int ROWS, int FIXED_M = 0, int FIXED_K = 0>
+__global__ __launch_bounds__(128)
+void Q4GemvBf16Bf16WarpRowsGen(
+        const __nv_bfloat16 * __restrict__ input,
+        const __nv_bfloat16 * __restrict__ weight,
+        __nv_bfloat16 * __restrict__ output,
+        const __nv_bfloat16 * __restrict__ bias,
+        int mArg, int kArg) {
+    const int m = (FIXED_M > 0) ? FIXED_M : mArg;
+    const int k = (FIXED_K > 0) ? FIXED_K : kArg;
+    if constexpr (FIXED_K > 0) {
+        // Fixed-width tiles can split independent input rows across grid.y.
+        input += blockIdx.y * ROWS * m;
+        output += blockIdx.y * ROWS * k;
+    }
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    if (row0 >= k) return;
+    const bool has1 = (row0 + 1 < k);
+    const __nv_bfloat16 *wRow0 = weight + (size_t)row0 * m;
+    const __nv_bfloat16 *wRow1 = has1 ? (wRow0 + m) : wRow0;
+
+    float acc0[ROWS], acc1[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
+
+    if (has1) {
+#pragma unroll 4
+        for (int col = lane * 8; col < m; col += 256) {
+            const uint4 wRaw0 = __ldg(reinterpret_cast<const uint4 *>(wRow0 + col));
+            const uint4 wRaw1 = __ldg(reinterpret_cast<const uint4 *>(wRow1 + col));
+            const __nv_bfloat162 *w0_2 = reinterpret_cast<const __nv_bfloat162 *>(&wRaw0);
+            const __nv_bfloat162 *w1_2 = reinterpret_cast<const __nv_bfloat162 *>(&wRaw1);
+            const float2 a0 = __bfloat1622float2(w0_2[0]), a1 = __bfloat1622float2(w0_2[1]);
+            const float2 a2 = __bfloat1622float2(w0_2[2]), a3 = __bfloat1622float2(w0_2[3]);
+            const float2 b0 = __bfloat1622float2(w1_2[0]), b1 = __bfloat1622float2(w1_2[1]);
+            const float2 b2 = __bfloat1622float2(w1_2[2]), b3 = __bfloat1622float2(w1_2[3]);
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const uint4 xRaw = __ldg(reinterpret_cast<const uint4 *>(input + (size_t)r * m + col));
+                const __nv_bfloat162 *x2 = reinterpret_cast<const __nv_bfloat162 *>(&xRaw);
+                const float2 x0 = __bfloat1622float2(x2[0]), x1 = __bfloat1622float2(x2[1]);
+                const float2 x2f = __bfloat1622float2(x2[2]), x3 = __bfloat1622float2(x2[3]);
+                float s0 = acc0[r], s1 = acc1[r];
+                s0 = fmaf(x0.x, a0.x, s0); s0 = fmaf(x0.y, a0.y, s0);
+                s0 = fmaf(x1.x, a1.x, s0); s0 = fmaf(x1.y, a1.y, s0);
+                s0 = fmaf(x2f.x, a2.x, s0); s0 = fmaf(x2f.y, a2.y, s0);
+                s0 = fmaf(x3.x, a3.x, s0); s0 = fmaf(x3.y, a3.y, s0);
+                s1 = fmaf(x0.x, b0.x, s1); s1 = fmaf(x0.y, b0.y, s1);
+                s1 = fmaf(x1.x, b1.x, s1); s1 = fmaf(x1.y, b1.y, s1);
+                s1 = fmaf(x2f.x, b2.x, s1); s1 = fmaf(x2f.y, b2.y, s1);
+                s1 = fmaf(x3.x, b3.x, s1); s1 = fmaf(x3.y, b3.y, s1);
+                acc0[r] = s0; acc1[r] = s1;
+            }
+        }
+        const float bVal0 = bias ? __bfloat162float(bias[row0]) : 0.0f;
+        const float bVal1 = bias ? __bfloat162float(bias[row0 + 1]) : 0.0f;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            float v0 = acc0[r], v1 = acc1[r];
+#pragma unroll
+            for (int s = 16; s > 0; s >>= 1) {
+                v0 += __shfl_xor_sync(0xffffffffu, v0, s);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, s);
+            }
+            if (lane == 0) {
+                output[(size_t)r * k + row0] = __float2bfloat16_rn(v0 + bVal0);
+                output[(size_t)r * k + row0 + 1] = __float2bfloat16_rn(v1 + bVal1);
+            }
+        }
+    } else {
+        for (int col = lane * 8; col < m; col += 256) {
+            const uint4 wRaw0 = __ldg(reinterpret_cast<const uint4 *>(wRow0 + col));
+            const __nv_bfloat162 *w0_2 = reinterpret_cast<const __nv_bfloat162 *>(&wRaw0);
+            const float2 a0 = __bfloat1622float2(w0_2[0]), a1 = __bfloat1622float2(w0_2[1]);
+            const float2 a2 = __bfloat1622float2(w0_2[2]), a3 = __bfloat1622float2(w0_2[3]);
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const uint4 xRaw = __ldg(reinterpret_cast<const uint4 *>(input + (size_t)r * m + col));
+                const __nv_bfloat162 *x2 = reinterpret_cast<const __nv_bfloat162 *>(&xRaw);
+                const float2 x0 = __bfloat1622float2(x2[0]), x1 = __bfloat1622float2(x2[1]);
+                const float2 x2f = __bfloat1622float2(x2[2]), x3 = __bfloat1622float2(x2[3]);
+                float s0 = acc0[r];
+                s0 = fmaf(x0.x, a0.x, s0); s0 = fmaf(x0.y, a0.y, s0);
+                s0 = fmaf(x1.x, a1.x, s0); s0 = fmaf(x1.y, a1.y, s0);
+                s0 = fmaf(x2f.x, a2.x, s0); s0 = fmaf(x2f.y, a2.y, s0);
+                s0 = fmaf(x3.x, a3.x, s0); s0 = fmaf(x3.y, a3.y, s0);
+                acc0[r] = s0;
+            }
+        }
+        const float bVal0 = bias ? __bfloat162float(bias[row0]) : 0.0f;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            float v0 = acc0[r];
+#pragma unroll
+            for (int s = 16; s > 0; s >>= 1) v0 += __shfl_xor_sync(0xffffffffu, v0, s);
+            if (lane == 0) output[(size_t)r * k + row0] = __float2bfloat16_rn(v0 + bVal0);
+        }
+    }
+}
+
+struct Q4Bf16MultiLinearSpec {
+    const __nv_bfloat16 *weights[4];
+    __nv_bfloat16 *outputs[4];
+    int offsets[4];
+    int widths[4];
+    int count;
+    int total;
+};
+
+template <int ROWS, int FIXED_M = 0>
+__global__ __launch_bounds__(128)
+void Q4Bf16MultiLinearWarpKernel(
+        const __nv_bfloat16 * __restrict__ input,
+        Q4Bf16MultiLinearSpec spec,
+        int mArg) {
+    const int m = (FIXED_M > 0) ? FIXED_M : mArg;
+    const int lane = threadIdx.x & 31;
+    const int gRow0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
+    if (gRow0 >= spec.total) return;
+
+    int slot0 = 0;
+    while (slot0 + 1 < spec.count && gRow0 >= spec.offsets[slot0 + 1]) ++slot0;
+    const int localRow0 = gRow0 - spec.offsets[slot0];
+    const int width0 = spec.widths[slot0];
+    const __nv_bfloat16 *wRow0 = spec.weights[slot0] + (size_t)localRow0 * m;
+    __nv_bfloat16 *outBase0 = spec.outputs[slot0];
+
+    const bool has1 = (gRow0 + 1 < spec.total);
+    int slot1 = slot0;
+    if (has1 && slot1 + 1 < spec.count && (gRow0 + 1) >= spec.offsets[slot1 + 1]) ++slot1;
+    const int localRow1 = has1 ? ((gRow0 + 1) - spec.offsets[slot1]) : 0;
+    const int width1 = has1 ? spec.widths[slot1] : width0;
+    const __nv_bfloat16 *wRow1 = has1 ? (spec.weights[slot1] + (size_t)localRow1 * m) : wRow0;
+    __nv_bfloat16 *outBase1 = has1 ? spec.outputs[slot1] : outBase0;
+
+    float acc0[ROWS], acc1[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
+
+    if (has1) {
+#pragma unroll 4
+        for (int col = lane * 8; col < m; col += 256) {
+            const uint4 wRaw0 = __ldg(reinterpret_cast<const uint4 *>(wRow0 + col));
+            const uint4 wRaw1 = __ldg(reinterpret_cast<const uint4 *>(wRow1 + col));
+            const __nv_bfloat162 *w0_2 = reinterpret_cast<const __nv_bfloat162 *>(&wRaw0);
+            const __nv_bfloat162 *w1_2 = reinterpret_cast<const __nv_bfloat162 *>(&wRaw1);
+            const float2 a0 = __bfloat1622float2(w0_2[0]), a1 = __bfloat1622float2(w0_2[1]);
+            const float2 a2 = __bfloat1622float2(w0_2[2]), a3 = __bfloat1622float2(w0_2[3]);
+            const float2 b0 = __bfloat1622float2(w1_2[0]), b1 = __bfloat1622float2(w1_2[1]);
+            const float2 b2 = __bfloat1622float2(w1_2[2]), b3 = __bfloat1622float2(w1_2[3]);
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const uint4 xRaw = __ldg(reinterpret_cast<const uint4 *>(input + (size_t)r * m + col));
+                const __nv_bfloat162 *x2 = reinterpret_cast<const __nv_bfloat162 *>(&xRaw);
+                const float2 x0 = __bfloat1622float2(x2[0]), x1 = __bfloat1622float2(x2[1]);
+                const float2 x2f = __bfloat1622float2(x2[2]), x3 = __bfloat1622float2(x2[3]);
+                float s0 = acc0[r], s1 = acc1[r];
+                s0 = fmaf(x0.x, a0.x, s0); s0 = fmaf(x0.y, a0.y, s0);
+                s0 = fmaf(x1.x, a1.x, s0); s0 = fmaf(x1.y, a1.y, s0);
+                s0 = fmaf(x2f.x, a2.x, s0); s0 = fmaf(x2f.y, a2.y, s0);
+                s0 = fmaf(x3.x, a3.x, s0); s0 = fmaf(x3.y, a3.y, s0);
+                s1 = fmaf(x0.x, b0.x, s1); s1 = fmaf(x0.y, b0.y, s1);
+                s1 = fmaf(x1.x, b1.x, s1); s1 = fmaf(x1.y, b1.y, s1);
+                s1 = fmaf(x2f.x, b2.x, s1); s1 = fmaf(x2f.y, b2.y, s1);
+                s1 = fmaf(x3.x, b3.x, s1); s1 = fmaf(x3.y, b3.y, s1);
+                acc0[r] = s0; acc1[r] = s1;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            float v0 = acc0[r], v1 = acc1[r];
+#pragma unroll
+            for (int s = 16; s > 0; s >>= 1) {
+                v0 += __shfl_xor_sync(0xffffffffu, v0, s);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, s);
+            }
+            if (lane == 0) {
+                outBase0[(size_t)r * width0 + localRow0] = __float2bfloat16_rn(v0);
+                outBase1[(size_t)r * width1 + localRow1] = __float2bfloat16_rn(v1);
+            }
+        }
+    } else {
+        for (int col = lane * 8; col < m; col += 256) {
+            const uint4 wRaw0 = __ldg(reinterpret_cast<const uint4 *>(wRow0 + col));
+            const __nv_bfloat162 *w0_2 = reinterpret_cast<const __nv_bfloat162 *>(&wRaw0);
+            const float2 a0 = __bfloat1622float2(w0_2[0]), a1 = __bfloat1622float2(w0_2[1]);
+            const float2 a2 = __bfloat1622float2(w0_2[2]), a3 = __bfloat1622float2(w0_2[3]);
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const uint4 xRaw = __ldg(reinterpret_cast<const uint4 *>(input + (size_t)r * m + col));
+                const __nv_bfloat162 *x2 = reinterpret_cast<const __nv_bfloat162 *>(&xRaw);
+                const float2 x0 = __bfloat1622float2(x2[0]), x1 = __bfloat1622float2(x2[1]);
+                const float2 x2f = __bfloat1622float2(x2[2]), x3 = __bfloat1622float2(x2[3]);
+                float s0 = acc0[r];
+                s0 = fmaf(x0.x, a0.x, s0); s0 = fmaf(x0.y, a0.y, s0);
+                s0 = fmaf(x1.x, a1.x, s0); s0 = fmaf(x1.y, a1.y, s0);
+                s0 = fmaf(x2f.x, a2.x, s0); s0 = fmaf(x2f.y, a2.y, s0);
+                s0 = fmaf(x3.x, a3.x, s0); s0 = fmaf(x3.y, a3.y, s0);
+                acc0[r] = s0;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            float v0 = acc0[r];
+#pragma unroll
+            for (int s = 16; s > 0; s >>= 1) v0 += __shfl_xor_sync(0xffffffffu, v0, s);
+            if (lane == 0) outBase0[(size_t)r * width0 + localRow0] = __float2bfloat16_rn(v0);
+        }
+    }
+}
+
+bool Q4CudaBf16MultiLinear(
+        const q4core::Data &input, const q4core::Data *const *weights,
+        q4core::Data *const *outputs, int count) {
+    if (!weights || !outputs || count < 2 || count > 4 ||
+        input.dataDevice != q4core::DataDevice::CUDA ||
+        input.dataType != q4core::DataType::BFLOAT16 ||
+        !input.cudaData || input.multiDeviceData || input.dims.empty()) {
+        return false;
+    }
+    const int m = input.dims.back();
+    if (m <= 0 || (m & 7) != 0) return false;
+    const uint64_t totalElems = input.Count(0);
+    const uint64_t rows64 = totalElems / m;
+    if (rows64 < 1 || rows64 > 8 || rows64 * m != totalElems) return false;
+    const int rows = (int)rows64;
+    if ((reinterpret_cast<uintptr_t>(input.cudaData) & 15) != 0) return false;
+
+    const int dev = input.dataDeviceIds.empty() ? Q4CudaGetDevice() : input.dataDeviceIds[0];
+    Q4Bf16MultiLinearSpec spec{};
+    spec.count = count;
+    spec.total = 0;
+    for (int i = 0; i < count; ++i) {
+        const q4core::Data *w = weights[i];
+        q4core::Data *o = outputs[i];
+        if (!w || !o ||
+            w->dataDevice != q4core::DataDevice::CUDA || w->dataType != q4core::DataType::BFLOAT16 ||
+            !w->cudaData || w->multiDeviceData || w->dims.size() != 2 ||
+            w->dims[0] <= 0 || w->dims[1] != m ||
+            (reinterpret_cast<uintptr_t>(w->cudaData) & 15) != 0 ||
+            o->dataDevice != q4core::DataDevice::CUDA || o->dataType != q4core::DataType::BFLOAT16 ||
+            !o->cudaData || o->multiDeviceData) {
+            return false;
+        }
+        if ((!w->dataDeviceIds.empty() && w->dataDeviceIds[0] != dev) ||
+            (!o->dataDeviceIds.empty() && o->dataDeviceIds[0] != dev)) {
+            return false;
+        }
+        spec.weights[i] = static_cast<const __nv_bfloat16 *>(w->cudaData);
+        spec.outputs[i] = static_cast<__nv_bfloat16 *>(o->cudaData);
+        spec.offsets[i] = spec.total;
+        spec.widths[i] = w->dims[0];
+        spec.total += w->dims[0];
+    }
+    const int grid = (spec.total + 7) / 8;
+    const auto *xPtr = static_cast<const __nv_bfloat16 *>(input.cudaData);
+    auto launchMl = [&](auto rTag) {
+        constexpr int R = decltype(rTag)::value;
+        if (m == 2048) {
+            Q4Bf16MultiLinearWarpKernel<R, 2048><<<grid, 128, 0, cudaStreamPerThread>>>(xPtr, spec, 2048);
+        } else {
+            Q4Bf16MultiLinearWarpKernel<R, 0><<<grid, 128, 0, cudaStreamPerThread>>>(xPtr, spec, m);
+        }
+    };
+    switch (rows) {
+        case 1: launchMl(std::integral_constant<int, 1>{}); break;
+        case 2: launchMl(std::integral_constant<int, 2>{}); break;
+        case 3: launchMl(std::integral_constant<int, 3>{}); break;
+        case 4: launchMl(std::integral_constant<int, 4>{}); break;
+        case 5: launchMl(std::integral_constant<int, 5>{}); break;
+        case 6: launchMl(std::integral_constant<int, 6>{}); break;
+        case 7: launchMl(std::integral_constant<int, 7>{}); break;
+        case 8: launchMl(std::integral_constant<int, 8>{}); break;
+        default: return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+template <bool HasBlock, bool WriteBf16>
+__global__ __launch_bounds__(512)
+void Q4Qwen4HcNormBf16Kernel(
+        const float * __restrict__ input,
+        const void * __restrict__ block, int blockType,
+        const float * __restrict__ prevInj,
+        const float * __restrict__ normWeight,
+        float * __restrict__ residual,
+        float * __restrict__ normalized,
+        __nv_bfloat16 * __restrict__ normalizedBf16,
+        int rows, float eps) {
+    // groups == 4, groupWidth == 2048, 512 threads => 1 float4 (4 channels) per thread!
+    const int item = blockIdx.x;
+    if (item >= rows * 4) return;
+    const int row = item >> 2;
+    const int group = item & 3;
+    const int tid = threadIdx.x; // 0..511 -> channels [tid*4 .. tid*4+3]
+    const size_t groupOff = ((size_t)row * 4 + group) * 2048 + tid * 4;
+    float4 val = *reinterpret_cast<const float4 *>(input + groupOff);
+    if constexpr (HasBlock) {
+        const float scale = prevInj[(size_t)row * 4 + group];
+        const size_t blkOff = (size_t)row * 2048 + tid * 4;
+        float4 bv;
+        if (blockType == (int)q4core::DataType::BFLOAT16) {
+            const uint2 raw = *reinterpret_cast<const uint2 *>(static_cast<const __nv_bfloat16 *>(block) + blkOff);
+            const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
+            const float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
+            bv = make_float4(b0.x, b0.y, b1.x, b1.y);
+        } else if (blockType == (int)q4core::DataType::FLOAT32) {
+            bv = *reinterpret_cast<const float4 *>(static_cast<const float *>(block) + blkOff);
+        } else {
+            const uint2 raw = *reinterpret_cast<const uint2 *>(static_cast<const half *>(block) + blkOff);
+            const float2 b0 = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+            const float2 b1 = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+            bv = make_float4(b0.x, b0.y, b1.x, b1.y);
+        }
+        val.x = fmaf(bv.x, scale, val.x);
+        val.y = fmaf(bv.y, scale, val.y);
+        val.z = fmaf(bv.z, scale, val.z);
+        val.w = fmaf(bv.w, scale, val.w);
+        *reinterpret_cast<float4 *>(residual + groupOff) = val;
+    }
+    float sq = val.x * val.x + val.y * val.y + val.z * val.z + val.w * val.w;
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, s);
+    __shared__ float warpSums[16];
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) warpSums[warp] = sq;
+    __syncthreads();
+    __shared__ float sInvRms;
+    if (warp == 0) {
+        float t = (lane < 16) ? warpSums[lane] : 0.0f;
+#pragma unroll
+        for (int s = 8; s > 0; s >>= 1) t += __shfl_xor_sync(0xffffffffu, t, s);
+        if (lane == 0) sInvRms = rsqrtf(t * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+    const float inv = sInvRms;
+    const float4 nw = *reinterpret_cast<const float4 *>(normWeight + (size_t)group * 2048 + tid * 4);
+    const float4 out = make_float4(val.x * inv * nw.x, val.y * inv * nw.y, val.z * inv * nw.z, val.w * inv * nw.w);
+    *reinterpret_cast<float4 *>(normalized + groupOff) = out;
+    if constexpr (WriteBf16) {
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(out.x, out.y);
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(out.z, out.w);
+        *reinterpret_cast<uint2 *>(normalizedBf16 + groupOff) = make_uint2(
+            *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+    }
+}
+
+// Split-K=8 x 4-row-per-CTA HC Project (520 CTAs on 110 SMs, 4x less normalized L2 traffic,
+// 4 independent uint4 weight loads in flight per thread, deterministic K-chunk finalize).
+template <int ROWS>
+__global__ __launch_bounds__(128)
+void Q4Qwen4HcProjectSplitK8Kernel(
+        const float * __restrict__ normalized,
+        const __nv_bfloat16 * __restrict__ downWeight,
+        const __nv_bfloat16 * __restrict__ injectWeight,
+        float * __restrict__ partial,
+        int totalRows) {
+    // grid = (totalRows / 4, 8), block = 128 threads (4 warps).
+    // Each CTA handles 4 contiguous weight rows over 1024 contiguous K columns (128 * 8 = 1024).
+    const int rowBase = blockIdx.x * 4;
+    const int kChunk = blockIdx.y; // 0..7
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int col = kChunk * 1024 + tid * 8;
+    const bool isInject = (rowBase >= 256);
+    const __nv_bfloat16 *wBase = isInject
+        ? (injectWeight + (size_t)(rowBase - 256) * 8192 + col)
+        : (downWeight + (size_t)rowBase * 8192 + col);
+
+    const uint4 wr0 = __ldg(reinterpret_cast<const uint4 *>(wBase));
+    const uint4 wr1 = __ldg(reinterpret_cast<const uint4 *>(wBase + 8192));
+    const uint4 wr2 = __ldg(reinterpret_cast<const uint4 *>(wBase + 16384));
+    const uint4 wr3 = __ldg(reinterpret_cast<const uint4 *>(wBase + 24576));
+
+    const __nv_bfloat162 *w0_2 = reinterpret_cast<const __nv_bfloat162 *>(&wr0);
+    const __nv_bfloat162 *w1_2 = reinterpret_cast<const __nv_bfloat162 *>(&wr1);
+    const __nv_bfloat162 *w2_2 = reinterpret_cast<const __nv_bfloat162 *>(&wr2);
+    const __nv_bfloat162 *w3_2 = reinterpret_cast<const __nv_bfloat162 *>(&wr3);
+
+    const float2 a0 = __bfloat1622float2(w0_2[0]), a1 = __bfloat1622float2(w0_2[1]);
+    const float2 a2 = __bfloat1622float2(w0_2[2]), a3 = __bfloat1622float2(w0_2[3]);
+    const float2 b0 = __bfloat1622float2(w1_2[0]), b1 = __bfloat1622float2(w1_2[1]);
+    const float2 b2 = __bfloat1622float2(w1_2[2]), b3 = __bfloat1622float2(w1_2[3]);
+    const float2 c0 = __bfloat1622float2(w2_2[0]), c1 = __bfloat1622float2(w2_2[1]);
+    const float2 c2 = __bfloat1622float2(w2_2[2]), c3 = __bfloat1622float2(w2_2[3]);
+    const float2 d0 = __bfloat1622float2(w3_2[0]), d1 = __bfloat1622float2(w3_2[1]);
+    const float2 d2 = __bfloat1622float2(w3_2[2]), d3 = __bfloat1622float2(w3_2[3]);
+
+    __shared__ float sWarp[4][ROWS][4]; // [subRow 0..3][r][warp 0..3]
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const float *xPtr = normalized + (size_t)r * 8192 + col;
+        const float4 x0 = __ldg(reinterpret_cast<const float4 *>(xPtr));
+        const float4 x1 = __ldg(reinterpret_cast<const float4 *>(xPtr + 4));
+        float v0 = x0.x * a0.x + x0.y * a0.y + x0.z * a1.x + x0.w * a1.y
+                 + x1.x * a2.x + x1.y * a2.y + x1.z * a3.x + x1.w * a3.y;
+        float v1 = x0.x * b0.x + x0.y * b0.y + x0.z * b1.x + x0.w * b1.y
+                 + x1.x * b2.x + x1.y * b2.y + x1.z * b3.x + x1.w * b3.y;
+        float v2 = x0.x * c0.x + x0.y * c0.y + x0.z * c1.x + x0.w * c1.y
+                 + x1.x * c2.x + x1.y * c2.y + x1.z * c3.x + x1.w * c3.y;
+        float v3 = x0.x * d0.x + x0.y * d0.y + x0.z * d1.x + x0.w * d1.y
+                 + x1.x * d2.x + x1.y * d2.y + x1.z * d3.x + x1.w * d3.y;
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            v0 += __shfl_xor_sync(0xffffffffu, v0, s);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, s);
+            v2 += __shfl_xor_sync(0xffffffffu, v2, s);
+            v3 += __shfl_xor_sync(0xffffffffu, v3, s);
+        }
+        if (lane == 0) {
+            sWarp[0][r][warp] = v0;
+            sWarp[1][r][warp] = v1;
+            sWarp[2][r][warp] = v2;
+            sWarp[3][r][warp] = v3;
+        }
+    }
+    __syncthreads();
+    if (tid < 4 * ROWS) {
+        const int sr = tid / ROWS;
+        const int r = tid % ROWS;
+        const float sum = sWarp[sr][r][0] + sWarp[sr][r][1] + sWarp[sr][r][2] + sWarp[sr][r][3];
+        partial[((size_t)(rowBase + sr) * ROWS + r) * 8 + kChunk] = sum;
+    }
+}
+
+template <int ROWS>
+__global__ __launch_bounds__(256)
+void Q4Qwen4HcProjectFinalizeKernel(
+        const float * __restrict__ partial,
+        float * __restrict__ lowRank,
+        float * __restrict__ injection,
+        int totalRows) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= totalRows * ROWS) return;
+    const int rowIdx = idx / ROWS;
+    const int r = idx % ROWS;
+    const float *p = partial + (size_t)idx * 8;
+    const float4 p0 = *reinterpret_cast<const float4 *>(p);
+    const float4 p1 = *reinterpret_cast<const float4 *>(p + 4);
+    const float sum = (p0.x + p0.y) + (p0.z + p0.w) + (p1.x + p1.y) + (p1.z + p1.w);
+    const float scaled = sum * 0.25f;
+    const float sig = 1.0f / (1.0f + expf(-scaled));
+    if (rowIdx >= 256) {
+        injection[(size_t)r * 4 + (rowIdx - 256)] = sig * 2.0f;
+    } else {
+        lowRank[(size_t)r * 256 + rowIdx] = scaled * sig;
+    }
+}
+
+// Parallel-lane, zero-smem HC UpMix (512 CTAs x 128 threads, lanes 0..ROWS-1
+// run expf + normalized load + accumulation in parallel with ~32 registers).
+template <int ROWS, typename OutT>
+__global__ __launch_bounds__(128)
+void Q4Qwen4HcUpMixBf16DecodeKernel(
+        const float * __restrict__ normalized,
+        const float * __restrict__ lowRank,
+        const __nv_bfloat16 * __restrict__ upWeight,
+        OutT * __restrict__ mixed) {
+    // 4 warps = 4 channels per block -> grid = 2048 / 4 = 512 blocks.
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 4 + warp;
+    if (d >= 2048) return;
+
+    float myMixAcc = 0.0f;
+
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const size_t wOff = ((size_t)(g * 2048 + d) * 256) + lane * 8;
+        const uint4 wRaw = __ldg(reinterpret_cast<const uint4 *>(upWeight + wOff));
+        const __nv_bfloat162 *w2 = reinterpret_cast<const __nv_bfloat162 *>(&wRaw);
+        const float2 wb0 = __bfloat1622float2(w2[0]);
+        const float2 wb1 = __bfloat1622float2(w2[1]);
+        const float2 wb2 = __bfloat1622float2(w2[2]);
+        const float2 wb3 = __bfloat1622float2(w2[3]);
+
+        float myDot = 0.0f;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const float *lrPtr = lowRank + (size_t)r * 256 + lane * 8;
+            const float4 l0 = __ldg(reinterpret_cast<const float4 *>(lrPtr));
+            const float4 l1 = __ldg(reinterpret_cast<const float4 *>(lrPtr + 4));
+            float dot = l0.x * wb0.x + l0.y * wb0.y + l0.z * wb1.x + l0.w * wb1.y
+                      + l1.x * wb2.x + l1.y * wb2.y + l1.z * wb3.x + l1.w * wb3.y;
+#pragma unroll
+            for (int s = 16; s > 0; s >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, s);
+            if (lane == r) myDot = dot;
+        }
+        if (lane < ROWS) {
+            const float gate = 1.0f / (1.0f + expf(-myDot));
+            const float nv = __ldg(normalized + (size_t)lane * 8192 + (size_t)g * 2048 + d);
+            myMixAcc = (g == 0) ? __fmul_rn(nv, gate) : __fmaf_rn(nv, gate, myMixAcc);
+        }
+    }
+    if (lane < ROWS) {
+        const float val = myMixAcc * 0.25f;
+        if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+            mixed[(size_t)lane * 2048 + d] = __float2bfloat16_rn(val);
+        } else {
+            mixed[(size_t)lane * 2048 + d] = val;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void Q4Qwen4HcPreparePrefillBf16Kernel(
+        const float * __restrict__ lowRankFp32,
+        __nv_bfloat16 * __restrict__ lowRankBf16,
+        float * __restrict__ injection,
+        int rows) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t lrTotal = (size_t)rows * 256;
+    if (idx < lrTotal) {
+        const float s = lowRankFp32[idx] * 0.25f;
+        lowRankBf16[idx] = __float2bfloat16_rn(s / (1.0f + expf(-s)));
+    }
+    if (injection && idx < (size_t)rows * 4) {
+        const float s = injection[idx] * 0.25f;
+        injection[idx] = 2.0f / (1.0f + expf(-s));
+    }
+}
+
+template <typename OutT>
+__global__ __launch_bounds__(256)
+void Q4Qwen4HcMix4PrefillBf16Kernel(
+        const float * __restrict__ normalized,
+        const __nv_bfloat16 * __restrict__ mixLogitsBf16,
+        OutT * __restrict__ output,
+        int rows) {
+    // 1 thread = 4 contiguous output channels (512 vec4s per row).
+    const size_t vecIdx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t totalVecs = (size_t)rows * 512;
+    if (vecIdx >= totalVecs) return;
+    const size_t row = vecIdx >> 9;
+    const size_t d4 = vecIdx & 511;
+    const size_t d = d4 << 2;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const size_t off = (row * 4 + g) * 2048 + d;
+        const float4 nv = *reinterpret_cast<const float4 *>(normalized + off);
+        const uint2 mRaw = *reinterpret_cast<const uint2 *>(mixLogitsBf16 + off);
+        const float2 m0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&mRaw.x));
+        const float2 m1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&mRaw.y));
+        const float g0 = 1.0f / (1.0f + expf(-m0.x));
+        const float g1 = 1.0f / (1.0f + expf(-m0.y));
+        const float g2 = 1.0f / (1.0f + expf(-m1.x));
+        const float g3 = 1.0f / (1.0f + expf(-m1.y));
+        if (g == 0) {
+            acc.x = __fmul_rn(nv.x, g0); acc.y = __fmul_rn(nv.y, g1);
+            acc.z = __fmul_rn(nv.z, g2); acc.w = __fmul_rn(nv.w, g3);
+        } else {
+            acc.x = __fmaf_rn(nv.x, g0, acc.x); acc.y = __fmaf_rn(nv.y, g1, acc.y);
+            acc.z = __fmaf_rn(nv.z, g2, acc.z); acc.w = __fmaf_rn(nv.w, g3, acc.w);
+        }
+    }
+    acc.x *= 0.25f; acc.y *= 0.25f; acc.z *= 0.25f; acc.w *= 0.25f;
+    const size_t outOff = row * 2048 + d;
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(acc.x, acc.y);
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(acc.z, acc.w);
+        *reinterpret_cast<uint2 *>(output + outOff) = make_uint2(
+            *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+    } else {
+        *reinterpret_cast<float4 *>(output + outOff) = acc;
+    }
+}
+
+bool Q4CudaQwen4HyperReadBf16(
+        const q4core::Data &input, const q4core::Data *block,
+        const q4core::Data *previousInjection, const q4core::Data &norm,
+        const q4core::Data &down, const q4core::Data &up,
+        const q4core::Data *inject, q4core::Data *residual,
+        q4core::Data &mixed, q4core::Data *injection, int groups, float eps) {
+    using namespace q4core;
+    if (groups != 4 || input.dataDevice != CUDA || input.dataType != FLOAT32 ||
+        !input.cudaData || input.multiDeviceData || input.dims.empty() ||
+        input.dims.back() != 8192 ||
+        norm.dataDevice != CUDA || norm.dataType != FLOAT32 || !norm.cudaData || norm.Count(0) != 8192 ||
+        down.dataDevice != CUDA || down.dataType != BFLOAT16 || !down.cudaData ||
+        down.dims != std::vector<int>({256, 8192}) ||
+        up.dataDevice != CUDA || up.dataType != BFLOAT16 || !up.cudaData ||
+        up.dims != std::vector<int>({8192, 256}) ||
+        bool(inject) != bool(injection) ||
+        bool(block) != bool(previousInjection) || bool(block) != bool(residual) ||
+        (mixed.dataType != BFLOAT16 && mixed.dataType != FLOAT32) || !mixed.cudaData) {
+        return false;
+    }
+    if (inject && (inject->dataDevice != CUDA || inject->dataType != BFLOAT16 ||
+                   !inject->cudaData || inject->dims != std::vector<int>({4, 8192}) ||
+                   !injection->cudaData || injection->dataType != FLOAT32)) {
+        return false;
+    }
+    const uint64_t rows64 = input.Count(0) / 8192;
+    if (rows64 == 0 || rows64 > INT_MAX || rows64 * 8192 != input.Count(0)) return false;
+    const int rows = (int)rows64;
+    if (block) {
+        if (block->dataDevice != CUDA || !block->cudaData || block->Count(0) != rows64 * 2048 ||
+            (block->dataType != BFLOAT16 && block->dataType != FLOAT32 && block->dataType != FLOAT16) ||
+            previousInjection->dataDevice != CUDA || previousInjection->dataType != FLOAT32 ||
+            !previousInjection->cudaData || previousInjection->Count(0) != rows64 * 4 ||
+            !residual->cudaData || residual->dataType != FLOAT32) {
+            return false;
+        }
+    }
+    if (((uintptr_t(input.cudaData) | uintptr_t(norm.cudaData) |
+          uintptr_t(down.cudaData) | uintptr_t(up.cudaData) |
+          (inject ? uintptr_t(inject->cudaData) : 0u) |
+          (residual ? uintptr_t(residual->cudaData) : 0u)) & 15u) != 0u) {
+        return false;
+    }
+    if (block && ((uintptr_t(block->cudaData) & (block->dataType == FLOAT32 ? 15u : 7u)) != 0u)) {
+        return false;
+    }
+
+    const int dev = input.dataDeviceIds.empty() ? Q4CudaGetDevice() : input.dataDeviceIds[0];
+    const auto *inPtr = static_cast<const float *>(input.cudaData);
+    const void *blkPtr = block ? block->cudaData : nullptr;
+    const int blkType = block ? (int)block->dataType : (int)BFLOAT16;
+    const auto *prevInjPtr = previousInjection ? static_cast<const float *>(previousInjection->cudaData) : nullptr;
+    const auto *normW = static_cast<const float *>(norm.cudaData);
+    auto *resPtr = residual ? static_cast<float *>(residual->cudaData) : nullptr;
+    const auto *downPtr = static_cast<const __nv_bfloat16 *>(down.cudaData);
+    const auto *upPtr = static_cast<const __nv_bfloat16 *>(up.cudaData);
+    const auto *injWPtr = inject ? static_cast<const __nv_bfloat16 *>(inject->cudaData) : nullptr;
+    auto *injOutPtr = injection ? static_cast<float *>(injection->cudaData) : nullptr;
+
+    auto allocTmp = [dev](Data &d, DataType dt, const std::vector<int> &dims) {
+        d.dataType = dt; d.UpdateUnitSize(); d.Resize(dims);
+        d.ToDevice(CUDA, std::vector<int>{dev}, false);
+        d.Allocate(false);
+    };
+
+    if (rows <= 8) {
+        const int projRows = 256 + (inject ? 4 : 0);
+        Data normalized, lowRank, projPartial;
+        allocTmp(normalized, FLOAT32, {rows, 8192});
+        allocTmp(lowRank, FLOAT32, {rows, 256});
+        allocTmp(projPartial, FLOAT32, {projRows, rows, 8});
+        auto *normPtr = static_cast<float *>(normalized.cudaData);
+        auto *lrPtr = static_cast<float *>(lowRank.cudaData);
+        auto *partPtr = static_cast<float *>(projPartial.cudaData);
+        if (block) {
+            Q4Qwen4HcNormBf16Kernel<true, false><<<rows * 4, 512, 0, cudaStreamPerThread>>>(
+                inPtr, blkPtr, blkType, prevInjPtr, normW, resPtr, normPtr, nullptr, rows, eps);
+        } else {
+            Q4Qwen4HcNormBf16Kernel<false, false><<<rows * 4, 512, 0, cudaStreamPerThread>>>(
+                inPtr, nullptr, blkType, nullptr, normW, nullptr, normPtr, nullptr, rows, eps);
+        }
+        auto runDecode = [&](auto rTag) {
+            constexpr int R = decltype(rTag)::value;
+            Q4Qwen4HcProjectSplitK8Kernel<R><<<dim3(projRows / 4, 8), 128, 0, cudaStreamPerThread>>>(
+                normPtr, downPtr, injWPtr, partPtr, projRows);
+            Q4Qwen4HcProjectFinalizeKernel<R><<<(projRows * R + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                partPtr, lrPtr, injOutPtr, projRows);
+            if (mixed.dataType == BFLOAT16) {
+                Q4Qwen4HcUpMixBf16DecodeKernel<R, __nv_bfloat16><<<512, 128, 0, cudaStreamPerThread>>>(
+                    normPtr, lrPtr, upPtr, static_cast<__nv_bfloat16 *>(mixed.cudaData));
+            } else {
+                Q4Qwen4HcUpMixBf16DecodeKernel<R, float><<<512, 128, 0, cudaStreamPerThread>>>(
+                    normPtr, lrPtr, upPtr, static_cast<float *>(mixed.cudaData));
+            }
+        };
+        switch (rows) {
+            case 1: runDecode(std::integral_constant<int, 1>{}); break;
+            case 2: runDecode(std::integral_constant<int, 2>{}); break;
+            case 3: runDecode(std::integral_constant<int, 3>{}); break;
+            case 4: runDecode(std::integral_constant<int, 4>{}); break;
+            case 5: runDecode(std::integral_constant<int, 5>{}); break;
+            case 6: runDecode(std::integral_constant<int, 6>{}); break;
+            case 7: runDecode(std::integral_constant<int, 7>{}); break;
+            case 8: runDecode(std::integral_constant<int, 8>{}); break;
+            default: return false;
+        }
+        if (cudaGetLastError() != cudaSuccess)
+            throw std::runtime_error("Qwen4 BF16 HyperRead kernel launch failed.");
+        return true;
+    }
+
+    // The tiled prefill uses native BF16 cuBLAS GEMMs.
+    if (Q4CudaRuntimeArch() < 80) return false;
+    if ((uintptr_t(mixed.cudaData) & (mixed.dataType == FLOAT32 ? 15u : 7u)) != 0u) return false;
+    constexpr int TILE = 512;
+    const int tMax = std::min(rows, TILE);
+    Data tileNorm, tileNormBf16, tileLrFp32, tileLrBf16, tileMixBf16;
+    allocTmp(tileNorm, FLOAT32, {tMax, 8192});
+    allocTmp(tileNormBf16, BFLOAT16, {tMax, 8192});
+    allocTmp(tileLrFp32, FLOAT32, {tMax, 256});
+    allocTmp(tileLrBf16, BFLOAT16, {tMax, 256});
+    allocTmp(tileMixBf16, BFLOAT16, {tMax, 8192});
+
+    auto *normPtr = static_cast<float *>(tileNorm.cudaData);
+    auto *normBf16Ptr = static_cast<__nv_bfloat16 *>(tileNormBf16.cudaData);
+    auto *lrFp32Ptr = static_cast<float *>(tileLrFp32.cudaData);
+    auto *lrBf16Ptr = static_cast<__nv_bfloat16 *>(tileLrBf16.cudaData);
+    auto *mixBf16Ptr = static_cast<__nv_bfloat16 *>(tileMixBf16.cudaData);
+
+    auto handle = getQ4CublasHandle();
+    if (!handle) return false;
+    const float one = 1.0f, zero = 0.0f;
+    const size_t blkElemBytes = block ? (block->dataType == FLOAT32 ? 4u : 2u) : 0u;
+    for (int first = 0; first < rows; first += TILE) {
+        const int cnt = std::min(TILE, rows - first);
+        const float *tIn = inPtr + (size_t)first * 8192;
+        const void *tBlk = blkPtr ? (static_cast<const uint8_t *>(blkPtr) + (size_t)first * 2048 * blkElemBytes) : nullptr;
+        const float *tPrevInj = prevInjPtr ? (prevInjPtr + (size_t)first * 4) : nullptr;
+        float *tRes = resPtr ? (resPtr + (size_t)first * 8192) : nullptr;
+        float *tInjOut = injOutPtr ? (injOutPtr + (size_t)first * 4) : nullptr;
+
+        if (block) {
+            Q4Qwen4HcNormBf16Kernel<true, true><<<cnt * 4, 512, 0, cudaStreamPerThread>>>(
+                tIn, tBlk, blkType, tPrevInj, normW, tRes, normPtr, normBf16Ptr, cnt, eps);
+        } else {
+            Q4Qwen4HcNormBf16Kernel<false, true><<<cnt * 4, 512, 0, cudaStreamPerThread>>>(
+                tIn, nullptr, blkType, nullptr, normW, nullptr, normPtr, normBf16Ptr, cnt, eps);
+        }
+        if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, 256, cnt, 8192,
+                         &one, downPtr, CUDA_R_16BF, 8192,
+                         normBf16Ptr, CUDA_R_16BF, 8192,
+                         &zero, lrFp32Ptr, CUDA_R_32F, 256,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("Qwen4 BF16 HyperRead cuBLAS projection failed.");
+        }
+        if (inject) {
+            if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, 4, cnt, 8192,
+                             &one, injWPtr, CUDA_R_16BF, 8192,
+                             normBf16Ptr, CUDA_R_16BF, 8192,
+                             &zero, tInjOut, CUDA_R_32F, 4,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("Qwen4 BF16 HyperRead cuBLAS projection failed.");
+            }
+        }
+        Q4Qwen4HcPreparePrefillBf16Kernel<<<((size_t)cnt * 256 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            lrFp32Ptr, lrBf16Ptr, tInjOut, cnt);
+        if (cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, 8192, cnt, 256,
+                         &one, upPtr, CUDA_R_16BF, 256,
+                         lrBf16Ptr, CUDA_R_16BF, 256,
+                         &zero, mixBf16Ptr, CUDA_R_16BF, 8192,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("Qwen4 BF16 HyperRead cuBLAS projection failed.");
+        }
+        const int mixGrid = (int)(((size_t)cnt * 512 + 255) / 256);
+        if (mixed.dataType == BFLOAT16) {
+            Q4Qwen4HcMix4PrefillBf16Kernel<__nv_bfloat16><<<mixGrid, 256, 0, cudaStreamPerThread>>>(
+                normPtr, mixBf16Ptr, static_cast<__nv_bfloat16 *>(mixed.cudaData) + (size_t)first * 2048, cnt);
+        } else {
+            Q4Qwen4HcMix4PrefillBf16Kernel<float><<<mixGrid, 256, 0, cudaStreamPerThread>>>(
+                normPtr, mixBf16Ptr, static_cast<float *>(mixed.cudaData) + (size_t)first * 2048, cnt);
+        }
+    }
+    if (cudaGetLastError() != cudaSuccess)
+        throw std::runtime_error("Qwen4 BF16 HyperRead kernel launch failed.");
+    return true;
+}
+
+void LaunchQ4GemmFp32Bf16(float *input, __nv_bfloat16 *weight, float *output, float *bias, int n, int m, int k) {
+    if (n >= 1 && n <= 8 && (m & 7) == 0 && m > 0 && k >= 256 &&
+        !(n > 1 && n < q4core::Q4CudaGetLinearExactBatchThreshold()) &&
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) == 0 &&
+        Q4CudaRuntimeArch() >= 80) {
+        const int grid = (k + 3) / 4;
+        switch (n) {
+            case 1: Q4GemvFp32Bf16WarpRows<1><<<grid, 128>>>(input, weight, output, bias, m, k); return;
+            case 2: Q4GemvFp32Bf16WarpRows<2><<<grid, 128>>>(input, weight, output, bias, m, k); return;
+            case 3: Q4GemvFp32Bf16WarpRows<3><<<grid, 128>>>(input, weight, output, bias, m, k); return;
+            case 4: Q4GemvFp32Bf16WarpRows<4><<<grid, 128>>>(input, weight, output, bias, m, k); return;
+            case 5: Q4GemvFp32Bf16WarpRows<5><<<grid, 128>>>(input, weight, output, bias, m, k); return;
+            case 6: Q4GemvFp32Bf16WarpRows<6><<<grid, 128>>>(input, weight, output, bias, m, k); return;
+            case 7: Q4GemvFp32Bf16WarpRows<7><<<grid, 128>>>(input, weight, output, bias, m, k); return;
+            case 8: Q4GemvFp32Bf16WarpRows<8><<<grid, 128>>>(input, weight, output, bias, m, k); return;
+        }
+    }
+    if (n > 1 &&
+        n < q4core::Q4CudaGetLinearExactBatchThreshold()) {
+        if (n <= 65535) {
+            Q4GemvFp32Bf16Kernel2MultiRow<256, 1>
+                <<<dim3(k, n), 256>>>(
+                    input, weight, output, bias, m, k);
+        } else {
+            for (int i = 0; i < n; ++i) {
+                Q4GemvFp32Bf16Kernel2MultiRow<256, 1>
+                    <<<k, 256>>>(input + (size_t)i * m, weight,
+                                 output + (size_t)i * k, bias, m, k);
+            }
+        }
+    } else if (n == 1) {
+        Q4GemvFp32Bf16Kernel2MultiRow<256, 1> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 2) {
+        Q4GemvFp32Bf16Kernel2MultiRow<256, 2> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 3) {
+        Q4GemvFp32Bf16Kernel2MultiRow<256, 3> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 4) {
+        Q4GemvFp32Bf16Kernel2MultiRow<256, 4> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 5) {
+        Q4GemvFp32Bf16Kernel2MultiRow<256, 5> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 6) {
+        Q4GemvFp32Bf16Kernel2MultiRow<256, 6> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 7) {
+        Q4GemvFp32Bf16Kernel2MultiRow<256, 7> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 8) {
+        Q4GemvFp32Bf16Kernel2MultiRow<256, 8> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else {
+        for (int i = 0; i < n; i++) {
+            Q4GemvFp32Bf16Kernel2MultiRow<256, 1> <<<k, 256>>>(input + i * m, weight, output + i * k, bias, m, k);
+        }
+    }
+}
+
+// BF16 -> FP16 逐元素转换，供 cublas FP16 gemm 使用
+__global__ void Q4CudaBF162HalfKernel(const __nv_bfloat16 *src, half *dst, int len) {
+    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx < len)
+        dst[idx] = __float2half_rn(__bfloat162float(src[idx]));
+}
+
+// FP16 -> BF16 逐元素转换，供 FP16 input 转 BF16 后走 cublas BF16 gemm
+__global__ void Q4CudaHalf2Bf16Kernel(const half *src, __nv_bfloat16 *dst, int len) {
+    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx < len)
+        dst[idx] = __float2bfloat16_rn(__half2float(src[idx]));
+}
+
+// cublas 输出 C 为列主序 (k×n)：C[i,j] 在 src[i+j*k]，且 C[i,j]=output[j,i]；写入行主序 dst：dst[row*k+col]=output[row,col]=src[col+row*k]
+__global__ void Bf16ToHalfTransposeKernel(const __nv_bfloat16 *src, half *dst, int n, int k) {
+    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx >= n * k) return;
+    int row = idx / k;
+    int col = idx % k;
+    dst[idx] = __float2half_rn(__bfloat162float(src[col + row * k]));
+}
+
+// SM75 exact FP16 input x BF16 weight -> FP32 accumulate -> FP16 output (no BF16->FP16 truncation).
+// 4 warps/CTA = 4 output rows/CTA, 128B-coalesced __ldcs weight reads, exact BF16->FP32 bit unpack.
+template <int ROWS>
+__global__ __launch_bounds__(128)
+void Q4Sm75F16Bf16M2048Kernel(
+        const half * __restrict__ input,
+        const __nv_bfloat16 * __restrict__ weight,
+        half * __restrict__ output,
+        int k) {
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int outRow = int(blockIdx.x) * 4 + warp;
+    if (outRow >= k) return;
+    const uint4 *wRow = reinterpret_cast<const uint4 *>(weight + size_t(outRow) * 2048u);
+    float acc[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+#pragma unroll
+    for (int c = 0; c < 256; c += 32) {
+        const uint4 wv = __ldcs(wRow + c + lane);
+        const float w0 = __uint_as_float(wv.x << 16);
+        const float w1 = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wv.y << 16);
+        const float w3 = __uint_as_float(wv.y & 0xffff0000u);
+        const float w4 = __uint_as_float(wv.z << 16);
+        const float w5 = __uint_as_float(wv.z & 0xffff0000u);
+        const float w6 = __uint_as_float(wv.w << 16);
+        const float w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(input + size_t(r) * 2048u) + c + lane);
+            const float2 x0 = __half22float2(*reinterpret_cast<const half2 *>(&xv.x));
+            const float2 x1 = __half22float2(*reinterpret_cast<const half2 *>(&xv.y));
+            const float2 x2 = __half22float2(*reinterpret_cast<const half2 *>(&xv.z));
+            const float2 x3 = __half22float2(*reinterpret_cast<const half2 *>(&xv.w));
+            acc[r] = fmaf(x0.x, w0, acc[r]);
+            acc[r] = fmaf(x0.y, w1, acc[r]);
+            acc[r] = fmaf(x1.x, w2, acc[r]);
+            acc[r] = fmaf(x1.y, w3, acc[r]);
+            acc[r] = fmaf(x2.x, w4, acc[r]);
+            acc[r] = fmaf(x2.y, w5, acc[r]);
+            acc[r] = fmaf(x3.x, w6, acc[r]);
+            acc[r] = fmaf(x3.y, w7, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) output[size_t(r) * size_t(k) + outRow] = __float2half_rn(v);
+    }
+}
+
+void LaunchQ4GemmFp16Bf16(half *input, __nv_bfloat16 *weight, half *output, half *bias, int n, int m, int k) {
+    if (n > 1 &&
+        n < q4core::Q4CudaGetLinearExactBatchThreshold()) {
+        for (int i = 0; i < n; ++i) {
+            Q4GemvFp16Bf16Kernel2MultiRow<256, 1>
+                <<<k, 256>>>(input + (size_t)i * m, weight,
+                             output + (size_t)i * k, bias, m, k);
+        }
+        return;
+    }
+    if (bias == nullptr && n >= 1 && n <= 8 && m == 2048 && k >= 128 && (k % 4) == 0 &&
+        ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
+        q4core::Q4CudaGetLinearExactBatchThreshold() == 0 &&
+        Q4CudaRuntimeArch() == 75) {
+        if (q4core::sm75::LinearReady<Q4Sm75F16Bf16M2048Kernel<4>>()) {
+            switch (n) {
+                case 1: Q4Sm75F16Bf16M2048Kernel<1><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 2: Q4Sm75F16Bf16M2048Kernel<2><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 3: Q4Sm75F16Bf16M2048Kernel<3><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 4: Q4Sm75F16Bf16M2048Kernel<4><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 5: Q4Sm75F16Bf16M2048Kernel<5><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 6: Q4Sm75F16Bf16M2048Kernel<6><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 7: Q4Sm75F16Bf16M2048Kernel<7><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 8: Q4Sm75F16Bf16M2048Kernel<8><<<k / 4, 128>>>(input, weight, output, k); return;
+            }
+        }
+    }
+    if (n == 1) {
+        Q4GemvFp16Bf16Kernel2MultiRow<256, 1> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 2) {
+        Q4GemvFp16Bf16Kernel2MultiRow<256, 2> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 3) {
+        Q4GemvFp16Bf16Kernel2MultiRow<256, 3> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 4) {
+        Q4GemvFp16Bf16Kernel2MultiRow<256, 4> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 5) {
+        Q4GemvFp16Bf16Kernel2MultiRow<256, 5> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 6) {
+        Q4GemvFp16Bf16Kernel2MultiRow<256, 6> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 7) {
+        Q4GemvFp16Bf16Kernel2MultiRow<256, 7> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else if (n == 8) {
+        Q4GemvFp16Bf16Kernel2MultiRow<256, 8> <<<k, 256>>>(input, weight, output, bias, m, k);
+    } else {
+        for (int i = 0; i < n; i++) {
+            Q4GemvFp16Bf16Kernel2MultiRow<256, 1> <<<k, 256>>>(input + i * m, weight, output + i * k, bias, m, k);
+        }
+    }
+}
+
+template <int THREADS>
+static void LaunchQ4GemmBf16Bf16SmallBatch(__nv_bfloat16 *input, __nv_bfloat16 *weight, __nv_bfloat16 *output, __nv_bfloat16 *bias, int n, int m, int k) {
+    // PART=2..8 reuses the weights without changing the per-row reduction.
+    if (n == 1 && m == 256) {
+        if (k >= 16384 && Q4CudaRuntimeArch() >= 90)
+            Q4GemvBf16SmallK<4><<<(k + 15) / 16, 128>>>(input, weight, output, bias, k);
+        else
+            Q4GemvBf16SmallK<><<<(k + 7) / 8, 256>>>(input, weight, output, bias, k);
+    } else if (n == 1) {
+        Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 1> <<<k, THREADS>>>(input, weight, output, bias, m, k);
+    } else if (n == 2) {
+        Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 2> <<<k, THREADS>>>(input, weight, output, bias, m, k);
+    } else if (n == 3) {
+        Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 3> <<<k, THREADS>>>(input, weight, output, bias, m, k);
+    } else if (n == 4) {
+        Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 4> <<<k, THREADS>>>(input, weight, output, bias, m, k);
+    } else if (n == 5) {
+        Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 5> <<<k, THREADS>>>(input, weight, output, bias, m, k);
+    } else if (n == 6) {
+        Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 6> <<<k, THREADS>>>(input, weight, output, bias, m, k);
+    } else if (n == 7) {
+        if (THREADS == 256 && q4core::cuda_pdl::Prepare(q4core::cuda_pdl::Producer::DraftNorm))
+            Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 7, false, true><<<k, THREADS>>>(input, weight, output, bias, m, k);
+        else
+            Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 7><<<k, THREADS>>>(input, weight, output, bias, m, k);
+    } else if (n == 8) {
+        Q4GemvBf16Bf16Kernel2MultiRow<THREADS, 8> <<<k, THREADS>>>(input, weight, output, bias, m, k);
+    }
+}
+
+namespace {
+// Naive Indexer layout: 16 query heads, one key head, and one score per head.
+constexpr int kIndexerInput = 4096, kIndexerHeads = 16, kIndexerDim = 128;
+constexpr int kIndexerQ = kIndexerHeads * kIndexerDim;
+constexpr int kIndexerQK = kIndexerQ + kIndexerDim;
+constexpr int kIndexerQKW = kIndexerQK + kIndexerHeads;
+
+__device__ __forceinline__ void StoreIndexerProjection(__nv_bfloat16 *query,
+        __nv_bfloat16 *key, __nv_bfloat16 *scores, int row, int column, __nv_bfloat16 value) {
+    if (column < kIndexerQ) query[row * kIndexerQ + column] = value;
+    else if (column < kIndexerQK) key[row * kIndexerDim + column - kIndexerQ] = value;
+    // Preserve the BF16 projection round before multiplying by 1/sqrt(16).
+    else scores[row * kIndexerHeads + column - kIndexerQK] =
+        __float2bfloat16_rn(__bfloat162float(value) * 0.25f);
+}
+}
+
+// Map the original 256 logical lanes onto one warp per output. Each lane
+// keeps eight independent partials and reproduces the original 128/64/32
+// compensated tree in registers before the warp tree. This packs four
+// outputs per CTA without changing products, sum order or weight storage.
+// Two input rows share weight loads and keep independent reduction state.
+template <int K, int ROWS = 1, bool INDEXER = false>
+__global__ void Q4GemvBf16Bf16WarpRows(const __nv_bfloat16 *input,
+        const __nv_bfloat16 *weight, __nv_bfloat16 *output,
+        const __nv_bfloat16 *bias, int outputs,
+        __nv_bfloat16 *indexKey = nullptr, __nv_bfloat16 *indexScores = nullptr) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= outputs) return;
+    float values[ROWS][8] = {}, correction[ROWS][8] = {};
+    #pragma unroll
+    for (int part = 0; part < 8; ++part) {
+        #pragma unroll
+        for (int column = (lane + part * 32) * 8; column < K; column += 256 * 8) {
+            union_bf16_8 b;
+            b.in = *reinterpret_cast<const uint4 *>(weight + (size_t)row * K + column);
+            #pragma unroll
+            for (int batch = 0; batch < ROWS; ++batch) {
+                union_bf16_8 a;
+                a.in = *reinterpret_cast<const uint4 *>(input + batch * K + column);
+                float sum = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    sum += __bfloat162float(a.out[i]) * __bfloat162float(b.out[i]);
+                values[batch][part] += sum;
+            }
+        }
+    }
+    #pragma unroll
+    for (int batch = 0; batch < ROWS; ++batch) {
+        #pragma unroll
+        for (int stride = 4; stride > 0; stride >>= 1) {
+            #pragma unroll
+            for (int part = 0; part < stride; ++part) {
+                float other = values[batch][part + stride] - correction[batch][part];
+                float sum = values[batch][part] + other;
+                correction[batch][part] = (sum - values[batch][part]) - other;
+                values[batch][part] = sum;
+            }
+        }
+        float value = values[batch][0], diff = correction[batch][0];
+        #pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            float peer = __shfl_down_sync(0xffffffffu, value, stride);
+            if (lane < stride) {
+                float other = peer - diff;
+                float sum = value + other;
+                diff = (sum - value) - other;
+                value = sum;
+            }
+        }
+        if (lane == 0) {
+            const auto rounded = __float2bfloat16_rn(bias ? value + __bfloat162float(bias[row]) : value);
+            if constexpr (INDEXER)
+                StoreIndexerProjection(output, indexKey, indexScores, batch, row, rounded);
+            else output[batch * outputs + row] = rounded;
+        }
+    }
+}
+
+namespace {
+bool IndexerWeightLayout(const q4core::Data &wq, const q4core::Data &wk,
+        const q4core::Data &weights) {
+    const q4core::Data *parts[] = {&wq, &wk, &weights};
+    const int widths[] = {kIndexerQ, kIndexerDim, kIndexerHeads};
+    for (int i = 0; i < 3; ++i) {
+        const auto &part = *parts[i];
+        if (part.dataType != q4core::BFLOAT16 || part.dataDevice != q4core::DataDevice::CUDA ||
+            !part.cudaData || part.dims.size() != 2 || part.dims[0] != widths[i] || part.dims[1] != kIndexerInput ||
+            part.strides.size() != 2 || part.strides[0] != kIndexerInput || part.strides[1] != 1 ||
+            part.dataDeviceIds != wq.dataDeviceIds) return false;
+    }
+    const int arch = Q4CudaRuntimeArch();
+    return arch == 90 || arch == 103;
+}
+
+bool IndexerWeightsPacked(const q4core::Data &wq, const q4core::Data &wk,
+        const q4core::Data &weights) {
+    const auto *base = (const uint8_t *)wq.cudaData;
+    return wq.expansionBytes >= (size_t)kIndexerQKW * kIndexerInput * 2 &&
+        wk.cudaData == base + (size_t)kIndexerQ * kIndexerInput * 2 &&
+        weights.cudaData == base + (size_t)kIndexerQK * kIndexerInput * 2;
+}
+
+__global__ void IndexerProjectionUnpack(const __nv_bfloat16 *__restrict__ packed,
+        __nv_bfloat16 *__restrict__ query, __nv_bfloat16 *__restrict__ key,
+        __nv_bfloat16 *__restrict__ scores, int rows) {
+    // 1 CTA (256 threads) per row; all three segments are 16-byte aligned (2048, 128, 16 BF16s).
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int t = threadIdx.x;
+    const uint4 *src = reinterpret_cast<const uint4 *>(packed + size_t(row) * kIndexerQKW);
+    reinterpret_cast<uint4 *>(query + size_t(row) * kIndexerQ)[t] = src[t];
+    if (t < kIndexerDim / 8) {
+        reinterpret_cast<uint4 *>(key + size_t(row) * kIndexerDim)[t] = src[kIndexerQ / 8 + t];
+    } else if (t < kIndexerDim / 8 + kIndexerHeads / 8) {
+        const int sIdx = t - kIndexerDim / 8;
+        uint4 v = src[kIndexerQK / 8 + sIdx];
+        __nv_bfloat16 *elems = reinterpret_cast<__nv_bfloat16 *>(&v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            elems[j] = __float2bfloat16_rn(__bfloat162float(elems[j]) * 0.25f);
+        reinterpret_cast<uint4 *>(scores + size_t(row) * kIndexerHeads)[sIdx] = v;
+    }
+}
+
+__device__ __forceinline__ float IndexerRoundBF16(float x) {
+    return __bfloat162float(__float2bfloat16(x));
+}
+
+// 3-in-1 fused DSA Indexer post-projection: Unpack Q/K/W + bit-exact LayerNorm(K) + bit-exact RoPE(Q).
+// 1 CTA (256 threads = 8 warps) per row. Eliminates 2 extra kernels and 2 global round-trips per DSA layer.
+__global__ void IndexerUnpackKeyNormRopeQ(const __nv_bfloat16 *__restrict__ packed,
+        __nv_bfloat16 *__restrict__ query, __nv_bfloat16 *__restrict__ key,
+        __nv_bfloat16 *__restrict__ scores,
+        const float *__restrict__ kNormWeight, const float *__restrict__ kNormBias,
+        const float *__restrict__ positions, float theta, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int t = threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    const __nv_bfloat16 *rowPacked = packed + size_t(row) * kIndexerQKW;
+
+    __shared__ float cosine[32], sine[32];
+    __shared__ float kSum[64], kSq[64];
+    __shared__ float kMean, kDev;
+
+    // Warp 0: RoPE cos/sin (rotaryDim = 64 -> 32 pairs), exact match to RopeToken.
+    if (t < 32) {
+        const float angle = positions[row] * powf(theta, -2.0f * t / 64.0f);
+        cosine[t] = IndexerRoundBF16(cosf(angle));
+        sine[t] = IndexerRoundBF16(sinf(angle));
+    }
+
+    // Threads 0..63: 64-lane LayerNorm(K) reduction, exact match to NormalizeIndexerKey.
+    float kx0 = 0.0f, kx1 = 0.0f;
+    if (t < 64) {
+        const __nv_bfloat16 *kSrc = rowPacked + kIndexerQ;
+        kx0 = __bfloat162float(kSrc[t]);
+        kx1 = __bfloat162float(kSrc[t + 64]);
+        kSum[t] = kx0 + kx1;
+        kSq[t] = kx0 * kx0 + kx1 * kx1;
+    }
+
+    // Threads 128..129: unpack & scale 16 head weights (2 x uint4 = 16 BF16s).
+    if (t == 128 || t == 129) {
+        const int sIdx = t - 128;
+        uint4 v = reinterpret_cast<const uint4 *>(rowPacked + kIndexerQK)[sIdx];
+        __nv_bfloat16 *elems = reinterpret_cast<__nv_bfloat16 *>(&v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            elems[j] = __float2bfloat16_rn(__bfloat162float(elems[j]) * 0.25f);
+        reinterpret_cast<uint4 *>(scores + size_t(row) * kIndexerHeads)[sIdx] = v;
+    }
+
+    __syncthreads();
+
+    // Exact 64->32->16->8->4->2->1 tree reduction on warp 0.
+    if (t < 32) {
+        float s = kSum[t] + kSum[t + 32];
+        float q = kSq[t] + kSq[t + 32];
+        #pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, stride);
+            q += __shfl_down_sync(0xffffffffu, q, stride);
+        }
+        if (t == 0) {
+            const float m = s / 128.0f;
+            float dev = q + m * m * 128.0f - 2.0f * m * 128.0f * m;
+            kMean = m;
+            kDev = static_cast<float>(sqrt(dev / 128.0 + 1e-10));
+        }
+    }
+
+    // All 8 warps unpack + RoPE all 16 query heads (2 heads/warp, 128 dims/head) while kMean/kDev broadcast.
+    const float c = cosine[lane], sn = sine[lane];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int head = warp + h * 8;
+        const __nv_bfloat16 *qSrc = rowPacked + head * 128;
+        __nv_bfloat16 *qDst = query + (size_t(row) * kIndexerHeads + head) * 128;
+        const float a = __bfloat162float(qSrc[lane]);
+        const float b = __bfloat162float(qSrc[lane + 32]);
+        qDst[lane] = __float2bfloat16(IndexerRoundBF16(a * c) - IndexerRoundBF16(b * sn));
+        qDst[lane + 32] = __float2bfloat16(IndexerRoundBF16(b * c) + IndexerRoundBF16(a * sn));
+        // Non-rotary tail: 64 BF16s (cols 64..127) = 32 x uint32 (2 BF16s per lane).
+        reinterpret_cast<uint32_t *>(qDst + 64)[lane] = reinterpret_cast<const uint32_t *>(qSrc + 64)[lane];
+    }
+
+    __syncthreads();
+
+    if (t < 64) {
+        __nv_bfloat16 *kDst = key + size_t(row) * kIndexerDim;
+        const float m = kMean, d = kDev;
+        kDst[t] = __float2bfloat16_rn((kx0 - m) / d * kNormWeight[t] + kNormBias[t]);
+        kDst[t + 64] = __float2bfloat16_rn((kx1 - m) / d * kNormWeight[t + 64] + kNormBias[t + 64]);
+    }
+}
+}
+
+bool Q4CudaPackIndexerWeights(q4core::Data &wq, q4core::Data &wk, q4core::Data &weights) {
+    if (!IndexerWeightLayout(wq, wk, weights)) return false;
+    if (IndexerWeightsPacked(wq, wk, weights)) return true;
+    if (Q4CudaGraphIsCapturingFast()) return false;
+    for (auto *part : {&wq, &wk, &weights})
+        if (part->isFake || part->cudaDataBorrowed) return false;
+    q4core::Data packed(q4core::BFLOAT16, {kIndexerQKW, kIndexerInput});
+    packed.ToDevice(q4core::DataDevice::CUDA, wq.dataDeviceIds, false);
+    packed.Allocate();
+    size_t offset = 0;
+    for (auto *part : {&wq, &wk, &weights}) {
+        Q4CudaCopyFromDeviceToDevice((uint8_t *)packed.cudaData + offset, part->cudaData, part->GetBytes());
+        offset += part->GetBytes();
+    }
+    // Replace the three allocations, retaining original shapes for K-only
+    // short contexts and large-batch/unsupported projection fallbacks.
+    offset = 0;
+    for (auto *part : {&wq, &wk, &weights}) {
+        part->FreeSpace();
+        part->cudaData = (uint8_t *)packed.cudaData + offset;
+        part->cudaDataBorrowed = part != &wq;
+        part->directMemory = false;
+        part->expansionSize = part == &wq ? packed.expansionSize : part->Count(0);
+        part->expansionBytes = part == &wq ? packed.expansionBytes : part->GetBytes();
+        offset += part->GetBytes();
+    }
+    packed.cudaData = nullptr;
+    return true;
+}
+
+static bool IndexerProjectionLayout(const q4core::Data &input, const q4core::Data &wq,
+        const q4core::Data &wk, const q4core::Data &weights) {
+    if (input.dataType != q4core::BFLOAT16 || input.dataDevice != q4core::DataDevice::CUDA ||
+        !input.cudaData || input.dims.empty() || input.dims.back() != kIndexerInput ||
+        input.strides.size() != input.dims.size() ||
+        (reinterpret_cast<uintptr_t>(input.cudaData) & 15) ||
+        (reinterpret_cast<uintptr_t>(wq.cudaData) & 15) ||
+        input.dataDeviceIds != wq.dataDeviceIds ||
+        !IndexerWeightLayout(wq, wk, weights) || !IndexerWeightsPacked(wq, wk, weights)) return false;
+    size_t elements = 1;
+    for (int i = (int)input.dims.size() - 1; i >= 0; --i) {
+        if (input.strides[i] != elements || input.dims[i] <= 0) return false;
+        elements *= input.dims[i];
+    }
+    return true;
+}
+
+static void ProjectIndexerRows(const q4core::Data &input, const q4core::Data &wq, size_t rows, void *out,
+                               int width = kIndexerQKW) {
+    const auto *x = (const __nv_bfloat16 *)input.cudaData;
+    const auto *w = (const __nv_bfloat16 *)wq.cudaData;
+    auto handle = getQ4CublasHandle();
+    if (!q4_bf16_lt::Matmul(input.cudaData, wq.cudaData, out, rows, kIndexerInput, width)) {
+        const float alpha = 1.0f, beta = 0.0f;
+        const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, width, rows, kIndexerInput,
+            &alpha, w, CUDA_R_16BF, kIndexerInput, x, CUDA_R_16BF, kIndexerInput, &beta,
+            out, CUDA_R_16BF, width, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("Indexer BF16 projection failed.");
+    }
+}
+
+// Match the split-K reduction of the separate Q, K and score projections.
+// The library chooses their algorithms per device. Decline the packed path if
+// they use different partitions, or if that partition does not fit the packed GEMM.
+static bool PlanVerifyIndexer(int rows, q4_bf16_lt::State &state, q4_bf16_lt::Plan &packed) {
+    namespace lt = q4_bf16_lt;
+    lt::SearchResources search;
+    if (!lt::CheckBlas(cublasLtMatmulPreferenceCreate(&search.preference)) ||
+        !lt::CheckBlas(cublasLtMatmulPreferenceSetAttribute(search.preference,
+            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt::workspaceBytes, sizeof(lt::workspaceBytes))))
+        return false;
+    auto recommend = [&](lt::Plan &plan, int width, cublasLtMatmulHeuristicResult_t &candidate) {
+        const lt::Key key{rows, width, kIndexerInput, 256, 256, 256, CUDA_R_16BF, 0};
+        int count = 0;
+        return lt::MakeLayouts(plan, key) && lt::CheckBlas(cublasLtMatmulAlgoGetHeuristic(state.handle,
+            plan.op, plan.a, plan.b, plan.c, plan.c, search.preference, 1, &candidate, &count)) &&
+            count == 1 && candidate.state == CUBLAS_STATUS_SUCCESS;
+    };
+    uint32_t split = 0, reduction = 0;
+    for (int width : {kIndexerQ, kIndexerDim, kIndexerHeads}) {
+        lt::Plan reference;
+        cublasLtMatmulHeuristicResult_t candidate{};
+        uint32_t parts = 0, scheme = 0;
+        size_t written = 0;
+        if (!recommend(reference, width, candidate) ||
+            !lt::CheckBlas(cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                &parts, sizeof(parts), &written)) ||
+            !lt::CheckBlas(cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                &scheme, sizeof(scheme), &written))) return false;
+        if (width != kIndexerQ && (parts != split || scheme != reduction)) return false;
+        split = parts;
+        reduction = scheme;
+    }
+    cublasLtMatmulHeuristicResult_t candidate{}, checked{};
+    if (!recommend(packed, kIndexerQKW, candidate)) return false;
+    packed.algo = candidate.algo;
+    return lt::CheckBlas(cublasLtMatmulAlgoConfigSetAttribute(&packed.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+               &split, sizeof(split))) &&
+           lt::CheckBlas(cublasLtMatmulAlgoConfigSetAttribute(&packed.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+               &reduction, sizeof(reduction))) &&
+           lt::CheckBlas(cublasLtMatmulAlgoCheck(state.handle, packed.op, packed.a, packed.b,
+               packed.c, packed.c, &packed.algo, &checked)) &&
+           checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize <= lt::workspaceBytes;
+}
+
+static bool ProjectWideVerifyIndexer(int rows, const q4core::Data &input, const q4core::Data &wq, void *out) {
+    namespace lt = q4_bf16_lt;
+    if ((reinterpret_cast<uintptr_t>(input.cudaData) | reinterpret_cast<uintptr_t>(wq.cudaData) |
+         reinterpret_cast<uintptr_t>(out)) & 255) return false;
+    const int device = Q4CudaGetDevice();
+    cudaStreamCaptureStatus capture;
+    lt::CheckCuda(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
+    const bool capturing = capture != cudaStreamCaptureStatusNone;
+    auto *state = lt::GetState(device, capturing);
+    if (!state) return false;
+    static thread_local std::map<std::pair<int,int>, std::unique_ptr<lt::Plan>> plans;
+    const auto key = std::make_pair(device, rows);
+    auto it = plans.find(key);
+    if (it == plans.end()) {
+        if (capturing) return false;
+        auto plan = std::make_unique<lt::Plan>();
+        plan->valid = PlanVerifyIndexer(rows, *state, *plan);
+        it = plans.emplace(key, std::move(plan)).first;
+    }
+    const auto &plan = it->second;
+    if (!plan->valid) return false;
+    void *workspace = capturing ? lt::CaptureWorkspace(*state) : state->eager->data;
+    return workspace && lt::Run(*state, *plan, plan->algo, wq.cudaData, input.cudaData, out, workspace);
+}
+
+bool Q4CudaSm90ProjectVerifyIndexer(const q4core::Data &input, const q4core::Data &wq,
+        const q4core::Data &wk, const q4core::Data &weights, q4core::Data &out, bool &planar) {
+    if (!IndexerProjectionLayout(input, wq, wk, weights)) return false;
+    const auto rows = input.Count(0) / kIndexerInput;
+    if (rows < 1 || rows > 128) return false;
+    out.dataType = q4core::BFLOAT16;
+    out.UpdateUnitSize();
+    out.Resize({static_cast<int>(rows), kIndexerQKW});
+    out.ToDevice(input.dataDevice, input.dataDeviceIds, false);
+    out.Allocate(false);
+    planar = false;
+    if (rows <= 2) {
+        // Keep the scalar/two-row reduction used by the unfused indexer.
+        auto kernel = rows == 1 ? Q4GemvBf16Bf16WarpRows<kIndexerInput, 1>
+                                : Q4GemvBf16Bf16WarpRows<kIndexerInput, 2>;
+        kernel<<<(kIndexerQKW + 3) / 4, 128>>>(static_cast<const __nv_bfloat16 *>(input.cudaData),
+            static_cast<const __nv_bfloat16 *>(wq.cudaData), static_cast<__nv_bfloat16 *>(out.cudaData),
+            nullptr, kIndexerQKW, nullptr, nullptr);
+    } else if (rows <= 64) {
+        ProjectIndexerRows(input, wq, rows, out.cudaData);
+    } else if (!ProjectWideVerifyIndexer(rows, input, wq, out.cudaData)) {
+        // Incompatible reference split-K plans retain the three GEMMs. The consumer
+        // reads their contiguous planes from the same allocation without a repack.
+        planar = true;
+        auto *dst = static_cast<__nv_bfloat16 *>(out.cudaData);
+        for (const auto *weight : {&wq, &wk, &weights}) {
+            const int width = weight->dims[0];
+            ProjectIndexerRows(input, *weight, rows, dst, width);
+            dst += rows * width;
+        }
+    }
+    return true;
+}
+
+bool Q4CudaIndexerProjection(const q4core::Data &input,
+        const q4core::Data &wq, const q4core::Data &wk, const q4core::Data &weights,
+        q4core::Data &query, q4core::Data &key, q4core::Data &scores, q4core::Data &scratch,
+        const q4core::Data *kNormWeight, const q4core::Data *kNormBias,
+        const q4core::Data *positions, int rotaryDim, float theta, bool *fusedNormRope) {
+    if (fusedNormRope) *fusedNormRope = false;
+    if (!IndexerProjectionLayout(input, wq, wk, weights)) return false;
+    const size_t rows = input.Count(0) / kIndexerInput;
+    // Limit fusion to measured decode/verify batches; larger GEMMs keep the fallback.
+    if (rows == 0 || rows > 1024) return false;
+    auto prepare = [&](q4core::Data &output, int width) {
+        auto dims = input.dims;
+        dims.back() = width;
+        output.dataType = q4core::BFLOAT16;
+        output.Resize(dims);
+        output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
+        output.Allocate(false);
+    };
+    prepare(query, kIndexerQ); prepare(key, kIndexerDim); prepare(scores, kIndexerHeads);
+    const auto *x = (const __nv_bfloat16 *)input.cudaData;
+    const auto *w = (const __nv_bfloat16 *)wq.cudaData;
+    auto *q = (__nv_bfloat16 *)query.cudaData;
+    auto *k = (__nv_bfloat16 *)key.cudaData;
+    auto *s = (__nv_bfloat16 *)scores.cudaData;
+    if (rows == 1) {
+        Q4GemvBf16Bf16WarpRows<kIndexerInput, 1, true><<<(kIndexerQKW + 3) / 4, 128>>>(x, w, q, nullptr, kIndexerQKW, k, s);
+    } else if (rows == 2) {
+        Q4GemvBf16Bf16WarpRows<kIndexerInput, 2, true><<<(kIndexerQKW + 3) / 4, 128>>>(x, w, q, nullptr, kIndexerQKW, k, s);
+    } else {
+        prepare(scratch, kIndexerQKW);
+        if (rows <= 64 || rows > 128 || Q4CudaRuntimeArch() != 103 ||
+            !ProjectWideVerifyIndexer(rows, input, wq, scratch.cudaData))
+            ProjectIndexerRows(input, wq, rows, scratch.cudaData);
+        const bool canFuse = fusedNormRope && kNormWeight && kNormBias && positions &&
+            rotaryDim == 64 && theta > 0.0f &&
+            kNormWeight->dataType == q4core::FLOAT32 && kNormBias->dataType == q4core::FLOAT32 &&
+            positions->dataType == q4core::FLOAT32 &&
+            kNormWeight->dataDevice == q4core::DataDevice::CUDA && kNormBias->dataDevice == q4core::DataDevice::CUDA &&
+            positions->dataDevice == q4core::DataDevice::CUDA &&
+            kNormWeight->cudaData && kNormBias->cudaData && positions->cudaData &&
+            kNormWeight->Count(0) == kIndexerDim && kNormBias->Count(0) == kIndexerDim &&
+            positions->Count(0) >= rows;
+        if (canFuse) {
+            IndexerUnpackKeyNormRopeQ<<<static_cast<unsigned>(rows), 256>>>(
+                (const __nv_bfloat16 *)scratch.cudaData, q, k, s,
+                (const float *)kNormWeight->cudaData, (const float *)kNormBias->cudaData,
+                (const float *)positions->cudaData, theta, static_cast<int>(rows));
+            *fusedNormRope = true;
+        } else {
+            IndexerProjectionUnpack<<<static_cast<unsigned>(rows), 256>>>(
+                (const __nv_bfloat16 *)scratch.cudaData, q, k, s, static_cast<int>(rows));
+        }
+    }
+    return true;
+}
+
+#include "bf16-narrow.cuh"
+
+// The narrow GDN gates are sensitive to a single BF16 rounding boundary.
+// Use the single-row decode reduction for every prompt row in one launch.
+void Q4CudaBf16ExactRows(const void *input, const void *weight, void *output,
+                              int rows, int columns, int outputs) {
+    // In the narrow GDN prefill projection one CTA can share each weight
+    // vector across four token rows with the same compensated reduction.
+    auto *a = (__nv_bfloat16 *)input;
+    auto *b = (__nv_bfloat16 *)weight;
+    auto *c = (__nv_bfloat16 *)output;
+    if (columns == 4608 && outputs % 8 == 0 && rows <= 4 * 65535 &&
+        size_t(rows / 4) * (outputs / 8) >= 256 && Q4CudaRuntimeArch() == 120) {
+        Q4Bf16Narrow<4, 8, 4608><<<dim3(outputs / 8, (rows + 3) / 4), 256>>>(a, b, c, rows, outputs);
+        return;
+    }
+    int begin = 0;
+    if (columns == 4096 && outputs == 64) {
+        while (rows - begin >= 4) {
+            const int groups = std::min(65535, (rows - begin) / 4);
+            Q4GemvBf16Bf16Kernel2MultiRow<256, 4, true><<<dim3(outputs, groups), 256>>>(
+                a + size_t(begin) * columns, b, c + size_t(begin) * outputs, nullptr, columns, outputs);
+            begin += 4 * groups;
+        }
+    }
+    if (columns == 4608 && outputs == 64 && Q4CudaRuntimeArch() == 120) {
+        // With only 64 output channels, pairs of queries share weights while
+        // leaving enough independent blocks to fill the device.
+        while (rows - begin >= 2) {
+            const int groups = std::min(65535, (rows - begin) / 2);
+            Q4GemvBf16Bf16Kernel2MultiRow<256, 2, true><<<dim3(outputs, groups), 256>>>(
+                a + size_t(begin) * columns, b, c + size_t(begin) * outputs, nullptr, columns, outputs);
+            begin += 2 * groups;
+        }
+    }
+    while (begin < rows) {
+        const int count = std::min(65535, rows - begin);
+        Q4GemvBf16Bf16Kernel2MultiRow<256, 1><<<dim3(outputs, count), 256>>>(
+            a + size_t(begin) * columns, b, c + size_t(begin) * outputs, nullptr, columns, outputs);
+        begin += count;
+    }
+}
+
+// Each warp owns four tokens and four output channels. Neighboring dots share
+// both operand loads. A lane holds the eight leaves spaced 32 apart in the
+// original 256-leaf GEMV tree, so its BF16 result is independent of the batch.
+struct Q4Bf16WarpDots {
+    float values[4][4];
+
+    __device__ __forceinline__ void merge(Q4Bf16WarpDots &error, const Q4Bf16WarpDots &peer) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+                Q4Bf16HeadAdd(values[r][c], error.values[r][c], peer.values[r][c]);
+        }
+    }
+};
+
+template <int FixedWidth>
+__device__ __forceinline__ Q4Bf16WarpDots Q4Bf16WarpLeaf(
+        const __nv_bfloat16 *input, const __nv_bfloat16 *weight, int width, int offset, int live) {
+    if constexpr (FixedWidth) width = FixedWidth;
+    Q4Bf16WarpDots dots{};
+    #pragma unroll 2
+    for (int half = 0; half < width; half += 2048) {
+        if (half + offset >= width) break;
+        union_bf16_8 x[4], w[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            x[j].in = *reinterpret_cast<const uint4 *>(input + min(j, live - 1) * width + half + offset);
+            w[j].in = *reinterpret_cast<const uint4 *>(weight + j * width + half + offset);
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    sum = fmaf(__bfloat162float(x[r].out[i]), __bfloat162float(w[c].out[i]), sum);
+                dots.values[r][c] += sum;
+            }
+        }
+    }
+    return dots;
+}
+
+template <int FixedWidth, bool Grouped>
+__global__ void Q4Bf16WarpProjection(Q4Bf16ProjectionInputs inputs, const __nv_bfloat16 *weight,
+        __nv_bfloat16 *output, int rows, int width) {
+    if constexpr (FixedWidth) width = FixedWidth;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int row = blockIdx.y * 8 + (warp / 4) * 4;
+    const int column = blockIdx.x * 16 + (warp % 4) * 4;
+    if (row >= rows || column >= inputs.ends[2]) return;
+    const int group = Grouped ? (column >= inputs.ends[0]) + (column >= inputs.ends[1]) : 0;
+    const int begin = group ? inputs.ends[group - 1] : 0;
+    const int pitch = inputs.ends[group] - begin;
+    const auto *x = inputs.x[group] + size_t(row) * width;
+    const auto *w = weight + size_t(column) * width;
+    const int live = rows - row;
+
+    Q4Bf16WarpDots result{}, correction{};
+    #pragma unroll
+    for (int side = 0; side < 2; ++side) {
+        Q4Bf16WarpDots subtree{}, carry{};
+        #pragma unroll
+        for (int child = 0; child < 2; ++child) {
+            const int offset = (lane + 32 * (side + 2 * child)) * 8;
+            auto left = Q4Bf16WarpLeaf<FixedWidth>(x, w, width, offset, live);
+            auto right = Q4Bf16WarpLeaf<FixedWidth>(x, w, width, offset + 1024, live);
+            Q4Bf16WarpDots error{};
+            left.merge(error, right);
+            if (child == 0) { subtree = left; carry = error; }
+            else subtree.merge(carry, left);
+        }
+        if (side == 0) { result = subtree; correction = carry; }
+        else result.merge(correction, subtree);
+    }
+    #pragma unroll
+    for (int step = 16; step; step >>= 1) {
+        Q4Bf16WarpDots peer;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c)
+                peer.values[r][c] = __shfl_down_sync(0xffffffff, result.values[r][c], step);
+        }
+        result.merge(correction, peer);
+    }
+    if (lane == 0) {
+        auto *out = output + size_t(begin) * rows + size_t(row) * pitch + column - begin;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r >= live) break;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) out[r * pitch + c] = __float2bfloat16_rn(result.values[r][c]);
+        }
+    }
+}
+
+template <bool Grouped>
+static bool LaunchBf16WarpProjection(const Q4Bf16ProjectionInputs &inputs, const __nv_bfloat16 *weight,
+                                     __nv_bfloat16 *out, int rows, int width) {
+    if (rows < 8 || rows > 8 * 65535 || width < 2048 || width > 4096 || width % 8 ||
+        (reinterpret_cast<uintptr_t>(weight) & 15)) return false;
+    for (int g = 0; g < (Grouped ? 3 : 1); ++g)
+        if (inputs.ends[g] % 4 || (reinterpret_cast<uintptr_t>(inputs.x[g]) & 15)) return false;
+    dim3 grid((inputs.ends[2] + 15) / 16, (rows + 7) / 8);
+    if (width == 2304)
+        Q4Bf16WarpProjection<2304, Grouped><<<grid, 256>>>(inputs, weight, out, rows, width);
+    else if (width == 3072)
+        Q4Bf16WarpProjection<3072, Grouped><<<grid, 256>>>(inputs, weight, out, rows, width);
+    else
+        Q4Bf16WarpProjection<0, Grouped><<<grid, 256>>>(inputs, weight, out, rows, width);
+    return true;
+}
+
+bool Q4CudaBf16ExactBatchProjection(const void *input, const void *weight, void *output,
+                                        int rows, int width, int columns) {
+    Q4Bf16ProjectionInputs inputs{{static_cast<const __nv_bfloat16 *>(input)}, {columns, columns, columns}};
+    return LaunchBf16WarpProjection<false>(inputs, static_cast<const __nv_bfloat16 *>(weight),
+                                           static_cast<__nv_bfloat16 *>(output), rows, width);
+}
+
+bool Q4CudaBf16DecodeProjection(const void *input, const void *weight, void *output,
+                                    int rows, int width, int columns) {
+    return q4_bf16_lt::Matmul(input, weight, output, rows, width, columns,
+                                   CUDA_R_16BF, q4_bf16_lt::prefillReferenceRows);
+}
+
+bool LaunchQ4GroupedBf16Projection(const __nv_bfloat16 *const *x, const __nv_bfloat16 *weight,
+        __nv_bfloat16 *out, int rows, int width, const int *columns) {
+    if (width < 2048 || width > 4096 || width % 8 || (reinterpret_cast<uintptr_t>(weight) & 15)) return false;
+    if (rows != 1 && (rows < 4 || rows % 4 || Q4CudaRuntimeArch() != 120)) return false;
+    Q4Bf16ProjectionInputs inputs{};
+    int total = 0;
+    for (int g = 0; g < 3; ++g) {
+        if (columns[g] < 1024 || columns[g] % 2 || (reinterpret_cast<uintptr_t>(x[g]) & 15)) return false;
+        inputs.x[g] = x[g];
+        inputs.ends[g] = total += columns[g];
+    }
+    if (rows == 1) {
+        // The same compensated dot product as three separate GEMVs. Each CTA
+        // selects its input from its output channels, with no activation copy.
+        if (width == 2304)
+            Q4Bf16GroupedProjection<1, 2304><<<total / 2, 128>>>(inputs, weight, out, rows, width, 0);
+        else
+            Q4Bf16GroupedProjection<1><<<total / 2, 128>>>(inputs, weight, out, rows, width, 0);
+        return true;
+    }
+    if (LaunchBf16WarpProjection<true>(inputs, weight, out, rows, width)) return true;
+    int first = 0;
+    while (rows - first >= 8) {
+        const int tiles = std::min((rows - first) / 8, 65535);
+        if (width == 2304)
+            Q4Bf16GroupedProjection<8, 2304><<<dim3(total / 2, tiles), 128>>>(inputs, weight, out, rows, width, first);
+        else
+            Q4Bf16GroupedProjection<8><<<dim3(total / 2, tiles), 128>>>(inputs, weight, out, rows, width, first);
+        first += tiles * 8;
+    }
+    if (first < rows)
+        Q4Bf16GroupedProjection<4><<<total / 2, 128>>>(inputs, weight, out, rows, width, first);
+    return true;
+}
+
+void LaunchQ4GemmBf16Bf16(__nv_bfloat16 *input, __nv_bfloat16 *weight, __nv_bfloat16 *output, __nv_bfloat16 *bias, int n, int m, int k) {
+    // Two banks cover 256 eight-value leaves. Keep the singleton FMA and compensated
+    // reduction order while reusing each weight across a tile of independent rows.
+    if (!bias && n >= 4 && m >= 2048 && m <= 4096 && m % 8 == 0 && k >= 1024 && k % 2 == 0 &&
+        !(reinterpret_cast<uintptr_t>(input) & 15) && !(reinterpret_cast<uintptr_t>(weight) & 15) &&
+        Q4CudaRuntimeArch() == 120) {
+        while (n >= 8) {
+            int tiles = std::min(n / 8, 65535);
+            if (m == 2304)
+                Q4Bf16ExactProjection<2304, 8><<<dim3(k / 2, tiles), 128>>>(input, weight, output, k);
+            else if (m == 3072)
+                Q4Bf16ExactProjection<3072, 8><<<dim3(k / 2, tiles), 128>>>(input, weight, output, k);
+            else
+                Q4Bf16ExactProjection<0, 8><<<dim3(k / 2, tiles), 128>>>(input, weight, output, k, m);
+            n -= tiles * 8;
+            input += size_t(tiles) * 8 * m;
+            output += size_t(tiles) * 8 * k;
+        }
+        if (n > 4) {
+            // A partial tile shares each vocabulary weight across the live rows.
+            if (n == 7 && q4core::cuda_pdl::Prepare(q4core::cuda_pdl::Producer::DraftNorm))
+                Q4Bf16ExactProjection<0, 8, true, true><<<k / 2, 128>>>(input, weight, output, k, m, n);
+            else
+                Q4Bf16ExactProjection<0, 8, true><<<k / 2, 128>>>(input, weight, output, k, m, n);
+            return;
+        }
+        if (n >= 4) {
+            Q4Bf16ExactProjection<0, 4><<<k / 2, 128>>>(input, weight, output, k, m);
+            n -= 4;
+            input += size_t(4) * m;
+            output += size_t(4) * k;
+        }
+        if (!n) return;
+    }
+    const bool warpRows = n >= 1 && n <= 8 && k >= 256 && m > 0 && (m & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) == 0;
+    const int gemvArch = warpRows ? Q4CudaRuntimeArch() : 0;
+    if (gemvArch >= 80) {
+        const int grid = (k + 7) / 8;
+        // Double the number of CTAs without splitting any FP32 dot product.
+        if (gemvArch == 120 && n == 8 && m == 2048 && k == 512) {
+            Q4GemvBf16Bf16WarpRowsGen<4, 2048, 512><<<dim3(grid, 2), 128>>>(
+                input, weight, output, bias, m, k);
+            return;
+        }
+        auto launchGen = [&](auto rTag) {
+            constexpr int R = decltype(rTag)::value;
+            if (m == 2048) Q4GemvBf16Bf16WarpRowsGen<R, 2048><<<grid, 128>>>(input, weight, output, bias, 2048, k);
+            else Q4GemvBf16Bf16WarpRowsGen<R, 0><<<grid, 128>>>(input, weight, output, bias, m, k);
+        };
+        switch (n) {
+            case 1: launchGen(std::integral_constant<int, 1>{}); return;
+            case 2: launchGen(std::integral_constant<int, 2>{}); return;
+            case 3: launchGen(std::integral_constant<int, 3>{}); return;
+            case 4: launchGen(std::integral_constant<int, 4>{}); return;
+            case 5: launchGen(std::integral_constant<int, 5>{}); return;
+            case 6: launchGen(std::integral_constant<int, 6>{}); return;
+            case 7: launchGen(std::integral_constant<int, 7>{}); return;
+            case 8: launchGen(std::integral_constant<int, 8>{}); return;
+        }
+    }
+    if (n >= 1 && n <= 8) {
+        if (m > 0 && m <= 256 && m % 8 == 0) {
+            // Only one warp loads data in these short, aligned projections.
+            LaunchQ4GemmBf16Bf16SmallBatch<32>(input, weight, output, bias, n, m, k);
+        } else {
+            LaunchQ4GemmBf16Bf16SmallBatch<256>(input, weight, output, bias, n, m, k);
+        }
+    } else if (n > 8 && n <= 65535 &&
+               n < q4core::Q4CudaGetLinearExactBatchThreshold()) {
+        // Larger exact batches use independent rows, within grid.y's limit.
+        Q4GemvBf16Bf16Kernel2MultiRow<256, 1>
+            <<<dim3(k, n), 256>>>(input, weight, output, bias, m, k);
+    } else {
+        for (int i = 0; i < n; i++) {
+            Q4GemvBf16Bf16Kernel2MultiRow<256, 1>
+                <<<k, 256>>>(input + (size_t)i * m, weight,
+                             output + (size_t)i * k, bias, m, k);
+        }
+    }
+}
+
+bool Q4CudaMatMulBFloat16(const q4core::Data &input, q4core::Data &weight, const q4core::Data &bias, q4core::Data &output, int n, int m, int k) {
+    q4core::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<float>(weight, bias, k);
+    float *cudaInput = (float *)Q4CudaPrepareInput(input);
+    float *cudaOutput = (float *)Q4CudaPrepareOutput(output);
+
+    __nv_bfloat16 *weightPtr = (__nv_bfloat16 *)weight.cudaData;
+
+    if (n < 8) {
+        LaunchQ4GemmFp32Bf16(cudaInput, weightPtr, cudaOutput, cudaBiasData, n, m, k);
+    } else {
+        auto q4CublasHandle = getQ4CublasHandle();
+        __nv_bfloat16 *cudaBf16Input = (__nv_bfloat16 *)Q4CudaMalloc(n * m * sizeof(__nv_bfloat16));
+
+        int len = n * m;
+        int threadPerBlock = std::min(256, len);
+        Q4CudaFloat2Bf16Kernel <<<(len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaBf16Input, len);
+
+        cublasStatus_t status;
+        float h_alpha = 1.0f, h_beta = 0.0f;
+        cudaDataType_t AType = CUDA_R_16BF, BType = CUDA_R_16BF, CType = CUDA_R_32F, ComputeType = CUDA_R_32F;
+
+        status = cublasGemmEx(q4CublasHandle,
+                              CUBLAS_OP_T, CUBLAS_OP_N,
+                              k, n, m,
+                              &h_alpha, weightPtr, AType,
+                              m, cudaBf16Input, BType,
+                              m, &h_beta,
+                              cudaOutput, CType,
+                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error (MatMulBFloat16).\n");
+            throw("cublas error");
+            exit(0);
+        }
+
+        Q4CudaFree(cudaBf16Input);
+        if (cudaBiasData) {
+            Q4CudaBiasKernel <<<n, 256>>>(cudaOutput, cudaBiasData, k);
+        }
+    }
+
+    Q4CudaFinishInput(input, cudaInput);
+    Q4CudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+namespace {
+// SM75 has no native BF16 MMA. Keep the BF16 operand rounding of the cuBLAS
+// path. Moving the weight exponent by 13 bits preserves tiny coefficients
+// while covering magnitudes up to 7.996. Validate both operands on device.
+constexpr float Sm75Bf16Scale = 8192.f;
+template<bool Weight>
+__global__ void Sm75Bf16Stage(const half *input, const __nv_bfloat16 *weight,
+                             half *staged, int *redo, int width) {
+    const int base = blockIdx.x * width;
+    bool inexact = false;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const int at = base + i;
+        const float x = Weight ? __bfloat162float(weight[at])
+                               : __bfloat162float(__float2bfloat16_rn(__half2float(input[at])));
+        const half h = __float2half_rn(Weight ? x * Sm75Bf16Scale : x);
+        staged[at] = h;
+        const float restored = Weight ? __half2float(h) / Sm75Bf16Scale : __half2float(h);
+        inexact |= !isfinite(x) || __float_as_uint(x) != __float_as_uint(restored);
+    }
+    const int bad = __syncthreads_or(inexact);
+    if (!threadIdx.x) redo[blockIdx.x] = bad;
+}
+
+__global__ void Sm75Bf16Finish(const float *product, const int *redo, const half *input,
+                              const __nv_bfloat16 *weight, half *output, int rows, int width, int cols) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * cols) return;
+    const int row = i / cols, col = i % cols;
+    float acc = product[i];
+    // Recompute affected dots only, with the original BF16 operands.
+    if (redo[row] || redo[rows + col]) {
+        acc = 0;
+        for (int j = 0; j < width; ++j) {
+            const float x = __bfloat162float(__float2bfloat16_rn(__half2float(input[row * width + j])));
+            acc = __fmaf_rn(x, __bfloat162float(weight[col * width + j]), acc);
+        }
+    }
+    output[i] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(acc)));
+}
+
+bool TrySm75Bf16Prefill(const half *input, const __nv_bfloat16 *weight, half *output,
+                        int rows, int width, int cols) {
+    if (rows < 256 || rows > 8192 || width != 2048 || cols != 512 ||
+        Q4CudaRuntimeArch() != 75 || Q4CudaGraphIsCapturingFast()) return false;
+    auto handle = getQ4CublasHandle();
+    cudaStream_t stream;
+    if (cublasGetStream(handle, &stream) != CUBLAS_STATUS_SUCCESS) return false;
+    const size_t need = size_t(rows + cols) * (width * sizeof(half) + sizeof(int)) +
+                        size_t(rows) * cols * sizeof(float);
+    size_t bytes = 0;
+    bool own = false;
+    auto *x = static_cast<half *>(Q4BorrowDequantScratch(need, &bytes, &own));
+    if (!x || bytes < need) {
+        if (x) Q4ReleaseDequantScratch(x, own);
+        return false;
+    }
+    half *w = x + rows * width;
+    auto *product = reinterpret_cast<float *>(w + cols * width);
+    auto *redo = reinterpret_cast<int *>(product + rows * cols);
+    Sm75Bf16Stage<false><<<rows, 256, 0, stream>>>(input, nullptr, x, redo, width);
+    Sm75Bf16Stage<true><<<cols, 256, 0, stream>>>(nullptr, weight, w, redo + rows, width);
+    const float alpha = 1.f / Sm75Bf16Scale, beta = 0.f;
+    const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, width,
+        &alpha, w, CUDA_R_16F, width, x, CUDA_R_16F, width, &beta, product, CUDA_R_32F,
+        cols, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (status == CUBLAS_STATUS_SUCCESS)
+        Sm75Bf16Finish<<<(rows * cols + 255) / 256, 256, 0, stream>>>(
+            product, redo, input, weight, output, rows, width, cols);
+    Q4ReleaseDequantScratch(x, own);
+    return status == CUBLAS_STATUS_SUCCESS;
+}
+} // namespace
+#endif
+
+// FP16 input × BF16 weight -> FP16 output
+bool Q4CudaHalfMatMulBFloat16(const q4core::Data &input, q4core::Data &weight, const q4core::Data &bias, q4core::Data &output, int n, int m, int k) {
+    q4core::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<half>(weight, bias, k);
+    half *cudaInput = (half *)Q4CudaPrepareInput(input);
+    half *cudaOutput = (half *)Q4CudaPrepareOutput(output);
+    __nv_bfloat16 *weightPtr = (__nv_bfloat16 *)weight.cudaData;
+
+    bool exactRows = n > 1 &&
+        n < q4core::Q4CudaGetLinearExactBatchThreshold();
+    if (n < 8 || exactRows) {
+        LaunchQ4GemmFp16Bf16(cudaInput, weightPtr, cudaOutput, cudaBiasData, n, m, k);
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    } else if (TrySm75Bf16Prefill(cudaInput, weightPtr, cudaOutput, n, m, k)) {
+        if (cudaBiasData) Q4CudaBiasKernel<<<n, 256>>>(cudaOutput, cudaBiasData, k);
+#endif
+    } else {
+        auto q4CublasHandle = getQ4CublasHandle();
+        __nv_bfloat16 *cudaBF16Input;
+        __nv_bfloat16 *cudaBF16Output;
+        cudaBF16Input = (__nv_bfloat16 *) Q4CudaMalloc(n * m * sizeof(__nv_bfloat16));
+        cudaBF16Output = (__nv_bfloat16 *) Q4CudaMalloc(n * k * sizeof(__nv_bfloat16));
+        int len = n * m;
+        int threadPerBlock = std::min(256, len);
+        Q4CudaHalf2Bf16Kernel <<<(len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaBF16Input, len);
+
+        float h_alpha = 1.0f, h_beta = 0.0f;
+        cudaDataType_t AType = CUDA_R_16BF, BType = CUDA_R_16BF, CType = CUDA_R_16BF, ComputeType = CUDA_R_32F;
+        cublasStatus_t status;
+
+        // Tiny output projections otherwise select a severely underfilled
+        // BF16 GEMM at verification widths. Retain the GEMM path's BF16
+        // input/output rounding and post-conversion bias semantics.
+        if (k <= 1024 && (n == 8 || (n > 8 && n <= 16 && m == 2048 && Q4CudaRuntimeArch() == 75))) {
+            for (int row = 0; row < n; row += 8)
+                LaunchQ4GemmBf16Bf16(cudaBF16Input + row * m, weightPtr, cudaBF16Output + row * k,
+                                         nullptr, std::min(8, n - row), m, k);
+            status = CUBLAS_STATUS_SUCCESS;
+        } else {
+            status = cublasGemmEx(q4CublasHandle,
+                                    CUBLAS_OP_T, CUBLAS_OP_N,
+                                    k, n, m,
+                                    &h_alpha, weightPtr, AType,
+                                    m, cudaBF16Input, BType,
+                                    m, &h_beta,
+                                    cudaBF16Output, CType,
+                                    k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+        }
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error.\n");
+            throw("cublas error");
+            exit(0);
+        }
+
+        len = n * k;
+        threadPerBlock = std::min(256, len);
+        Q4CudaBF162HalfKernel <<<(len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaBF16Output, cudaOutput, len);
+
+        if (cudaBiasData) {
+            Q4CudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasData, k);
+        }
+
+        Q4CudaFree(cudaBF16Input);
+        Q4CudaFree(cudaBF16Output);
+    }
+
+    Q4CudaFinishInput(input, cudaInput);
+    Q4CudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
+// BF16 input × BF16 weight -> BF16 output
+bool Q4CudaBFloat16PrefillLinear(const q4core::Data &input,
+        const q4core::Data &weight, q4core::Data &output) {
+    using namespace q4core;
+    if (input.dataType != BFLOAT16 || weight.dataType != BFLOAT16 ||
+        input.dataDevice != CUDA || weight.dataDevice != CUDA || !input.cudaData || !weight.cudaData ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.multiDeviceData || weight.multiDeviceData ||
+        input.dims.size() != 3 || input.dims[0] != 1 || input.dims[1] <= 0 || weight.dims.size() != 2 ||
+        input.strides.size() != 3 || weight.strides.size() != 2 || weight.dims[0] <= 0 || weight.dims[1] <= 0 ||
+        input.dims.back() != weight.dims[1] || input.strides[1] != (uint64_t)weight.dims[1] ||
+        input.strides[2] != 1 || weight.strides[0] != (uint64_t)weight.dims[1] || weight.strides[1] != 1 ||
+        Q4CudaRuntimeArch() != 120) return false;
+    output.dataType = BFLOAT16;
+    output.UpdateUnitSize();
+    output.Resize({1, input.dims[1], weight.dims[0]});
+    output.ToDevice(CUDA, input.dataDeviceIds, false);
+    output.Allocate(false);
+    return q4_bf16_lt::Matmul(input.cudaData, weight.cudaData, output.cudaData,
+        input.dims[1], weight.dims[1], weight.dims[0], CUDA_R_16BF, q4_bf16_lt::prefillReferenceRows);
+}
+
+bool Q4CudaBFloat16LinearFixedRows(const q4core::Data &input,
+        const q4core::Data &weight, q4core::Data &output) {
+    auto dense = [](const q4core::Data &x) {
+        return x.dataType == q4core::BFLOAT16 && x.dataDevice == q4core::CUDA &&
+            x.cudaData && x.dims.size() == 2 && x.strides.size() == 2 &&
+            x.dims[0] > 0 && x.dims[1] > 0 && x.strides[1] == 1 &&
+            x.strides[0] == (uint64_t)x.dims[1] && !x.multiDeviceData;
+    };
+    if (!dense(input) || !dense(weight) || !dense(output) ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds != output.dataDeviceIds ||
+        input.dims[1] != weight.dims[1] || output.dims[0] != input.dims[0] ||
+        output.dims[1] != weight.dims[0] || input.dims[0] <= 32 || input.dims[0] % 32 ||
+        input.dims[1] < 1024 || weight.dims[0] < 1024 || input.dims[1] % 4 || weight.dims[0] % 4 ||
+        output.cudaData == input.cudaData || output.cudaData == weight.cudaData ||
+        Q4CudaRuntimeArch() != 90) return false;
+    const int rows = input.dims[0], in = input.dims[1], out = weight.dims[0];
+    // The shared Lt workspace is bounded at 8 MiB. Larger inputs are covered
+    // in 256-row groups, without retaining another per-layer allocation.
+    for (int row = 0; row < rows; row += 256)
+        if (!q4_bf16_lt::Matmul((const uint16_t *)input.cudaData + size_t(row) * in,
+                weight.cudaData, (uint16_t *)output.cudaData + size_t(row) * out,
+                std::min(256, rows - row), in, out, CUDA_R_16BF, 32)) return false;
+    return true;
+}
+
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+template <int RT, int STAGES>
+__global__ __launch_bounds__(128)
+void Q4GemmBf16SmallTCKernel(
+        const __nv_bfloat16 * __restrict__ A,
+        const __nv_bfloat16 * __restrict__ W,
+        __nv_bfloat16 * __restrict__ C,
+        int N, int M, int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert((RT == 1 || RT == 2 || RT == 4) && STAGES >= 3);
+    constexpr int WARPS = 4;
+    constexpr int K_SUB = 2;
+    constexpr int K_STEP = WARPS * 16 * K_SUB; // 128
+    constexpr int RN = RT * 8;
+    constexpr int RN_SHIFT = (RT == 4) ? 5 : ((RT == 2) ? 4 : 3);
+    constexpr int TILE_ELEMS = 16 * RN;
+    constexpr int INFLIGHT = STAGES - 2;
+    const int tileId = blockIdx.x;
+    const int ctaOut = tileId * 16;
+    if (ctaOut >= K) return;
+
+    union SharedBuf {
+        struct {
+            __align__(16) __nv_bfloat16 sW[STAGES][16][K_STEP];
+            __align__(16) __nv_bfloat16 sA[STAGES][RN][K_STEP];
+        } stage;
+        float sRed[WARPS][16][RN];
+    };
+    __shared__ SharedBuf smem;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nSteps = M / K_STEP;
+    constexpr int W_VECS = (16 * K_STEP) / 8; // 256
+    constexpr int A_VECS = (RN * K_STEP) / 8;
+    constexpr int VECS_PER_ROW = K_STEP / 8;  // 16
+    auto swz = [](int r, int c) { return c ^ ((r & 7) << 3); };
+
+    auto issue = [&](int stg, int step) {
+        const int kBase = step * K_STEP;
+#pragma unroll
+        for (int idx = tid; idx < W_VECS; idx += 128) {
+            const int r = idx / VECS_PER_ROW;
+            const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
+            if (ctaOut + r < K) {
+                const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[stg][r][cs]));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(W + size_t(ctaOut + r) * M + kBase + c));
+            } else {
+                *reinterpret_cast<int4 *>(&smem.stage.sW[stg][r][cs]) = {0, 0, 0, 0};
+            }
+        }
+#pragma unroll
+        for (int idx = tid; idx < A_VECS; idx += 128) {
+            const int r = idx / VECS_PER_ROW;
+            const int c = (idx - r * VECS_PER_ROW) * 8;
+            const int cs = swz(r, c);
+            if (r < N) {
+                const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sA[stg][r][cs]));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(A + size_t(r) * M + kBase + c));
+            } else {
+                *reinterpret_cast<int4 *>(&smem.stage.sA[stg][r][cs]) = {0, 0, 0, 0};
+            }
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    const int preload = min(INFLIGHT, nSteps);
+    for (int s = 0; s < preload; ++s) issue(s, s);
+
+    float d0[RT], d1[RT], d2[RT], d3[RT];
+#pragma unroll
+    for (int nt = 0; nt < RT; ++nt) d0[nt] = d1[nt] = d2[nt] = d3[nt] = 0.f;
+    const int wRow = lane & 15, wCol = ((lane >> 4) & 1) * 8;
+    const int aRow = lane & 7, aCol = ((lane >> 3) & 1) * 8;
+
+    for (int step = 0; step < nSteps; ++step) {
+        const int cur = step % STAGES;
+        if (step + preload < nSteps) {
+            issue((step + preload) % STAGES, step + preload);
+            if constexpr (INFLIGHT == 1) asm volatile("cp.async.wait_group 1;\n");
+            else asm volatile("cp.async.wait_group 2;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int sub = 0; sub < K_SUB; ++sub) {
+            const int kOff = (warp * K_SUB + sub) * 16;
+            const uint32_t wAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[cur][wRow][swz(wRow, kOff + wCol)]));
+            uint32_t a0, a1, a2, a3;
+            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(wAddr));
+#pragma unroll
+            for (int nt = 0; nt < RT; ++nt) {
+                const int ar = nt * 8 + aRow;
+                const uint32_t aAddr = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sA[cur][ar][swz(ar, kOff + aCol)]));
+                uint32_t b0, b1;
+                asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];\n"
+                    : "=r"(b0), "=r"(b1) : "r"(aAddr));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0[nt]), "+f"(d1[nt]), "+f"(d2[nt]), "+f"(d3[nt])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int nt = 0; nt < RT; ++nt) {
+        smem.sRed[warp][g][nt * 8 + t * 2] = d0[nt];
+        smem.sRed[warp][g][nt * 8 + t * 2 + 1] = d1[nt];
+        smem.sRed[warp][g + 8][nt * 8 + t * 2] = d2[nt];
+        smem.sRed[warp][g + 8][nt * 8 + t * 2 + 1] = d3[nt];
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int idx = tid; idx < TILE_ELEMS; idx += 128) {
+        const int oc = idx >> RN_SHIFT, r = idx & (RN - 1);
+        if (r < N && ctaOut + oc < K) {
+            float sum = smem.sRed[0][oc][r] + smem.sRed[1][oc][r] +
+                        smem.sRed[2][oc][r] + smem.sRed[3][oc][r];
+            C[size_t(r) * K + ctaOut + oc] = __float2bfloat16_rn(sum);
+        }
+    }
+#endif
+}
+
+static bool TryQ4CudaBf16SmallTC(
+        const __nv_bfloat16 *A, const __nv_bfloat16 *W, __nv_bfloat16 *C,
+        int n, int m, int k) {
+    if (n < 2 || n > 32 || k < 128 || k > 1024 || (k & 15) != 0 ||
+        m < 512 || (m & 127) != 0 || Q4CudaRuntimeArch() != 120 ||
+        ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(W)) & 15) != 0) {
+        return false;
+    }
+    const dim3 grid(k / 16);
+    if (n <= 8) {
+        Q4GemmBf16SmallTCKernel<1, 4><<<grid, 128, 0, cudaStreamPerThread>>>(A, W, C, n, m, k);
+    } else if (n <= 16) {
+        Q4GemmBf16SmallTCKernel<2, 4><<<grid, 128, 0, cudaStreamPerThread>>>(A, W, C, n, m, k);
+    } else {
+        Q4GemmBf16SmallTCKernel<4, 3><<<grid, 128, 0, cudaStreamPerThread>>>(A, W, C, n, m, k);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
+
+bool Q4CudaBFloat16MatMulBFloat16(const q4core::Data &input, q4core::Data &weight, const q4core::Data &bias, q4core::Data &output, int n, int m, int k) {
+    q4core::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<__nv_bfloat16>(weight, bias, k);
+    __nv_bfloat16 *cudaInput = (__nv_bfloat16 *)Q4CudaPrepareInput(input);
+    __nv_bfloat16 *cudaOutput = (__nv_bfloat16 *)Q4CudaPrepareOutput(output);
+    __nv_bfloat16 *weightPtr = (__nv_bfloat16 *)weight.cudaData;
+
+    if (n >= 8 && m >= 1024 && Q4CudaNvfp4Scope::IsBatched() &&
+        Q4CudaRuntimeArch() == 120) {
+        for (int row = 0; row < n; row += 8) {
+            const int rows = std::min(8, n - row);
+            auto *x = cudaInput + size_t(row) * m;
+            auto *y = cudaOutput + size_t(row) * k;
+            if (rows == 8 && m == 4096 && k >= 65536 && k % 2 == 0 && !cudaBiasData) {
+                Q4Bf16ExactProjection<4096, 8><<<k / 2, 128>>>(x, weightPtr, y, k);
+            } else {
+                LaunchQ4GemmBf16Bf16SmallBatch<256>(x, weightPtr, y, cudaBiasData, rows, m, k);
+            }
+        }
+    } else if (n < 8) {
+        // Wide Hopper BF16 projections use FP32-accumulating Lt, including batched
+        // decode/verify. The exact-row policy still applies to FP32 routers;
+        // BF16 results may differ in rounding from the GEMV reduction tree.
+        // Narrow projections are faster with GEMV. Preserve its fused bias
+        // rounding and the unwarmed/unsupported fallbacks as well.
+        // A single 4096-wide row with at most 2048 outputs is faster with the
+        // native GEMV; Lt's split-K launch/reduction overhead dominates here.
+        // Wide SM103 heads also benefit from Lt at three through seven rows.
+        const int arch = Q4CudaRuntimeArch();
+        bool handled = false;
+        const bool useLt = n > 0 && m >= 1024 && k >= 1024 &&
+            !(n == 1 && m == 4096 && k <= 2048) && bias.dims.empty() &&
+            (arch == 90 || (arch == 103 && n >= 3 && m >= 4096 && k >= 16384));
+        if (!handled && (!useLt || !q4_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k))) {
+            LaunchQ4GemmBf16Bf16(cudaInput, weightPtr, cudaOutput, cudaBiasData, n, m, k);
+        }
+    } else if (n == 8 && m > 0 && (m & 7) == 0 &&
+               (m <= 256 || (Q4CudaRuntimeArch() >= 90 && k >= 256 && k <= 8192 &&
+                             ((reinterpret_cast<uintptr_t>(cudaInput) | reinterpret_cast<uintptr_t>(weightPtr)) & 15) == 0))) {
+        LaunchQ4GemmBf16Bf16(cudaInput, weightPtr, cudaOutput, nullptr, n, m, k);
+        // Match the GEMM branch: round the dot product before adding bias.
+        if (cudaBiasData) {
+            Q4CudaBiasKernel <<<n, 256>>>(cudaOutput, cudaBiasData, k);
+        }
+    } else {
+        // Warm the fallback handle before a later graph capture can miss the
+        // Lt cache. Handle/workspace creation during capture is not safe.
+        auto q4CublasHandle = getQ4CublasHandle();
+        // Small batches use a cached Lt algorithm; unsupported shapes retain
+        // GemmEx. Both paths accumulate in FP32 and round to BF16 before bias.
+        bool handled = Q4CudaHybridBf16Gemm(cudaInput, weightPtr, cudaOutput,
+                n, m, k, k, q4CublasHandle);
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (!handled && bias.dims.empty()) {
+            handled = TryQ4CudaBf16SmallTC(cudaInput, weightPtr, cudaOutput, n, m, k);
+        }
+#endif
+        if (!handled &&
+            !q4_bf16_lt::Matmul(cudaInput, weightPtr, cudaOutput, n, m, k)) {
+            float alpha = 1.0f, beta = 0.0f;
+            cublasStatus_t status = cublasGemmEx(q4CublasHandle,
+                CUBLAS_OP_T, CUBLAS_OP_N, k, n, m,
+                &alpha, weightPtr, CUDA_R_16BF, m,
+                cudaInput, CUDA_R_16BF, m, &beta,
+                cudaOutput, CUDA_R_16BF, k, CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+            if (status != CUBLAS_STATUS_SUCCESS) {
+                printf("Error: cublas error (BFloat16MatMulBFloat16).\n");
+                throw("cublas error");
+            }
+        }
+
+        if (cudaBiasData) {
+            Q4CudaBiasKernel <<<n, 256>>>(cudaOutput, cudaBiasData, k);
+        }
+    }
+
+    Q4CudaFinishInput(input, cudaInput);
+    Q4CudaFinishOutput(output, cudaOutput);
+    return true;
+}
+
+// BF16 input × FP32 weight -> BF16 output
+bool Q4CudaBFloat16MatMulFloat32(const q4core::Data &input, q4core::Data &weight, const q4core::Data &bias, q4core::Data &output, int n, int m, int k) {
+    q4core::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<float>(weight, bias, k);
+    float *cudaInput = (float *)Q4CudaMalloc(input.Count(0) * sizeof(float));
+    float *cudaOutput = (float *)Q4CudaMalloc(output.Count(0) * sizeof(float));
+    int inputLen = input.Count(0);
+    Q4CudaBF162FloatKernel <<< (inputLen - 1) / 256 + 1, 256 >>>((uint16_t *)input.cudaData, cudaInput, inputLen);
+
+    if (n > 1) {
+        float h_alpha = 1.0f, h_beta = 0.0f;
+        auto q4CublasHandle = getQ4CublasHandle();
+        cudaDataType_t AType = CUDA_R_32F, BType = CUDA_R_32F, CType = CUDA_R_32F, ComputeType = CUDA_R_32F;
+        cublasStatus_t status;
+
+        status = cublasGemmEx(q4CublasHandle,
+                              CUBLAS_OP_T, CUBLAS_OP_N,
+                              k, n, m,
+                              &h_alpha, weight.cudaData, AType,
+                              m, cudaInput, BType,
+                              m, &h_beta,
+                              cudaOutput, CType,
+                              k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            printf("Error: cublas error.\n");
+            Q4CudaFree(cudaInput);
+            Q4CudaFree(cudaOutput);
+            throw("cublas error");
+        }
+
+        if (cudaBiasData) {
+            Q4CudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasData, k);
+        }
+    } else {
+        Q4GemvFp32Fp32KernelForBf16<256, 1> <<< k, 256 >>>(cudaInput, (float *)weight.cudaData, cudaOutput, cudaBiasData, m, k);
+    }
+
+    int outputLen = output.Count(0);
+    Q4CudaFloat2Bf16Kernel <<< (outputLen - 1) / 256 + 1, 256 >>>(cudaOutput, (__nv_bfloat16 *)output.cudaData, outputLen);
+    Q4CudaFree(cudaInput);
+    Q4CudaFree(cudaOutput);
+    DeviceSync();
+    return true;
+}
+
+namespace {
+__global__ void Q4CompactBFloat16ExactKernel(const float *input, uint16_t *output,
+                                                uint64_t count, int *inexact) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint32_t bits = __float_as_uint(input[i]);
+    output[i] = bits >> 16;
+    if ((bits & 0xffffu) || !isfinite(input[i])) atomicExch(inexact, 1);
+}
+}
+
+bool Q4CudaTryCompactBFloat16Weight(const q4core::Data &source, q4core::Data &compact) {
+    if (source.dataDevice != q4core::DataDevice::CUDA || !source.cudaData || source.dims.size() != 2 ||
+        source.dataType != q4core::DataType::FLOAT32 || source.dims[0] <= 0 || source.dims[1] <= 0 || source.multiDeviceData ||
+        Q4CudaGraphIsCapturingFast() || Q4CudaRuntimeArch() < 80) return false;
+    compact.dataType = q4core::DataType::BFLOAT16; compact.UpdateUnitSize(); compact.Resize(source.dims);
+    compact.ToDevice(q4core::DataDevice::CUDA, source.dataDeviceIds, false); compact.Allocate(false);
+    int *flag = (int*)Q4CudaMalloc(sizeof(int));
+    Q4CudaMemset0(flag, sizeof(int));
+    Q4CompactBFloat16ExactKernel<<<(source.Count(0) + 255) / 256, 256>>>(
+        (const float*)source.cudaData, (uint16_t*)compact.cudaData, source.Count(0), flag);
+    int inexact = 1;
+    Q4CudaCopyFromDeviceToHost(&inexact, flag, sizeof(int)); Q4CudaFree(flag);
+    return inexact == 0;
+}
+
+bool Q4CudaBFloat16LinearFloat32(const q4core::Data &input, const q4core::Data &weight,
+                                     q4core::Data &output) {
+    if (input.dataType != q4core::DataType::BFLOAT16 || weight.dataType != q4core::DataType::BFLOAT16 ||
+        input.dataDevice != q4core::DataDevice::CUDA || weight.dataDevice != q4core::DataDevice::CUDA ||
+        !input.cudaData || !weight.cudaData || input.multiDeviceData || weight.multiDeviceData ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.dims.empty() || weight.dims.size() != 2 ||
+        input.dims.back() <= 0 ||
+        input.dims.back() != weight.dims[1] || Q4CudaRuntimeArch() < 80) return false;
+    const int m = input.dims.back(), n = input.Count(0) / m, k = weight.dims[0];
+    if (m <= 0 || n <= 0 || k <= 0) return false;
+    auto dims = input.dims; dims.back() = k;
+    output.dataType = q4core::DataType::FLOAT32; output.UpdateUnitSize(); output.Resize(dims);
+    output.ToDevice(q4core::DataDevice::CUDA, input.dataDeviceIds, false); output.Allocate(false);
+    float alpha = 1.f, beta = 0.f;
+    const auto status = cublasGemmEx(getQ4CublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N, k, n, m,
+        &alpha, weight.cudaData, CUDA_R_16BF, m, input.cudaData, CUDA_R_16BF, m,
+        &beta, output.cudaData, CUDA_R_32F, k, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("BF16 linear with FP32 output failed");
+    return true;
+}
+
+bool Q4CudaTryPackBFloat16Weights(const q4core::Data &first,
+        const q4core::Data *second, q4core::Data &packed) {
+    using namespace q4core;
+    if (Q4CudaGraphIsCapturing() || Q4CudaRuntimeArch() < 80 ||
+        &packed == &first || &packed == second || packed.isFake || packed.multiDeviceData)
+        return false;
+    const int device = Q4CudaGetDevice();
+    for (const Data *w : {&first, second}) {
+        if (!w) continue;
+        if (w->dataType != FLOAT32 || w->dataDevice != CUDA || !w->cudaData ||
+            w->multiDeviceData || w->dims.size() != 2 || w->dims[0] <= 0 || w->dims[1] <= 0 ||
+            w->dataDeviceIds != std::vector<int>{device} || w->IsRepacked ||
+            (packed.cudaData && packed.cudaData == w->cudaData) ||
+            (second && w->dims[1] != first.dims[1])) return false;
+    }
+    const int64_t rows = (int64_t)first.dims[0] + (second ? second->dims[0] : 0);
+    if (rows > std::numeric_limits<int>::max()) return false;
+    packed.dataType = BFLOAT16; packed.UpdateUnitSize();
+    packed.Resize({(int)rows, first.dims[1]});
+    packed.ToDevice(CUDA, std::vector<int>{device}, false); packed.Allocate(false);
+    int *flag = (int*)Q4CudaMalloc(sizeof(int));
+    Q4CudaMemset0(flag, sizeof(int));
+    uint64_t offset = 0;
+    for (const Data *w : {&first, second}) {
+        if (!w) continue;
+        Q4CompactBFloat16ExactKernel<<<(w->Count(0) + 255) / 256, 256>>>(
+            (const float*)w->cudaData, (uint16_t*)packed.cudaData + offset, w->Count(0), flag);
+        offset += w->Count(0);
+    }
+    int inexact = 1;
+    Q4CudaCopyFromDeviceToHost(&inexact, flag, sizeof(int));
+    Q4CudaFree(flag);
+    return inexact == 0;
+}
+
+namespace {
+__global__ void Q4SplitLinearFloat32Kernel(const float *input, float *first,
+        float *second, uint64_t count, int firstWidth, int width) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int col = i % width;
+    const uint64_t row = i / width;
+    if (col < firstWidth) first[row * firstWidth + col] = input[i];
+    else second[row * (width - firstWidth) + col - firstWidth] = input[i];
+}
+}
+
+bool Q4CudaBFloat16LinearPairFloat32(const q4core::Data &input,
+        const q4core::Data &packed, int firstWidth, q4core::Data &first,
+        q4core::Data &second, q4core::Data &scratch) {
+    using namespace q4core;
+    if (packed.dims.size() != 2 || firstWidth <= 0 || firstWidth >= packed.dims[0] ||
+        input.dims.empty() || input.dataDeviceIds != std::vector<int>{Q4CudaGetDevice()} ||
+        &first == &second || &first == &scratch || &second == &scratch)
+        return false;
+    for (const Data *out : {&first, &second, &scratch})
+        if (out == &input || out == &packed || out->multiDeviceData || out->isFake ||
+            (out->cudaData && (out->cudaData == input.cudaData || out->cudaData == packed.cudaData)))
+            return false;
+    if ((first.cudaData && (first.cudaData == second.cudaData || first.cudaData == scratch.cudaData)) ||
+        (second.cudaData && second.cudaData == scratch.cudaData)) return false;
+    // Validate and submit the GEMM before the split. No intermediate BF16 rounding.
+    if (!Q4CudaBFloat16LinearFloat32(input, packed, scratch)) return false;
+    const int width = packed.dims[0];
+    for (Data *out : {&first, &second}) {
+        auto dims = input.dims; dims.back() = out == &first ? firstWidth : width - firstWidth;
+        out->dataType = FLOAT32; out->UpdateUnitSize(); out->Resize(dims);
+        out->ToDevice(CUDA, input.dataDeviceIds, false); out->Allocate(false);
+    }
+    Q4SplitLinearFloat32Kernel<<<(scratch.Count(0) + 255) / 256, 256>>>(
+        (const float*)scratch.cudaData, (float*)first.cudaData, (float*)second.cudaData,
+        scratch.Count(0), firstWidth, width);
+    return true;
+}

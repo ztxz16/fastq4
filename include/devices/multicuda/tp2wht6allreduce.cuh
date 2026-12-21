@@ -1,5 +1,5 @@
-#ifndef FASTLLM_TP2_WHT6_ALL_REDUCE_CUH
-#define FASTLLM_TP2_WHT6_ALL_REDUCE_CUH
+#ifndef FASTQ4_TP2_WHT6_ALL_REDUCE_CUH
+#define FASTQ4_TP2_WHT6_ALL_REDUCE_CUH
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -8,7 +8,7 @@
 #include <cstdint>
 #include "devices/multicuda/ncclsubmitrendezvous.h"
 
-namespace fastllm {
+namespace q4core {
 
 struct TP2HostWHT6Block {
     half scale;
@@ -146,7 +146,7 @@ public:
         const char *src = packed[rank];
         // Abort the CPU rendezvous on any submission error. Never fall back
         // to NCCL after one rank has already entered this collective.
-#define FASTLLM_HOST_AR_CUDA(call) do { \
+#define FASTQ4_HOST_AR_CUDA(call) do { \
         cudaError_t status = (call); \
         if (status != cudaSuccess) { \
             rendezvous.Abort(cudaGetErrorString(status)); \
@@ -155,19 +155,19 @@ public:
     } while (0)
         TP2HostWHT6PackKernel<<<(count + 255) / 256, 256, 0, compute>>>(
             static_cast<const half *>(input), reinterpret_cast<TP2HostWHT6Block *>(packed[rank]), count);
-        FASTLLM_HOST_AR_CUDA(cudaGetLastError());
-        FASTLLM_HOST_AR_CUDA(cudaEventRecord(ready[rank], compute));
-        FASTLLM_HOST_AR_CUDA(cudaStreamWaitEvent(send[rank], ready[rank], 0));
+        FASTQ4_HOST_AR_CUDA(cudaGetLastError());
+        FASTQ4_HOST_AR_CUDA(cudaEventRecord(ready[rank], compute));
+        FASTQ4_HOST_AR_CUDA(cudaStreamWaitEvent(send[rank], ready[rank], 0));
         if (used[rank]) {
             // Peer H2D from our pinned buffer must finish before reuse.
-            FASTLLM_HOST_AR_CUDA(cudaStreamWaitEvent(send[rank], received[peer], 0));
+            FASTQ4_HOST_AR_CUDA(cudaStreamWaitEvent(send[rank], received[peer], 0));
         }
         for (int c = 0; c < chunks; ++c) {
             const size_t offset = c * ChunkBytes;
             const size_t size = std::min(ChunkBytes, bytes - offset);
-            FASTLLM_HOST_AR_CUDA(cudaMemcpyAsync(host[rank] + offset, src + offset,
+            FASTQ4_HOST_AR_CUDA(cudaMemcpyAsync(host[rank] + offset, src + offset,
                 size, cudaMemcpyDeviceToHost, send[rank]));
-            FASTLLM_HOST_AR_CUDA(cudaEventRecord(sent[rank][c], send[rank]));
+            FASTQ4_HOST_AR_CUDA(cudaEventRecord(sent[rank][c], send[rank]));
         }
         // cudaStreamWaitEvent captures the latest *recorded* event. Meet on
         // the CPU so neither rank accidentally waits on a previous iteration.
@@ -177,35 +177,35 @@ public:
         }
         if (used[rank]) {
             // The previous sum kernel may still be reading our GPU scratch.
-            FASTLLM_HOST_AR_CUDA(cudaStreamWaitEvent(recv[rank], finished[rank], 0));
+            FASTQ4_HOST_AR_CUDA(cudaStreamWaitEvent(recv[rank], finished[rank], 0));
         }
         for (int c = 0; c < chunks; ++c) {
             const size_t offset = c * ChunkBytes;
             const size_t size = std::min(ChunkBytes, bytes - offset);
-            FASTLLM_HOST_AR_CUDA(cudaStreamWaitEvent(recv[rank], sent[peer][c], 0));
-            FASTLLM_HOST_AR_CUDA(cudaMemcpyAsync(scratch[rank] + offset, host[peer] + offset,
+            FASTQ4_HOST_AR_CUDA(cudaStreamWaitEvent(recv[rank], sent[peer][c], 0));
+            FASTQ4_HOST_AR_CUDA(cudaMemcpyAsync(scratch[rank] + offset, host[peer] + offset,
                 size, cudaMemcpyHostToDevice, recv[rank]));
         }
-        FASTLLM_HOST_AR_CUDA(cudaEventRecord(received[rank], recv[rank]));
-        FASTLLM_HOST_AR_CUDA(cudaStreamWaitEvent(compute, received[rank], 0));
+        FASTQ4_HOST_AR_CUDA(cudaEventRecord(received[rank], recv[rank]));
+        FASTQ4_HOST_AR_CUDA(cudaStreamWaitEvent(compute, received[rank], 0));
         // In-place summation must also wait for OUR outgoing D2H, which runs
         // on a different stream and can lag behind the peer's transfers.
-        FASTLLM_HOST_AR_CUDA(cudaStreamWaitEvent(compute, sent[rank][chunks - 1], 0));
+        FASTQ4_HOST_AR_CUDA(cudaStreamWaitEvent(compute, sent[rank][chunks - 1], 0));
         const int blocks = std::min(1024, (count + 255) / 256);
         const auto *local = reinterpret_cast<const TP2HostWHT6Block *>(packed[rank]);
         const auto *remote = reinterpret_cast<const TP2HostWHT6Block *>(scratch[rank]);
         TP2HostWHT6SumKernel<<<blocks, 256, 0, compute>>>(rank == 0 ? local : remote,
             rank == 0 ? remote : local, static_cast<const half *>(residual),
             static_cast<half *>(output), count);
-        FASTLLM_HOST_AR_CUDA(cudaGetLastError());
-        FASTLLM_HOST_AR_CUDA(cudaEventRecord(finished[rank], compute));
+        FASTQ4_HOST_AR_CUDA(cudaGetLastError());
+        FASTQ4_HOST_AR_CUDA(cudaEventRecord(finished[rank], compute));
         used[rank] = true;
         // Also keeps the next rank's allocator/GEMM from racing peer CUDA
         // submission, matching the existing NCCL submission boundary.
         if (!rendezvous.Wait(rank, NcclSubmitRendezvous::After, count, mode)) {
             return cudaErrorUnknown;
         }
-#undef FASTLLM_HOST_AR_CUDA
+#undef FASTQ4_HOST_AR_CUDA
         return cudaSuccess;
     }
 
@@ -250,5 +250,5 @@ private:
     NcclSubmitRendezvous rendezvous;
 };
 
-} // namespace fastllm
+} // namespace q4core
 #endif

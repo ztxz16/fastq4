@@ -1,4 +1,5 @@
 // Layer-partitioned chunked prefill pipeline.
+#include "core/generation.h"
 #include "qwen4_exp_execution.h"
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_hybrid.h"
@@ -7,8 +8,8 @@
 #include "models/qwen4_paged_cache.h"
 #include "executor.h"
 #include "utils.h"
-#include "fastllm-multicuda.cuh"
-namespace fastllm {
+#include "multicuda.cuh"
+namespace q4core {
     bool Qwen4ExpModel::TryForwardChunkedPrefill(const Data &inputIds, const Data &attentionMask,
                                                  const Data &positionIds,
                                                  std::vector<std::pair<Data, Data>> &pastKeyValues,
@@ -20,8 +21,8 @@ namespace fastllm {
             generationConfig.output_logits ||
             std::fabs(generationConfig.repeat_penalty - 1.0f) > 1.0e-6f ||
             saveHistoryChat || GetKVCacheInCPU() ||
-            GetHistoryCacheInCPU() || GetLowMemMode() || GetFastllmEnv().printProfile ||
-            FastllmCudaGraphIsCapturingFast() || inputIds.dataDevice != DataDevice::CPU ||
+            GetHistoryCacheInCPU() || GetLowMemMode() || GetBackendOptions().printProfile ||
+            Q4CudaGraphIsCapturingFast() || inputIds.dataDevice != DataDevice::CPU ||
             inputIds.dataType != FLOAT32 || !inputIds.cpuData || inputIds.dims.size() != 2 ||
             inputIds.dims[0] != 1 || pastKeyValues.size() < size_t(block_cnt) || chunkSize <= 0 ||
             inputIds.dims[1] <= chunkSize || !attentionMask.dims.empty() ||
@@ -70,7 +71,7 @@ namespace fastllm {
         const int chunks = 1 + (sequence - 1) / chunkSize;
         Qwen4CudaDeviceGuard restoreDevice;
         for (const auto &stage : stages) {
-            FastllmCudaSetDevice(stage.device);
+            Q4CudaSetDevice(stage.device);
             for (int layer = stage.firstLayer; layer < stage.endLayer; ++layer) {
                 const std::string moe = SelectMoeDeviceForLayer(layer);
                 const std::string dense = SelectDeviceFromMap(deviceMap, layer + 1, block_cnt);
@@ -116,14 +117,14 @@ namespace fastllm {
                 contexts[rank].hostExpertMutex = &hostExpertMutex;
                 if (stage.firstLayer <= pleLayer && pleLayer < stage.endLayer)
                     pleOwner = rank;
-                FastllmCudaSetDevice(stage.device);
+                Q4CudaSetDevice(stage.device);
                 auto &scale = prefillLinearInvScales[stage.device];
                 if (scale.dims.empty()) {
                     scale.CopyFrom(linearInvScaleData);
                     scale.ToDevice(CUDA, std::vector<int>{stage.device});
                 }
             }
-            FastllmCudaPeerAccessInit(devices);
+            Q4CudaPeerAccessInit(devices);
             bool numa = false;
             for (int layer = 0; layer < block_cnt; ++layer) {
                 const auto device = SelectMoeDeviceForLayer(layer);
@@ -206,4 +207,4 @@ namespace fastllm {
         });
     }
 
-} // namespace fastllm
+} // namespace q4core

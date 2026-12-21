@@ -11,7 +11,7 @@ __global__ void V41MoeJoinBFloat16Kernel(const float *routed, const float *share
     }
 }
 
-extern "C" bool FastllmCudaDeepSeekV41MoeJoinBFloat16(
+extern "C" bool Q4CudaMoeJoinBFloat16(
         const float *routed, const float *shared, void *output, int count) {
     if (!routed || !shared || !output || count <= 0 ||
         output == routed || output == shared) return false;

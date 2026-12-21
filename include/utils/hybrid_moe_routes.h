@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 // Observe early replays and periodically refresh costs after warmup.
 inline bool SampleHybridMoeReplay(uint64_t replays) {
     return replays < 8 || (replays % 32) == 0;
@@ -164,4 +164,4 @@ private:
     // The eviction policy indexes this by expert ID, including inactive experts.
     std::vector<int> prefillCounts;
 };
-} // namespace fastllm
+} // namespace q4core

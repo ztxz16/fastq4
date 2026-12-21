@@ -1,10 +1,12 @@
 // Group-32 E4M3 activation helpers shared by the low-bit expert caches.
-#include "fastllm.h"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/moe_api.cuh"
+#include "core/tensor.h"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
 namespace {
-using namespace fastllm;
+using namespace q4core;
 __device__ float round_block(float x) {
     float a = fabsf(x);
     #pragma unroll
@@ -52,7 +54,7 @@ bool gate(const Data &x, Data &y, float limit, const float *scale, bool quant) {
     return cudaPeekAtLastError() == cudaSuccess;
 }
 }
-extern "C" bool FastllmCudaDeepSeekV41QuantizeActivation(const Data &x, Data &y) {
+extern "C" bool Q4CudaQuantizeActivationGroup32(const Data &x, Data &y) {
     if (x.dims.empty() || x.dims.back() % 32 || x.dataType != y.dataType || !x.cudaData) return false;
     auto n = x.Count(0);
     if (!n) return true;
@@ -64,16 +66,16 @@ extern "C" bool FastllmCudaDeepSeekV41QuantizeActivation(const Data &x, Data &y)
     else return false;
     return cudaPeekAtLastError() == cudaSuccess;
 }
-extern "C" bool FastllmCudaDeepSeekV41SharedSwiglu(const Data &x, float limit, Data &y) {
+extern "C" bool Q4CudaGroup32SharedSwiglu(const Data &x, float limit, Data &y) {
     return gate(x,y,limit,nullptr,false);
 }
-extern "C" bool FastllmCudaDeepSeekV41SharedSwigluQuantized(const Data &x, float limit, Data &y, const float *scale) {
+extern "C" bool Q4CudaGroup32SharedSwigluQuantized(const Data &x, float limit, Data &y, const float *scale) {
     return gate(x,y,limit,scale,true);
 }
-extern "C" bool FastllmCudaDeepSeekV4PrepareMoeDownInput(const Data &x, Data &y, const float *scale, float limit, bool quant, int block) {
+extern "C" bool Q4CudaPrepareScaledMoeDownInput(const Data &x, Data &y, const float *scale, float limit, bool quant, int block) {
     return (!quant || block == 32) && gate(x,y,limit,scale,quant);
 }
-extern "C" bool FastllmCudaDeepSeekV41BFloat16SwigluQuantized(const void *x, void *y, int rows, int mid, float limit, const float *scale) {
+extern "C" bool Q4CudaGroup32BFloat16SwigluQuantized(const void *x, void *y, int rows, int mid, float limit, const float *scale) {
     if (rows <= 0 || mid <= 0 || mid%32 || !x || !y) return false;
     size_t n = size_t(rows)*mid;
     swiglu<<<(n+255)/256,256>>>((const __nv_bfloat16*)x,(__nv_bfloat16*)y,n,mid,limit,scale,true);

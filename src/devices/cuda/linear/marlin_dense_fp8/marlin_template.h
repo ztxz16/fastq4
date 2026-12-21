@@ -1936,7 +1936,7 @@ __global__ void Marlin(
               const auto *u = reinterpret_cast<const half*>(&up);
 #pragma unroll
               for (int j = 0; j < 8; ++j) {
-                // Match FastllmSwigluKernel(half): round the Linear output
+                // Match Q4SwigluKernel(half): round the Linear output
                 // first, then each FP16 exp/add/div/mul operation.
                 g[j] = __hmul(__hdiv(g[j], __hadd(__float2half(1.0f), hexp(-g[j]))), u[j]);
               }

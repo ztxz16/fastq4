@@ -1,6 +1,7 @@
+#include "core/runtime.h"
 #include "../../../app/memory.h"
 #include "devices/cuda/cudaworkspace.h"
-#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/prefill-workspace.h"
 
 #include <algorithm>
 #include <array>
@@ -12,7 +13,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace fastllm {
+namespace q4core {
 namespace {
 struct WorkspaceOwners {
     std::mutex mutex;
@@ -159,22 +160,22 @@ CudaWorkspace::CudaWorkspace(int device, size_t bytes, size_t minimumBytes)
     if (capacity == 0) throw std::invalid_argument("CUDA workspace must contain at least 256 bytes");
     if (minimumBytes > capacity) throw std::invalid_argument("Invalid CUDA workspace minimum");
     const size_t minimum = minimumBytes ? (minimumBytes + alignment - 1) / alignment * alignment : capacity;
-    const int previous = FastllmCudaGetDevice();
-    FastllmCudaSetDevice(device);
+    const int previous = Q4CudaGetDevice();
+    Q4CudaSetDevice(device);
     if (minimumBytes) {
         for (;;) {
-            const auto result = FastllmCudaTryDirectMalloc(&base, capacity);
-            if (result != FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE) break;
+            const auto result = Q4CudaTryDirectMalloc(&base, capacity);
+            if (result != FASTQ4_CUDA_TRY_MALLOC_CAPACITY_FAILURE) break;
             if (capacity == minimum) {
-                FastllmCudaSetDevice(previous);
+                Q4CudaSetDevice(previous);
                 throw CudaWorkspaceExhausted("Insufficient memory for CUDA workspace");
             }
             capacity = std::max(minimum, capacity / 2 / alignment * alignment);
         }
     } else {
-        base = FastllmCudaDirectMalloc(capacity);
+        base = Q4CudaDirectMalloc(capacity);
     }
-    FastllmCudaSetDevice(previous);
+    Q4CudaSetDevice(previous);
     if (!base) throw std::runtime_error("Cannot allocate CUDA workspace");
     available.emplace(reinterpret_cast<std::uintptr_t>(base), capacity);
 }
@@ -198,22 +199,22 @@ CudaWorkspace::CudaWorkspace(int device, std::vector<Region> regions,
 }
 
 CudaWorkspace::~CudaWorkspace() {
-    const int previous = FastllmCudaGetDevice();
-    FastllmCudaSetDevice(device);
+    const int previous = Q4CudaGetDevice();
+    Q4CudaSetDevice(device);
     for (const auto &item : pending) {
-        FastllmCudaEventSynchronize(item.event);
-        FastllmCudaEventDestroy(item.event);
+        Q4CudaEventSynchronize(item.event);
+        Q4CudaEventDestroy(item.event);
     }
     if (release) {
-        if (GetFastllmEnv().printProfile) std::fprintf(stderr,
-            "[Fastllm] Borrowed workspace cuda:%d: peak %.2f MiB / %.2f MiB.\n",
+        if (GetBackendOptions().printProfile) std::fprintf(stderr,
+            "[fastq4] Borrowed workspace cuda:%d: peak %.2f MiB / %.2f MiB.\n",
             device, peakBytes / 1048576.0, capacity / 1048576.0);
         release();
     } else {
         ForceDeviceSync();
-        FastllmCudaDirectFree(base);
+        Q4CudaDirectFree(base);
     }
-    FastllmCudaSetDevice(previous);
+    Q4CudaSetDevice(previous);
 }
 
 size_t CudaWorkspace::PeakBytes() const {
@@ -242,17 +243,17 @@ void *CudaWorkspace::Allocate(size_t bytes) {
     // keep at most one latest event per producer stream (streams are FIFO),
     // and skip redundant self-stream waits/queries on the calling thread stream.
     void *myTag = CurrentThreadStreamTag();
-    const int myDevice = pending.empty() ? -1 : FastllmCudaGetDevice();
+    const int myDevice = pending.empty() ? -1 : Q4CudaGetDevice();
     size_t pendingCount = 0;
     for (auto item : pending) {
         if (item.threadTag == myTag && item.device == myDevice) {
             pending[pendingCount++] = item;
-        } else if (FastllmCudaEventComplete(item.event)) {
-            FastllmCudaEventDestroy(item.event);
+        } else if (Q4CudaEventComplete(item.event)) {
+            Q4CudaEventDestroy(item.event);
         } else {
             // A later allocation may use a different stream and another slice
             // of this released range. Keep the fence until it completes.
-            FastllmCudaCurrentThreadStreamWaitEvent(item.event);
+            Q4CudaCurrentThreadStreamWaitEvent(item.event);
             pending[pendingCount++] = item;
         }
     }
@@ -280,7 +281,7 @@ void CudaWorkspace::FreeAfterStream(void *pointer, void *stream, bool currentThr
     // An explicit stream may be cudaStreamPerThread on several host threads.
     // The per-thread default stream is distinct on each CUDA device.
     void *tag = currentThread ? CurrentThreadStreamTag() : nullptr;
-    const int producerDevice = currentThread ? FastllmCudaGetDevice() : -1;
+    const int producerDevice = currentThread ? Q4CudaGetDevice() : -1;
     std::lock_guard<std::mutex> guard(mutex);
     FreeLocked(pointer);
     void *event = nullptr;
@@ -291,11 +292,11 @@ void CudaWorkspace::FreeAfterStream(void *pointer, void *stream, bool currentThr
         }
     }
     if (!event) {
-        event = FastllmCudaEventCreate();
+        event = Q4CudaEventCreate();
         pending.push_back({tag, producerDevice, event});
     }
-    if (currentThread) FastllmCudaEventRecordCurrentThread(event);
-    else FastllmCudaEventRecord(event, stream);
+    if (currentThread) Q4CudaEventRecordCurrentThread(event);
+    else Q4CudaEventRecord(event, stream);
 }
 
 void CudaWorkspace::FreeLocked(void *pointer) {
@@ -347,7 +348,7 @@ void *AllocateCudaWorkspace(const std::shared_ptr<CudaWorkspace> &owner, size_t 
         owners.allocations.emplace(pointer, owner);
         workspacePointers.fetch_add(1, std::memory_order_release);
     } else if (reportExhaustion) {
-        fprintf(stderr, "[Fastllm] CUDA arena exhausted: request %.2f MiB, live %.2f MiB, capacity %.2f MiB.\n",
+        fprintf(stderr, "[fastq4] CUDA arena exhausted: request %.2f MiB, live %.2f MiB, capacity %.2f MiB.\n",
                 bytes / 1048576.0, owner->LiveBytes() / 1048576.0, owner->Capacity() / 1048576.0);
     }
     return pointer;
@@ -374,7 +375,7 @@ static bool ReleaseWorkspacePointer(void *pointer, void *stream, bool afterStrea
     }
     if (owner->Borrowed()) owner->FreeAfterStream(pointer, stream, !afterStream);
     else {
-        if (afterStream) FastllmCudaStreamSynchronize(stream);
+        if (afterStream) Q4CudaStreamSynchronize(stream);
         owner->Free(pointer);
     }
     return true;

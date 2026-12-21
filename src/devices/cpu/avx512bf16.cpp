@@ -2,6 +2,7 @@
 // Created by huangyuyang on 5/8/25.
 //
 
+#include "core/environment.h"
 #include <cstdint>
 
 #ifdef __AVX2__
@@ -9,7 +10,7 @@
 #endif
 
 #include "utils.h"
-#include "fastllm.h"
+#include "core/operators.h"
 #include "gguf.h"
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +21,7 @@
 #include <cstring>
 #include <algorithm>
 
-namespace fastllm {
+namespace q4core {
     extern void AddBiasAVX512(float *outputData, float *biasData, int n, int k, int st, int end);
 
 #ifdef __AVX512BF16__
@@ -66,7 +67,7 @@ namespace fastllm {
     }
 #endif
 
-    bool FastllmGemmBFloat16IQ4XS_AVX512BF16(
+    bool Q4GemmBFloat16IQ4XS_AVX512BF16(
             const void *A, long lda, const void *B, long ldb, void *C, long ldc,
             int n, int m, int k, int st, int end) {
 #ifdef __AVX512BF16__
@@ -431,8 +432,8 @@ namespace fastllm {
         // row loop.  Model setup may select four rows, while an explicit value
         // of one provides an independent fallback on another CPU.
         static const int tile = []() {
-            const char *value = std::getenv(
-                "FASTLLM_CPU_FP8_DECODE_ROW_TILE");
+            const char *value = ::q4core::Environment(
+                "FASTQ4_CPU_FP8_DECODE_ROW_TILE");
             if (value == nullptr || value[0] == '\0') {
                 return 1;
             }
@@ -445,8 +446,8 @@ namespace fastllm {
 
     static bool GetFP8SmallBatchEnabled_AVX512BF16() {
         static const bool enabled = []() {
-            const char *value = std::getenv(
-                "FASTLLM_CPU_FP8_SMALL_BATCH");
+            const char *value = ::q4core::Environment(
+                "FASTQ4_CPU_FP8_SMALL_BATCH");
             return value != nullptr && value[0] != '\0' &&
                    std::strcmp(value, "0") != 0 &&
                    std::strcmp(value, "false") != 0 &&
@@ -863,20 +864,20 @@ namespace fastllm {
                 const float *as = activationScaleData + row * blocks + block;
                 const float *bs = weightScaleData + col;
                 float *out = sumData + (size_t)row * columns + col;
-#define FASTLLM_EAGER_FP8_TILE(R) \
+#define FASTQ4_EAGER_FP8_TILE(R) \
                 if (col + 32 <= columns) GemmEagerFP8PackedTile<R, 2>(a, b, as, bs, out, m, blocks, columns, count); \
                 else GemmEagerFP8PackedTile<R, 1>(a, b, as, bs, out, m, blocks, columns, count)
                 switch (std::min(8, n - row)) {
-                    case 8: FASTLLM_EAGER_FP8_TILE(8); break;
-                    case 7: FASTLLM_EAGER_FP8_TILE(7); break;
-                    case 6: FASTLLM_EAGER_FP8_TILE(6); break;
-                    case 5: FASTLLM_EAGER_FP8_TILE(5); break;
-                    case 4: FASTLLM_EAGER_FP8_TILE(4); break;
-                    case 3: FASTLLM_EAGER_FP8_TILE(3); break;
-                    case 2: FASTLLM_EAGER_FP8_TILE(2); break;
-                    case 1: FASTLLM_EAGER_FP8_TILE(1); break;
+                    case 8: FASTQ4_EAGER_FP8_TILE(8); break;
+                    case 7: FASTQ4_EAGER_FP8_TILE(7); break;
+                    case 6: FASTQ4_EAGER_FP8_TILE(6); break;
+                    case 5: FASTQ4_EAGER_FP8_TILE(5); break;
+                    case 4: FASTQ4_EAGER_FP8_TILE(4); break;
+                    case 3: FASTQ4_EAGER_FP8_TILE(3); break;
+                    case 2: FASTQ4_EAGER_FP8_TILE(2); break;
+                    case 1: FASTQ4_EAGER_FP8_TILE(1); break;
                 }
-#undef FASTLLM_EAGER_FP8_TILE
+#undef FASTQ4_EAGER_FP8_TILE
             }
         }
         for (int row = 0; row < n; ++row)
@@ -885,7 +886,7 @@ namespace fastllm {
     }
 #endif
 
-    bool FastllmGemmFP8Block128_AVX512BF16(
+    bool Q4GemmFP8Block128_AVX512BF16(
             const void *A, long lda, const void *B, long ldb, void *C, long ldc,
             int n, int m, int st, int end) {
 #ifdef __AVX512BF16__
@@ -916,18 +917,18 @@ namespace fastllm {
                 std::memcpy(scaleData + r * blocks + block, a + count, sizeof(float));
             }
             uint8_t *c = (uint8_t *)C + (size_t)row * ldc;
-#define FASTLLM_FP8_ROWS(R) case R: GemmEagerFP8Rows<R>(decodedData, scaleData, (const uint8_t *)B, ldb, c, ldc, m, st, end); break
+#define FASTQ4_FP8_ROWS(R) case R: GemmEagerFP8Rows<R>(decodedData, scaleData, (const uint8_t *)B, ldb, c, ldc, m, st, end); break
             switch (rows) {
-                FASTLLM_FP8_ROWS(1);
-                FASTLLM_FP8_ROWS(2);
-                FASTLLM_FP8_ROWS(3);
-                FASTLLM_FP8_ROWS(4);
-                FASTLLM_FP8_ROWS(5);
-                FASTLLM_FP8_ROWS(6);
-                FASTLLM_FP8_ROWS(7);
-                FASTLLM_FP8_ROWS(8);
+                FASTQ4_FP8_ROWS(1);
+                FASTQ4_FP8_ROWS(2);
+                FASTQ4_FP8_ROWS(3);
+                FASTQ4_FP8_ROWS(4);
+                FASTQ4_FP8_ROWS(5);
+                FASTQ4_FP8_ROWS(6);
+                FASTQ4_FP8_ROWS(7);
+                FASTQ4_FP8_ROWS(8);
             }
-#undef FASTLLM_FP8_ROWS
+#undef FASTQ4_FP8_ROWS
         }
         return true;
 #else
@@ -1380,7 +1381,7 @@ namespace fastllm {
         int n, int m, int k, int st, int end, int blockK, int blockM,
         const float *scales, const uint8_t *scaleBytes, int ms
     ) {
-        static const bool reuseTokens = std::getenv("FASTLLM_DSV41_DISABLE_NVFP4_TOKEN_REUSE") == nullptr;
+        static const bool reuseTokens = ::q4core::Environment("FASTQ4_DSV41_DISABLE_NVFP4_TOKEN_REUSE") == nullptr;
         if (n > 1 && blockM == 32 && m % 32 == 0 && reuseTokens) {
             // Multiplying by the magic power of two is exact while finite.
             // Move it to the scale to remove a multiply per token/block, but
@@ -1466,7 +1467,7 @@ namespace fastllm {
 
 #if defined(__AVX512BF16__) && defined(__AVX512BW__) && defined(__AVX512VL__)
     template <int ROWS, bool useLookup, bool PLANAR, bool COMPACT = false>
-    static void FastllmGemmBFloat16NVFP4Block16FullBlocks_AVX512BF16_Run(
+    static void Q4GemmBFloat16NVFP4Block16FullBlocks_AVX512BF16_Run(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
@@ -1535,31 +1536,31 @@ namespace fastllm {
         if (m <= 0 || (m & 31) != 0) return false;
         int row = 0;
         for (; row + 8 <= n; row += 8) {
-            FastllmGemmBFloat16NVFP4Block16FullBlocks_AVX512BF16_Run<8, useLookup, PLANAR, COMPACT>(
+            Q4GemmBFloat16NVFP4Block16FullBlocks_AVX512BF16_Run<8, useLookup, PLANAR, COMPACT>(
                 (const uint8_t*)A + (size_t)row * lda, lda, B, ldb,
                 (uint8_t*)C + (size_t)row * ldc, ldc, m, st, end);
         }
-#define FASTLLM_RUN_NVFP4_BLOCK16_ROWS(ROWS) \
-        FastllmGemmBFloat16NVFP4Block16FullBlocks_AVX512BF16_Run<ROWS, useLookup, PLANAR, COMPACT>( \
+#define FASTQ4_RUN_NVFP4_BLOCK16_ROWS(ROWS) \
+        Q4GemmBFloat16NVFP4Block16FullBlocks_AVX512BF16_Run<ROWS, useLookup, PLANAR, COMPACT>( \
             (const uint8_t*)A + (size_t)row * lda, lda, B, ldb, \
             (uint8_t*)C + (size_t)row * ldc, ldc, m, st, end); \
         break
         switch (n - row) {
-            case 1: FASTLLM_RUN_NVFP4_BLOCK16_ROWS(1);
-            case 2: FASTLLM_RUN_NVFP4_BLOCK16_ROWS(2);
-            case 3: FASTLLM_RUN_NVFP4_BLOCK16_ROWS(3);
-            case 4: FASTLLM_RUN_NVFP4_BLOCK16_ROWS(4);
-            case 5: FASTLLM_RUN_NVFP4_BLOCK16_ROWS(5);
-            case 6: FASTLLM_RUN_NVFP4_BLOCK16_ROWS(6);
-            case 7: FASTLLM_RUN_NVFP4_BLOCK16_ROWS(7);
+            case 1: FASTQ4_RUN_NVFP4_BLOCK16_ROWS(1);
+            case 2: FASTQ4_RUN_NVFP4_BLOCK16_ROWS(2);
+            case 3: FASTQ4_RUN_NVFP4_BLOCK16_ROWS(3);
+            case 4: FASTQ4_RUN_NVFP4_BLOCK16_ROWS(4);
+            case 5: FASTQ4_RUN_NVFP4_BLOCK16_ROWS(5);
+            case 6: FASTQ4_RUN_NVFP4_BLOCK16_ROWS(6);
+            case 7: FASTQ4_RUN_NVFP4_BLOCK16_ROWS(7);
         }
-#undef FASTLLM_RUN_NVFP4_BLOCK16_ROWS
+#undef FASTQ4_RUN_NVFP4_BLOCK16_ROWS
         return true;
     }
 #endif
 
     template <bool useLookup, bool PLANAR = false>
-    static bool FastllmGemmBFloat16NVFP4Block16_AVX512BF16_Run(
+    static bool Q4GemmBFloat16NVFP4Block16_AVX512BF16_Run(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
@@ -1628,35 +1629,35 @@ namespace fastllm {
 #endif
     }
 
-    bool FastllmGemmBFloat16NVFP4Block16_AVX512BF16(
+    bool Q4GemmBFloat16NVFP4Block16_AVX512BF16(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
         int n, int m, int k, int st, int end, bool planar
     ) {
         static const bool useLookup =
-            std::getenv(
-                "FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            ::q4core::Environment(
+                "FASTQ4_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         if (planar) {
-            return useLookup ? FastllmGemmBFloat16NVFP4Block16_AVX512BF16_Run<true, true>(
+            return useLookup ? Q4GemmBFloat16NVFP4Block16_AVX512BF16_Run<true, true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end) :
-                FastllmGemmBFloat16NVFP4Block16_AVX512BF16_Run<false, true>(
+                Q4GemmBFloat16NVFP4Block16_AVX512BF16_Run<false, true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end);
         }
         return useLookup ?
-            FastllmGemmBFloat16NVFP4Block16_AVX512BF16_Run<true>(
+            Q4GemmBFloat16NVFP4Block16_AVX512BF16_Run<true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end) :
-            FastllmGemmBFloat16NVFP4Block16_AVX512BF16_Run<false>(
+            Q4GemmBFloat16NVFP4Block16_AVX512BF16_Run<false>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end);
     }
 
-    bool FastllmGemmBFloat16NVFP4Block16E4M3Packed_AVX512BF16(
+    bool Q4GemmBFloat16NVFP4Block16E4M3Packed_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int k, int st, int end
     ) {
 #if defined(__AVX512BF16__) && defined(__AVX512BW__) && defined(__AVX512VL__)
         static const bool useLookup =
-            std::getenv("FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         return useLookup ? RunNVFP4Block16FullRows_AVX512BF16<true, false, true>(
             A, lda, B, ldb, C, ldc, n, m, st, end) :
             RunNVFP4Block16FullRows_AVX512BF16<false, false, true>(
@@ -1667,7 +1668,7 @@ namespace fastllm {
     }
 
     template <bool useLookup, bool PLANAR = false>
-    static bool FastllmGemmFloat32NVFP4Block16_AVX512BF16_Run(
+    static bool Q4GemmFloat32NVFP4Block16_AVX512BF16_Run(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
@@ -1738,30 +1739,30 @@ namespace fastllm {
 #endif
     }
 
-    bool FastllmGemmFloat32NVFP4Block16_AVX512BF16(
+    bool Q4GemmFloat32NVFP4Block16_AVX512BF16(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
         int n, int m, int k, int st, int end, bool planar
     ) {
         static const bool useLookup =
-            std::getenv(
-                "FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            ::q4core::Environment(
+                "FASTQ4_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         if (planar) {
-            return useLookup ? FastllmGemmFloat32NVFP4Block16_AVX512BF16_Run<true, true>(
+            return useLookup ? Q4GemmFloat32NVFP4Block16_AVX512BF16_Run<true, true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end) :
-                FastllmGemmFloat32NVFP4Block16_AVX512BF16_Run<false, true>(
+                Q4GemmFloat32NVFP4Block16_AVX512BF16_Run<false, true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end);
         }
         return useLookup ?
-            FastllmGemmFloat32NVFP4Block16_AVX512BF16_Run<true>(
+            Q4GemmFloat32NVFP4Block16_AVX512BF16_Run<true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end) :
-            FastllmGemmFloat32NVFP4Block16_AVX512BF16_Run<false>(
+            Q4GemmFloat32NVFP4Block16_AVX512BF16_Run<false>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end);
     }
 
     template <int ROWS, bool useLookup>
-    static bool FastllmGemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run(
+    static bool Q4GemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
@@ -1850,7 +1851,7 @@ namespace fastllm {
     }
 
     template <bool useLookup>
-    static bool FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16_Run(
+    static bool Q4GemmBFloat16NVFP4Block16E8M0_AVX512BF16_Run(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
@@ -1859,25 +1860,25 @@ namespace fastllm {
 #if defined(__AVX512BF16__) && defined(__AVX512BW__) && defined(__AVX512VL__)
         switch (n) {
             case 2:
-                return FastllmGemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<2, useLookup>(
+                return Q4GemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<2, useLookup>(
                     A, lda, B, ldb, C, ldc, m, st, end);
             case 3:
-                return FastllmGemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<3, useLookup>(
+                return Q4GemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<3, useLookup>(
                     A, lda, B, ldb, C, ldc, m, st, end);
             case 4:
-                return FastllmGemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<4, useLookup>(
+                return Q4GemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<4, useLookup>(
                     A, lda, B, ldb, C, ldc, m, st, end);
             case 5:
-                return FastllmGemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<5, useLookup>(
+                return Q4GemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<5, useLookup>(
                     A, lda, B, ldb, C, ldc, m, st, end);
             case 6:
-                return FastllmGemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<6, useLookup>(
+                return Q4GemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<6, useLookup>(
                     A, lda, B, ldb, C, ldc, m, st, end);
             case 7:
-                return FastllmGemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<7, useLookup>(
+                return Q4GemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<7, useLookup>(
                     A, lda, B, ldb, C, ldc, m, st, end);
             case 8:
-                return FastllmGemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<8, useLookup>(
+                return Q4GemmBFloat16NVFP4Block16E8M0MultiRow_AVX512BF16_Run<8, useLookup>(
                     A, lda, B, ldb, C, ldc, m, st, end);
             default:
                 break;
@@ -1934,20 +1935,20 @@ namespace fastllm {
 #endif
     }
 
-    bool FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16(
+    bool Q4GemmBFloat16NVFP4Block16E8M0_AVX512BF16(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
         int n, int m, int k, int st, int end
     ) {
         static const bool useLookup =
-            std::getenv(
-                "FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            ::q4core::Environment(
+                "FASTQ4_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         return useLookup ?
-            FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16_Run<
+            Q4GemmBFloat16NVFP4Block16E8M0_AVX512BF16_Run<
                 true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end) :
-            FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16_Run<
+            Q4GemmBFloat16NVFP4Block16E8M0_AVX512BF16_Run<
                 false>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end);
     }
@@ -1955,7 +1956,7 @@ namespace fastllm {
     template <int ROWS, bool useLookup, bool fullBlocks = false,
               bool useScaleLookup = false,
               bool allScalesFuseMagic = false>
-    static bool FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run(
+    static bool Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
@@ -2048,7 +2049,7 @@ namespace fastllm {
 #endif
     }
 
-    bool FastllmGemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
+    bool Q4GemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
@@ -2062,59 +2063,59 @@ namespace fastllm {
         // single-row GEMV.  Multi-row kernels reuse each decoded weight and
         // did not benefit consistently, so keep their smaller generic body.
         if (n == 1 && useScaleLookup && allScalesFuseMagic) {
-            return FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<
+            return Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<
                 1, true, true, true, true>(
                 A, lda, B, ldb, C, ldc, m, st, end);
         }
-#define FASTLLM_RUN_NVFP4_BLOCK32_FULL(ROWS) \
+#define FASTQ4_RUN_NVFP4_BLOCK32_FULL(ROWS) \
         if (useScaleLookup) { \
-            return FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run< \
+            return Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run< \
                 ROWS, true, true, true>( \
                 A, lda, B, ldb, C, ldc, m, st, end); \
         } \
-        return FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run< \
+        return Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run< \
             ROWS, true, true, false>( \
             A, lda, B, ldb, C, ldc, m, st, end)
         switch (n) {
-            case 1: FASTLLM_RUN_NVFP4_BLOCK32_FULL(1);
-            case 2: FASTLLM_RUN_NVFP4_BLOCK32_FULL(2);
-            case 3: FASTLLM_RUN_NVFP4_BLOCK32_FULL(3);
-            case 4: FASTLLM_RUN_NVFP4_BLOCK32_FULL(4);
-            case 5: FASTLLM_RUN_NVFP4_BLOCK32_FULL(5);
-            case 6: FASTLLM_RUN_NVFP4_BLOCK32_FULL(6);
-            case 7: FASTLLM_RUN_NVFP4_BLOCK32_FULL(7);
-            case 8: FASTLLM_RUN_NVFP4_BLOCK32_FULL(8);
+            case 1: FASTQ4_RUN_NVFP4_BLOCK32_FULL(1);
+            case 2: FASTQ4_RUN_NVFP4_BLOCK32_FULL(2);
+            case 3: FASTQ4_RUN_NVFP4_BLOCK32_FULL(3);
+            case 4: FASTQ4_RUN_NVFP4_BLOCK32_FULL(4);
+            case 5: FASTQ4_RUN_NVFP4_BLOCK32_FULL(5);
+            case 6: FASTQ4_RUN_NVFP4_BLOCK32_FULL(6);
+            case 7: FASTQ4_RUN_NVFP4_BLOCK32_FULL(7);
+            case 8: FASTQ4_RUN_NVFP4_BLOCK32_FULL(8);
             default: break;
         }
-#undef FASTLLM_RUN_NVFP4_BLOCK32_FULL
+#undef FASTQ4_RUN_NVFP4_BLOCK32_FULL
         (void)k;
         return false;
     }
 
-    bool FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16(
+    bool Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
         int n, int m, int k, int st, int end
     ) {
-#define FASTLLM_RUN_NVFP4_BLOCK32(ROWS) \
-        return FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<ROWS, true>( \
+#define FASTQ4_RUN_NVFP4_BLOCK32(ROWS) \
+        return Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<ROWS, true>( \
                 A, lda, B, ldb, C, ldc, m, st, end)
         switch (n) {
-            case 1: FASTLLM_RUN_NVFP4_BLOCK32(1);
-            case 2: FASTLLM_RUN_NVFP4_BLOCK32(2);
-            case 3: FASTLLM_RUN_NVFP4_BLOCK32(3);
-            case 4: FASTLLM_RUN_NVFP4_BLOCK32(4);
-            case 5: FASTLLM_RUN_NVFP4_BLOCK32(5);
-            case 6: FASTLLM_RUN_NVFP4_BLOCK32(6);
-            case 7: FASTLLM_RUN_NVFP4_BLOCK32(7);
-            case 8: FASTLLM_RUN_NVFP4_BLOCK32(8);
+            case 1: FASTQ4_RUN_NVFP4_BLOCK32(1);
+            case 2: FASTQ4_RUN_NVFP4_BLOCK32(2);
+            case 3: FASTQ4_RUN_NVFP4_BLOCK32(3);
+            case 4: FASTQ4_RUN_NVFP4_BLOCK32(4);
+            case 5: FASTQ4_RUN_NVFP4_BLOCK32(5);
+            case 6: FASTQ4_RUN_NVFP4_BLOCK32(6);
+            case 7: FASTQ4_RUN_NVFP4_BLOCK32(7);
+            case 8: FASTQ4_RUN_NVFP4_BLOCK32(8);
             default: break;
         }
-#undef FASTLLM_RUN_NVFP4_BLOCK32
+#undef FASTQ4_RUN_NVFP4_BLOCK32
         for (int row = 0; row < n; row++) {
             bool ok =
-                FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<1, true>(
+                Q4GemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<1, true>(
                     (const uint8_t*)A + (size_t)row * lda, lda,
                     B, ldb, (uint8_t*)C + (size_t)row * ldc, ldc,
                     m, st, end);
@@ -2127,7 +2128,7 @@ namespace fastllm {
     }
 
     template <bool useLookup>
-    static bool FastllmGemmFloat32NVFP4Block16E8M0_AVX512BF16_Run(
+    static bool Q4GemmFloat32NVFP4Block16E8M0_AVX512BF16_Run(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
@@ -2190,20 +2191,20 @@ namespace fastllm {
 #endif
     }
 
-    bool FastllmGemmFloat32NVFP4Block16E8M0_AVX512BF16(
+    bool Q4GemmFloat32NVFP4Block16E8M0_AVX512BF16(
         const void *A, long lda,
         const void *B, long ldb,
         void *C, long ldc,
         int n, int m, int k, int st, int end
     ) {
         static const bool useLookup =
-            std::getenv(
-                "FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            ::q4core::Environment(
+                "FASTQ4_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         return useLookup ?
-            FastllmGemmFloat32NVFP4Block16E8M0_AVX512BF16_Run<
+            Q4GemmFloat32NVFP4Block16E8M0_AVX512BF16_Run<
                 true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end) :
-            FastllmGemmFloat32NVFP4Block16E8M0_AVX512BF16_Run<
+            Q4GemmFloat32NVFP4Block16E8M0_AVX512BF16_Run<
                 false>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end);
     }
@@ -2217,7 +2218,7 @@ namespace fastllm {
             return false;
         }
         static const bool useLookup =
-            std::getenv("FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         if (useLookup) {
             return LinearBFloat16NVFP4_AVX512BF16_Run<true>(
                 inputData, weightData, biasData, outputData,
@@ -2288,7 +2289,7 @@ namespace fastllm {
             return false;
         }
         static const bool useLookup =
-            std::getenv("FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         if (useLookup) {
             return LinearBFloat16NVFP4_AVX512BF16_Run<true>(
                 inputData, weightData, biasData, outputData,

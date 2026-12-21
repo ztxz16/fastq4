@@ -1,10 +1,10 @@
-#ifndef FASTLLM_EXL3_H
-#define FASTLLM_EXL3_H
+#ifndef FASTQ4_EXL3_H
+#define FASTQ4_EXL3_H
 
-#include "fastllm.h"
+#include "core/operators.h"
 #include <functional>
 
-namespace fastllm {
+namespace q4core {
 // An EXL3 part stores the original trellis followed by FP16 input and output
 // scales. Logical weights are [outputs, inputs]. blockK = twice the bit rate;
 // blockM = number of equal-sized, independently rotated output projections.
@@ -44,21 +44,21 @@ void Exl3MoeCPUExperts(const float *input, float *output, int rows, Data **weigh
     int topk, float limit, const std::function<void()> &submitGpu = {});
 }
 
-void FastllmCudaRestoreExl3Weight(const fastllm::Data &weight, void *destination, void *stream = nullptr);
-bool FastllmCudaExl3Grouped(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output);
-void FastllmCudaReleaseExl3(const fastllm::Data *owner);
-bool FastllmCudaExl3Moe(const fastllm::Data &input, fastllm::Data &output,
-    const fastllm::Data &index, const fastllm::Data &score, fastllm::Data **weights, int count, float limit);
-bool FastllmCudaExl3LinearShared(const fastllm::Data &input, fastllm::Data *const *weights,
-                               fastllm::Data *const *outputs, int count);
-bool FastllmCudaExl3Linear(const fastllm::Data &input, fastllm::Data &weight,
-                          const fastllm::Data &bias, fastllm::Data &output);
+void Q4CudaRestoreExl3Weight(const q4core::Data &weight, void *destination, void *stream = nullptr);
+bool Q4CudaExl3Grouped(const q4core::Data &input, const q4core::Data &weight, q4core::Data &output);
+void Q4CudaReleaseExl3(const q4core::Data *owner);
+bool Q4CudaExl3Moe(const q4core::Data &input, q4core::Data &output,
+    const q4core::Data &index, const q4core::Data &score, q4core::Data **weights, int count, float limit);
+bool Q4CudaExl3LinearShared(const q4core::Data &input, q4core::Data *const *weights,
+                               q4core::Data *const *outputs, int count);
+bool Q4CudaExl3Linear(const q4core::Data &input, q4core::Data &weight,
+                          const q4core::Data &bias, q4core::Data &output);
 // Opaque cache records retain the original trellis and scale bytes. Inactive
 // route slots are -1; each output row is the weighted result of that route.
 // Two bounded workspaces isolate parallel resident/staged graph branches.
 // Optional routeMap maps compact selected slots to original row/top-k routes;
 // preserveMissing leaves outputs belonging to another launch untouched.
-bool FastllmCudaExl3Cache(const fastllm::Data &input, const uint8_t *records,
+bool Q4CudaExl3Cache(const q4core::Data &input, const uint8_t *records,
     const int32_t *slots, const uint64_t *offsets, size_t stride, size_t downOffset,
     int inter, int gateBits, int downBits, const float *scores, int topk,
     float limit, float *perExpert, int workspace = 0,

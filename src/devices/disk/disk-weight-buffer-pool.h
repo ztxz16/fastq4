@@ -8,7 +8,7 @@
 #include <mutex>
 #include <sys/mman.h>
 
-namespace fastllm {
+namespace q4core {
 struct DiskWeightMappingCounters {
     inline static std::atomic<uint64_t> maps{0}, unmaps{0};
 };
@@ -130,4 +130,4 @@ public:
         s.cpuBufferMunmaps = DiskWeightMappingCounters::unmaps.load(std::memory_order_relaxed);
     }
 };
-} // namespace fastllm
+} // namespace q4core

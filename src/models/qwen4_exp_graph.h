@@ -2,9 +2,9 @@
 #include <algorithm>
 #include "qwen4_exp.h"
 #include "utils/hybrid_moe.h"
-#include "devices/cuda/fastllm-splitk-workspace.h"
+#include "devices/cuda/splitk-workspace.h"
 #include "devices/cuda/host-nvfp4-graph.h"
-namespace fastllm {
+namespace q4core {
     // Attention work depends on the live context, never the full reserved KV
     // arena. Coarse geometric widths bound recaptures and temporary memory.
     inline int Qwen4DenseGraphWidth(int length, int sparseLimit) {
@@ -24,7 +24,7 @@ namespace fastllm {
             void *exec = nullptr;
             std::vector<void*> reservedPointers;
             std::vector<size_t> allocationRequests;
-            FastllmCudaSplitKGraphCounters splitKCounters;
+            Q4CudaSplitKGraphCounters splitKCounters;
         };
 
         std::mutex mutex;
@@ -120,4 +120,4 @@ namespace fastllm {
         void RunHybridDenseBody(int layer);
         void RunHybridFinalBody();
     };
-} // namespace fastllm
+} // namespace q4core

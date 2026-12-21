@@ -1,22 +1,22 @@
-#include "utils/qwen38_hybrid.h"
+#include "utils/qwen4_forward_scope.h"
 #pragma once
 #include "qwen4_exp.h"
 #include "utils/hybrid_moe.h"
 #include "utils/hybrid_parallel.h"
-namespace fastllm {
+namespace q4core {
     struct Qwen4ExpModel::HybridTpState {
         bool hostMoe = false;
         bool hybridEp = false;
         std::vector<bool> hostMoeLayers;
         std::vector<std::vector<std::vector<Data *>>> hybridEpWeights;
         std::vector<std::vector<int>> workerCpus;
-        std::shared_ptr<FastllmCudaMoeExpertParallel> expertParallel;
+        std::shared_ptr<Q4CudaMoeExpertParallel> expertParallel;
         void Init(Qwen4ExpModel &model, const std::vector<int> &devices);
         void BindWorker(int rank);
     };
 
     struct Qwen4ExpModel::HybridExecutionScope {
-        Qwen38ForwardScope qwenDispatch;
+        Qwen4ForwardScope qwenDispatch;
         HybridMoeDecodeStep decodeStep;
         HybridMoeDecodeGroup deviceSteps;
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM) && defined(__linux__)
@@ -26,4 +26,4 @@ namespace fastllm {
                              bool mtpIteration = false, bool targetVerifier = false);
         ~HybridExecutionScope();
     };
-} // namespace fastllm
+} // namespace q4core

@@ -1,7 +1,8 @@
+#include "devices/cuda/gdn_api.cuh"
 #include "qwen4_replay_internal.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 
-namespace fastllm {
+namespace q4core {
 
 const FastQ4Replay::Draft &FastQ4Replay::runDraft(int start, const int *tokens, int n, const void *features) {
     bool full = n > 1 || drafts == 1;
@@ -115,7 +116,7 @@ FastQ4Replay::Verification &FastQ4Replay::runVerification(int n, const int *prom
 }
 
 void FastQ4Replay::commitVerification(Verification &b, int rows, int evaluated) {
-    FastllmCudaQwen4LaunchLinearUpdates(b.updates, rows, nullptr, 0);
+    Q4CudaQwen4LaunchLinearUpdates(b.updates, rows, nullptr, 0);
     // Complete QSA groups have already been published by verification.
     if (rows < evaluated && !fastq4::repairVerifyTail(b.layout, position, rows))
         fail("verification tail repair");
@@ -158,4 +159,4 @@ int FastQ4Replay::verify(int *out, int n) {
     return committed ? committed : -1;
 }
 
-} // namespace fastllm
+} // namespace q4core

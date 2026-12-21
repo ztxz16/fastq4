@@ -3,9 +3,10 @@
 // prefill kernels for Qwen4 shared MoE branch and GDN a/b gate projections.
 #include "devices/cuda/qwen4-w8a16-prefill-sm120.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/fastllm-cuda-device-scope.h"
-#include "devices/cuda/fastllm-cuda-activation.cuh"
-#include "fastllm-cuda.cuh"
+#include "devices/cuda/cuda-device-scope.h"
+#include "devices/cuda/cuda-activation.cuh"
+#include "cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -13,7 +14,7 @@
 #include <map>
 #include <mutex>
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 namespace {
 
 struct W8A16BlockScales {
@@ -492,8 +493,8 @@ void GdnProjAbTmaKernel(
                         const int row = m0 + (wm * AM + m) * 16 + (lane >> 2) + h * 8;
                         if (row < M) {
                             const float2 a = __half22float2(__floats2half2_rn(acc[m][n][2 * h], acc[m][n][2 * h + 1]));
-                            const half d0 = __float2half(negExp[n][0] * FastllmSoftplus(a.x + dtb[n][0]));
-                            const half d1 = __float2half(negExp[n][1] * FastllmSoftplus(a.y + dtb[n][1]));
+                            const half d0 = __float2half(negExp[n][0] * Q4Softplus(a.x + dtb[n][0]));
+                            const half d1 = __float2half(negExp[n][1] * Q4Softplus(a.y + dtb[n][1]));
                             *reinterpret_cast<half2 *>(dst + size_t(row) * 32 + col) = __halves2half2(d0, d1);
                         }
                     }
@@ -561,7 +562,7 @@ bool LoadBlockScales(const Data &w, int outRows, int inCols, W8A16BlockScales &t
     const size_t count = size_t((outRows + 127) / 128) * size_t(inCols / 128);
     if (w.dataType != FP8_E4M3 || w.blockM != 128 ||
         (outRows > 128 ? w.blockK != 128 : (w.blockK != 128 && w.blockK != outRows)) ||
-        w.IsRepacked || FastllmCudaHasFp8MarlinLayout(w) ||
+        w.IsRepacked || Q4CudaHasFp8MarlinLayout(w) ||
         w.scales.size() != count || int(count) > maxCount) return false;
     for (size_t i = 0; i < count; ++i) {
         if (!std::isfinite(w.scales[i]) || w.scales[i] < 0.f) return false;
@@ -579,9 +580,9 @@ inline bool SharesStorage(const Data &a, const Data &b) {
 
 bool TrySm120Fp8SharedExpert(const Data &activation, const Data &gateUp, const Data &down,
                              const Data &gate, Data &scalarOut, Data &out, bool fuseGateToF32) {
-    if (FastllmCudaRuntimeArch() != 120 || (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
+    if (Q4CudaRuntimeArch() != 120 || (!q4core::FastQ4FixedPrefillCapture() && Q4CudaGraphIsCapturingFast())) return false;
     const auto &devices = activation.dataDeviceIds;
-    if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
+    if (devices.size() != 1 || devices.front() != Q4CudaGetDevice() ||
         activation.dataType != FLOAT16 || activation.dims.size() != 2 || !DenseOn(activation, devices)) return false;
     const int dev = devices.front();
     if (dev < 0 || dev >= 64) return false;
@@ -643,10 +644,10 @@ bool TrySm120Fp8GdnProjAb(const Data &input, const Data &betaWeight, const Data 
                           Data &betaOut, Data &alphaOut,
                           const Data *aLog, const Data *dtBias, bool *fusedGatesDone) {
     if (fusedGatesDone) *fusedGatesDone = false;
-    if (FastllmCudaRuntimeArch() != 120 ||
-        (FastllmCudaGraphIsCapturingFast() && !FastllmCudaGraphMemoryPoolActive())) return false;
+    if (Q4CudaRuntimeArch() != 120 ||
+        (Q4CudaGraphIsCapturingFast() && !Q4CudaGraphMemoryPoolActive())) return false;
     const auto &devices = input.dataDeviceIds;
-    if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
+    if (devices.size() != 1 || devices.front() != Q4CudaGetDevice() ||
         input.dataType != FLOAT16 || input.dims.size() < 2 || !DenseOn(input, devices)) return false;
     const int dev = devices.front();
     if (dev < 0 || dev >= 64) return false;
@@ -702,4 +703,4 @@ bool TrySm120Fp8GdnProjAb(const Data &input, const Data &betaWeight, const Data 
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-} // namespace fastllm::qwen4
+} // namespace q4core::qwen4

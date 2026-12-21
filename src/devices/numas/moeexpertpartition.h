@@ -1,5 +1,5 @@
-#ifndef FASTLLM_MOE_EXPERT_PARTITION_H
-#define FASTLLM_MOE_EXPERT_PARTITION_H
+#ifndef FASTQ4_MOE_EXPERT_PARTITION_H
+#define FASTQ4_MOE_EXPERT_PARTITION_H
 
 #include <algorithm>
 #include <functional>
@@ -7,7 +7,7 @@
 #include <set>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 namespace detail {
 
 struct MoeExpertCost {
@@ -53,6 +53,6 @@ inline int SelectMoeExpertLimit(const std::vector<MoeExpertCost> &experts,
 }
 
 } // namespace detail
-} // namespace fastllm
+} // namespace q4core
 
 #endif

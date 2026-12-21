@@ -1,8 +1,8 @@
 // A graph leases resident records for its PP stage or TP cache owners. CPU
 // misses may read/compute beside GPU hits, but submit CUDA only after retirement.
-#include "devices/cuda/fastllm-cuda-disk-v41-graph.h"
-#include "devices/multicuda/fastllm-multicuda.cuh"
-namespace fastllm {
+#include "devices/cuda/cuda-disk-v41-graph.h"
+#include "devices/multicuda/multicuda.cuh"
+namespace q4core {
 // Reuse disk's compact CPU kernel, including BF16 and block-32 FP8 boundaries.
 static void DiskGraphNativeCpu(const std::vector<float> &input, std::vector<float> &output,
                                const std::vector<Data *> &table, const std::vector<int32_t> &indices,
@@ -41,7 +41,7 @@ static void DiskGraphNativeCpu(const std::vector<float> &input, std::vector<floa
         using CpuMergeMOE::Run;
     };
     Cpu op;
-    op.Run("MergeMOE", data, {{"swigluLimit", limit}, {"sharedScale", 0.f}}, params);
+    op.Run(Op::MergeMOE, data, {{"swigluLimit", limit}, {"sharedScale", 0.f}}, params);
     for (size_t i = 0; i < output.size(); ++i)
         output[i] = BFloat16BitsToFloat32(reinterpret_cast<uint16_t *>(y.cpuData)[i]);
 }
@@ -60,7 +60,7 @@ static bool DiskGraphNativePair(const Data &gate, const Data &down) {
 struct DiskMoeV41Graph::Impl {
     struct Layer {
         std::vector<Data *> weights;
-        std::unique_ptr<FastllmCudaDiskV41Graph> gpu;
+        std::unique_ptr<Q4CudaDiskV41Graph> gpu;
         int rows, hidden, topk, device;
         float limit;
         const Data *candidate = nullptr;
@@ -95,7 +95,7 @@ struct DiskMoeV41Graph::Impl {
         };
         std::map<int, std::vector<int>> grouped;
         for (int r = 0; r < l.rows * l.topk; ++r) {
-            AssertInFastLLM(request.ids[r] >= 0 && request.ids[r] < int(l.weights.size() / 2 - 1),
+            Q4Check(request.ids[r] >= 0 && request.ids[r] < int(l.weights.size() / 2 - 1),
                             "Disk graph invalid route");
             grouped[request.ids[r]].push_back(r);
         }
@@ -193,7 +193,7 @@ struct DiskMoeV41Graph::Impl {
                                                  ids.data(), scores.data(), ids.size(), l.limit)
                      : HostMoeCanonicalV41Batch(input.data(), output.data(), ids.size(), table.data(),
                                                 table.size(), ids.data(), scores.data(), l.limit));
-            AssertInFastLLM(ok, "Disk graph canonical V4.1 CPU computation rejected");
+            Q4Check(ok, "Disk graph canonical V4.1 CPU computation rejected");
             for (size_t i = 0; i < destinations.size(); ++i)
                 memcpy(request.output + size_t(destinations[i]) * l.hidden, output.data() + i * l.hidden,
                        l.hidden * 4);
@@ -228,7 +228,7 @@ struct DiskMoeV41Graph::Impl {
                 lease = cache.Lock();
                 for (auto &l : layers) {
                     const int device = l.device;
-                    FastllmCudaSetDevice(device);
+                    Q4CudaSetDevice(device);
                     l.candidate = nullptr;
                     auto request = l.gpu->Request();
                     for (size_t e = 0; e < l.weights.size() / 2 - 1; ++e) {
@@ -236,8 +236,8 @@ struct DiskMoeV41Graph::Impl {
                         if (gpu && l.weights[2]->dataType == NVFP4) {
                             // Prefill may have repacked a resident record. Restore
                             // it before leasing addresses, never while GPU waits.
-                            FastllmCudaSetDiskMxfp4MarlinLayout(*gpu->gate, false);
-                            FastllmCudaSetDiskMxfp4MarlinLayout(*gpu->down, false);
+                            Q4CudaSetDiskMxfp4MarlinLayout(*gpu->gate, false);
+                            Q4CudaSetDiskMxfp4MarlinLayout(*gpu->down, false);
                         }
                         if (l.weights[2]->dataType == FP8_E4M3) {
                             const bool ready = gpu && gpu->restoreFp8 && gpu->interleavedGate;
@@ -285,7 +285,7 @@ struct DiskMoeV41Graph::Impl {
                     for (auto &l : layers)
                         if (l.candidate) {
                             const int device = l.device;
-                            FastllmCudaSetDevice(device);
+                            Q4CudaSetDevice(device);
                             auto &entry = cache.entries.at(l.candidate);
                             if (!entry.cpu || entry.Cuda(device))
                                 continue;
@@ -302,11 +302,11 @@ struct DiskMoeV41Graph::Impl {
                             auto candidate = native ? DiskCudaExpert(*entry.cpu, MoeGateSwiglu, false,
                                                                      l.weights[2]->dataType == FP8_E4M3)
                                                     : cache.TakeCpu(entry);
-                            AssertInFastLLM(bool(candidate), "Disk graph cache conversion rejected");
+                            Q4Check(bool(candidate), "Disk graph cache conversion rejected");
                             bool uploaded = false;
                             cache.retiredCpuBytes +=
                                 UploadDiskExpert(*candidate, device, uploaded, std::move(recycled), &entry);
-                            FastllmCudaSyncCurrentThreadStream();
+                            Q4CudaSyncCurrentThreadStream();
                             if (uploaded || !native)
                                 cache.FinishPromotion(entry, candidate, device, uploaded);
                         }
@@ -367,14 +367,14 @@ void *DiskMoeV41Graph::Add(const Data &input, const Data &index, const Data &sco
     if (!SupportsDiskMoeGraph(weights, input.dataType == FLOAT32) || weights[0] || weights[1] ||
         impl->worker.joinable())
         return nullptr;
-    auto gpu = FastllmCudaDiskV41Graph::Create(
+    auto gpu = Q4CudaDiskV41Graph::Create(
         input, index, score, output, weights[2]->dataType, weights[2]->ggmlType, weights[3]->ggmlType,
         weights[3]->dims[1], weights.size() / 2 - 1, weights[2]->GetBytes(),
         weights[2]->GetBytes() + weights[3]->GetBytes(), limit);
     if (!gpu)
         return nullptr;
     void *graph = gpu->Graph();
-    impl->layers.push_back({weights, std::move(gpu), input.dims[0], input.dims[1], index.dims[1], FastllmCudaGetDevice(), limit});
+    impl->layers.push_back({weights, std::move(gpu), input.dims[0], input.dims[1], index.dims[1], Q4CudaGetDevice(), limit});
     return graph;
 }
 bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {
@@ -386,7 +386,7 @@ bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {
     bool prepared = false;
     {
         std::unique_lock<std::mutex> lock(s.mutex);
-        AssertInFastLLM(!s.pending, "Disk graph already in flight");
+        Q4Check(!s.pending, "Disk graph already in flight");
         for (auto &l : s.layers)
             l.gpu->Reset();
         s.error = nullptr;
@@ -409,15 +409,15 @@ bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {
         failure = std::current_exception();
     }
     if (prepared) {
-        s.cancel = !ok || bool(failure) || FastllmCudaGetThreadError();
+        s.cancel = !ok || bool(failure) || Q4CudaGetThreadError();
         try {
             // Drain even a failed callback: it may already have launched the
             // graph. The worker keeps cache records leased until this returns.
             std::set<int> devices;
             for (const auto &layer : s.layers) devices.insert(layer.device);
-            if (devices.size() == 1 && *devices.begin() == FastllmCudaGetDevice())
-                FastllmCudaSyncCurrentThreadStream();
-            else for (int device : devices) FastllmCudaSyncDevice(device);
+            if (devices.size() == 1 && *devices.begin() == Q4CudaGetDevice())
+                Q4CudaSyncCurrentThreadStream();
+            else for (int device : devices) Q4CudaSyncDevice(device);
         } catch (...) {
             if (!failure)
                 failure = std::current_exception();
@@ -425,7 +425,7 @@ bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {
     }
     {
         std::unique_lock<std::mutex> lock(s.mutex);
-        s.cancel = !ok || bool(failure) || FastllmCudaGetThreadError();
+        s.cancel = !ok || bool(failure) || Q4CudaGetThreadError();
         s.retired = true;
         s.wake.notify_all();
         s.changed.wait(lock, [&] { return s.finished; });
@@ -434,6 +434,6 @@ bool DiskMoeV41Graph::Launch(const std::function<bool()> &launch) {
     }
     if (failure)
         std::rethrow_exception(failure);
-    return ok && !FastllmCudaGetThreadError();
+    return ok && !Q4CudaGetThreadError();
 }
-} // namespace fastllm
+} // namespace q4core

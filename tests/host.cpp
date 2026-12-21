@@ -1,6 +1,8 @@
+#include "core/runtime.h"
 #include "deny.h"
-#include "fastllm.h"
-#include "fastllm-cuda.cuh"
+#include "core/environment.h"
+#include "core/operators.h"
+#include "cuda_common.cuh"
 #include "cudaworkspace.h"
 #include "qwen4_exp.h"
 #include "../app/engine.h"
@@ -11,7 +13,7 @@
 #include <random>
 #include <stdexcept>
 
-using namespace fastllm;
+using namespace q4core;
 namespace fastq4 {
 void configureExpertPlacement(const Plan &, const std::map<std::string,int> &, const std::string &);
 }
@@ -41,7 +43,7 @@ static void testPlacement() {
             plan.moe = "numa";
             fastq4::configureExpertPlacement(plan, pipeline, tp);
             Qwen4ExpModel model;
-            model.basellm::InitParams();
+            model.ModelRuntime::InitParams();
             model.block_cnt = 40;
             for (int i = 0; i < 40; ++i) {
                 const bool host = tail < 0 || i >= 40 - tail;
@@ -52,14 +54,25 @@ static void testPlacement() {
     fastq4::configureExpertPlacement(fastq4::Plan(), pipeline, "");
 }
 int main() {
-    dies("FastllmCudaMalloc", []{sink = FastllmCudaMalloc(1);});
-    dies("FastllmCudaDirectMalloc", []{sink = FastllmCudaDirectMalloc(1);});
-    dies("FastllmCudaTryMalloc", []{void *p; FastllmCudaTryMalloc(&p,1);});
-    dies("FastllmCudaTryDirectMalloc", []{void *p; FastllmCudaTryDirectMalloc(&p,1);});
-    dies("FastllmCudaTryMallocBigBuffers", []{FastllmCudaTryMallocBigBuffers(1,1);});
-    dies("FastllmCudaMallocBigBuffer", []{FastllmCudaMallocBigBuffer(1);});
-    dies("pinned workspace", []{sink = FastllmCudaTryHostMalloc(1);});
-    dies("pinned workspace", []{sink = FastllmCudaHostMalloc(1);});
+    const char *key = "FASTQ4_TEST_BACKEND_KEY";
+    unsetenv(key);
+    setenv("FASTLLM_TEST_BACKEND_KEY", "legacy", 1);
+    assert(std::strcmp(Environment(key), "legacy") == 0);
+    setenv(key, "", 1);
+    assert(std::strcmp(Environment(key), "") == 0);
+    setenv(key, "native", 1);
+    assert(std::strcmp(Environment(key), "native") == 0);
+    unsetenv(key);
+    unsetenv("FASTLLM_TEST_BACKEND_KEY");
+    assert(Environment(key) == nullptr);
+    dies("Q4CudaMalloc", []{sink = Q4CudaMalloc(1);});
+    dies("Q4CudaDirectMalloc", []{sink = Q4CudaDirectMalloc(1);});
+    dies("Q4CudaTryMalloc", []{void *p; Q4CudaTryMalloc(&p,1);});
+    dies("Q4CudaTryDirectMalloc", []{void *p; Q4CudaTryDirectMalloc(&p,1);});
+    dies("Q4CudaTryMallocBigBuffers", []{Q4CudaTryMallocBigBuffers(1,1);});
+    dies("Q4CudaMallocBigBuffer", []{Q4CudaMallocBigBuffer(1);});
+    dies("pinned workspace", []{sink = Q4CudaTryHostMalloc(1);});
+    dies("pinned workspace", []{sink = Q4CudaHostMalloc(1);});
     // A valid borrowed region would satisfy this call with no cudaMalloc.
     // Exit without a CUDA teardown, as this test also runs on CPU-only hosts.
     alignas(256) static unsigned char backing[4096];

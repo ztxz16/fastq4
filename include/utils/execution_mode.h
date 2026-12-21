@@ -1,5 +1,5 @@
-#ifndef FASTLLM_EXECUTION_MODE_H
-#define FASTLLM_EXECUTION_MODE_H
+#ifndef FASTQ4_EXECUTION_MODE_H
+#define FASTQ4_EXECUTION_MODE_H
 
 #include <algorithm>
 #include <cctype>
@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 // Process-wide selector, resolved once per model against its effective devices.
 // Models opt in explicitly; this header does not change other architectures.
 enum class ExecutionMode { Gpu, Hybrid, Cpu };
@@ -41,7 +41,7 @@ inline ExecutionMode ResolveExecutionMode(const char *requested,
                                           const std::vector<std::string> &devices) {
     const std::string value = NormalizeExecutionMode(requested ? requested : "auto");
     if (value != "auto" && value != "gpu" && value != "hybrid" && value != "cpu") {
-        throw std::invalid_argument("FASTLLM_EXECUTION_MODE must be auto, gpu, hybrid or cpu (got '" + value + "').");
+        throw std::invalid_argument("FASTQ4_EXECUTION_MODE must be auto, gpu, hybrid or cpu (got '" + value + "').");
     }
     if (devices.empty()) throw std::invalid_argument("Execution mode needs effective device placements.");
     bool gpu = false, host = false;
@@ -55,10 +55,10 @@ inline ExecutionMode ResolveExecutionMode(const char *requested,
     }
     const auto detected = gpu ? (host ? ExecutionMode::Hybrid : ExecutionMode::Gpu) : ExecutionMode::Cpu;
     if (value != "auto" && value != ExecutionModeName(detected)) {
-        throw std::invalid_argument("FASTLLM_EXECUTION_MODE=" + value +
+        throw std::invalid_argument("FASTQ4_EXECUTION_MODE=" + value +
             " conflicts with effective device placement (" + ExecutionModeName(detected) + ").");
     }
     return detected;
 }
-} // namespace fastllm
+} // namespace q4core
 #endif

@@ -5,13 +5,13 @@
 #include <cstdint>
 #include <algorithm>
 
-#include "fastllm.h"
+#include "core/operators.h"
 #include "utils/utils.h"
 #ifdef __AVX2__
 #include "immintrin.h"
 #endif
 
-namespace fastllm {
+namespace q4core {
     int DotU4U8_AVX512VNNI(uint8_t *a, uint8_t *b, int n) {
 #ifdef __AVX512VNNI__
         __m512i acc = _mm512_setzero_si512();

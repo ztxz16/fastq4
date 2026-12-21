@@ -1,7 +1,7 @@
 #pragma once
-#include "fastllm.h"
+#include "core/tensor.h"
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 
 // Policy shared by graph preparation and execution. Query on the rank's device;
 // this object owns no weights, scratch pointers or capture state. Individual
@@ -245,7 +245,7 @@ bool TryShardedPle(
     float eps,
     int deviceId);
 
-// Optional bounded lm_head (FASTLLM_QWEN4_BOUNDED_HEAD=1). Candidates use the original FP16 weights.
+// Optional bounded lm_head (FASTQ4_QWEN4_BOUNDED_HEAD=1). Candidates use the original FP16 weights.
 // Slot 63 carries this rank's upper bound for omitted logits. The host checks the global top-k
 // threshold against these bounds and falls back to the full head when it cannot certify the result.
 bool IsBoundedHeadEnabled();
@@ -291,4 +291,4 @@ void PreparePeerProjectionWeights(
 bool TryDraftFcPeerShard(int deviceId, int rows, const std::vector<Data> &features, const void *shard);
 bool TryInitPeerDraftHead(const std::vector<int> &devices, size_t maxRows, int hiddenSize, int topK);
 
-} // namespace fastllm::qwen4
+} // namespace q4core::qwen4

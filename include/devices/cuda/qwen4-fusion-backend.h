@@ -1,10 +1,10 @@
 #pragma once
-#include "fastllm.h"
+#include "core/runtime.h"
 #include "parallel/prefill_combine.h"
-struct FastllmCudaQwen4QSARequest;
-namespace fastllm { struct ReadGGUFTask; }
+struct Q4CudaQwen4QSARequest;
+namespace q4core { struct ReadGGUFTask; }
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 // Preserve the unsliced HC reduction tree on sequence-parallel prefill.
 class HyperShardScope {
     inline static thread_local int rows = 0;
@@ -255,11 +255,11 @@ bool TryBatchGdnSequenceCaptureFusedGate(const Data &qkv, const Data &alpha, con
                                          const std::vector<GdnSeqCaptureRow> &rows,
                                          GdnHeads heads, float normEps, Data &coreOut,
                                          bool tiledOutput, const void *deviceSpec = nullptr);
-bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSARequest> &requests,
+bool FillBatchQsaPack(void *hostOut, const std::vector<Q4CudaQwen4QSARequest> &requests,
                       int keyHeads, int headDim, int indexDim, int ratio, int budget, int device,
                       int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC,
                       bool forceIndexed = false);
-bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &requests,
+bool RunQsaBatchGraphIndirect(const std::vector<Q4CudaQwen4QSARequest> &requests,
                               const Data &queryGate, const Data &key, const Data &value,
                               const Data &indexProjection, const Data &queryNorm,
                               const Data &keyNorm, const Data &indexQueryNorm,
@@ -283,28 +283,28 @@ bool TryBatchPle(Data &residual, const Data &keyWeight, const Data &valueWeight,
                  int kernel, int dilation, float eps, const std::function<void(Data &, Data &, Data &)> &project);
 }
 
-enum FastllmQwen4PleFormat : int {
-    FASTLLM_QWEN4_PLE_FP8_E4M3 = 0,
-    FASTLLM_QWEN4_PLE_Q8_0     = 1,
-    FASTLLM_QWEN4_PLE_IQ4_NL   = 2,
-    FASTLLM_QWEN4_PLE_BF16     = 3,
+enum Q4Qwen4PleFormat : int {
+    FASTQ4_QWEN4_PLE_FP8_E4M3 = 0,
+    FASTQ4_QWEN4_PLE_Q8_0     = 1,
+    FASTQ4_QWEN4_PLE_IQ4_NL   = 2,
+    FASTQ4_QWEN4_PLE_BF16     = 3,
 };
 
-void *FastllmCudaQwen4CreatePinnedPle(
+void *Q4CudaQwen4CreatePinnedPle(
         int device,
         const void *const *hostShards, const size_t *shardBytes, int shardCount,
         int rowsPerShard, int ngramHeads, int headsPerNgram, int ngramHeadDim, int eosToken,
         const uint64_t *multipliers, int multCount,
         const int64_t *headVocabSizes, const int64_t *headOffsets,
         int pleFormat, size_t rowBytes, const float *fp8Lut256);
-void FastllmCudaQwen4DestroyPinnedPle(void *opaque);
-bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+void Q4CudaQwen4DestroyPinnedPle(void *opaque);
+bool Q4CudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
                                      void *outputDevice, int rows, int requests = 1);
-bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+bool Q4CudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
                                                 void *outputDevice, int rows);
-bool FastllmCudaQwen4PrefetchPinnedPleHalfAsync(void *opaque, const int32_t *hostTokenIds, int32_t p1, int32_t p2,
+bool Q4CudaQwen4PrefetchPinnedPleHalfAsync(void *opaque, const int32_t *hostTokenIds, int32_t p1, int32_t p2,
                                                 void *outputHalfDevice, int rows);
-bool FastllmCudaQwen4WaitPinnedPleAsync(void *opaque);
-void FastllmCudaQwen4SyncPinnedPleAsync(void *opaque);
-bool FastllmCudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTokens, int32_t p1, int32_t p2,
+bool Q4CudaQwen4WaitPinnedPleAsync(void *opaque);
+void Q4CudaQwen4SyncPinnedPleAsync(void *opaque);
+bool Q4CudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTokens, int32_t p1, int32_t p2,
                                              void *outputDevice, int rows);

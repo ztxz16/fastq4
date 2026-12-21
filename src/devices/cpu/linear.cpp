@@ -2,6 +2,9 @@
 // Created by huangyuyang on 8/14/24.
 //
 
+#include "core/runtime.h"
+#include "core/environment.h"
+#include "devices/cpu/alivethreadpool.h"
 #include "devices/cpu/computeutils.h"
 #include "fp8-convert.h"
 #include "devices/cpu/deepseekv41-reference-math.h"
@@ -22,7 +25,7 @@
 #include <assert.h>
 #include <cstdlib>
 
-namespace fastllm {
+namespace q4core {
     extern CPUInstructInfo cpuInstructInfo;
     extern FP16ToFP32Manager fp16tofp32;
     extern BF16ToFP32Manager bf16tofp32;
@@ -384,7 +387,7 @@ namespace fastllm {
                     const float scaleB = BFloat16BitsToFloat32(scaleBits);
                     int sum = 0;
 #ifdef __AVX2__
-                    // Group-32 weights keep FastLLM's normal high/low nibble order.
+                    // Group-32 weights keep fastq4's normal high/low nibble order.
                     // Interleave the two nibble vectors back to q0..q31 before
                     // using the unsigned-byte x signed-byte dot product.
                     __m128i packed = _mm_loadu_si128((const __m128i*)weightGroup);
@@ -492,7 +495,7 @@ namespace fastllm {
                 } 
             }
         } else {
-            ErrorInFastLLM("Linear error: unsupport GGUF's dataType " + std::string(ggml_type_name(tensor->type)) + ".\n");
+            Q4Error("Linear error: unsupport GGUF's dataType " + std::string(ggml_type_name(tensor->type)) + ".\n");
         }
     }
 
@@ -573,7 +576,7 @@ namespace fastllm {
                 } 
             }
         } else {
-            ErrorInFastLLM("Linear error: unsupport GGUF's dataType " + std::string(ggml_type_name(weightType)) + ".\n");
+            Q4Error("Linear error: unsupport GGUF's dataType " + std::string(ggml_type_name(weightType)) + ".\n");
             return false;
         }
         return true;
@@ -592,7 +595,7 @@ namespace fastllm {
                 return;
             }
         }
-        if (cpuInstructInfo.hasAVX2 && (n > 1 || std::getenv("FASTLLM_DSV4_ENABLE_CPU_F32_F16_AVX2_N1") != nullptr)) {
+        if (cpuInstructInfo.hasAVX2 && (n > 1 || ::q4core::Environment("FASTQ4_DSV4_ENABLE_CPU_F32_F16_AVX2_N1") != nullptr)) {
             if (LinearFloat32Float16_AVX2_Kernel(
                 inputData, weightData, biasData, outputData, n, m, k, st, end
                 )) {
@@ -907,7 +910,7 @@ namespace fastllm {
         if (weight.dataType != DataType::NVFP4_BLOCK_16_E4M3) {
             return;
         }
-        AssertInFastLLM(weight.blockK > 0 && weight.blockM > 0 &&
+        Q4Check(weight.blockK > 0 && weight.blockM > 0 &&
                         scaleBytes != nullptr && !weight.scales.empty(),
                         "Compact E4M3 NVFP4 CPU linear has invalid scale metadata.");
         const int scaleRows =
@@ -955,7 +958,7 @@ namespace fastllm {
         int m, int blockK, int blockM, const float *scales, const uint8_t *scaleBytes,
         int ms, int packedM, int st, int end
     ) {
-        AssertInFastLLM(scales != nullptr || scaleBytes != nullptr,
+        Q4Check(scales != nullptr || scaleBytes != nullptr,
                         "NVFP4 scale data is missing.");
         for (int row = st; row < end; row++) {
             const uint8_t *srcRow = weightData + (size_t)row * packedM;
@@ -1162,7 +1165,7 @@ namespace fastllm {
                 }
             }
         }
-        AssertInFastLLM(scales != nullptr || scaleBytes != nullptr,
+        Q4Check(scales != nullptr || scaleBytes != nullptr,
                         "NVFP4 scale data is missing.");
 
         LinearNVFP4_Base_Run<true>(inputData, weightData, biasData, outputData,
@@ -1226,7 +1229,7 @@ namespace fastllm {
                 }
             }
         }
-        AssertInFastLLM(scales != nullptr || scaleBytes != nullptr,
+        Q4Check(scales != nullptr || scaleBytes != nullptr,
                         "NVFP4 scale data is missing.");
 
         LinearNVFP4_Base_Run<false>(inputData, weightData, biasData, outputData,
@@ -1596,7 +1599,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat32Float32Op*> ops;
+        std::vector<q4core::MultiThreadLinearFloat32Float32Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32Float32Op(inputData, weightData, biasData, outputData,
@@ -1636,22 +1639,22 @@ namespace fastllm {
         DynamicScheduleTasks(ops);
     }
 
-    struct FastllmBF16Manager {
+    struct Q4BF16Manager {
         std::vector <uint16_t> bf16Input;
         std::vector <uint16_t> bf16Weight;
-    } fastllmBf16Manager;
+    } q4Bf16Manager;
 
     void RunLinearFloat32BFloat16(float *inputData, uint16_t *weightData, float *outputData, float *biasData, 
                                 int n, int m, int k, 
                                 AliveThreadPool *pool, int startTid, int threadNum) {
-        std::vector <uint16_t> &bf16Input = fastllmBf16Manager.bf16Input;
+        std::vector <uint16_t> &bf16Input = q4Bf16Manager.bf16Input;
         if (bf16Input.size() < n * m) {
             bf16Input.resize(n * m);
         }
         if (n > 4) {
             int per = n * m / threadNum;
             int cur = 0;
-            std::vector<fastllm::MultiThreadFloat32ToBFloat16Op*> ops;
+            std::vector<q4core::MultiThreadFloat32ToBFloat16Op*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per + (cur + per * (threadNum - i) < n * m);
                 if (i == threadNum - 1) {
@@ -1672,7 +1675,7 @@ namespace fastllm {
         }
 /*
         int stride = 64;
-        std::vector<fastllm::MultiThreadLinearBFloat16BFloat16Op*> ops;
+        std::vector<q4core::MultiThreadLinearBFloat16BFloat16Op*> ops;
         for (int i = 0; i < k; i += stride) {
             ops.push_back(new MultiThreadLinearBFloat16BFloat16Op(bf16Input.data(), weightData, biasData, outputData,
                                                 n, m, k, i, i + stride));
@@ -1729,7 +1732,7 @@ namespace fastllm {
 */
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16BFloat16Op*> ops;
+        std::vector<q4core::MultiThreadLinearBFloat16BFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1753,7 +1756,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16BFloat16Op*> ops;
+        std::vector<q4core::MultiThreadLinearBFloat16BFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1777,7 +1780,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
+        std::vector<q4core::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1808,7 +1811,7 @@ namespace fastllm {
         if (n > 31) {
             int per = k / threadNum;
             int cur = 0;
-            std::vector<fastllm::MultiThreadLinearBFloat16NVFP4PrefillOp*> ops;
+            std::vector<q4core::MultiThreadLinearBFloat16NVFP4PrefillOp*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per + (cur + per * (threadNum - i) < k);
                 if (i == threadNum - 1) {
@@ -1831,7 +1834,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16NVFP4Op*> ops;
+        std::vector<q4core::MultiThreadLinearBFloat16NVFP4Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1853,7 +1856,7 @@ namespace fastllm {
     void LaunchLinearInt8Int8(uint8_t *a, uint8_t *b, float *c, int n, int m, int k, 
         int *weightSums, int *weightZeros, float *scales, float *bias,
         float *inputSums, float *iscales, float *izeros,
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -1879,7 +1882,7 @@ namespace fastllm {
                             AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearInt8Int8Op*> ops;
+        std::vector<q4core::MultiThreadLinearInt8Int8Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1907,7 +1910,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearInt8Int4GroupOp*> ops;
+        std::vector<q4core::MultiThreadLinearInt8Int4GroupOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? k : cur + per + (cur + per * (threadNum - i) < k));
             ops.push_back(new MultiThreadLinearInt8Int4GroupOp(a, b + cur * m / 2, c + cur, n, m, end - cur, k,
@@ -1965,7 +1968,7 @@ namespace fastllm {
         // bf16Input.resize(n * m);
         // Float32ToBFloat16(inputData, bf16Input.data(), n * m);
 
-        std::vector <uint16_t> &bf16Input = fastllmBf16Manager.bf16Input;
+        std::vector <uint16_t> &bf16Input = q4Bf16Manager.bf16Input;
         if (bf16Input.size() < n * m) {
             bf16Input.resize(n * m);
         }
@@ -1973,7 +1976,7 @@ namespace fastllm {
         if (n > 4) {
             int per = n * m / threadNum;
             int cur = 0;
-            std::vector<fastllm::MultiThreadFloat32ToBFloat16Op*> ops;
+            std::vector<q4core::MultiThreadFloat32ToBFloat16Op*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per + (cur + per * (threadNum - i) < n * m);
                 if (i == threadNum - 1) {
@@ -1995,7 +1998,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
+        std::vector<q4core::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearBFloat16FP8E4M3Op(bf16Input.data(), weight.cpuData, biasData, outputData,
@@ -2013,7 +2016,7 @@ namespace fastllm {
 
     void LaunchLinearBFloat16FP8E4M3(uint16_t *inputData, Data &weight, float *outputData, float *biasData, 
         int n, int m, int k, 
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -2039,7 +2042,7 @@ namespace fastllm {
         PrepareNVFP4LinearScales(
             weight, k, m, scaleFloats, scaleBytes);
         if (cpuInstructInfo.hasAVX512BF16 || n > 4) {
-            std::vector <uint16_t> &bf16Input = fastllmBf16Manager.bf16Input;
+            std::vector <uint16_t> &bf16Input = q4Bf16Manager.bf16Input;
             if (bf16Input.size() < n * m) {
                 bf16Input.resize(n * m);
             }
@@ -2050,7 +2053,7 @@ namespace fastllm {
                 if (n > 4) {
                     int per = n * m / threadNum;
                     int cur = 0;
-                    std::vector<fastllm::MultiThreadFloat32ToBFloat16Op*> convertOps;
+                    std::vector<q4core::MultiThreadFloat32ToBFloat16Op*> convertOps;
                     for (int i = 0; i < threadNum; i++) {
                         int end = cur + per + (cur + per * (threadNum - i) < n * m);
                         if (i == threadNum - 1) {
@@ -2078,7 +2081,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat32NVFP4Op*> ops;
+        std::vector<q4core::MultiThreadLinearFloat32NVFP4Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32NVFP4Op(inputData, weight.cpuData, biasData, outputData,
@@ -2096,7 +2099,7 @@ namespace fastllm {
 
     void LaunchLinearFloat32NVFP4(float *inputData, Data &weight, float *outputData, float *biasData,
         int n, int m, int k,
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum, bool compactDecode) {
+        std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum, bool compactDecode) {
         float *scaleFloats = nullptr;
         uint8_t *scaleBytes = nullptr;
         PrepareNVFP4LinearScales(
@@ -2120,7 +2123,7 @@ namespace fastllm {
 
     void LaunchLinearBFloat16NVFP4(uint16_t *inputData, Data &weight, float *outputData, float *biasData,
         int n, int m, int k,
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         float *scaleFloats = nullptr;
         uint8_t *scaleBytes = nullptr;
         PrepareNVFP4LinearScales(
@@ -2143,7 +2146,7 @@ namespace fastllm {
 
     void LaunchLinearBFloat16BFloat16(uint16_t *inputData, Data &weight, float *outputData, float *biasData, 
                                 int n, int m, int k, 
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+                                std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -2162,7 +2165,7 @@ namespace fastllm {
 
     void LaunchLinearFloat32Float16(float *inputData, Data &weight, float *outputData, float *biasData, 
                                 int n, int m, int k, 
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+                                std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
                                     int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -2179,9 +2182,9 @@ namespace fastllm {
         }
     }
 
-    struct FastllmQuantManager {
+    struct Q4QuantManager {
         std::vector <uint8_t> uinput;
-    } fastllmQuantManager;
+    } q4QuantManager;
 
     struct MultiThreadLinearInt4Group32Op : MultiThreadBaseOp {
         uint8_t *inputData;
@@ -2222,7 +2225,7 @@ namespace fastllm {
             float *inputData, Data &weight, float *outputData, float *biasData,
             int n, int m, int k,
             AliveThreadPool *pool, int startTid, int threadNum) {
-        std::vector<uint8_t> &quantizedInput = fastllmQuantManager.uinput;
+        std::vector<uint8_t> &quantizedInput = q4QuantManager.uinput;
         quantizedInput.resize(GetDataBytes(DataType::INF_INT8_GROUP32, n, m));
         // Prefill can contain many rows. Quantizing all group-32 activation
         // blocks on the caller thread becomes visible before the parallel
@@ -2280,7 +2283,7 @@ namespace fastllm {
         weight.CalcWeightSum();
         std::vector<LowBitConfig> inputConfigs;
         std::vector <float> inputSums, iscales, izeros;
-        std::vector <uint8_t> &uinput = fastllmQuantManager.uinput;
+        std::vector <uint8_t> &uinput = q4QuantManager.uinput;
         OnlineQuantization(inputData, uinput, inputConfigs, n, m, group, groupCnt, inputSums, iscales, izeros, 1);
         RunLinearInt8Int4Group(uinput.data(), (uint8_t*)weight.cpuData, outputData, n, m, k,
                                 group, groupCnt, weight.weightSum.data(), weight.mins.data(), weight.scales.data(), 
@@ -2324,7 +2327,7 @@ namespace fastllm {
         AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat32Int2GroupOp*> ops;
+        std::vector<q4core::MultiThreadLinearFloat32Int2GroupOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32Int2GroupOp(inputData, &weight, biasData, outputData,
@@ -2345,7 +2348,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat16Float16Op*> ops;
+        std::vector<q4core::MultiThreadLinearFloat16Float16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat16Float16Op(inputData, weightData, biasData, outputData,
@@ -2394,7 +2397,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
+        std::vector<q4core::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearBFloat16FP8E4M3Op(bf16Input.data(), weight.cpuData, biasData, floatOutput.data(), 
@@ -2428,7 +2431,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16NVFP4Op*> ops;
+        std::vector<q4core::MultiThreadLinearBFloat16NVFP4Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearBFloat16NVFP4Op(bf16Input.data(), weight.cpuData, biasData, floatOutput.data(),
@@ -2459,7 +2462,7 @@ namespace fastllm {
 
     void LaunchLinearQ8KGGUF(uint8_t *a, uint8_t *b, float *c, float *bias, Data *weight, 
                             int n, int m, int k,
-                            std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+                            std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         weight->Repack();
         int rows = 8;
         int ks = (k / rows);
@@ -2498,7 +2501,7 @@ namespace fastllm {
             // Tiny expert batches cost less to quantize on the caller than to
             // dispatch a second wave of worker tasks. Keep the matmul parallel.
             if (n > 1 && (n > 3 || (int64_t)n * m > 16384)) {
-                std::vector<fastllm::MultiThreadFloat32ToQ8KOp*> ops;
+                std::vector<q4core::MultiThreadFloat32ToQ8KOp*> ops;
                 const int quantThreads = std::min(n, threadNum);
                 int per = n / quantThreads;
                 int cur = 0;
@@ -2528,7 +2531,7 @@ namespace fastllm {
             int ks = (k / rows);
             int per = ks / threadNum;
             int cur = 0;
-            std::vector<fastllm::MultiThreadLinearFloat32GGUFOp*> ops;
+            std::vector<q4core::MultiThreadLinearFloat32GGUFOp*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per + (cur + per * (threadNum - i) < ks);
                 ops.push_back(new MultiThreadLinearFloat32GGUFOp((uint8_t*)q8kInputs.data(), weightData, biasData, outputData,
@@ -2552,7 +2555,7 @@ namespace fastllm {
         
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat32Float32Op*> ops;
+        std::vector<q4core::MultiThreadLinearFloat32Float32Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32Float32Op(inputData, floatWeight.data(), biasData, outputData,

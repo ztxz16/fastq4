@@ -29,9 +29,9 @@ __global__ __launch_bounds__(128, 2) void UpMix(
             const int group = ((stripe * 4 + i) * 8 + k) * 32;
             if constexpr (Q8) {
                 const auto *q = reinterpret_cast<const uint2 *>(packed + group * 2);
-                const auto *scalesQ8 = reinterpret_cast<const half *>(packed + fastllm::qwen4::HcElements / sizeof(uint4));
+                const auto *scalesQ8 = reinterpret_cast<const half *>(packed + q4core::qwen4::HcElements / sizeof(uint4));
                 const half d = scalesQ8[group + lane];
-                bv[i] = fastllm::qwen4::ExpandHcQ8(q[(warp / 2 * 32 + lane) * 2 + warp % 2], __half2half2(d));
+                bv[i] = q4core::qwen4::ExpandHcQ8(q[(warp / 2 * 32 + lane) * 2 + warp % 2], __half2half2(d));
             } else {
                 bv[i] = packed[group * 4 + tid];
             }

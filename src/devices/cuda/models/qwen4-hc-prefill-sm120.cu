@@ -5,9 +5,10 @@
 // Stage C: warp-specialized SM120 TMA fused up projection + sigmoid + 4-stream mix (zero [T, 8192] materialization).
 #include "devices/cuda/qwen4-hc-prefill-sm120.h"
 #include "utils.h"
-#include "devices/cuda/fastllm-splitk-workspace.h"
-#include "fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-device-scope.h"
+#include "devices/cuda/splitk-workspace.h"
+#include "cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/cuda-device-scope.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cublasLt.h>
@@ -19,7 +20,7 @@
 #include <mutex>
 #include <string>
 
-namespace fastllm {
+namespace q4core {
 namespace {
 
 constexpr int HC = 4;
@@ -852,7 +853,7 @@ bool RunDownLt(int device, int rows, const half *downW, const half *normH,
                         float bestMs = 1e30f;
                         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                         const bool canTime = (found > 1) && (rows >= 1024) &&
-                                             !FastllmCudaGraphIsCapturingFast() &&
+                                             !Q4CudaGraphIsCapturingFast() &&
                                              cudaEventCreate(&ev0) == cudaSuccess &&
                                              cudaEventCreate(&ev1) == cudaSuccess;
                         for (int i = 0; i < found; ++i) {
@@ -930,7 +931,7 @@ bool CanUseSm120HcPrefill(int rows, int fullWidth, int hcCount, int device) {
     if (rows < 128 || fullWidth != D || hcCount != HC || device < 0 || device >= 64) return false;
     std::vector<int> devs{device};
     CudaDeviceScope scope(devs);
-    return FastllmCudaRuntimeArch() == 120 && (fastllm::FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast());
+    return Q4CudaRuntimeArch() == 120 && (q4core::FastQ4FixedPrefillCapture() || !Q4CudaGraphIsCapturingFast());
 }
 
 static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const Data *prevInjection,
@@ -948,7 +949,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
     const int device = residualIn.dataDeviceIds[0];
     CudaDeviceScope scope(residualIn.dataDeviceIds);
     const bool fp8 = downWeight.dataType == FP8_E4M3;
-    if (device < 0 || device >= 64 || FastllmCudaRuntimeArch() != 120 ||
+    if (device < 0 || device >= 64 || Q4CudaRuntimeArch() != 120 ||
         (!fp8 && (residualIn.dims.size() != 3 || residualIn.dims.front() != 1 ||
                   !CanUseSm120HcPrefill(rows, D, hcCount, device)))) return false;
 
@@ -963,7 +964,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
     auto readScales = [](const Data &w, int out, int inner, HcBlockScales &table) {
         const size_t count = size_t((out + 127) / 128) * (inner / 128);
         if (w.blockM != 128 || w.blockK < std::min(128, out) ||
-            (out > 128 && w.blockK != 128) || w.IsRepacked || FastllmCudaHasFp8MarlinLayout(w) ||
+            (out > 128 && w.blockK != 128) || w.IsRepacked || Q4CudaHasFp8MarlinLayout(w) ||
             w.scales.size() != count || count > 128) return false;
         for (size_t i = 0; i < count; ++i) {
             if (!std::isfinite(w.scales[i]) || w.scales[i] < 0.f) return false;
@@ -1020,7 +1021,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
         const int upIdx = floatOutput ? 2 : 1;
         // Reuse the FP8 kernels configured during warmup so replay keeps
         // the same projection arithmetic without changing attributes in capture.
-        if (useFp8Opt && FastllmCudaGraphIsCapturingFast())
+        if (useFp8Opt && Q4CudaGraphIsCapturingFast())
             useFp8Opt = st.optSmemConfigured[0] && st.optSmemConfigured[upIdx];
         if (useFp8Opt) {
             if (!st.optSmemConfigured[0]) {
@@ -1040,7 +1041,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
         } else {
             const int kernelKind = fp8 + floatOutput;
             if (!st.smemConfigured[kernelKind]) {
-                if (FastllmCudaGraphIsCapturingFast()) return false;
+                if (Q4CudaGraphIsCapturingFast()) return false;
                 auto configure = [](auto kernel) {
                     return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(TmaUpSmem));
                 };
@@ -1070,7 +1071,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
 
     struct Scratch {
         void *ptr = nullptr;
-        ~Scratch() { if (ptr) FastllmCudaFree(ptr); }
+        ~Scratch() { if (ptr) Q4CudaFree(ptr); }
     } scratch;
     auto partialBytes = [](int n) {
         return size_t(n) * LR * HcFp8DownSplits(n) * sizeof(float);
@@ -1080,7 +1081,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
     const size_t downBytesAligned = ((downBytes + 255) & ~size_t(255));
     const size_t injPartBytes = (!needsTma && normWeight && computeInject)
         ? ((size_t(maxTile) * HC * HC * sizeof(float) + 255) & ~size_t(255)) : 0;
-    if (FastllmCudaTryMalloc(&scratch.ptr, normBytes + lrBytes + downBytesAligned + injPartBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+    if (Q4CudaTryMalloc(&scratch.ptr, normBytes + lrBytes + downBytesAligned + injPartBytes) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS)
         return false;
 
     half *normH = static_cast<half *>(scratch.ptr);
@@ -1243,7 +1244,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
             auto launchThin = [&](auto mtTag) {
                 constexpr int MT = decltype(mtTag)::value;
                 const int mBlocks = (cnt + MT * 8 - 1) / (MT * 8);
-                int *counter = FastllmCudaSplitKGraphCounters::Scope::Take(mBlocks * (LR/16));
+                int *counter = Q4CudaSplitKGraphCounters::Scope::Take(mBlocks * (LR/16));
                 LaunchHcPdl(HcFp8DownThin<splits, MT>, dim3(LR / 16, mBlocks, splits), dim3(128), 0, stream, true,
                     normH, static_cast<const uint8_t *>(downWeight.cudaData), downScales,
                     static_cast<float *>(ltWs), cnt, counter, lowRank, injPart,
@@ -1285,7 +1286,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
                 default: launch(std::integral_constant<int, 8>{}); break;
             }
         } else if (!RunDownLt(device, cnt, downWPtr, normH, lowRank, ltWs, ltWsBytes, stream)) {
-            AssertInFastLLM(first == 0, "SM120 HC down cuBLASLt failed mid-sequence.");
+            Q4Check(first == 0, "SM120 HC down cuBLASLt failed mid-sequence.");
             return false;
         }
         const int count2 = cnt * (LR / 2);
@@ -1316,7 +1317,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
         first += cnt;
     }
     const cudaError_t status = cudaGetLastError();
-    if (fp8) AssertInFastLLM(status == cudaSuccess, "SM120 FP8 HC kernel launch failed.");
+    if (fp8) Q4Check(status == cudaSuccess, "SM120 FP8 HC kernel launch failed.");
     return status == cudaSuccess;
 }
 
@@ -1333,4 +1334,4 @@ bool TrySm120HcNormalizedMix(const Data &input, const Data &down, const Data &up
                                                          nullptr, groups, 0.f, mixed, mixed, nullptr);
 }
 
-} // namespace fastllm
+} // namespace q4core

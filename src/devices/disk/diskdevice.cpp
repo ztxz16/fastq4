@@ -1,8 +1,11 @@
+#include "core/runtime.h"
+#include "core/environment.h"
+#include "devices/cpu/alivethreadpool.h"
 #include "devices/disk/diskdevice.h"
 #include "disk-weight-buffer-pool.h"
 #include "disk-moe-replacement-cost.h"
 #include "devices/cpu/deepseekv41-reference-math.h"
-#include "blocks/baseblock.h"
+#include "blocks/linear_swiglu.h"
 #include "gguf.h"
 #include "devices/cpu/computeutils.h"
 #include "utils.h"
@@ -40,11 +43,13 @@
 
 
 #include "devices/cuda/cudadevice.h"
-#include "devices/cuda/fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-v41-gguf.h"
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/moe_api.cuh"
+#include "devices/cuda/cuda-v41-gguf.h"
 #include "disk-moe-handoff.h"
 
-namespace fastllm {
+namespace q4core {
     static thread_local std::vector<int> diskMoeCudaDevices;
     DiskMoeCudaDeviceScope::DiskMoeCudaDeviceScope(const std::vector<int> &devices)
         : previous(std::move(diskMoeCudaDevices)) { diskMoeCudaDevices = devices; }
@@ -66,34 +71,10 @@ namespace fastllm {
 
     DiskDevice::DiskDevice() {
         this->deviceType = "disk";
-        this->ops["Linear"] = (BaseOperator*)(new DiskLinearOp());
-        this->ops["Embedding"] = (BaseOperator*)(new DiskEmbeddingOp(false));
-        this->ops["EmbeddingDirect"] = (BaseOperator*)(new DiskEmbeddingOp(true));
-        this->ops["MergeMOE"] = (BaseOperator*)(new DiskMergeMOE());
-    }
-
-    bool DiskDevice::Malloc(void **ret, size_t size) {
-        *ret = (void*)new uint8_t[size];
-        return true;
-    }
-
-    bool DiskDevice::Free(void *ret) {
-        delete[] (uint8_t*)ret;
-        return true;
-    }
-
-    bool DiskDevice::CopyDataToCPU(void *dst, void *src, size_t size) {
-        if (dst != src && dst != nullptr && src != nullptr) {
-            memcpy(dst, src, size);
-        }
-        return true;
-    }
-
-    bool DiskDevice::CopyDataFromCPU(void *dst, void *src, size_t size) {
-        if (dst != src && dst != nullptr && src != nullptr) {
-            memcpy(dst, src, size);
-        }
-        return true;
+        Bind<DiskLinearOp>(Op::Linear);
+        Bind<DiskEmbeddingOp>(Op::Embedding, false);
+        Bind<DiskEmbeddingOp>(Op::EmbeddingDirect, true);
+        Bind<DiskMergeMOE>(Op::MergeMOE);
     }
 
     static size_t DiskPartCount(const DiskWeightPart &part) {
@@ -121,13 +102,13 @@ namespace fastllm {
     }
 
     static bool DiskMoeGpuPrefillEnabled() {
-        static const bool enabled = ParseEnvFlag(std::getenv("FT_GPU_PREFILL"), true);
+        static const bool enabled = ParseEnvFlag(::q4core::Environment("FT_GPU_PREFILL"), true);
         return enabled;
     }
 
     static int DiskMoeGpuPrefillMinTokens() {
         static int minTokens = []() {
-            const char *env = std::getenv("FASTLLM_DISK_MOE_GPU_PREFILL_MIN_TOKENS");
+            const char *env = ::q4core::Environment("FASTQ4_DISK_MOE_GPU_PREFILL_MIN_TOKENS");
             int v = env == nullptr ? 32 : atoi(env);
             return std::max(1, v);
         }();
@@ -148,14 +129,14 @@ namespace fastllm {
 #else
         // A bounded expert cache should not create another unbounded copy in
         // the OS page cache. An explicit I/O override still takes precedence.
-        return ParseEnvFlag(std::getenv("FASTLLM_DISK_DIRECT_IO"),
+        return ParseEnvFlag(::q4core::Environment("FASTQ4_DISK_DIRECT_IO"),
                            diskExpertRead && (GetMoeCpuCacheBytes() || GetMoeCudaCacheBytes()));
 #endif
     }
 
     static int DiskMoeLoadThreads() {
         static int threads = []() {
-            const char *env = std::getenv("FASTLLM_DISK_MOE_LOAD_THREADS");
+            const char *env = ::q4core::Environment("FASTQ4_DISK_MOE_LOAD_THREADS");
             int v = env == nullptr ? (DiskDirectIoEnabled() ? 2 : 4) : atoi(env);
             return std::max(1, v);
         }();
@@ -166,7 +147,7 @@ namespace fastllm {
 
     static void DiskReadFailure(DiskReadKind kind, const std::string &message) {
         if (kind == DiskReadKind::Embedding) throw DiskEmbeddingReadError(message);
-        ErrorInFastLLM(message);
+        Q4Error(message);
     }
 
     class DiskFileCache {
@@ -574,7 +555,7 @@ namespace fastllm {
                 return;
             }
         }
-        ErrorInFastLLM("Disk MoE unsupported weight dtype conversion.\n");
+        Q4Error("Disk MoE unsupported weight dtype conversion.\n");
     }
 
     struct DiskWeightStorage {
@@ -602,7 +583,7 @@ namespace fastllm {
     static size_t DiskGGUFAllocationBytes(uint64_t payload) {
         constexpr size_t padding = 2 * 4096;
         const size_t page = DiskHostPageSize();
-        AssertInFastLLM(payload <= std::numeric_limits<size_t>::max() - padding - (page - 1),
+        Q4Check(payload <= std::numeric_limits<size_t>::max() - padding - (page - 1),
                         "Disk GGUF allocation is too large.\n");
         // mmap is already page aligned. One size for disk reads and GPU
         // demotions covers every file prefix and the final O_DIRECT sector.
@@ -653,7 +634,7 @@ namespace fastllm {
     // kind of read when two projections share one destination tensor.
     static void ReadDiskPartToAlignedStorage(const DiskWeightPart &part, uint8_t *dst, bool preservePrefix) {
         constexpr size_t alignment = 4096;
-        AssertInFastLLM(part.fileOffset >= 0 && part.bytes <=
+        Q4Check(part.fileOffset >= 0 && part.bytes <=
             (uint64_t)std::numeric_limits<off_t>::max() - (uint64_t)part.fileOffset,
             "Disk expert aligned read range is invalid.\n");
         const size_t sourcePrefix = (uint64_t)part.fileOffset % alignment;
@@ -668,7 +649,7 @@ namespace fastllm {
             ssize_t ret = pread(fd, dst - prefix + done, alignedBytes - done,
                 part.fileOffset - sourcePrefix + done);
             if (ret < 0 && errno == EINTR) continue;
-            AssertInFastLLM(ret > 0, "Disk expert aligned read failed: " + part.fileName + "\n");
+            Q4Check(ret > 0, "Disk expert aligned read failed: " + part.fileName + "\n");
             done += (size_t)ret;
         }
         if (sourcePrefix != prefix) memmove(dst, dst - prefix + sourcePrefix, part.bytes);
@@ -677,15 +658,15 @@ namespace fastllm {
 
     static const uint8_t *ReadDiskGGUFPinned(const Data &weight, uint8_t *storage, size_t capacity) {
         DiskExpertReadScope scope;
-        AssertInFastLLM(!weight.diskWeightParts.empty() && capacity >= weight.GetBytes() + 8192 &&
+        Q4Check(!weight.diskWeightParts.empty() && capacity >= weight.GetBytes() + 8192 &&
             uintptr_t(storage) % 4096 == 0, "Invalid disk GGUF pinned slot.\n");
         uint64_t total = 0;
         for (const auto &part : weight.diskWeightParts) {
-            AssertInFastLLM(part.fileOffset >= 0 && total <= weight.GetBytes() &&
+            Q4Check(part.fileOffset >= 0 && total <= weight.GetBytes() &&
                 part.bytes <= weight.GetBytes() - total, "Invalid disk GGUF part size.\n");
             total += part.bytes;
         }
-        AssertInFastLLM(total == weight.GetBytes(), "Invalid disk GGUF record size.\n");
+        Q4Check(total == weight.GetBytes(), "Invalid disk GGUF record size.\n");
         const size_t prefix = uint64_t(weight.diskWeightParts[0].fileOffset) % 4096 / 2 * 2;
         auto *payload = storage + prefix;
         uint64_t offset = 0;
@@ -756,7 +737,7 @@ namespace fastllm {
     }
 
     static Data *LoadDiskWeight(const Data *weight, DiskWeightStorage *storage = nullptr) {
-        AssertInFastLLM(weight != nullptr && weight->isDiskWeight,
+        Q4Check(weight != nullptr && weight->isDiskWeight,
                         "LoadDiskWeight expects a lazy disk weight.\n");
         auto guard = std::make_unique<Data>(weight->dataType);
         Data *loaded = guard.get();
@@ -861,12 +842,12 @@ namespace fastllm {
         for (size_t partIndex = 0; partIndex < weight->diskWeightParts.size(); partIndex++) {
             const DiskWeightPart &part = weight->diskWeightParts[partIndex];
             if (part.isScalePart) {
-                AssertInFastLLM((weight->dataType == DataType::NVFP4 ||
+                Q4Check((weight->dataType == DataType::NVFP4 ||
                                 weight->dataType == DataType::NVFP4_BLOCK_16_E4M3) && weight->dims.size() == 2 &&
                                 weight->blockK > 0 && weight->blockM > 0,
                                 "Disk MoE compact NVFP4 scale metadata is invalid.\n");
                 size_t scaleBytes = GetNVFP4ScaleBytes(weight->dims[0], weight->dims[1], weight->blockK, weight->blockM);
-                AssertInFastLLM(part.scaleOffset + part.bytes <= scaleBytes &&
+                Q4Check(part.scaleOffset + part.bytes <= scaleBytes &&
                                 loaded->expansionBytes >= GetNVFP4WeightBytes(weight->dims[0], weight->dims[1]) + scaleBytes,
                                 "Disk MoE compact NVFP4 scale bytes mismatch.\n");
                 ReadDiskPartBytes(part, loaded->cpuData + GetNVFP4WeightBytes(weight->dims[0], weight->dims[1]) + part.scaleOffset);
@@ -874,7 +855,7 @@ namespace fastllm {
             }
             if (weight->dataType == DataType::NVFP4_BLOCK_16_E4M3) {
                 const size_t bytes = GetNVFP4WeightBytes(part.dims[0], part.dims[1]);
-                AssertInFastLLM(part.sourceDataType == weight->dataType && part.bytes == bytes &&
+                Q4Check(part.sourceDataType == weight->dataType && part.bytes == bytes &&
                     dstOffset + bytes <= GetNVFP4WeightBytes(weight->dims[0], weight->dims[1]),
                     "Disk compact E4M3 payload mismatch.\n");
                 ReadDiskPartBytes(part, loaded->cpuData + dstOffset);
@@ -933,7 +914,7 @@ namespace fastllm {
 
     static size_t DiskLinearChunkBytes() {
         static size_t bytes = []() {
-            const char *env = std::getenv("FASTLLM_DISK_LINEAR_CHUNK_MB");
+            const char *env = ::q4core::Environment("FASTQ4_DISK_LINEAR_CHUNK_MB");
             unsigned long long mb = env == nullptr ? 64ULL : std::strtoull(env, nullptr, 10);
             mb = std::max(1ULL, std::min(1024ULL, mb));
             return (size_t)mb * 1024 * 1024;
@@ -945,14 +926,14 @@ namespace fastllm {
     public:
         DiskMappedRange(const DiskWeightPart &part, uint64_t offset, uint64_t bytes) {
             long long fileOffset = part.fileOffset + offset;
-            AssertInFastLLM(offset <= part.bytes && bytes <= part.bytes - offset &&
+            Q4Check(offset <= part.bytes && bytes <= part.bytes - offset &&
                             fileOffset >= 0 && bytes > 0,
                             "Disk Linear mmap range is invalid: " + part.fileName + "\n");
             int fd = GetDiskFileCache().Get(part.fileName);
             const size_t pageSize = DiskHostPageSize();
             uint64_t alignedOffset = (uint64_t)fileOffset / pageSize * pageSize;
             size_t delta = (size_t)((uint64_t)fileOffset - alignedOffset);
-            AssertInFastLLM(bytes <= std::numeric_limits<size_t>::max() - delta,
+            Q4Check(bytes <= std::numeric_limits<size_t>::max() - delta,
                             "Disk Linear mmap range is too large.\n");
             mappedBytes = (size_t)bytes + delta;
             mapped = mmap(nullptr, mappedBytes, PROT_READ, MAP_PRIVATE, fd, (off_t)alignedOffset);
@@ -1078,7 +1059,7 @@ namespace fastllm {
             size_t stride = src.size() / totalRows;
             size_t begin = (size_t)rowStart * stride;
             size_t end = (size_t)(rowStart + rows) * stride;
-            AssertInFastLLM(end <= src.size(), "Disk Linear row metadata is out of bounds.\n");
+            Q4Check(end <= src.size(), "Disk Linear row metadata is out of bounds.\n");
             dst.assign(src.begin() + begin, src.begin() + end);
         } else {
             dst = src;
@@ -1106,13 +1087,13 @@ namespace fastllm {
                             src.dataType == DataType::NVFP4) &&
                            !src.scales.empty() && src.blockK > 0 && src.blockM > 0;
         if (blockScales) {
-            AssertInFastLLM(rowStart % src.blockK == 0,
+            Q4Check(rowStart % src.blockK == 0,
                             "Disk Linear chunk must be aligned to blockK.\n");
             int ms = (src.dims[1] - 1) / src.blockM + 1;
             size_t begin = (size_t)(rowStart / src.blockK) * ms;
             size_t scaleRows = (rows - 1) / src.blockK + 1;
             size_t end = begin + scaleRows * ms;
-            AssertInFastLLM(end <= src.scales.size(),
+            Q4Check(end <= src.scales.size(),
                             "Disk Linear block scale metadata is out of bounds.\n");
             dst.scales.assign(src.scales.begin() + begin, src.scales.begin() + end);
         } else {
@@ -1160,7 +1141,7 @@ namespace fastllm {
         chunkWeight.name = weight.name;
         SliceDiskLinearMetadata(weight, chunkWeight, rowStart, rows);
         if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
-            AssertInFastLLM(weight.ggmlTensor != nullptr,
+            Q4Check(weight.ggmlTensor != nullptr,
                             "Disk Linear GGUF metadata is missing.\n");
             ggmlChunk = *(ggml_tensor*)weight.ggmlTensor;
             SetDiskGgmlChunkShape(ggmlChunk, rows, columns);
@@ -1177,7 +1158,7 @@ namespace fastllm {
         std::unique_ptr<Data> chunkBias;
         const Data *runBias = &bias;
         if (!bias.dims.empty()) {
-            AssertInFastLLM(bias.dataType == DataType::FLOAT32 && bias.cpuData != nullptr &&
+            Q4Check(bias.dataType == DataType::FLOAT32 && bias.cpuData != nullptr &&
                             rowStart + rows <= bias.Count(0),
                             "Disk Linear bias metadata is invalid.\n");
             chunkBias.reset(new Data(DataType::FLOAT32, {rows}, DataDevice::CPU,
@@ -1185,31 +1166,31 @@ namespace fastllm {
             runBias = chunkBias.get();
         }
 
-        AssertInFastLLM(input.Count(0) == columns,
+        Q4Check(input.Count(0) == columns,
                         "Disk Linear chunked path expects one input row.\n");
         std::vector<int> chunkOutputDims = input.dims;
         chunkOutputDims.back() = rows;
         size_t outputOffset = GetDataBytes(output.dataType, 1, rowStart);
-        AssertInFastLLM(GetDataBytes(output.dataType, 1, rows) > 0,
+        Q4Check(GetDataBytes(output.dataType, 1, rows) > 0,
                         "Disk Linear output dtype is unsupported.\n");
         Data chunkOutput(output.dataType, chunkOutputDims, DataDevice::CPU,
                          output.cpuData + outputOffset);
         DoCpuLinear(input, chunkWeight, *runBias, chunkOutput);
     }
 
-    void DiskLinearOp::Reshape(const std::string &opType, const DataDict &datas,
+    void DiskLinearOp::Reshape(Op opType, const DataDict &datas,
                                const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
-        AssertInFastLLM(weight.dims.size() == 2,
+        Q4Check(weight.dims.size() == 2,
                         "Disk Linear weight shape should be 2D.\n");
-        AssertInFastLLM(!input.dims.empty() && input.dims.back() == weight.dims[1],
+        Q4Check(!input.dims.empty() && input.dims.back() == weight.dims[1],
                         "Disk Linear weight shape mismatch.\n");
         DoCpuLinearReshape(input, weight, output);
     }
 
-    bool DiskLinearOp::CanRun(const std::string &opType, const DataDict &datas,
+    bool DiskLinearOp::CanRun(Op opType, const DataDict &datas,
                               const FloatDict &floatParams, const IntDict &intParams) {
         if (intParams.find("exType") != intParams.end()) {
             return false;
@@ -1219,15 +1200,15 @@ namespace fastllm {
                it->second->isDiskWeight && !it->second->diskWeightParts.empty();
     }
 
-    void DiskLinearOp::Run(const std::string &opType, const DataDict &datas,
+    void DiskLinearOp::Run(Op opType, const DataDict &datas,
                            const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &bias = *(datas.find("bias")->second);
-        AssertInFastLLM(weight.isDiskWeight && weight.cpuData == nullptr,
+        Q4Check(weight.isDiskWeight && weight.cpuData == nullptr,
                         "Disk Linear expects a lazy disk weight.\n");
-        AssertInFastLLM(bias.dataType == DataType::FLOAT32,
+        Q4Check(bias.dataType == DataType::FLOAT32,
                         "Disk Linear bias should be float32.\n");
 
         int columns = weight.dims[1];
@@ -1273,7 +1254,7 @@ namespace fastllm {
             bool compactNVFP4 = weight.dataType == DataType::NVFP4 && weight.scales.empty();
             if (compactNVFP4) {
                 compactScalePart = FindCompactScalePart(weight, partIndex);
-                AssertInFastLLM(compactScalePart != nullptr,
+                Q4Check(compactScalePart != nullptr,
                                 "Disk Linear compact NVFP4 scale part is missing.\n");
             }
 
@@ -1379,7 +1360,7 @@ namespace fastllm {
                 }
                 if (chunkData == nullptr && compactNVFP4) {
                     int ms = (columns - 1) / weight.blockM + 1;
-                    AssertInFastLLM(localRow % weight.blockK == 0,
+                    Q4Check(localRow % weight.blockK == 0,
                                     "Disk Linear compact NVFP4 chunk alignment mismatch.\n");
                     size_t scaleRows = (chunkRows - 1) / weight.blockK + 1;
                     size_t scaleBytes = scaleRows * ms;
@@ -1424,7 +1405,7 @@ namespace fastllm {
             }
             rowStart += (int)partRows;
         }
-        AssertInFastLLM(rowStart == weight.dims[0],
+        Q4Check(rowStart == weight.dims[0],
                         "Disk Linear row count mismatch.\n");
     }
 
@@ -1438,7 +1419,7 @@ namespace fastllm {
         if (type == DataType::BFLOAT16) {
             return BF16ToFloat(((const uint16_t*)data)[index]);
         }
-        ErrorInFastLLM("Disk Embedding unsupported dtype.\n");
+        Q4Error("Disk Embedding unsupported dtype.\n");
         return 0.0f;
     }
 
@@ -1450,7 +1431,7 @@ namespace fastllm {
         } else if (type == DataType::BFLOAT16) {
             ((uint16_t*)data)[index] = FloatToBF16(value);
         } else {
-            ErrorInFastLLM("Disk Embedding unsupported output dtype.\n");
+            Q4Error("Disk Embedding unsupported output dtype.\n");
         }
     }
 
@@ -1733,15 +1714,15 @@ namespace fastllm {
         return ticket;
     }
 
-    void DiskEmbeddingOp::Reshape(const std::string &opType, const DataDict &datas,
+    void DiskEmbeddingOp::Reshape(Op opType, const DataDict &datas,
                                   const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
-        AssertInFastLLM(weight.dims.size() == 2 &&
+        Q4Check(weight.dims.size() == 2 &&
                             IsDiskEmbeddingStorageType(weight.dataType, direct),
                         "Disk Embedding expects a supported 2D weight.\n");
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::INT32,
                         "Disk Embedding input should be float32, float16 or int32.\n");
@@ -1758,7 +1739,7 @@ namespace fastllm {
         weight.weightType = WeightType::EMBEDDING;
     }
 
-    bool DiskEmbeddingOp::CanRun(const std::string &opType, const DataDict &datas,
+    bool DiskEmbeddingOp::CanRun(Op opType, const DataDict &datas,
                                  const FloatDict &floatParams, const IntDict &intParams) {
         auto it = datas.find("weight");
         return it != datas.end() && it->second != nullptr &&
@@ -1766,7 +1747,7 @@ namespace fastllm {
                IsDiskEmbeddingStorageType(it->second->dataType, direct);
     }
 
-    void DiskEmbeddingOp::Run(const std::string &opType, const DataDict &datas,
+    void DiskEmbeddingOp::Run(Op opType, const DataDict &datas,
                               const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
@@ -1789,11 +1770,11 @@ namespace fastllm {
                 float rawToken = input.dataType == DataType::FLOAT32 ?
                     ((float*)input.cpuData)[i] :
                     half_to_float(((uint16_t*)input.cpuData)[i]);
-                AssertInFastLLM(std::isfinite(rawToken),
+                Q4Check(std::isfinite(rawToken),
                                 "Disk Embedding token is not finite.\n");
                 token = (int)(rawToken + 1e-9f);
             }
-            AssertInFastLLM(token >= 0 && token < vocabSize,
+            Q4Check(token >= 0 && token < vocabSize,
                             "Disk Embedding token is out of range: " + std::to_string(token) + "\n");
             auto previous = previousRows.find(token);
             if (previous != previousRows.end()) {
@@ -1822,7 +1803,7 @@ namespace fastllm {
             uint8_t *dst = output.cpuData + (size_t)i * outputRowBytes;
             if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
                 const auto toFloat = ggml_type_to_float((ggml_type)weight.ggmlType);
-                AssertInFastLLM(toFloat != nullptr, "Disk Embedding GGUF type cannot be decoded.\n");
+                Q4Check(toFloat != nullptr, "Disk Embedding GGUF type cannot be decoded.\n");
                 toFloat(targetRow.data(), reinterpret_cast<float *>(dst), columns);
             } else if (output.dataType == weight.dataType) {
                 memcpy(dst, targetRow.data(), outputRowBytes);
@@ -1925,7 +1906,7 @@ namespace fastllm {
 
     static void CrossSwigluReorderRows(const uint8_t *src, int rows, size_t bytesPerRow,
                                        std::vector<uint8_t> &dst) {
-        AssertInFastLLM(rows % 2 == 0, "Disk MoE CrossSwiglu weight rows should be even.\n");
+        Q4Check(rows % 2 == 0, "Disk MoE CrossSwiglu weight rows should be even.\n");
         dst.resize((size_t)rows * bytesPerRow);
         int half = rows / 2;
         for (int i = 0; i < half; i++) {
@@ -1950,14 +1931,14 @@ namespace fastllm {
         }
         size_t bytesPerRow = DiskWeightCudaRowBytes(weight);
         size_t reorderBytes = (size_t)weight.dims[0] * bytesPerRow;
-        AssertInFastLLM(weight.expansionBytes == 0 || reorderBytes <= weight.expansionBytes,
+        Q4Check(weight.expansionBytes == 0 || reorderBytes <= weight.expansionBytes,
                         "Disk MoE CrossSwiglu weight storage is not row-contiguous.\n");
         std::vector<uint8_t> reordered;
         CrossSwigluReorderRows(weight.cpuData, weight.dims[0], bytesPerRow, reordered);
         memcpy(weight.cpuData, reordered.data(), reordered.size());
         if (weight.dataType == DataType::NVFP4 && weight.scales.empty() &&
             weight.blockK > 0 && weight.blockM > 0) {
-            AssertInFastLLM(weight.blockK == 1,
+            Q4Check(weight.blockK == 1,
                             "Disk MoE compact NVFP4 CrossSwiglu reorder requires blockK = 1.\n");
             int scaleMs = (weight.dims[1] - 1) / weight.blockM + 1;
             uint8_t *scaleData = weight.cpuData + GetNVFP4WeightBytes(weight.dims[0], weight.dims[1]);
@@ -1973,13 +1954,13 @@ namespace fastllm {
         if (weight.blockM != 128) {
             return;
         }
-        AssertInFastLLM(weight.dims.size() == 2 && weight.cpuData != nullptr &&
+        Q4Check(weight.dims.size() == 2 && weight.cpuData != nullptr &&
                         weight.blockK > 0,
                         "Disk MoE FP8 weight can't be prepared for CUDA.\n");
         int k = weight.dims[0], m = weight.dims[1];
         int scaleKs = (k - 1) / weight.blockK + 1;
         int scaleMs = (m - 1) / weight.blockM + 1;
-        AssertInFastLLM((int)weight.scales.size() >= scaleKs * scaleMs,
+        Q4Check((int)weight.scales.size() >= scaleKs * scaleMs,
                         "Disk MoE FP8 scale metadata is invalid.\n");
 
         size_t rawBytesPerRow = GetDataBytes(DataType::FP8_E4M3, 1, m);
@@ -2016,14 +1997,14 @@ namespace fastllm {
         if (weight.dataType != DataType::NVFP4) {
             return;
         }
-        AssertInFastLLM(weight.dims.size() == 2 && weight.cpuData != nullptr &&
+        Q4Check(weight.dims.size() == 2 && weight.cpuData != nullptr &&
                         weight.blockK > 0 && weight.blockM >= 16 &&
                         (weight.blockM % 16 == 0 || weight.blockM == weight.dims[1]),
                         "Disk MoE NVFP4 weight can't be prepared for CUDA.\n");
         int k = weight.dims[0], m = weight.dims[1];
         int scaleKs = (k - 1) / weight.blockK + 1;
         int scaleMs = (m - 1) / weight.blockM + 1;
-        AssertInFastLLM((int)weight.scales.size() >= scaleKs * scaleMs,
+        Q4Check((int)weight.scales.size() >= scaleKs * scaleMs,
                         "Disk MoE NVFP4 scale metadata is invalid.\n");
 
         const int packBlockM = 16;
@@ -2086,12 +2067,12 @@ namespace fastllm {
         std::set<void*> released;
         for (void *ptr : weight->extraCudaData) {
             if (ptr != nullptr && released.insert(ptr).second) {
-                FastllmCudaFree(ptr);
+                Q4CudaFree(ptr);
             }
         }
         for (void *ptr : weight->extraCudaHalfData) {
             if (ptr != nullptr && released.insert(ptr).second) {
-                FastllmCudaFree(ptr);
+                Q4CudaFree(ptr);
             }
         }
         weight->extraCudaData.clear();
@@ -2110,8 +2091,8 @@ namespace fastllm {
         DiskCudaBlock(int device, void *base, size_t bytes)
             : device(device), base(static_cast<uint8_t *>(base)), bytes(bytes), free{{0, bytes}} {}
         ~DiskCudaBlock() {
-            const int previous = FastllmCudaGetDevice();
-            FastllmCudaSetDevice(device); FastllmCudaDirectFree(base); FastllmCudaSetDevice(previous);
+            const int previous = Q4CudaGetDevice();
+            Q4CudaSetDevice(device); Q4CudaDirectFree(base); Q4CudaSetDevice(previous);
         }
         uint8_t *Take(size_t bytes) {
             std::lock_guard<std::mutex> lock(mutex);
@@ -2183,7 +2164,7 @@ namespace fastllm {
         if (negative.valid && negative.reserved == reserved && negative.budget == budget &&
             clock >= negative.observed && clock - negative.observed < 512) return false;
         uint64_t available = 0, total = 0;
-        const bool room = FastllmCudaGetMemoryInfo(device, available, total) && allocation <= available;
+        const bool room = Q4CudaGetMemoryInfo(device, available, total) && allocation <= available;
         negative = {clock, reserved, budget, !room};
         return room;
     }
@@ -2208,7 +2189,7 @@ namespace fastllm {
         if (reserved > budget || bytes > budget - reserved) return {};
         const size_t blockBytes = std::min<uint64_t>(budget - reserved, std::max<size_t>(bytes, 64ULL << 20));
         void *base = nullptr;
-        if (FastllmCudaTryDirectMalloc(&base, blockBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return {};
+        if (Q4CudaTryDirectMalloc(&base, blockBytes) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS) return {};
         auto block = std::make_shared<DiskCudaBlock>(device, base, blockBytes);
         blocks.push_back(block);
         return own(block, block->Take(bytes));
@@ -2261,14 +2242,14 @@ namespace fastllm {
             // the cache allocations instead.
             RecycleCpuStorage();
             if (device >= 0) {
-                int previous = FastllmCudaGetDevice();
-                FastllmCudaSetDevice(device);
+                int previous = Q4CudaGetDevice();
+                Q4CudaSetDevice(device);
                 ReleaseDiskTempWeightCudaExtras(gate.get());
                 ReleaseDiskTempWeightCudaExtras(down.get());
                 gate.reset(); down.reset();
-                if (cudaRecord && !cudaAllocation) FastllmCudaDirectFree(cudaRecord);
+                if (cudaRecord && !cudaAllocation) Q4CudaDirectFree(cudaRecord);
                 cudaAllocation.reset();
-                FastllmCudaSetDevice(previous);
+                Q4CudaSetDevice(previous);
             }
         }
     };
@@ -2294,7 +2275,7 @@ namespace fastllm {
     };
 
     static std::unique_ptr<DiskCachedExpert> ReadDiskExpert(const Data *gate, const Data *down, bool repackCpu) {
-        AssertInFastLLM(gate != nullptr && down != nullptr, "Disk expert weights are missing.\n");
+        Q4Check(gate != nullptr && down != nullptr, "Disk expert weights are missing.\n");
         std::unique_ptr<AutotuneSampleScope> tuning;
         if (AutotuneRecording()) tuning.reset(new AutotuneSampleScope("disk_load",
             {int(gate->dataType), gate->ggmlType, int(down->dataType), down->ggmlType},
@@ -2435,7 +2416,7 @@ namespace fastllm {
         std::vector<uint8_t> packed(size_t(tile) * pitch);
         for (int first = 0; first < rows; first += tile) {
             const int count = std::min(tile, rows - first);
-            FastllmCudaCopyFromDeviceToHost(packed.data(),
+            Q4CudaCopyFromDeviceToHost(packed.data(),
                                             static_cast<uint8_t *>(src.cudaData) + size_t(first) * pitch,
                                             size_t(count) * pitch);
             for (int i = 0; i < count; ++i) {
@@ -2472,10 +2453,10 @@ namespace fastllm {
 
     static std::unique_ptr<DiskCachedExpert> DownloadDiskExpert(const DiskCachedExpert &source) {
         struct DeviceGuard {
-            int previous = FastllmCudaGetDevice();
-            ~DeviceGuard() { FastllmCudaSetDevice(previous); }
+            int previous = Q4CudaGetDevice();
+            ~DeviceGuard() { Q4CudaSetDevice(previous); }
         } guard;
-        FastllmCudaSetDevice(source.device);
+        Q4CudaSetDevice(source.device);
         auto result = std::make_unique<DiskCachedExpert>();
         if (source.restoreFp8) {
             result->gate = DownloadPlanarFp8(*source.gate, source.interleavedGate);
@@ -2486,7 +2467,7 @@ namespace fastllm {
             auto dst = AllocateDiskGGUFHost(src, storage);
             try {
                 PrepareDiskGGUFDownload(storage);
-                FastllmCudaCopyFromDeviceToHost(dst->cpuData, src.cudaData, src.GetBytes());
+                Q4CudaCopyFromDeviceToHost(dst->cpuData, src.cudaData, src.GetBytes());
             } catch (...) {
                 dst->cpuData = nullptr;
                 throw;
@@ -2507,8 +2488,8 @@ namespace fastllm {
         size_t resultOffset = 0;
         size_t capacity = 0;
         ~DiskGGUFDecodeWorkspace() {
-            if (done) { FastllmCudaEventSynchronize(done); FastllmCudaEventDestroy(done); }
-            if (host) FastllmCudaHostFree(host);
+            if (done) { Q4CudaEventSynchronize(done); Q4CudaEventDestroy(done); }
+            if (host) Q4CudaHostFree(host);
         }
     };
 
@@ -2523,7 +2504,7 @@ namespace fastllm {
         }
         void Release() {
             Clear();
-            if (storage) FastllmCudaHostFree(storage);
+            if (storage) Q4CudaHostFree(storage);
             storage = nullptr; capacity = 0;
         }
         ~DiskGGUFReadAhead() { Release(); }
@@ -2627,7 +2608,7 @@ namespace fastllm {
             return budget - std::min(budget, reserve + maintenanceCpuBytes);
         }
         template<class Work> void Defer(Work work, uint64_t hostBytes = 0) {
-            AssertInFastLLM(!maintenance.valid(), "Disk cache maintenance is already pending.\n");
+            Q4Check(!maintenance.valid(), "Disk cache maintenance is already pending.\n");
             maintenanceCpuBytes = hostBytes;
             ++maintenanceGeneration;
             try {
@@ -2646,7 +2627,7 @@ namespace fastllm {
             ++stats.asyncMaintenance;
         }
         std::map<int, std::shared_ptr<DiskMxfp4Upload>> uploads;
-        std::map<int, std::unique_ptr<FastllmCudaV41DiskStaging>> ggufStaging;
+        std::map<int, std::unique_ptr<Q4CudaV41DiskStaging>> ggufStaging;
         std::map<int, Data> ggufWorkspace;
         std::map<int, std::unique_ptr<DiskGGUFDecodeWorkspace>> ggufDecodeWorkspace;
         DiskGGUFReadAhead ggufReadAhead;
@@ -2732,7 +2713,7 @@ namespace fastllm {
         void RemoveHeap(DiskExpertEntry &entry, int device) {
             auto &heap = Heap(device);
             size_t index = HeapIndex(entry, device);
-            AssertInFastLLM(index < heap.size() && heap[index] == &entry,
+            Q4Check(index < heap.size() && heap[index] == &entry,
                             "Disk expert heap entry is invalid.\n");
             SwapHeap(index, heap.size() - 1, device);
             heap.pop_back();
@@ -2770,7 +2751,7 @@ namespace fastllm {
             return device < 0 ? entry.cpu : entry.cuda[device];
         }
         std::unique_ptr<DiskCachedExpert> TakeCpu(DiskExpertEntry &entry) {
-            AssertInFastLLM(entry.cpu != nullptr, "Missing CPU promotion source.\n");
+            Q4Check(entry.cpu != nullptr, "Missing CPU promotion source.\n");
             RefreshHeap(-1);
             RemoveHeap(entry, -1);
             cpuBytes -= entry.cpu->Bytes();
@@ -3027,7 +3008,7 @@ namespace fastllm {
             for (const Data *w : {pair.first, pair.second})
                 for (const auto &part : w->diskWeightParts) cache.stats.diskBytes += part.bytes;
             const uint64_t bytes = expert->Bytes();
-            AssertInFastLLM(bytes <= budget - cache.cpuBytes, "Disk expert preload exceeded RAM budget.\n");
+            Q4Check(bytes <= budget - cache.cpuBytes, "Disk expert preload exceeded RAM budget.\n");
             cache.AdmitCpu(cache.entries[pair.first], std::move(expert));
             added += bytes;
             enqueue();
@@ -3101,7 +3082,7 @@ namespace fastllm {
         if (ahead.layer == weights[2]) return;
         ahead.Clear();
         std::vector<int> selected;
-        const int device = FastllmCudaGetDevice();
+        const int device = Q4CudaGetDevice();
         for (size_t e = 2; e + 1 < weights.size(); e += 2) {
             if (!weights[e] || !weights[e + 1] || !weights[e]->isDiskWeight || !weights[e + 1]->isDiskWeight ||
                 !DiskV41GGUFPair(*weights[e], *weights[e + 1])) return;
@@ -3121,9 +3102,9 @@ namespace fastllm {
         for (int e : selected) for (int part = 0; part < 2; ++part)
             bytes += (weights[e + part]->GetBytes() + 8192 + 4095) & ~size_t(4095);
         if (bytes > ahead.capacity) {
-            if (ahead.storage) FastllmCudaHostFree(ahead.storage);
+            if (ahead.storage) Q4CudaHostFree(ahead.storage);
             ahead.storage = nullptr; ahead.capacity = 0;
-            ahead.storage = static_cast<uint8_t *>(FastllmCudaHostMalloc(bytes));
+            ahead.storage = static_cast<uint8_t *>(Q4CudaHostMalloc(bytes));
             ahead.capacity = bytes;
         }
         ahead.layer = weights[2];
@@ -3144,7 +3125,7 @@ namespace fastllm {
     static DataType DiskCudaWeightType(const Data &source) {
         if (source.dataType == DataType::DATA_GGUF_FORMAT && !source.IsRepacked &&
             source.dims.size() == 2 &&
-            FastllmCudaMoeGGUFCacheSupported(source.ggmlType, source.dims[1]))
+            Q4CudaMoeGGUFCacheSupported(source.ggmlType, source.dims[1]))
             return DataType::DATA_GGUF_FORMAT;
         if (source.dataType == DataType::NVFP4 && source.scales.empty() &&
             source.blockK == 1 && source.blockM == 32 && source.dims[1] % 32 == 0)
@@ -3187,11 +3168,11 @@ namespace fastllm {
             // The RAM cache keeps its original CPU layout; only the temporary
             // CUDA record changes layout, with no full-matrix reorder copy.
             const int rows = source.dims[0], columns = source.dims[1];
-            AssertInFastLLM(!cross || rows % 2 == 0, "Disk MoE gate/up rows must be even.\n");
+            Q4Check(!cross || rows % 2 == 0, "Disk MoE gate/up rows must be even.\n");
             const size_t pitch = GetDataBytes(type, 1, columns);
             const int scaleColumns = (columns + source.blockM - 1) / source.blockM;
             if (type == DataType::FP8_E4M3_BLOCK_128) {
-                AssertInFastLLM(source.scales.size() >=
+                Q4Check(source.scales.size() >=
                     size_t((rows + source.blockK - 1) / source.blockK) * scaleColumns,
                     "Disk MoE FP8 scale metadata is invalid.\n");
             }
@@ -3263,10 +3244,10 @@ namespace fastllm {
                                  DiskExpertEntry *candidate = nullptr) {
         uploaded = false;
         struct RestoreDevice {
-            int previous = FastllmCudaGetDevice();
-            ~RestoreDevice() { FastllmCudaSetDevice(previous); }
+            int previous = Q4CudaGetDevice();
+            ~RestoreDevice() { Q4CudaSetDevice(previous); }
         } restore;
-        FastllmCudaSetDevice(device);
+        Q4CudaSetDevice(device);
         const auto started = std::chrono::steady_clock::now();
         const uint64_t hostBytes = expert.Bytes();
         // Preserve separately aligned allocations for other layouts. Native
@@ -3304,7 +3285,7 @@ namespace fastllm {
                     return 0; // Capacity miss: keep the CPU expert valid.
                 }
                 expert.cudaRecord = expert.cudaAllocation.get();
-            } else expert.cudaRecord = FastllmCudaDirectMalloc(recordBytes);
+            } else expert.cudaRecord = Q4CudaDirectMalloc(recordBytes);
         }
         expert.device = device;
         size_t offset = 0;
@@ -3314,8 +3295,8 @@ namespace fastllm {
             weight->directMemory = true;
             weight->cudaDataBorrowed = combined;
             weight->cudaData = combined ? static_cast<uint8_t *>(expert.cudaRecord) + offset :
-                FastllmCudaDirectMalloc(weight->GetBytes());
-            FastllmCudaCopyFromHostToDevice(weight->cudaData, weight->cpuData, weight->GetBytes());
+                Q4CudaDirectMalloc(weight->GetBytes());
+            Q4CudaCopyFromHostToDevice(weight->cudaData, weight->cpuData, weight->GetBytes());
             weight->dataDevice = DataDevice::CUDA;
             weight->dataDeviceIds = {device};
             const auto &storage = weight == expert.gate.get() ? expert.gateStorage : expert.downStorage;
@@ -3341,8 +3322,8 @@ namespace fastllm {
         return gate.dataType == DATA_GGUF_FORMAT && down.dataType == DATA_GGUF_FORMAT &&
             !gate.IsRepacked && !down.IsRepacked && gate.dims.size() == 2 && down.dims.size() == 2 &&
             gate.dims[0] == 2 * down.dims[1] && gate.dims[1] == down.dims[0] &&
-            FastllmCudaMoeGGUFCacheSupported(gate.ggmlType, gate.dims[1]) &&
-            FastllmCudaMoeGGUFCacheSupported(down.ggmlType, down.dims[1]);
+            Q4CudaMoeGGUFCacheSupported(gate.ggmlType, gate.dims[1]) &&
+            Q4CudaMoeGGUFCacheSupported(down.ggmlType, down.dims[1]);
     }
 
     static bool DiskGlmGGUFPair(const Data &gate, const Data &down) {
@@ -3350,7 +3331,7 @@ namespace fastllm {
             down.dataType == DataType::DATA_GGUF_FORMAT &&
             gate.dims.size() == 2 && down.dims.size() == 2 &&
             gate.dims[0] == 2 * down.dims[1] && gate.dims[1] == down.dims[0] &&
-            FastllmCudaMoeGlm5GGUFCacheSupported(gate.ggmlType, down.ggmlType,
+            Q4CudaMoeGlm5GGUFCacheSupported(gate.ggmlType, down.ggmlType,
                 gate.dims[1], down.dims[1]);
     }
 
@@ -3362,8 +3343,8 @@ namespace fastllm {
             gate.ggmlType != GGML_TYPE_Q2_K && down.ggmlType != GGML_TYPE_Q2_K &&
             gate.dims[0] == 2 * down.dims[1] && gate.dims[1] == down.dims[0] &&
             gate.dims[1] <= 24576 && down.dims[1] <= 24576 &&
-            FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(gate.dims[1], down.dims[1]) &&
-            FastllmCudaV41GGUFSupported(gate.ggmlType, down.ggmlType);
+            Q4CudaV41CanonicalGGUFCacheWorkspaceBytes(gate.dims[1], down.dims[1]) &&
+            Q4CudaV41GGUFSupported(gate.ggmlType, down.ggmlType);
     }
 
     // Bounded staging. Decode reuses one uploader per cache device under the
@@ -3371,9 +3352,9 @@ namespace fastllm {
     // retains its canonical layout without a model-sized pinned copy.
     class DiskMxfp4Upload {
         struct DeviceGuard {
-            int previous = FastllmCudaGetDevice();
-            explicit DeviceGuard(int device) { FastllmCudaSetDevice(device); }
-            ~DeviceGuard() { FastllmCudaSetDevice(previous); }
+            int previous = Q4CudaGetDevice();
+            explicit DeviceGuard(int device) { Q4CudaSetDevice(device); }
+            ~DeviceGuard() { Q4CudaSetDevice(previous); }
         };
         int device;
         void *host = nullptr, *stream = nullptr, *ready = nullptr;
@@ -3387,19 +3368,19 @@ namespace fastllm {
         ~DiskMxfp4Upload() {
             if (!stream) return;
             DeviceGuard guard(device);
-            FastllmCudaStreamSynchronize(stream);
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaStreamSynchronize(stream);
+            Q4CudaSyncCurrentThreadStream();
             raw.FreeSpace();
-            FastllmCudaHostFree(host);
-            FastllmCudaEventDestroy(ready);
-            FastllmCudaStreamDestroy(stream);
+            Q4CudaHostFree(host);
+            Q4CudaEventDestroy(ready);
+            Q4CudaStreamDestroy(stream);
         }
         size_t Bytes() const { return bytes; }
         int Device() const { return device; }
         void Wait() {
             DeviceGuard guard(device);
-            FastllmCudaStreamSynchronize(stream);
-            AssertInFastLLM(!FastllmCudaGetThreadError(), "Disk expert upload failed.\n");
+            Q4CudaStreamSynchronize(stream);
+            Q4Check(!Q4CudaGetThreadError(), "Disk expert upload failed.\n");
         }
         bool Prepare(const DiskCachedExpert &source) {
             gateBytes = source.gate->GetBytes();
@@ -3409,16 +3390,16 @@ namespace fastllm {
             downDims = source.down->dims;
             DeviceGuard guard(device);
             if (!stream) {
-                stream = FastllmCudaStreamCreate(true);
-                ready = FastllmCudaEventCreate();
-            } else FastllmCudaStreamSynchronize(stream);
+                stream = Q4CudaStreamCreate(true);
+                ready = Q4CudaEventCreate();
+            } else Q4CudaStreamSynchronize(stream);
             if (bytes > capacity) {
-                FastllmCudaHostFree(host);
-                host = FastllmCudaHostMalloc(bytes);
+                Q4CudaHostFree(host);
+                host = Q4CudaHostMalloc(bytes);
                 capacity = host ? bytes : 0;
                 if (!host) {
                     unavailable = true;
-                    FastllmCudaClearThreadError();
+                    Q4CudaClearThreadError();
                     return false;
                 }
                 raw.Resize({int((bytes + 1) / 2)});
@@ -3454,7 +3435,7 @@ namespace fastllm {
                 for (int i = 0; i < threads; ++i) pool->PushOp(first + i, ops[i].get());
                 for (int i = 0; i < threads; ++i) pool->Wait(first + i);
             }
-            FastllmCudaCopyFromPinnedHostToDeviceAsync(raw.cudaData, host, bytes, stream);
+            Q4CudaCopyFromPinnedHostToDeviceAsync(raw.cudaData, host, bytes, stream);
             return true;
         }
         std::unique_ptr<DiskCachedExpert> Finish(std::unique_ptr<DiskCachedExpert> &recycled) {
@@ -3467,7 +3448,7 @@ namespace fastllm {
                 recycled->cudaRecord = nullptr;
             }
             recycled.reset();
-            if (!gpu->cudaRecord) gpu->cudaRecord = FastllmCudaDirectMalloc(bytes);
+            if (!gpu->cudaRecord) gpu->cudaRecord = Q4CudaDirectMalloc(bytes);
             size_t offset = 0;
             for (const auto *dims : {&gateDims, &downDims}) {
                 auto view = std::make_unique<Data>(NVFP4_BLOCK_32_E8M0, *dims, CUDA,
@@ -3480,12 +3461,12 @@ namespace fastllm {
                 else gpu->down = std::move(view);
                 offset += dims == &gateDims ? gateBytes : bytes - gateBytes;
             }
-            FastllmCudaPackDiskMxfp4(raw.cudaData, gpu->gate->cudaData,
+            Q4CudaPackDiskMxfp4(raw.cudaData, gpu->gate->cudaData,
                 gateDims[0], gateDims[1], true, stream);
-            FastllmCudaPackDiskMxfp4(static_cast<uint8_t *>(raw.cudaData) + gateBytes,
+            Q4CudaPackDiskMxfp4(static_cast<uint8_t *>(raw.cudaData) + gateBytes,
                 gpu->down->cudaData, downDims[0], downDims[1], false, stream);
-            FastllmCudaEventRecord(ready, stream);
-            FastllmCudaCurrentThreadStreamWaitEvent(ready);
+            Q4CudaEventRecord(ready, stream);
+            Q4CudaCurrentThreadStreamWaitEvent(ready);
             return gpu;
         }
         std::unique_ptr<DiskCachedExpert> Upload(const DiskCachedExpert &source,
@@ -3507,7 +3488,7 @@ namespace fastllm {
                 const std::vector<int> &indices, const std::vector<float> &scales,
                 std::vector<int> offsets)
             : offsets(std::move(offsets)), device(device), hidden(source.dims[1]) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             input.CopyFrom(source); input.ToDevice(CUDA, {device}, true);
             ids.Resize({int(indices.size())}); ids.Allocate(false);
             scores.Resize(ids.dims); scores.Allocate(false);
@@ -3517,38 +3498,38 @@ namespace fastllm {
             auto allocate = [&](Data &data, const std::vector<int> &dims) {
                 data.Resize(dims); data.ToDevice(CUDA, {device}, false); data.Allocate(false);
             };
-            allocate(sum, source.dims); FastllmCudaMemset0(sum.cudaData, sum.GetBytes());
+            allocate(sum, source.dims); Q4CudaMemset0(sum.cudaData, sum.GetBytes());
             allocate(x, {256, hidden}); allocate(values, {256, hidden});
             allocate(middle, {256, maxMiddle}); allocate(activation, {256, maxMiddle / 2});
         }
         ~DiskMxfp4Prefill() {
-            FastllmCudaSetDevice(device);
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSetDevice(device);
+            Q4CudaSyncCurrentThreadStream();
         }
         void Run(DiskCachedExpert &expert, int offset, int rows, bool shared,
                  float limit, bool quantShared) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             x.Resize({rows, hidden});
-            FastllmCudaPickInput(static_cast<uint8_t *>(input.cudaData),
+            Q4CudaPickInput(static_cast<uint8_t *>(input.cudaData),
                 static_cast<uint8_t *>(x.cudaData), rows, hidden * 2,
                 static_cast<int *>(ids.cudaData) + offset);
             if (!shared || quantShared)
-                AssertInFastLLM(FastllmCudaDeepSeekV41QuantizeActivation(x, x),
+                Q4Check(Q4CudaQuantizeActivationGroup32(x, x),
                     "Disk V4.1 prefill input quantization failed.\n");
-            FastllmCudaDiskMxfp4Scope scope(expert.gate.get(), expert.down.get());
+            Q4CudaDiskMxfp4Scope scope(expert.gate.get(), expert.down.get());
             DoCudaLinearReshape(x, *expert.gate, middle);
             DoCudaLinear(x, *expert.gate, *GetEmptyData(), middle);
-            AssertInFastLLM(FastllmCudaDeepSeekV4PrepareMoeDownInput(middle, activation,
+            Q4Check(Q4CudaPrepareScaledMoeDownInput(middle, activation,
                 static_cast<float *>(scores.cudaData) + offset, limit, true, 32),
                 "Disk V4.1 prefill down input failed.\n");
             DoCudaLinearReshape(activation, *expert.down, values);
             DoCudaLinear(activation, *expert.down, *GetEmptyData(), values);
-            FastllmCudaReduceDiskMxfp4(values.cudaData, static_cast<float *>(sum.cudaData),
+            Q4CudaReduceDiskMxfp4(values.cudaData, static_cast<float *>(sum.cudaData),
                 static_cast<int *>(ids.cudaData) + offset, rows, hidden);
         }
         void Gather(std::vector<float> &destination) {
-            FastllmCudaSetDevice(device);
-            FastllmCudaCopyFromDeviceToHost(destination.data(), sum.cudaData, sum.GetBytes());
+            Q4CudaSetDevice(device);
+            Q4CudaCopyFromDeviceToHost(destination.data(), sum.cudaData, sum.GetBytes());
         }
     };
 
@@ -3579,19 +3560,19 @@ namespace fastllm {
                     reinterpret_cast<const float *>(scores.cpuData)[row];
             return;
         }
-        Data slots(INT32, {rows}), scratch(INT8, {int(FastllmCudaMoeGGUFCacheBatchWorkspaceBytes(hidden, inter, rows, 1))});
+        Data slots(INT32, {rows}), scratch(INT8, {int(Q4CudaMoeGGUFCacheBatchWorkspaceBytes(hidden, inter, rows, 1))});
         Data values(FLOAT32, {rows, hidden}), activation(input.dataType, {rows, 1, inter});
         for (Data *data : {&slots, &scratch, &values, &activation}) {
             data->ToDevice(CUDA, {expert.device}, false); data->Allocate(false);
         }
-        FastllmCudaMemset0(slots.cudaData, slots.GetBytes());
-        FastllmCudaMoeGGUFCacheView view{static_cast<const uint8_t *>(expert.cudaRecord),
+        Q4CudaMemset0(slots.cudaData, slots.GetBytes());
+        Q4CudaMoeGGUFCacheView view{static_cast<const uint8_t *>(expert.cudaRecord),
             static_cast<const int32_t *>(slots.cudaData),
             expert.gate->GetBytes() + expert.down->GetBytes(), expert.gate->GetBytes(),
             expert.gate->ggmlType, expert.down->ggmlType, hidden, inter,
             scratch.cudaData, scratch.GetBytes()};
         scores.ToDevice(CUDA, {expert.device}, true);
-        AssertInFastLLM(FastllmCudaMoeGGUFCacheCompute(input, activation, output, view,
+        Q4Check(Q4CudaMoeGGUFCacheCompute(input, activation, output, view,
             static_cast<const float *>(scores.cudaData), 1, static_cast<float *>(values.cudaData)),
             "Disk ordinary GGUF CUDA expert failed.\n");
         values.ToDevice(CPU); scores.ToDevice(CPU);
@@ -3610,16 +3591,16 @@ namespace fastllm {
         Data slots(DataType::INT32, {rows}), workspace(DataType::FLOAT32, {rows, hidden + inter});
         Data values(DataType::FLOAT32, {rows, hidden}), activation;
         slots.ToDevice(DataDevice::CUDA, {expert.device}, false); slots.Allocate();
-        FastllmCudaMemset0(slots.cudaData, slots.GetBytes());
+        Q4CudaMemset0(slots.cudaData, slots.GetBytes());
         workspace.ToDevice(DataDevice::CUDA, {expert.device}, false); workspace.Allocate(false);
         values.ToDevice(DataDevice::CUDA, {expert.device}, false); values.Allocate(false);
         scores.ToDevice(DataDevice::CUDA, {expert.device}, true);
-        FastllmCudaMoeGGUFCacheView view{static_cast<const uint8_t *>(expert.cudaRecord),
+        Q4CudaMoeGGUFCacheView view{static_cast<const uint8_t *>(expert.cudaRecord),
             static_cast<const int32_t *>(slots.cudaData),
             expert.gate->GetBytes() + expert.down->GetBytes(), expert.gate->GetBytes(),
             expert.gate->ggmlType, expert.down->ggmlType, hidden, inter,
             workspace.cudaData, workspace.GetBytes()};
-        AssertInFastLLM(FastllmCudaMoeGlm5GGUFCacheCompute(input, activation, view,
+        Q4Check(Q4CudaMoeGlm5GGUFCacheCompute(input, activation, view,
             static_cast<const float *>(scores.cudaData), 1, limit,
             static_cast<float *>(values.cudaData)),
             "Disk GLM GGUF CUDA expert failed.\n");
@@ -3640,18 +3621,18 @@ namespace fastllm {
         memcpy(pointers.cpuData, weights, sizeof(weights));
         pointers.ToDevice(CUDA, {expert.device}, true);
         ids.ToDevice(CUDA, {expert.device}, false); ids.Allocate(false);
-        FastllmCudaMemset0(ids.cudaData, ids.GetBytes());
+        Q4CudaMemset0(ids.cudaData, ids.GetBytes());
         scores.ToDevice(CUDA, {expert.device}, true);
         const size_t base = size_t(rows) * ((hidden + inter) / 32 * 36 + hidden * 2);
         const size_t bytes = ((base + 255) & ~size_t(255)) +
-            FastllmCudaV41GGUFGroupedWorkspaceBytes(expert.gate->ggmlType, expert.down->ggmlType,
+            Q4CudaV41GGUFGroupedWorkspaceBytes(expert.gate->ggmlType, expert.down->ggmlType,
                 rows, hidden, inter, 1, 1);
         Data workspace(INT8, {int(bytes)}), gate(BFLOAT16, {rows, 2 * inter});
         Data activation(BFLOAT16, {rows, inter}), values(FLOAT32, {rows, hidden});
         for (Data *data : {&workspace, &gate, &activation, &values}) {
             data->ToDevice(CUDA, {expert.device}, false); data->Allocate(false);
         }
-        AssertInFastLLM(FastllmCudaRunV41GGUF(input, gate, activation, workspace, values,
+        Q4Check(Q4CudaRunV41GGUF(input, gate, activation, workspace, values,
             pointers.cudaData, static_cast<const int32_t *>(ids.cudaData),
             static_cast<const float *>(scores.cudaData), expert.gate->ggmlType, expert.down->ggmlType,
             hidden, inter, 1, 1, limit), "Disk V4.1 GGUF CUDA expert failed.\n");
@@ -3677,12 +3658,12 @@ namespace fastllm {
             : device(device), hidden(hidden), perRoute(routes * hidden) {}
         ~DiskV41ResidentBatch() {
             if (queued) {
-                FastllmCudaSetDevice(device);
-                FastllmCudaSyncCurrentThreadStream();
+                Q4CudaSetDevice(device);
+                Q4CudaSyncCurrentThreadStream();
             }
         }
         void Launch(float limit, bool quantShared) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             input.ToDevice(CUDA, {device}, true);
             scores.ToDevice(CUDA, {device}, true);
             values.Resize(input.dims); values.ToDevice(CUDA, {device}, false); values.Allocate(false);
@@ -3700,11 +3681,11 @@ namespace fastllm {
                 x.cudaDataBorrowed = y.cudaDataBorrowed = true;
                 x.dataDeviceIds = y.dataDeviceIds = {device};
                 if (!e.shared || quantShared)
-                    AssertInFastLLM(FastllmCudaDeepSeekV41QuantizeActivation(x, x),
+                    Q4Check(Q4CudaQuantizeActivationGroup32(x, x),
                         "Disk V4.1 resident input quantization failed.\n");
                 DoCudaLinearReshape(x, *e.weight->gate, middle);
                 DoCudaLinear(x, *e.weight->gate, *GetEmptyData(), middle);
-                AssertInFastLLM(FastllmCudaDeepSeekV4PrepareMoeDownInput(middle, activation,
+                Q4Check(Q4CudaPrepareScaledMoeDownInput(middle, activation,
                     (float *)scores.cudaData + e.first, limit, true, 32),
                     "Disk V4.1 resident down input failed.\n");
                 DoCudaLinearReshape(activation, *e.weight->down, y);
@@ -3712,7 +3693,7 @@ namespace fastllm {
             }
         }
         void Gather() {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             values.ToDevice(CPU);
             queued = false;
             for (size_t row = 0; row < slots.size(); ++row)
@@ -3735,12 +3716,12 @@ namespace fastllm {
         bool queued = false;
         bool readbackQueued = false;
         DiskGGUFDecodeWorkspace *reuse = nullptr;
-        FastllmCudaMoeGGUFCacheView view{};
+        Q4CudaMoeGGUFCacheView view{};
 
         DiskGGUFResidentBatch(const Data &x, const Data &s, const Data &ids,
                 const std::vector<DiskCachedExpert *> &experts, int cudaDevice, bool v41, bool ordinary = false)
             : rows(x.dims[0]), topk(ids.dims[1]), hidden(x.dims[1]), device(cudaDevice), v41(v41), ordinary(ordinary) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             auto *first = *std::find_if(experts.begin(), experts.end(),
                 [](auto *e) { return e != nullptr; });
             inter = first->down->dims[1];
@@ -3759,9 +3740,9 @@ namespace fastllm {
                 reuse->resultOffset = align(bytes);
                 const size_t pinnedBytes = reuse->resultOffset + size_t(topk) * hidden * sizeof(float);
                 if (pinnedBytes > reuse->capacity) {
-                    if (reuse->host) FastllmCudaHostFree(reuse->host);
+                    if (reuse->host) Q4CudaHostFree(reuse->host);
                     reuse->host = nullptr; reuse->capacity = 0;
-                    reuse->host = FastllmCudaHostMalloc(pinnedBytes); reuse->capacity = pinnedBytes;
+                    reuse->host = Q4CudaHostMalloc(pinnedBytes); reuse->capacity = pinnedBytes;
                 }
                 auto allocate = [&](Data &data, DataType type, const std::vector<int> &dims) {
                     if (data.dataType != type) data.FreeSpace();
@@ -3770,8 +3751,8 @@ namespace fastllm {
                 };
                 allocate(reuse->upload, INT8, {int(bytes)});
                 allocate(reuse->scratch, INT8,
-                    {int(ordinary ? FastllmCudaMoeGGUFCacheBatchWorkspaceBytes(hidden, inter, 1, topk) :
-                        FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(hidden, inter))});
+                    {int(ordinary ? Q4CudaMoeGGUFCacheBatchWorkspaceBytes(hidden, inter, 1, topk) :
+                        Q4CudaV41CanonicalGGUFCacheWorkspaceBytes(hidden, inter))});
                 if (ordinary) allocate(reuse->activation, x.dataType, {1, topk, inter});
                 allocate(reuse->values, FLOAT32, {1, topk, hidden});
                 auto *host = static_cast<uint8_t *>(reuse->host);
@@ -3804,9 +3785,9 @@ namespace fastllm {
                     reuse->scratch.cudaData, reuse->scratch.GetBytes()};
                 view.recordPointers = reinterpret_cast<const uint8_t *const *>(gpu + pointerOffset);
                 try {
-                    if (!FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(gpu, host, bytes))
-                        FastllmCudaCopyFromHostToDevice(gpu, host, bytes);
-                } catch (...) { FastllmCudaSyncCurrentThreadStream(); throw; }
+                    if (!Q4CudaCopyFromPinnedHostToDeviceAsyncCurrentThread(gpu, host, bytes))
+                        Q4CudaCopyFromHostToDevice(gpu, host, bytes);
+                } catch (...) { Q4CudaSyncCurrentThreadStream(); throw; }
                 queued = true;
                 return;
             }
@@ -3831,12 +3812,12 @@ namespace fastllm {
             workspace.dataType = FLOAT32; workspace.Resize({tileRows, hidden + maxTileTopK * inter});
             if (v41) {
                 workspace.dataType = INT8;
-                workspace.Resize({int(FastllmCudaV41CanonicalGGUFCacheWorkspaceBytes(hidden, inter))});
+                workspace.Resize({int(Q4CudaV41CanonicalGGUFCacheWorkspaceBytes(hidden, inter))});
             }
             if (ordinary) {
                 workspace.dataType = INT8;
                 workspace.UpdateUnitSize();
-                workspace.Resize({int(FastllmCudaMoeGGUFCacheBatchWorkspaceBytes(
+                workspace.Resize({int(Q4CudaMoeGGUFCacheBatchWorkspaceBytes(
                     hidden, inter, tileRows, std::min(topk, maxTileTopK)))});
                 activation.dataType = x.dataType; activation.UpdateUnitSize();
                 activation.Resize({tileRows, std::min(topk, maxTileTopK), inter});
@@ -3855,12 +3836,12 @@ namespace fastllm {
         ~DiskGGUFResidentBatch() {
             // Includes exception paths (e.g. failed SSD reads) before Gather.
             if (queued) {
-                FastllmCudaSetDevice(device);
-                FastllmCudaSyncCurrentThreadStream();
+                Q4CudaSetDevice(device);
+                Q4CudaSyncCurrentThreadStream();
             }
         }
         void Launch(float limit) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             queued = true;
             // Multiple rows are contiguous only when a tile covers all routes.
             // Wider top-k uses one input row and several bounded route tiles.
@@ -3875,43 +3856,43 @@ namespace fastllm {
                     static_cast<uint8_t *>(input.cudaData) + GetDataBytes(input.dataType, row, hidden));
                 x.cudaDataBorrowed = true; x.dataDeviceIds = {device};
                 auto tile = view; tile.routeSlots += offset;
-                const auto compute = v41 ? FastllmCudaMoeV41GGUFCacheCompute : FastllmCudaMoeGlm5GGUFCacheCompute;
-                const bool ok = ordinary ? FastllmCudaMoeGGUFCacheCompute(
+                const auto compute = v41 ? Q4CudaMoeV41GGUFCacheCompute : Q4CudaMoeGlm5GGUFCacheCompute;
+                const bool ok = ordinary ? Q4CudaMoeGGUFCacheCompute(
                     x, reuse ? reuse->activation : activation, values, tile,
                     static_cast<const float *>(scores.cudaData) + offset, n,
                     static_cast<float *>(values.cudaData) + offset * hidden) :
                     compute(x, reuse ? reuse->activation : activation, tile,
                     static_cast<const float *>(scores.cudaData) + offset, n, limit,
                     static_cast<float *>(values.cudaData) + offset * hidden);
-                AssertInFastLLM(ok,
+                Q4Check(ok,
                     "Disk GGUF resident batch failed.\n");
             }
             if (reuse) {
                 auto *host = static_cast<uint8_t *>(reuse->host) + reuse->resultOffset;
                 // Queue the readback now, ahead of CPU experts and SSD waits.
                 // Gather waits only for this event, not unrelated later work.
-                readbackQueued = FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(
+                readbackQueued = Q4CudaCopyFromDeviceToHostAsyncCurrentThread(
                     host, values.cudaData, values.GetBytes());
                 if (readbackQueued) {
-                    if (!reuse->done) reuse->done = FastllmCudaEventCreate();
-                    FastllmCudaEventRecordCurrentThread(reuse->done);
+                    if (!reuse->done) reuse->done = Q4CudaEventCreate();
+                    Q4CudaEventRecordCurrentThread(reuse->done);
                 } else {
-                    FastllmCudaSyncCurrentThreadStream(); FastllmCudaClearThreadError();
-                    FastllmCudaCopyFromDeviceToHost(host, values.cudaData, values.GetBytes());
+                    Q4CudaSyncCurrentThreadStream(); Q4CudaClearThreadError();
+                    Q4CudaCopyFromDeviceToHost(host, values.cudaData, values.GetBytes());
                 }
                 DiskMoeHandoffCounters::readbacks.fetch_add(1, std::memory_order_relaxed);
                 DiskMoeHandoffCounters::readbackBytes.fetch_add(values.GetBytes(), std::memory_order_relaxed);
             }
         }
         void Gather() {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             const float *result;
             if (reuse) {
                 // Keep device storage resident. CPU contributions already in
                 // perRoute must survive the sparse GPU result gather.
                 if (readbackQueued) {
                     const auto begin = std::chrono::steady_clock::now();
-                    FastllmCudaEventSynchronize(reuse->done);
+                    Q4CudaEventSynchronize(reuse->done);
                     DiskMoeHandoffCounters::readbackWaitUs.fetch_add(
                         std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - begin).count(), std::memory_order_relaxed);
@@ -3932,9 +3913,9 @@ namespace fastllm {
         }
     };
 
-} // namespace fastllm
+} // namespace q4core
 #include "disk-moe-async.inc"
-namespace fastllm {
+namespace q4core {
 
 #include "disk-moe-compact.inc"
 
@@ -3978,7 +3959,7 @@ namespace fastllm {
         if (loadIndices.empty()) {
             return;
         }
-        AssertInFastLLM(weights != nullptr &&
+        Q4Check(weights != nullptr &&
                             loadedWeights.size() >
                                 (size_t)*std::max_element(
                                     loadIndices.begin(), loadIndices.end()),
@@ -4026,104 +4007,6 @@ namespace fastllm {
         }
     }
 
-    bool DiskKimiK3RoutedExpertsOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &intParams) {
-        auto inputIt = datas.find("input");
-        auto weightsIt = datas.find("w1s");
-        auto countIt = intParams.find("experts___batch");
-        if (inputIt == datas.end() || weightsIt == datas.end() ||
-            countIt == intParams.end() || countIt->second <= 0 ||
-            inputIt->second == nullptr ||
-            inputIt->second->dataType != DataType::BFLOAT16) {
-            return false;
-        }
-        Data **weights = (Data**)weightsIt->second;
-        return weights != nullptr && weights[0] != nullptr &&
-               weights[0]->isDiskWeight;
-    }
-
-    void DiskKimiK3RoutedExpertsOp::Run(
-            const std::string &opType, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &intParams) {
-        Data &index = *datas.find("index")->second;
-        Data **w1s = (Data**)datas.find("w1s")->second;
-        Data **w2s = (Data**)datas.find("w2s")->second;
-        Data **w3s = (Data**)datas.find("w3s")->second;
-        int expertCount = intParams.find("experts___batch")->second;
-        AssertInFastLLM(
-            index.dataType == DataType::INT32 && index.dims.size() == 2 &&
-                index.cpuData != nullptr && expertCount > 0 &&
-                w1s != nullptr && w2s != nullptr && w3s != nullptr,
-            "KimiK3 disk routed-expert metadata is invalid.\n");
-
-        std::set<int> selectedExperts;
-        const int32_t *indexData = (const int32_t*)index.cpuData;
-        for (uint64_t i = 0; i < index.Count(0); i++) {
-            int expert = indexData[i];
-            AssertInFastLLM(
-                expert >= 0 && expert < expertCount,
-                "KimiK3 disk routed-expert index is out of range.\n");
-            selectedExperts.insert(expert);
-        }
-
-        std::vector<Data*> sourceWeights;
-        std::vector<int> sourceKinds;
-        std::vector<int> sourceExperts;
-        sourceWeights.reserve(selectedExperts.size() * 3);
-        sourceKinds.reserve(selectedExperts.size() * 3);
-        sourceExperts.reserve(selectedExperts.size() * 3);
-        for (int expert : selectedExperts) {
-            for (int kind = 0; kind < 3; kind++) {
-                Data *weight = kind == 0 ? w1s[expert] :
-                               (kind == 1 ? w2s[expert] : w3s[expert]);
-                AssertInFastLLM(
-                    weight != nullptr,
-                    "KimiK3 disk routed-expert weight is missing.\n");
-                if (weight->isDiskWeight) {
-                    sourceWeights.push_back(weight);
-                    sourceKinds.push_back(kind);
-                    sourceExperts.push_back(expert);
-                }
-            }
-        }
-
-        std::vector<Data*> loadedWeights(sourceWeights.size(), nullptr);
-        std::vector<int> loadIndices(sourceWeights.size());
-        for (int i = 0; i < (int)loadIndices.size(); i++) {
-            loadIndices[i] = i;
-        }
-        LoadDiskWeightsInParallel(
-            sourceWeights.data(), loadedWeights, loadIndices);
-
-        std::vector<std::unique_ptr<Data>> ownedWeights;
-        ownedWeights.reserve(loadedWeights.size());
-        std::vector<Data*> tempW1s(w1s, w1s + expertCount);
-        std::vector<Data*> tempW2s(w2s, w2s + expertCount);
-        std::vector<Data*> tempW3s(w3s, w3s + expertCount);
-        for (int i = 0; i < (int)loadedWeights.size(); i++) {
-            AssertInFastLLM(
-                loadedWeights[i] != nullptr,
-                "KimiK3 disk routed-expert weight load failed.\n");
-            Data *loaded = loadedWeights[i];
-            if (sourceKinds[i] == 0) {
-                tempW1s[sourceExperts[i]] = loaded;
-            } else if (sourceKinds[i] == 1) {
-                tempW2s[sourceExperts[i]] = loaded;
-            } else {
-                tempW3s[sourceExperts[i]] = loaded;
-            }
-            ownedWeights.emplace_back(loaded);
-        }
-
-        DataDict diskDatas = datas;
-        diskDatas["w1s"] = (Data*)tempW1s.data();
-        diskDatas["w2s"] = (Data*)tempW2s.data();
-        diskDatas["w3s"] = (Data*)tempW3s.data();
-        CpuKimiK3RoutedExpertsOp::Run(
-            opType, diskDatas, floatParams, intParams);
-    }
-
     static void ConvertInputToFloat32(const Data &input, Data &output) {
         output.dataType = DataType::FLOAT32;
         output.Resize(input.dims);
@@ -4143,7 +4026,7 @@ namespace fastllm {
                 dst[i] = BF16ToFloat(src[i]);
             }
         } else {
-            ErrorInFastLLM("Disk MoE only supports FLOAT32/FLOAT16/BFLOAT16 input for quantized weights.\n");
+            Q4Error("Disk MoE only supports FLOAT32/FLOAT16/BFLOAT16 input for quantized weights.\n");
         }
     }
 
@@ -4166,11 +4049,11 @@ namespace fastllm {
                 dst[i] = FloatToBF16(src[i]);
             }
         } else {
-            ErrorInFastLLM("Disk MoE only supports FLOAT32/FLOAT16/BFLOAT16 output for quantized weights.\n");
+            Q4Error("Disk MoE only supports FLOAT32/FLOAT16/BFLOAT16 output for quantized weights.\n");
         }
     }
 
-    bool DiskMergeMOE::CanRun(const std::string &opType, const DataDict &datas,
+    bool DiskMergeMOE::CanRun(Op opType, const DataDict &datas,
                               const FloatDict &floatParams, const IntDict &intParams) {
         auto weightIt = datas.find("weights");
         if (weightIt == datas.end()) {
@@ -4298,7 +4181,7 @@ namespace fastllm {
 
     bool StageDiskMoeV41Inputs(const Data &input, const Data &index, const Data &score,
                                Data &hostInput, Data &hostIndex, Data &hostScore) {
-        return DiskMoeHandoffWorkspace::Get(FastllmCudaGetDevice()).Stage(
+        return DiskMoeHandoffWorkspace::Get(Q4CudaGetDevice()).Stage(
             input, index, score, hostInput, hostIndex, hostScore);
     }
 
@@ -4311,7 +4194,7 @@ namespace fastllm {
                 index.dims != score.dims || index.dims.size() != 2 || index.dims[0] != 1 ||
                 index.dims[1] < 1 || index.dims[1] > 16 ||
                 weights.size() < 4 || weights.size() % 2 || weights[0] || weights[1]) return false;
-        const int device = FastllmCudaGetDevice();
+        const int device = Q4CudaGetDevice();
         if (output.cudaData && !output.dataDeviceIds.empty() && output.dataDeviceIds[0] != device) return false;
         // The adapter cannot accidentally execute resident CPU/NUMA/CUDA
         // weights. Unselected disk formats keep their existing fallback.
@@ -4354,7 +4237,7 @@ namespace fastllm {
             index.dims != score.dims || index.dims.size() != 2 || index.dims[0] != 1 ||
             index.dims[1] < 1 || index.dims[1] > 16 ||
             weights.size() < 4 || weights.size() % 2 || weights[0] || weights[1]) return false;
-        const int device = FastllmCudaGetDevice();
+        const int device = Q4CudaGetDevice();
         if (output.cudaData && !output.dataDeviceIds.empty() && output.dataDeviceIds[0] != device) return false;
         for (size_t e = 2; e < weights.size(); e += 2)
             if (!weights[e] || !weights[e + 1] || !weights[e]->isDiskWeight || !weights[e + 1]->isDiskWeight)
@@ -4372,7 +4255,7 @@ namespace fastllm {
         if (sharedExpert) sharedExpert();
         auto &result = handoff.cpuOrdinaryOutput;
         result.Resize(input.dims);
-        AssertInFastLLM(RunCached({{"input", &handoff.cpuInput}, {"index", &handoff.cpuIndex},
+        Q4Check(RunCached({{"input", &handoff.cpuInput}, {"index", &handoff.cpuIndex},
             {"score", &handoff.cpuScore}, {"output", &result},
             {"weights", reinterpret_cast<Data *>(weights.data())}}, {},
             {{"weights___batch", int(weights.size())}, {"gateType", int(MoeGateSwiglu)}}, CachedMode::GpuDecode),
@@ -4395,7 +4278,7 @@ namespace fastllm {
         for (size_t e = 2; e < weights.size(); e += 2)
             if (!weights[e] || !weights[e + 1] || !weights[e]->isDiskWeight ||
                 !weights[e + 1]->isDiskWeight || !DiskV41GGUFPair(*weights[e], *weights[e + 1])) return false;
-        if (!FastllmCudaV41GGUFStreamedSupported(weights[2]->ggmlType, weights[3]->ggmlType,
+        if (!Q4CudaV41GGUFStreamedSupported(weights[2]->ggmlType, weights[3]->ggmlType,
                 input.dims[0], input.dims[1], weights[3]->dims[1], weights.size() / 2 - 1,
                 index.dims[1])) return false;
         // Only routing metadata needs host bucketing. Keep activation ownership
@@ -4527,14 +4410,14 @@ namespace fastllm {
             ~WaitPending() { for (auto &read : reads) if (read.second.valid()) read.second.wait(); }
         } waitPending{pendingReads};
         int device = -1;
-        if (GetMoeCudaCacheBytes() || mode == CachedMode::GpuDecode) device = FastllmCudaGetDevice();
+        if (GetMoeCudaCacheBytes() || mode == CachedMode::GpuDecode) device = Q4CudaGetDevice();
         if (input.cudaData) {
             device = GetPointerDeviceId(input.cudaData);
-            if (device >= 0) FastllmCudaSetDevice(device);
+            if (device >= 0) Q4CudaSetDevice(device);
         }
         struct RestoreDevice {
             int device;
-            ~RestoreDevice() { if (device >= 0) FastllmCudaSetDevice(device); }
+            ~RestoreDevice() { if (device >= 0) Q4CudaSetDevice(device); }
         } restoreDevice{device};
         std::vector<int> cudaDevices{device};
         if (nativeGlm && !diskMoeCudaDevices.empty()) cudaDevices = diskMoeCudaDevices;
@@ -4605,13 +4488,13 @@ namespace fastllm {
         // also queue anonymous expert records for the same misses.
         const bool ordinaryStream = nativeOrdinaryGGUF && input.dataType == FLOAT32;
         const bool v41Stream = nativeV41GGUF && device >= 0 &&
-            FastllmCudaV41GGUFStreamedSupported(weights[2]->ggmlType, weights[3]->ggmlType,
+            Q4CudaV41GGUFStreamedSupported(weights[2]->ggmlType, weights[3]->ggmlType,
                 tokens, input.dims[1], weights[3]->dims[1], count, topk);
         if ((v41Stream || (ordinaryStream && tokens <= 4096)) && device >= 0 && tokens > 32 &&
             DiskMoeGpuPrefillEnabled() && tokens >= DiskMoeGpuPrefillMinTokens()) {
-            FastllmCudaV41DiskExperts source;
+            Q4CudaV41DiskExperts source;
             auto &staging = cache.ggufStaging[device];
-            if (!staging) staging = std::make_unique<FastllmCudaV41DiskStaging>();
+            if (!staging) staging = std::make_unique<Q4CudaV41DiskStaging>();
             source.staging = staging.get();
             source.residents.resize(2 * count, nullptr);
             uint64_t gpuRoutes = 0;
@@ -4757,9 +4640,9 @@ namespace fastllm {
                 }
                 ids = orderedIds.data(); scales = orderedScores.data();
             }
-            const bool computed = ordinaryStream ? FastllmCudaMergeMOEGGUFDisk(x,
+            const bool computed = ordinaryStream ? Q4CudaMergeMOEGGUFDisk(x,
                 cache.ggufWorkspace[device], result, weights, count, ids, scales, topk, source) :
-                FastllmCudaMergeMOEV41GGUFDisk(x, cache.ggufWorkspace[device], result, weights,
+                Q4CudaMergeMOEV41GGUFDisk(x, cache.ggufWorkspace[device], result, weights,
                     count, ids, scales, topk, limit, source);
             if (computed) {
                 cache.stats.cudaHits += gpuRoutes;
@@ -4809,8 +4692,8 @@ namespace fastllm {
                     hit->gate->dataType != NVFP4_BLOCK_32_E8M0 || hit->down->dataType != NVFP4_BLOCK_32_E8M0) continue;
                 // Resident decode reads native 17-byte blocks. Restore once
                 // when a prefill-prepared expert first enters this batch.
-                FastllmCudaSetDiskMxfp4MarlinLayout(*hit->gate, false);
-                FastllmCudaSetDiskMxfp4MarlinLayout(*hit->down, false);
+                Q4CudaSetDiskMxfp4MarlinLayout(*hit->gate, false);
+                Q4CudaSetDiskMxfp4MarlinLayout(*hit->down, false);
                 batch->experts.push_back({hit, int(rows.size()), int(routes[e].size()), e == 0});
                 v41Queued[e] = true;
                 for (const auto &task : routes[e]) {
@@ -4877,7 +4760,7 @@ namespace fastllm {
                     {"w1", &a}, {"w2", &b}, {"w3", &c}};
                 IntDict batchParams = params;
                 batchParams["weights___batch"] = batchParams["biass___batch"] = table.size();
-                CpuMergeMOE::Run("MergeMOE", batchData, floatParams, batchParams);
+                CpuMergeMOE::Run(Op::MergeMOE, batchData, floatParams, batchParams);
             }
         }
 
@@ -4915,7 +4798,7 @@ namespace fastllm {
                     else assistResidents.push_back(std::move(batch));
                 }
             }
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
         }
         if (nativeOrdinaryGGUF && tokens == 1 && topk <= 16) {
             std::vector<Data *> table{nullptr, nullptr};
@@ -4944,7 +4827,7 @@ namespace fastllm {
                 batchParams["weights___batch"] = batchParams["biass___batch"] = table.size();
                 batchParams["diskMoePerRoute"] = 1;
                 const auto started = std::chrono::steady_clock::now();
-                CpuMergeMOE::Run("MergeMOE", {{"input", &input}, {"output", &cpuBatchOutput},
+                CpuMergeMOE::Run(Op::MergeMOE, {{"input", &input}, {"output", &cpuBatchOutput},
                     {"index", &index}, {"score", &score}, {"weights", (Data *)table.data()},
                     {"biass", (Data *)biases.data()}, {"w1", &a}, {"w2", &b}, {"w3", &c}},
                     floatParams, batchParams);
@@ -5081,17 +4964,17 @@ namespace fastllm {
             explicit StreamedRecords(int device) : device(device) {}
             ~StreamedRecords() {
                 if (!done[0] && !done[1]) return;
-                FastllmCudaSetDevice(device);
-                FastllmCudaSyncCurrentThreadStream();
-                for (void *event : done) if (event) FastllmCudaEventDestroy(event);
+                Q4CudaSetDevice(device);
+                Q4CudaSyncCurrentThreadStream();
+                for (void *event : done) if (event) Q4CudaEventDestroy(event);
             }
             std::unique_ptr<DiskCachedExpert> Take() {
-                if (done[next]) FastllmCudaEventSynchronize(done[next]);
+                if (done[next]) Q4CudaEventSynchronize(done[next]);
                 return std::move(records[next]);
             }
             void Retain(std::unique_ptr<DiskCachedExpert> record) {
-                if (!done[next]) done[next] = FastllmCudaEventCreate();
-                FastllmCudaEventRecordCurrentThread(done[next]);
+                if (!done[next]) done[next] = Q4CudaEventCreate();
+                Q4CudaEventRecordCurrentThread(done[next]);
                 records[next] = std::move(record);
                 next ^= 1;
             }
@@ -5105,7 +4988,7 @@ namespace fastllm {
             if (tasks.empty()) continue;
             Data *gate = weights[expert * 2], *down = weights[expert * 2 + 1];
             if (!gate || !down) {
-                ErrorInFastLLM("Disk MoE has a missing expert projection: layer=" +
+                Q4Error("Disk MoE has a missing expert projection: layer=" +
                     std::to_string(intParams.count("layer") ? intParams.at("layer") : -1) +
                     " expert=" + std::to_string(expert - 1) +
                     " gate=" + (gate ? gate->name : "null") + " down=" + (down ? down->name : "null") + "\n");
@@ -5121,7 +5004,7 @@ namespace fastllm {
                 int exceptions = std::uncaught_exceptions();
                 ~DrainOnError() {
                     if (enabled && std::uncaught_exceptions() > exceptions)
-                        FastllmCudaSyncCurrentThreadStream();
+                        Q4CudaSyncCurrentThreadStream();
                 }
             } drainOnError{streamedPrefill != nullptr};
             if (entry) {
@@ -5204,7 +5087,7 @@ namespace fastllm {
             for (size_t first = 0; !cpuBatched && !queuedResident && first < tasks.size(); first += 256) {
                 int batch = std::min<size_t>(256, tasks.size() - first);
                 if (streamedPrefill) {
-                    AssertInFastLLM(gpu != nullptr, "Disk prefill GPU expert is missing.\n");
+                    Q4Check(gpu != nullptr, "Disk prefill GPU expert is missing.\n");
                     streamedPrefill->Run(*gpu, streamedPrefill->offsets[expert] + first, batch,
                         expert == 0, limit, quantShared);
                     continue;
@@ -5230,12 +5113,12 @@ namespace fastllm {
                 if (gpu) {
                     y.dataType = input.dataType;
                     y.UpdateUnitSize();
-                    FastllmCudaSetDevice(gpu->device);
+                    Q4CudaSetDevice(gpu->device);
                     x.ToDevice(DataDevice::CUDA, std::vector<int>{gpu->device}, true);
-                    FastllmCudaDiskMxfp4Scope marlinScope(activeGate, activeDown);
+                    Q4CudaDiskMxfp4Scope marlinScope(activeGate, activeDown);
                     if (input.dataType != DataType::BFLOAT16) {
-                        FastllmCudaSetDiskMxfp4MarlinLayout(*activeGate, false);
-                        FastllmCudaSetDiskMxfp4MarlinLayout(*activeDown, false);
+                        Q4CudaSetDiskMxfp4MarlinLayout(*activeGate, false);
+                        Q4CudaSetDiskMxfp4MarlinLayout(*activeDown, false);
                     }
                     if (ordinaryCanonical) {
                         RunDiskOrdinaryGGUFExpert(x, y, scales, *gpu);
@@ -5274,7 +5157,7 @@ namespace fastllm {
                             ConvertInputToFloat32(x, promoted);
                             cpuDatas["input"] = &promoted;
                         }
-                        CpuMergeMOE::Run("MergeMOE", cpuDatas, floatParams, params);
+                        CpuMergeMOE::Run(Op::MergeMOE, cpuDatas, floatParams, params);
                     }
                     if (ordinaryCanonical && tokens == 1) {
                         const uint64_t bytes = gate->GetBytes() + down->GetBytes();
@@ -5322,7 +5205,7 @@ namespace fastllm {
             if (expert == cudaCandidate) {
                 // An admitted record can evict a previous GPU hit. Complete
                 // its users before the cache is allowed to release storage.
-                if (streamedPrefill) FastllmCudaSyncCurrentThreadStream();
+                if (streamedPrefill) Q4CudaSyncCurrentThreadStream();
                 uint64_t bytes = transientGpu ? transientGpu->Bytes() : DiskCudaExpertBytes(*host);
                 if ((resident || v41Resident) && bytes && bytes <= GetMoeCudaCacheBytes()) {
                     // Retain only the one candidate's upload buffer. Borrowed
@@ -5357,7 +5240,7 @@ namespace fastllm {
                     const uint64_t budget = GetMoeCudaCacheBytes();
                     if (cache.MakeRoom(entry, target, bytes, budget, nullptr, false)) {
                         auto promotion = preparePromotion();
-                        AssertInFastLLM(cache.MakeRoom(entry, target, bytes, budget,
+                        Q4Check(cache.MakeRoom(entry, target, bytes, budget,
                             promotion->device < 0 ? &recycled : nullptr), "Disk GPU admission changed under cache lock.\n");
                         bool uploaded = promotion->device >= 0;
                         if (!uploaded)
@@ -5423,17 +5306,17 @@ namespace fastllm {
                 cache.Defer([&cache, entry = deferredEntry, target, promotionBytes,
                              promotion = std::move(deferredPromotion)]() mutable {
                     struct DeviceGuard {
-                        int previous = FastllmCudaGetDevice();
-                        ~DeviceGuard() { FastllmCudaSetDevice(previous); }
+                        int previous = Q4CudaGetDevice();
+                        ~DeviceGuard() { Q4CudaSetDevice(previous); }
                     } deviceGuard;
-                    FastllmCudaSetDevice(target);
+                    Q4CudaSetDevice(target);
                     std::unique_ptr<DiskCachedExpert> recycled;
                     if (cache.MakeRoom(entry, target, promotionBytes, GetMoeCudaCacheBytes(), &recycled)) {
                         bool uploaded;
                         cache.retiredCpuBytes += UploadDiskExpert(*promotion, target, uploaded, std::move(recycled), entry);
                         // The next caller may use a different per-thread stream.
-                        FastllmCudaSyncCurrentThreadStream();
-                        AssertInFastLLM(!FastllmCudaGetThreadError(), "Disk GGUF cache transfer failed.\n");
+                        Q4CudaSyncCurrentThreadStream();
+                        Q4Check(!Q4CudaGetThreadError(), "Disk GGUF cache transfer failed.\n");
                         cache.FinishPromotion(*entry, promotion, target, uploaded);
                     }
                     if (promotion) {
@@ -5471,7 +5354,7 @@ namespace fastllm {
         return true;
     }
 
-    void DiskMergeMOE::Run(const std::string &opType, const DataDict &datas,
+    void DiskMergeMOE::Run(Op opType, const DataDict &datas,
                            const FloatDict &floatParams, const IntDict &intParams) {
         const Data &source = *datas.at("input");
         if (!source.cpuData && source.cudaData && source.Count(0) > 0) {
@@ -5480,14 +5363,14 @@ namespace fastllm {
             // host buffer. Disk experts need real host rows for CPU misses.
             Data host(source.dataType, source.dims);
             host.Allocate(false);
-            const int previousDevice = FastllmCudaGetDevice();
+            const int previousDevice = Q4CudaGetDevice();
             struct RestoreInputDevice {
                 int device;
-                ~RestoreInputDevice() { FastllmCudaSetDevice(device); }
+                ~RestoreInputDevice() { Q4CudaSetDevice(device); }
             } restore{previousDevice};
             const int sourceDevice = GetPointerDeviceId(source.cudaData);
-            if (sourceDevice >= 0) FastllmCudaSetDevice(sourceDevice);
-            FastllmCudaCopyFromDeviceToHost(host.cpuData, source.cudaData, source.GetBytes());
+            if (sourceDevice >= 0) Q4CudaSetDevice(sourceDevice);
+            Q4CudaCopyFromDeviceToHost(host.cpuData, source.cudaData, source.GetBytes());
             // Keep the GPU view for cache device selection; its owner outlives
             // this call. Only the host mirror is owned by this temporary.
             host.cudaData = source.cudaData;
@@ -5594,7 +5477,7 @@ namespace fastllm {
             }
         }
         if (tempWeights[2] == nullptr) {
-            ErrorInFastLLM("Disk MoE failed to load representative expert weight.\n");
+            Q4Error("Disk MoE failed to load representative expert weight.\n");
         }
 
         if (CanUseCudaDiskMoe(input, tempWeights.data(), weightsBatch, loadIndices, selectedExperts, gateType)) {

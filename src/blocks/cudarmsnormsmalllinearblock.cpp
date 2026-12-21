@@ -1,9 +1,10 @@
-#include "devices/cuda/fastllm-cuda-rmsnorm-small-linear.h"
+#include "devices/cuda/cuda-rmsnorm-small-linear.h"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/tensor_ops.cuh"
 #include "utils.h"
-namespace fastllm {
+namespace q4core {
 namespace {
 // Alias restrictions are shared by fusion and fallback. CanRun == false must
 // never turn an invalid Block call into an in-place overwrite by the fallback.
@@ -16,21 +17,21 @@ void ValidateOutputs(const Data &input, const Data &norm, const Data &weight,
         uintptr_t y = reinterpret_cast<uintptr_t>(b.cudaData);
         return x < y + b.GetBytes() && y < x + a.GetBytes();
     };
-    AssertInFastLLM(!overlap(normalized, output), "RMSNormSmallLinear outputs must not overlap.\n");
+    Q4Check(!overlap(normalized, output), "RMSNormSmallLinear outputs must not overlap.\n");
     for (const Data *out : {&normalized, &output}) {
         for (const Data *in : {&input, &norm, &weight, &bias}) {
-            AssertInFastLLM(!overlap(*out, *in), "RMSNormSmallLinear output aliases input.\n");
+            Q4Check(!overlap(*out, *in), "RMSNormSmallLinear output aliases input.\n");
         }
     }
 }
 } // namespace
 
-bool CudaRMSNormSmallLinearOp::CanRun(const std::string &, const DataDict &d, const FloatDict &,
+bool CudaRMSNormSmallLinearOp::CanRun(Op, const DataDict &d, const FloatDict &,
                                       const IntDict &) {
-    return FastllmCudaRMSNormSmallLinearCanRun(*d.at("input"), *d.at("norm"), *d.at("weight"), *d.at("bias"),
+    return Q4CudaRMSNormSmallLinearCanRun(*d.at("input"), *d.at("norm"), *d.at("weight"), *d.at("bias"),
                                                *d.at("normalized"), *d.at("output"));
 }
-void CudaRMSNormSmallLinearOp::Reshape(const std::string &, const DataDict &d, const FloatDict &,
+void CudaRMSNormSmallLinearOp::Reshape(Op, const DataDict &d, const FloatDict &,
                                        const IntDict &) {
     ValidateOutputs(*d.at("input"), *d.at("norm"), *d.at("weight"), *d.at("bias"),
                     *d.at("normalized"), *d.at("output"));
@@ -47,12 +48,12 @@ void CudaRMSNormSmallLinearOp::Reshape(const std::string &, const DataDict &d, c
         out.Resize(shape);
     }
 }
-void CudaRMSNormSmallLinearOp::Run(const std::string &, const DataDict &d, const FloatDict &f,
+void CudaRMSNormSmallLinearOp::Run(Op, const DataDict &d, const FloatDict &f,
                                    const IntDict &) {
     // Both outputs are fully written, including the final partial channel tile.
     d.at("normalized")->Allocate(false);
     d.at("output")->Allocate(false);
-    FastllmCudaRMSNormSmallLinear(*d.at("input"), *d.at("norm"), *d.at("weight"), *d.at("bias"),
+    Q4CudaRMSNormSmallLinear(*d.at("input"), *d.at("norm"), *d.at("weight"), *d.at("bias"),
                                   *d.at("normalized"), *d.at("output"), f.at("eps"));
 }
 bool CudaRMSNormSmallLinearBlock(Data &x, Data &g, Data &w, const Data &b, Data &y, Data &o, float eps) {
@@ -60,16 +61,16 @@ bool CudaRMSNormSmallLinearBlock(Data &x, Data &g, Data &w, const Data &b, Data 
                   {"normalized", &y}, {"output", &o}};
     FloatDict f = {{"eps", eps}};
     CudaRMSNormSmallLinearOp op;
-    bool fused = op.CanRun("RMSNormSmallLinear", d, f, {});
-    op.Reshape("RMSNormSmallLinear", d, f, {});
+    bool fused = op.CanRun(Op::RMSNormSmallLinear, d, f, {});
+    op.Reshape(Op::RMSNormSmallLinear, d, f, {});
     if (fused) {
-        op.Run("RMSNormSmallLinear", d, f, {});
+        op.Run(Op::RMSNormSmallLinear, d, f, {});
         return true;
     }
     y.Allocate();
-    FastllmCudaRMSNorm(x, g, y, eps);
+    Q4CudaRMSNorm(x, g, y, eps);
     DoCudaLinearReshape(y, w, o);
     DoCudaLinear(y, w, b, o);
     return false;
 }
-} // namespace fastllm
+} // namespace q4core

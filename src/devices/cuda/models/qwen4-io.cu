@@ -1,3 +1,4 @@
+#include "devices/cuda/qwen4_ops.cuh"
 #include "qwen4-device.cuh"
 
 namespace {
@@ -12,7 +13,7 @@ namespace {
 
     struct PageTableTile {
         static constexpr int capacity = 192;
-        FastllmPageTableEntry entries[capacity];
+        Q4PageTableEntry entries[capacity];
     };
     __global__ void WritePageTableEntries(PageTableTile tile, int count) {
         const int i = threadIdx.x;
@@ -143,7 +144,7 @@ namespace {
     }
 }
 
-bool fastllm::qwen4::RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups) {
+bool q4core::qwen4::RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups) {
     const int rows = ids.Count(0), hiddenDim = table.dims[1];
     auto dispatch = [&](auto idTag) -> bool {
         using IdT = decltype(idTag);
@@ -190,7 +191,7 @@ namespace {
     }
 }
 
-bool FastllmCudaQwen4MaskEosLogits(
+bool Q4CudaQwen4MaskEosLogits(
         float *logits, int rows, int vocab, const int *eosIds, int count, uint32_t rowMask) {
     if (!logits || rows <= 0 || vocab <= 0 || count <= 0 || rowMask == 0u) return true;
     if (!eosIds || count > 16 || rows > 32) return false;
@@ -203,7 +204,7 @@ bool FastllmCudaQwen4MaskEosLogits(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaDecodeFp8Lookup(const uint8_t *input, float *output, int count, const float *lookup) {
+bool Q4CudaDecodeFp8Lookup(const uint8_t *input, float *output, int count, const float *lookup) {
     if (!input || !output || count <= 0 || !lookup) return false;
     Fp8Lookup table;
     std::copy_n(lookup, 256, table.values);
@@ -211,7 +212,7 @@ bool FastllmCudaDecodeFp8Lookup(const uint8_t *input, float *output, int count, 
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaWritePageTableEntries(const FastllmPageTableEntry *entries, int count) {
+bool Q4CudaWritePageTableEntries(const Q4PageTableEntry *entries, int count) {
     for (int first = 0; first < count; first += PageTableTile::capacity) {
         const int n = std::min(count-first, PageTableTile::capacity);
         PageTableTile tile{};
@@ -285,7 +286,7 @@ namespace {
 } // namespace
 
 
-bool FastllmCudaQwen4TopProbability(const float *logits, float *output,
+bool Q4CudaQwen4TopProbability(const float *logits, float *output,
                                    int vocabulary, float maxLogit) {
     if (logits == nullptr || output == nullptr || vocabulary <= 0) return false;
     Qwen4TopProbabilityKernel<false><<<1, 1024, 0, cudaStreamPerThread>>>(
@@ -294,7 +295,7 @@ bool FastllmCudaQwen4TopProbability(const float *logits, float *output,
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4TopProbabilityFromTopK(const float *logits, float *output,
+bool Q4CudaQwen4TopProbabilityFromTopK(const float *logits, float *output,
                                            int vocabulary, const float *top) {
     if (logits == nullptr || output == nullptr || top == nullptr || vocabulary <= 0)
         return false;
@@ -304,7 +305,7 @@ bool FastllmCudaQwen4TopProbabilityFromTopK(const float *logits, float *output,
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4MergeTpGreedy(const float *candidates, int *output,
+bool Q4CudaQwen4MergeTpGreedy(const float *candidates, int *output,
                                  float *floatOutput, int vocabulary, int ranks) {
     if (candidates == nullptr || output == nullptr || floatOutput == nullptr ||
         ranks <= 0 || vocabulary / 256 < ranks) {
@@ -315,7 +316,7 @@ bool FastllmCudaQwen4MergeTpGreedy(const float *candidates, int *output,
     return cudaGetLastError() == cudaSuccess;
 }
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 struct BatchZero64 {
     void *ptrs[64];
     size_t bytes[64];
@@ -350,7 +351,7 @@ __global__ void Qwen4BatchZeroKernel(BatchZero64 args) {
 void Memset0BatchAsync(void *const *ptrs, const size_t *bytes, int count) {
     if (!ptrs || !bytes || count <= 0) return;
     if (count == 1) {
-        FastllmCudaMemset0AsyncCurrentThread(ptrs[0], bytes[0]);
+        Q4CudaMemset0AsyncCurrentThread(ptrs[0], bytes[0]);
         return;
     }
     int offset = 0;
@@ -371,7 +372,7 @@ void Memset0BatchAsync(void *const *ptrs, const size_t *bytes, int count) {
         offset += n;
     }
 }
-}  // namespace fastllm::qwen4
+}  // namespace q4core::qwen4
 
 namespace {
 __global__ void Qwen4LastValidRowKernel(const uint8_t *input, uint8_t *output,
@@ -381,16 +382,16 @@ __global__ void Qwen4LastValidRowKernel(const uint8_t *input, uint8_t *output,
          i += size_t(blockDim.x) * gridDim.x) output[i] = input[offset + i];
 }
 }
-bool FastllmCudaQwen4LastValidRow(const fastllm::Data &input,
-        const int32_t *validRows, fastllm::Data &output) {
-    if (!validRows || input.dataDevice != fastllm::CUDA || !input.cudaData ||
+bool Q4CudaQwen4LastValidRow(const q4core::Data &input,
+        const int32_t *validRows, q4core::Data &output) {
+    if (!validRows || input.dataDevice != q4core::CUDA || !input.cudaData ||
         input.dims.size() != 3 || input.strides.size() != 3 || input.dims[0] != 1 ||
         input.dims[1] <= 0 || input.dims[2] <= 0 ||
         !Qwen4CudaActivationType(input.dataType) ||
         input.strides[1] != (uint64_t)input.dims[2]) return false;
     output.dataType = input.dataType; output.UpdateUnitSize();
     output.Resize({1, 1, input.dims[2]});
-    output.ToDevice(fastllm::CUDA, input.dataDeviceIds, false); output.Allocate(false);
+    output.ToDevice(q4core::CUDA, input.dataDeviceIds, false); output.Allocate(false);
     const size_t bytes = size_t(input.dims[2]) * input.unitSize;
     Qwen4LastValidRowKernel<<<std::min<size_t>(1024, (bytes + 255) / 256), 256, 0, cudaStreamPerThread>>>(
         (const uint8_t*)input.cudaData, (uint8_t*)output.cudaData, validRows, bytes);
@@ -425,7 +426,7 @@ __global__ void Qwen4MoeJoinFloat16Kernel(const float *__restrict__ routed,
 }
 } // namespace
 
-bool FastllmCudaQwen4MoeJoinFloat16(const float *routed, const float *shared,
+bool Q4CudaQwen4MoeJoinFloat16(const float *routed, const float *shared,
                                     void *output, int count) {
     if (!routed || !shared || !output || count <= 0 ||
         output == routed || output == shared) return false;

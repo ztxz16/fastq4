@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace fastllm {
+namespace q4core {
 // One host definition for CPU execution and CUDA's immutable device copy.
 // Keep FP32 SiLU until multiplication by up and the route score: rounding
 // SiLU itself to BF16 would move the expert's quantization boundary.

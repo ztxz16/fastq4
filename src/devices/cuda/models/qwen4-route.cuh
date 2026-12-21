@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 struct alignas(16) Sm70MoeRouteMeta {
     float routerPartials[8][8 * 256]; // Split-K<=8 router logit partials (64 KB)
     alignas(16) half inputHalf[8][2048]; // L2-cached FP16 copy of input for W13 (32 KB)
@@ -35,4 +35,4 @@ __device__ __forceinline__ Fp8DownJob *DownJobs(Sm70MoeRouteMeta *head) {
     return reinterpret_cast<Fp8DownJob *>(head->routerPartials);
 }
 
-} // namespace fastllm::qwen4
+} // namespace q4core::qwen4

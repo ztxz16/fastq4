@@ -1,6 +1,7 @@
-#ifndef FASTLLM_RECURRENT_PREFIX_CACHE_H
-#define FASTLLM_RECURRENT_PREFIX_CACHE_H
+#ifndef FASTQ4_RECURRENT_PREFIX_CACHE_H
+#define FASTQ4_RECURRENT_PREFIX_CACHE_H
 
+#include "core/environment.h"
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
@@ -11,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 // KV layout and recurrent tensors belong to the model. These operations only
 // index complete checkpoints; a recurrent state cannot be sliced to an LCP.
 struct RecurrentPrefixKey {
@@ -23,7 +24,7 @@ struct RecurrentPrefixKey {
 };
 
 inline int RecurrentPrefixLimit(const char *name, int fallback) {
-    const char *value = std::getenv(name);
+    const char *value = ::q4core::Environment(name);
     if (!value || !*value) return fallback;
     char *end = nullptr;
     long parsed = std::strtol(value, &end, 10);
@@ -32,17 +33,17 @@ inline int RecurrentPrefixLimit(const char *name, int fallback) {
 }
 
 inline int RecurrentPrefixInterval(int pageLen) {
-    int pages = RecurrentPrefixLimit("FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES", 16);
+    int pages = RecurrentPrefixLimit("FASTQ4_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES", 16);
     return int(std::min(1LL * pages * std::max(1, pageLen),
                         1LL * std::numeric_limits<int>::max()));
 }
 inline int RecurrentPrefixMaxPerRequest() {
-    return RecurrentPrefixLimit("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST", 4);
+    return RecurrentPrefixLimit("FASTQ4_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST", 4);
 }
 inline int RecurrentPrefixMaxRecords(int concurrency = 0) {
     int capacity = int(std::min(1LL * std::numeric_limits<int>::max(),
         std::max(8LL, 1LL * std::max(0, concurrency) * RecurrentPrefixMaxPerRequest())));
-    return RecurrentPrefixLimit("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", capacity);
+    return RecurrentPrefixLimit("FASTQ4_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", capacity);
 }
 
 template<class Pointer, class Compatible>

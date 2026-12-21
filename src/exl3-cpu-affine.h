@@ -1,4 +1,4 @@
-// Fastllm's independently implemented EXL3 CPU dot products.
+// fastq4's independently implemented EXL3 CPU dot products.
 //
 // mul1 has an affine byte-sum codebook. Omitting its per-weight FP16 rounding
 // permits a byte-sum dot followed by one scale and offset. The exact decoder

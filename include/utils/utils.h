@@ -3,8 +3,8 @@
 //
 #pragma once
 
-#ifndef FASTLLM_UTILS_H
-#define FASTLLM_UTILS_H
+#ifndef FASTQ4_UTILS_H
+#define FASTQ4_UTILS_H
 
 #include <stdexcept>
 #include <cmath>
@@ -62,7 +62,7 @@
     #include <x86intrin.h> // For _xgetbv (usually included by cpuid.h or available)
     // This helper is called only after checking CPUID.OSXSAVE. Inline assembly
     // keeps CPU detection buildable even when the baseline has no XSAVE/AVX.
-    static inline uint64_t fastllm_xgetbv(uint32_t xcr_index) {
+    static inline uint64_t q4_xgetbv(uint32_t xcr_index) {
         uint32_t eax, edx;
         __asm__ __volatile__("xgetbv" : "=a"(eax), "=d"(edx) : "c"(xcr_index));
         return ((uint64_t)edx << 32) | eax;
@@ -71,7 +71,7 @@
     #warning "CPUID detection not implemented for this compiler."
 #endif
 
-namespace fastllm {
+namespace q4core {
     static bool StringEndWith(const std::string &s, const std::string &end) {
         return s.size() >= end.size() && s.substr(s.size() - end.size()) == end;
     }
@@ -84,13 +84,13 @@ namespace fastllm {
         std::this_thread::sleep_for(std::chrono::seconds(t));
     }
 
-    static void ErrorInFastLLM(const std::string &error) {
+    static void Q4Error(const std::string &error) {
         throw std::runtime_error(error);
     }
 
-    static void AssertInFastLLM(bool condition, const std::string &error) {
+    static void Q4Check(bool condition, const std::string &error) {
         if (!condition) {
-            ErrorInFastLLM(error);
+            Q4Error(error);
         }
     }
 
@@ -153,7 +153,7 @@ namespace fastllm {
 #if defined(_MSC_VER)
                 uint64_t xcr0 = _xgetbv(0);
 #else
-                uint64_t xcr0 = fastllm_xgetbv(0);
+                uint64_t xcr0 = q4_xgetbv(0);
 #endif
                 
                 // Check for AVX support (bits 1 and 2)
@@ -537,4 +537,4 @@ namespace fastllm {
 #endif
 }
 
-#endif //FASTLLM_UTILS_H
+#endif //FASTQ4_UTILS_H

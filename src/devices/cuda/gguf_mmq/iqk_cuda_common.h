@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fastllm-gguf-mmq-common.cuh"
+#include "gguf-mmq-common.cuh"
 
 static const __device__ uint32_t iq2k_table[512] = {
     0xe1e1e1e1, 0xe1e1e1f3, 0xe1e1e101, 0xe1e1e111, 0xe1e1f3e1, 0xe1e1f3f3, 0xe1e1f301, 0xe1e1f311,

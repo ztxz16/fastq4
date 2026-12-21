@@ -1,6 +1,6 @@
 #pragma once
 
-// Included in fastllm::qwen4 by qwen4-fusion-kernels.cu.
+// Included in q4core::qwen4 by qwen4-fusion-kernels.cu.
 struct CudaHeadStorage {
     int device = -1;
     int vocab = 0;
@@ -176,7 +176,7 @@ namespace {
 static std::mutex headSetupMutex;
 
 static bool CapturingHead() {
-    if (FastllmCudaGraphIsCapturingFast()) return true;
+    if (Q4CudaGraphIsCapturingFast()) return true;
     cudaStreamCaptureStatus state;
     return cudaStreamIsCapturing(cudaStreamPerThread, &state) != cudaSuccess ||
            state != cudaStreamCaptureStatusNone;

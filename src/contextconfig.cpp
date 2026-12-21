@@ -1,14 +1,13 @@
 #include "contextconfig.h"
-#include "executor.h"
 #include "json11.hpp"
-#include "models/basellm.h"
+#include "models/model_runtime.h"
 #include <algorithm>
 #include <cmath>
 #include <climits>
 #include <set>
 #include <stdexcept>
 
-namespace fastllm {
+namespace q4core {
     namespace {
         using Json = json11::Json;
         using Object = Json::object;
@@ -230,36 +229,6 @@ namespace fastllm {
         return plan;
     }
 
-    FloatDict RopeConfig::Params() const {
-        return {{"ropeTheta", theta},
-                {"factor", factor},
-                {"attentionFactor", attentionFactor},
-                {"correctionLow", correctionLow},
-                {"correctionHigh", correctionHigh}};
-    }
-    IntDict RopeConfig::PositionParams(bool multimodal) const {
-        IntDict p = {{"rotaryDim", rotaryDim}};
-        if (multimodal && !mropeSections.empty()) {
-            p["mrope"] = 1;
-            p["sectionH"] = mropeSections[1];
-            p["sectionW"] = mropeSections[2];
-        }
-        return p;
-    }
-    void RopeConfig::AddFusedParams(FloatDict &floats, IntDict &ints) const {
-        if (!IsYarn())
-            return;
-        ints["useYarn"] = 1;
-        floats["yarnFactor"] = factor;
-        floats["yarnAttentionFactor"] = attentionFactor;
-        floats["yarnCorrectionLow"] = correctionLow;
-        floats["yarnCorrectionHigh"] = correctionHigh;
-    }
-    void ApplyYarnRope(Data &input, const Data &positions, const RopeConfig &rope) {
-        static_cast<Executor *>(GetExecutor())
-            ->Run("YarnRopeEncoding", {{"input", &input}, {"positionIds", (Data *)&positions}}, rope.Params(),
-                  rope.PositionParams(positions.dims.size() == 2 && positions.dims[0] == 3));
-    }
     std::string ContextPlan::ToJson() const {
         Json::object r = {
             {"rope_type", rope.type},       {"rope_theta", rope.theta},
@@ -278,10 +247,10 @@ namespace fastllm {
             .dump();
     }
 
-    void basellm::ConfigureContext(const ContextOptions &options) {
+    void ModelRuntime::ConfigureContext(const ContextOptions &options) {
         contextPlan = ResolveContextOptions(weight.dicts, GetContextSpec(), options);
     }
-    void basellm::InitContextParams(RoPEType &type, float &theta, float &factor, int &rotaryDim) {
+    void ModelRuntime::InitContextParams(RoPEType &type, float &theta, float &factor, int &rotaryDim) {
         if (!contextPlan.configured)
             return;
         max_positions = contextPlan.effectiveLength;
@@ -293,7 +262,7 @@ namespace fastllm {
         factor = r.factor;
         rotaryDim = r.rotaryDim;
     }
-    void basellm::ValidateContextCapacity() {
+    void ModelRuntime::ValidateContextCapacity() {
         if (!contextPlan.configured)
             return;
         int capacity = tokensLimit > 0 ? tokensLimit : GetMaxTokens();
@@ -307,4 +276,4 @@ namespace fastllm {
         }
         contextPlan.effectiveLength = capacity > 0 ? std::min(max_positions, capacity) : max_positions;
     }
-} // namespace fastllm
+} // namespace q4core

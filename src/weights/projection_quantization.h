@@ -1,6 +1,6 @@
 #pragma once
 
-#include "fastllm.h"
+#include "core/operators.h"
 #include "e4m3.h"
 #include <future>
 #include "utils.h"
@@ -10,7 +10,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace fastllm {
+namespace q4core {
 
 // The dense NVFP4 checkpoint keeps small matrices in block FP8.
 inline DataType DenseProjectionType(DataType requested, int rows, int cols) {
@@ -90,6 +90,11 @@ inline void LoadQuantizedProjection(Data &dst, DataType format, DataType sourceT
                 const float scale = peak ? finitePeak(peak) / 448.0f : 1.0f;
                 if (!materializeHalf) dst.scales[(size_t)(r / 128) * scaleCols + c / 128] = scale;
                 for (int i = r; i < endRow; ++i) {
+                    if (sourceType == BFLOAT16 && !materializeHalf) {
+                        const size_t base = (size_t)i * cols + c;
+                        fastq4::packBfloatE4M3(dst.cpuData + base, source + base, endCol - c, scale);
+                        continue;
+                    }
                     for (int j = c; j < endCol; ++j) {
                         size_t index = (size_t)i * cols + j;
                         auto code = fastq4::e4m3(scale ? value(source[index]) / scale : 0.0f);
@@ -173,4 +178,4 @@ inline void LoadQuantizedProjection(Data &dst, DataType format, DataType sourceT
         }
     }
 }
-} // namespace fastllm
+} // namespace q4core

@@ -1,10 +1,13 @@
 #pragma once
 
+#include "core/runtime.h"
+#include "core/generation.h"
 #include "draft.h"
 #include "utils.h"
-#include "fastllm-cuda.cuh"
+#include "cuda_common.cuh"
+#include "devices/cuda/sampling_api.cuh"
 
-namespace fastllm {
+namespace q4core {
     struct QwenDFlashSession;
 
     // The DFlash checkpoint owns its transformer and selector. The target supplies
@@ -13,13 +16,13 @@ namespace fastllm {
         friend struct FastQ4Replay;
     public:
         using Session = DFlashContext;
-        QwenDFlashRuntime(basellm &target, int block) {
+        QwenDFlashRuntime(ModelRuntime &target, int block) {
             embed_dim = target.embed_dim;
             block_cnt = target.block_cnt;
             max_positions = target.max_positions;
             weight.dicts = target.weight.dicts;
             ConfigureDFlash(block);
-            AssertInFastLLM(std::is_sorted(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) &&
+            Q4Check(std::is_sorted(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) &&
                 std::adjacent_find(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) == dflashTargetLayerIds.end() &&
                 dflashTargetLayerIds.back() + 1 < block_cnt, "DFlash capture layers must precede an attention block.");
             target.weightMergeRules.insert(target.weightMergeRules.end(), weightMergeRules.begin(), weightMergeRules.end());
@@ -73,8 +76,8 @@ namespace fastllm {
             return std::binary_search(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end(), layer - 1);
         }
         void Capture(QwenDFlashSession &session, int layer, const Data &input, bool borrow = false) const;
-        void EnsureBound(basellm &target, int device);
-        void BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2 = false,
+        void EnsureBound(ModelRuntime &target, int device);
+        void BindForTpRank0(ModelRuntime &parent, int device, bool deferHeadForTp2 = false,
                             const std::vector<int> &tpDevices = {});
         void BindTp2DraftHeads(const std::vector<int> &devices, const std::vector<Data*> &lmHeadShards) {
             PrepareDFlashTp2DraftHeads(devices, lmHeadShards);
@@ -87,7 +90,7 @@ namespace fastllm {
             // Peer GPU spin-wait draft head requires the allocation-free graphed sampled path;
             // eager greedy draft allocates temporary tensors on rank 0 which can deadlock with
             // rank 1 peer spin-wait kernels under CUDA peer-access/MPS.
-            return GetFastllmEnv().cudaGraph && std::all_of(configs.begin(), configs.end(),
+            return GetBackendOptions().cudaGraph && std::all_of(configs.begin(), configs.end(),
                 [](const GenerationConfig *c) { return c && !c->IsSimpleGreedy(); });
         }
         bool UsesGraphTpBackbone() const { return dflashTpPairedMlpPrepared && boundTpDevices.size() > 1; }
@@ -99,7 +102,7 @@ namespace fastllm {
         void LaunchSplitPeerDraftRank(int peerDevice) { LaunchDFlashSplitPeerDraftRank(peerDevice); }
         void *GetSplitPeerL0DoneEvent(int peerDevice) const { return GetDFlashSplitPeerL0DoneEvent(peerDevice); }
         void SetSplitPeersLaunched(bool launched) { dflashSplitPeersLaunched = launched; }
-        void BindEmbedding(basellm &target, int device);
+        void BindEmbedding(ModelRuntime &target, int device);
         bool PreparePrecomputeScratch(int device, int rows,
                                       Data &scComb, Data &scProj, Data &scProjBf16,
                                       Data &scCtx, Data &scHalf, Data &scAllKvFp16,
@@ -121,12 +124,12 @@ namespace fastllm {
         }
         void SetPrecomputedAllKv(QwenDFlashSession &session, const Data &allKv, int rows) const;
         void ClearPrecomputedAllKv(QwenDFlashSession &session) const;
-        std::vector<int> Advance(basellm &target, QwenDFlashSession &session, int committed, int anchor,
+        std::vector<int> Advance(ModelRuntime &target, QwenDFlashSession &session, int committed, int anchor,
                                  const GenerationConfig &config, bool allowDeviceProposal = false);
-        int AppendBatch(basellm &target, const std::vector<QwenDFlashSession*> &sessions,
+        int AppendBatch(ModelRuntime &target, const std::vector<QwenDFlashSession*> &sessions,
                         const std::vector<int> &committed);
         using DraftBatchAsync = DFlashDraftBatchAsync;
-        std::vector<std::vector<int>> DraftBatch(basellm &target, int device,
+        std::vector<std::vector<int>> DraftBatch(ModelRuntime &target, int device,
                                                  const std::vector<QwenDFlashSession*> &sessions,
                                                  const std::vector<int> &anchors,
                                                  const std::vector<const GenerationConfig*> &configs,
@@ -164,7 +167,7 @@ namespace fastllm {
         int count = 0;
         for (size_t i = 0; i < sessions.size(); ++i) {
             const int64_t next = int64_t(sessions[i]->proposal.committedTokens) + committed[i];
-            if (Qwen35DFlashDraftFitsContext(max_positions, dflashCheckpointBlockSize, next)) ++count;
+            if (DFlashDraftFitsContext(max_positions, dflashCheckpointBlockSize, next)) ++count;
         }
         return count;
     }
@@ -183,7 +186,7 @@ namespace fastllm {
     inline void QwenDFlashRuntime::MaterializePendingPrefix(QwenDFlashSession &session, std::vector<int> &tokens) const {
         const size_t width = tokens.size();
         MaterializeDFlashDeviceProposal(session.proposal, tokens);
-        AssertInFastLLM(tokens.size() >= width, "Incomplete DFlash token prefix.");
+        Q4Check(tokens.size() >= width, "Incomplete DFlash token prefix.");
         tokens.resize(width);
     }
 
@@ -214,7 +217,7 @@ namespace fastllm {
         }
     }
 
-    inline void QwenDFlashRuntime::EnsureBound(basellm &target, int device) {
+    inline void QwenDFlashRuntime::EnsureBound(ModelRuntime &target, int device) {
         if (!bound) {
             auto &source = target.weight.weight;
             for (auto it = source.begin(); it != source.end();) {
@@ -226,17 +229,17 @@ namespace fastllm {
             Data &head = original == weight.weight.end() ? source.at("lm_head.weight") : original->second;
             head.ToDevice(CUDA, {device}, true);
             dflashTargetLmHead = &head;
-            AssertInFastLLM(HasDFlashWeights(), "DFlash draft checkpoint is incomplete.");
+            Q4Check(HasDFlashWeights(), "DFlash draft checkpoint is incomplete.");
             bound = true;
         }
     }
 
-    inline void QwenDFlashRuntime::BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2,
+    inline void QwenDFlashRuntime::BindForTpRank0(ModelRuntime &parent, int device, bool deferHeadForTp2,
                                                   const std::vector<int> &tpDevices) {
         if (bound) return;
-        FastllmCudaSetDevice(device);
+        Q4CudaSetDevice(device);
         const bool enableSm70Tp4Mlp =
-            deferHeadForTp2 && tpDevices.size() >= 2 && FastllmCudaRuntimeArch() == 70 &&
+            deferHeadForTp2 && tpDevices.size() >= 2 && Q4CudaRuntimeArch() == 70 &&
             tpDevices.front() == device;
         dflashTpBackboneDecisionMade = !enableSm70Tp4Mlp;
         if (enableSm70Tp4Mlp) boundTpDevices = tpDevices;
@@ -280,7 +283,7 @@ namespace fastllm {
             eview.name = embName;
             eview.weightType = parentEmb.weightType;
         }
-        AssertInFastLLM(HasDFlashWeights(), "DFlash TP draft checkpoint is incomplete.");
+        Q4Check(HasDFlashWeights(), "DFlash TP draft checkpoint is incomplete.");
         PrepareDFlashWeightsForDevice(device);
         if (!deferHeadForTp2) {
             if (!dflashNvfp4DraftLmHead.dims.empty()) {
@@ -312,7 +315,7 @@ namespace fastllm {
         bound = true;
     }
 
-    inline void QwenDFlashRuntime::BindEmbedding(basellm &target, int device) {
+    inline void QwenDFlashRuntime::BindEmbedding(ModelRuntime &target, int device) {
         const std::string name = language_prefix + "embed_tokens.weight";
         Data &owner = target.weight.weight.at(name);
         // Host TP ranks borrow the same table. Moving a rank's view to
@@ -357,11 +360,11 @@ namespace fastllm {
         session.proposal.precomputedRows = 0;
     }
 
-    inline std::vector<int> QwenDFlashRuntime::Advance(basellm &target, QwenDFlashSession &session,
+    inline std::vector<int> QwenDFlashRuntime::Advance(ModelRuntime &target, QwenDFlashSession &session,
             int committed, int anchor, const GenerationConfig &config, bool allowDeviceProposal) {
-        AssertInFastLLM(!session.features.empty() && session.features.front().dataDevice == CUDA,
+        Q4Check(!session.features.empty() && session.features.front().dataDevice == CUDA,
                         "DFlash requires captured CUDA attention inputs.");
-        const int device = session.features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
+        const int device = session.features.front().dataDeviceIds.empty() ? Q4CudaGetDevice() :
             session.features.front().dataDeviceIds.front();
         EnsureBound(target, device);
         AppendDFlashTargetHidden(device, committed, session.proposal, session.features);
@@ -370,14 +373,14 @@ namespace fastllm {
         return {};
     }
 
-    inline int QwenDFlashRuntime::AppendBatch(basellm &target,
+    inline int QwenDFlashRuntime::AppendBatch(ModelRuntime &target,
             const std::vector<QwenDFlashSession*> &sessions,
             const std::vector<int> &committed) {
-        AssertInFastLLM(!sessions.empty() && sessions.size() == committed.size(),
+        Q4Check(!sessions.empty() && sessions.size() == committed.size(),
                         "DFlash batch append input mismatch.");
-        AssertInFastLLM(!sessions[0]->features.empty() && sessions[0]->features.front().dataDevice == CUDA,
+        Q4Check(!sessions[0]->features.empty() && sessions[0]->features.front().dataDevice == CUDA,
                         "DFlash batch append requires captured CUDA attention inputs.");
-        const int device = sessions[0]->features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
+        const int device = sessions[0]->features.front().dataDeviceIds.empty() ? Q4CudaGetDevice() :
             sessions[0]->features.front().dataDeviceIds.front();
         EnsureBound(target, device);
         if (!(dflashWeightsPrepared && dflashWeightsPreparedDevice == device && dflashTpBackboneDecisionMade)) {
@@ -480,7 +483,7 @@ namespace fastllm {
         return device;
     }
 
-    inline std::vector<std::vector<int>> QwenDFlashRuntime::DraftBatch(basellm &target, int device,
+    inline std::vector<std::vector<int>> QwenDFlashRuntime::DraftBatch(ModelRuntime &target, int device,
             const std::vector<QwenDFlashSession*> &sessions,
             const std::vector<int> &anchors,
             const std::vector<const GenerationConfig*> &configs,
@@ -503,15 +506,15 @@ namespace fastllm {
         const int count = int(targetInputs.size()) - 1;
         const auto pv = PendingProposal(session);
         if (pv.pending) {
-            AssertInFastLLM(count > 0 && pv.slots >= count && pv.topK == dflashSelectorTopK &&
+            Q4Check(count > 0 && pv.slots >= count && pv.topK == dflashSelectorTopK &&
                 pv.hostTokens && pv.hostIds && pv.hostProbs && pv.readyEvent,
                 "DFlash pending proposal is incomplete.");
             // Both sparse and dense verification may read proposal probabilities on the host.
-            FastllmCudaEventSynchronize(pv.readyEvent);
+            Q4CudaEventSynchronize(pv.readyEvent);
             return {pv.hostTokens, pv.hostIds, pv.hostProbs};
         }
         const auto &q = session.proposal;
-        AssertInFastLLM(count > 0 && q.proposalTokens.size() >= size_t(count) &&
+        Q4Check(count > 0 && q.proposalTokens.size() >= size_t(count) &&
             std::equal(q.proposalTokens.begin(), q.proposalTokens.begin() + count, targetInputs.begin() + 1) &&
             q.proposalCandidateIds.size() >= size_t(count) * dflashSelectorTopK &&
             q.proposalCandidateProbs.size() >= size_t(count) * dflashSelectorTopK,
@@ -528,7 +531,7 @@ namespace fastllm {
         const std::vector<int> ks(rows, config.top_k);
         int length = 0;
         output.resize(rows);
-        AssertInFastLLM(FastllmCudaDFlashRejectionSampling((float*)logits.cudaData, temps.data(), ks.data(), ps.data(),
+        Q4Check(Q4CudaDFlashRejectionSampling((float*)logits.cudaData, temps.data(), ks.data(), ps.data(),
             proposal.tokens, proposal.ids, proposal.probs, output.data(), &length,
             1, count, dflashSelectorTopK, logits.dims.back()) && length >= 0 && length <= count,
             "DFlash rejection sampling failed.");
@@ -543,7 +546,7 @@ namespace fastllm {
             std::vector<std::vector<int>*> &outputs,
             std::vector<std::vector<unsigned char>*> &accepteds) {
         const int batch = int(sessions.size());
-        AssertInFastLLM(batch > 0 && targetInputs.size() == size_t(batch) &&
+        Q4Check(batch > 0 && targetInputs.size() == size_t(batch) &&
                         configs.size() == size_t(batch) && outputs.size() == size_t(batch) &&
                         accepteds.size() == size_t(batch), "DFlash batch verify shape mismatch.");
         const int rows = int(targetInputs[0]->size());
@@ -556,7 +559,7 @@ namespace fastllm {
         std::vector<int> candIds(size_t(batch) * count * topK);
         std::vector<float> candProbs(size_t(batch) * count * topK);
         for (int b = 0; b < batch; ++b) {
-            AssertInFastLLM(int(targetInputs[b]->size()) == rows, "DFlash batch verify row mismatch.");
+            Q4Check(int(targetInputs[b]->size()) == rows, "DFlash batch verify row mismatch.");
             const auto proposal = ReadHostProposal(*sessions[b], *targetInputs[b]);
             const int rowBase = b * rows;
             for (int r = 0; r < rows; ++r) {
@@ -572,12 +575,12 @@ namespace fastllm {
         }
         std::vector<int> allOut(size_t(batch) * rows, -1);
         std::vector<int> lengths(batch, 0);
-        AssertInFastLLM(FastllmCudaDFlashRejectionSampling((float*)logits.cudaData,
+        Q4Check(Q4CudaDFlashRejectionSampling((float*)logits.cudaData,
             temps.data(), ks.data(), ps.data(), draftToks.data(), candIds.data(), candProbs.data(),
             allOut.data(), lengths.data(), batch, count, topK, vocab),
             "DFlash batch rejection sampling failed.");
         for (int b = 0; b < batch; ++b) {
-            AssertInFastLLM(lengths[b] >= 0 && lengths[b] <= count,
+            Q4Check(lengths[b] >= 0 && lengths[b] <= count,
                             "DFlash batch rejection sampling invalid accepted length.");
             outputs[b]->assign(allOut.begin() + size_t(b) * rows, allOut.begin() + size_t(b + 1) * rows);
             accepteds[b]->assign(count, 0);

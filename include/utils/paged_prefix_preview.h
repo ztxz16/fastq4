@@ -1,12 +1,13 @@
-#ifndef FASTLLM_PAGED_PREFIX_PREVIEW_H
-#define FASTLLM_PAGED_PREFIX_PREVIEW_H
+#ifndef FASTQ4_PAGED_PREFIX_PREVIEW_H
+#define FASTQ4_PAGED_PREFIX_PREVIEW_H
 
-#include "fastllm.h"
+#include "core/pages.h"
+#include "core/operators.h"
 #include "utils/inference_trace.h"
 #include "utils/persistent_worker_group.h"
 #include <numeric>
 
-namespace fastllm {
+namespace q4core {
     // Owned by one scheduler. The caller holds the model/request lifetime lock;
     // managers are unique and each worker touches only its own matches/managers.
     // No KV is acquired and each manager still validates its anchor generation.

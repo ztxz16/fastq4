@@ -1,13 +1,14 @@
-#ifndef FASTLLM_PAGED_CACHE_BATCH_H
-#define FASTLLM_PAGED_CACHE_BATCH_H
+#ifndef FASTQ4_PAGED_CACHE_BATCH_H
+#define FASTQ4_PAGED_CACHE_BATCH_H
 
-#include "fastllm.h"
+#include "core/pages.h"
+#include "core/operators.h"
 #include "utils/inference_trace.h"
 #include "utils/persistent_worker_group.h"
 #include <numeric>
 #include <unordered_map>
 
-namespace fastllm {
+namespace q4core {
     // CPU metadata only. The caller retains request/manager ownership until
     // completion. Jobs sharing a manager preserve their original order;
     // different managers have independent reference counts, generations and LRU.

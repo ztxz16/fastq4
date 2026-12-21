@@ -1,7 +1,7 @@
 #pragma once
 #include "execution.h"
 
-namespace fastllm::cuda::low_latency {
+namespace q4core::cuda::low_latency {
 // Contiguous BF16 row-major tensors, no repacking. The caller supplies already
 // normalized activations. All projections accumulate in FP32; gate/up, SiLU,
 // product and final projection retain their individual BF16 rounding points.
@@ -39,4 +39,4 @@ bool CanRunDense(const DensePlan &, const DenseBindings &);
 // No allocation/preparation/capture. Concurrent calls use independent bindings.
 // Failure after a launch is fatal to this execution; it must never fall back.
 cudaError_t RunDense(const DensePlan &, const DenseBindings &, cudaStream_t);
-} // namespace fastllm::cuda::low_latency
+} // namespace q4core::cuda::low_latency

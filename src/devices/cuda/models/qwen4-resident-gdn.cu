@@ -3,11 +3,13 @@
 // SM89/SM120 Qwen4 GDN. Adapted from Basalt v0.7.0 gdn_prompt.cu (MIT) and Infernix
 // (Apache-2.0). License texts and attribution are in third_party/basalt_i8.
 // Each CTA carries its FP32 state across 16-token chunks. The grouped FP16 Q/K,
-// convolution history and [value head, key, value] state follow fastllm's layout.
-#include "fastllm.h"
-#include "fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-conv.cuh"
-#include "devices/cuda/fastllm-cuda-device-scope.h"
+// convolution history and [value head, key, value] state follow q4core's layout.
+#include "core/tensor.h"
+#include <thread>
+#include "cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/cuda-conv.cuh"
+#include "devices/cuda/cuda-device-scope.h"
 #include "utils.h"
 #include "devices/cuda/qwen4-resident-gdn.h"
 #include <cuda_fp16.h>
@@ -18,7 +20,7 @@
 #include <cstdlib>
 #include <string>
 
-namespace fastllm {
+namespace q4core {
 namespace {
 constexpr int S = 128, HK = 16;
 // the key/value-head counts this file runs, and the qkv channels they give
@@ -796,9 +798,9 @@ bool RunResidentGdnPromptTyped(const Data &qkv, const Data &conv, Data &history,
     const size_t packetBytes = chunks * (HK_T * sizeof(QkChunkT<T>) + HV_T * sizeof(Control));
     struct Workspace {
         void *data = nullptr;
-        ~Workspace() { if (data) FastllmCudaFree(data); }
+        ~Workspace() { if (data) Q4CudaFree(data); }
     } scratch;
-    if (FastllmCudaTryMalloc(&scratch.data, packetBytes + rows * kHidden * sizeof(T)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+    if (Q4CudaTryMalloc(&scratch.data, packetBytes + rows * kHidden * sizeof(T)) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS)
         return false;
     auto *qk = static_cast<QkChunkT<T> *>(scratch.data);
     auto *control = reinterpret_cast<Control *>(qk + HK_T * chunks);
@@ -827,7 +829,7 @@ bool RunResidentGdnPromptTyped(const Data &qkv, const Data &conv, Data &history,
     NormalizeAndGate<T, HK_T, HV_T><<<tokens, 8 * 32, 0, stream>>>(
         core, static_cast<const T *>(z.cudaData), static_cast<const float *>(norm.cudaData), eps,
         static_cast<T *>(output.cudaData), tiledOutput);
-    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill failed.");
+    Q4Check(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill failed.");
     return true;
 }
 
@@ -845,10 +847,10 @@ bool Dense(const Data &tensor, DataType type, const std::vector<int> &devices, s
 bool ResidentGdnKernelAvailable(int deviceId, int arch) {
     if (deviceId < 0 || deviceId >= 64) return false;
     switch (arch) {
-#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM89
+#ifdef FASTQ4_ENABLE_QWEN4_GDN_SM89
         case 89: break;
 #endif
-#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+#ifdef FASTQ4_ENABLE_QWEN4_GDN_SM120
         case 120: break;
 #endif
         default: return false;
@@ -874,8 +876,8 @@ bool CanUseResidentGdnPrompt(const Data &qkv, int keyHeads, int vHeads,
         !headsOk || keyDim != S || valueDim != S ||
         tokens < 64) return false;
     CudaDeviceScope device(qkv.dataDeviceIds);
-    const int arch = FastllmCudaRuntimeArch();
-    return (fastllm::FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) &&
+    const int arch = Q4CudaRuntimeArch();
+    return (q4core::FastQ4FixedPrefillCapture() || !Q4CudaGraphIsCapturingFast()) &&
            ResidentGdnKernelAvailable(qkv.dataDeviceIds.front(), arch);
 }
 
@@ -887,8 +889,8 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
     const auto &devices = qkv.dataDeviceIds;
     if (devices.size() != 1 || tokens < 64 || !std::isfinite(eps) || eps < 0) return false;
     CudaDeviceScope device(devices);
-    const int arch = FastllmCudaRuntimeArch();
-    if ((!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) ||
+    const int arch = Q4CudaRuntimeArch();
+    if ((!q4core::FastQ4FixedPrefillCapture() && Q4CudaGraphIsCapturingFast()) ||
         !ResidentGdnKernelAvailable(devices.front(), arch)) return false;
     const int vHeads = beta.dims.empty() ? 0 : beta.dims.back();
     const int qkvDim = qkv.dims.empty() ? 0 : qkv.dims.back();
@@ -972,8 +974,8 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
         fusedOutProjWeight->dims.size() == 2 && fusedOutProjWeight->dims[1] == hidden &&
         fusedOutProjWeight->dataDevice == CUDA && fusedOutProjWeight->dataDeviceIds == devices) {
         outFeatures = fusedOutProjWeight->dims[0];
-        if (FastllmCudaCutlassCanLinearFP8E4M3Block128(*fusedOutProjWeight, FLOAT16, tokens, hidden, outFeatures) &&
-            FastllmCudaCutlassAcquireFp8InputScratch(tokens, hidden, &quantPtr, &scalesPtr)) {
+        if (Q4CudaCutlassCanLinearFP8E4M3Block128(*fusedOutProjWeight, FLOAT16, tokens, hidden, outFeatures) &&
+            Q4CudaCutlassAcquireFp8InputScratch(tokens, hidden, &quantPtr, &scalesPtr)) {
             fusedOutProjOut->dataType = FLOAT16;
             fusedOutProjOut->UpdateUnitSize();
             fusedOutProjOut->Resize({1, tokens, outFeatures});
@@ -1062,9 +1064,9 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
             // 2-slot qk/control buffers + 3-slot core buffers so chunk(s) never stalls waiting for norm(s-2).
             struct SegWorkspace {
                 void *data = nullptr;
-                ~SegWorkspace() { if (data) FastllmCudaFree(data); }
+                ~SegWorkspace() { if (data) Q4CudaFree(data); }
             } segScratch;
-            if (FastllmCudaTryMalloc(&segScratch.data, 2 * pktStride + 3 * coreStride) == FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+            if (Q4CudaTryMalloc(&segScratch.data, 2 * pktStride + 3 * coreStride) == FASTQ4_CUDA_TRY_MALLOC_SUCCESS) {
                 auto getPkt = [&](int b, QkChunk *&qk, Control *&ctl) {
                     auto *base = static_cast<char *>(segScratch.data) + size_t(b) * pktStride;
                     qk = reinterpret_cast<QkChunk *>(base);
@@ -1128,8 +1130,8 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
                 if (nSeg >= 2) cudaStreamWaitEvent(stream, ctx.evNorm[(nSeg - 2) % 3], 0);
                 if (nSeg >= 3) cudaStreamWaitEvent(stream, ctx.evNorm[(nSeg - 3) % 3], 0);
                 cudaStreamWaitEvent(stream, ctx.evHist, 0);
-                AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill overlapped quant failed.");
-                if (FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                Q4Check(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill overlapped quant failed.");
+                if (Q4CudaCutlassLinearFP8E4M3Block128FromPreQuant(
                         quantPtr, scalesPtr, *fusedOutProjWeight, *fusedOutProjOut, tokens, hidden, outFeatures)) {
                     *fusedOutProjDone = true;
                     return true;
@@ -1143,7 +1145,7 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
     }
 
     const bool compact = mode == 48 && tokens > 2048 &&
-        fastllm::FastQ4FixedPrefillCapture() && fastq4::MappedExperts::active();
+        q4core::FastQ4FixedPrefillCapture() && fastq4::MappedExperts::active();
     if (compact || (arch == 89 && mode == 32 && !fuseOutProj)) {
         constexpr int kSm89SegTokens = 2048; // multiple of CK=16; 41 MiB working set fits in 72 MiB SM89 L2
         const int segCap = std::min(tokens, kSm89SegTokens);
@@ -1151,10 +1153,10 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
         const size_t segPacketBytes = segChunksCap * (HK * sizeof(QkChunk) + valueHeads * sizeof(Control));
         struct SegL2Workspace {
             void *data = nullptr;
-            ~SegL2Workspace() { if (data) FastllmCudaFree(data); }
+            ~SegL2Workspace() { if (data) Q4CudaFree(data); }
         } segScratch;
-        if (FastllmCudaTryMalloc(&segScratch.data, segPacketBytes + size_t(segCap) * hidden * sizeof(half)) ==
-            FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+        if (Q4CudaTryMalloc(&segScratch.data, segPacketBytes + size_t(segCap) * hidden * sizeof(half)) ==
+            FASTQ4_CUDA_TRY_MALLOC_SUCCESS) {
             auto *qk = static_cast<QkChunk *>(segScratch.data);
             auto *control = reinterpret_cast<Control *>(qk + HK * segChunksCap);
             auto *core = reinterpret_cast<half *>(static_cast<char *>(segScratch.data) + segPacketBytes);
@@ -1188,13 +1190,13 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
             if (compact && fuseOutProj) {
                 // State is carried between aligned segments in FP32. The
                 // convolution history advances only after the complete pass.
-                AssertInFastLLM(FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                Q4Check(Q4CudaCutlassLinearFP8E4M3Block128FromPreQuant(
                     quantPtr, scalesPtr, *fusedOutProjWeight, *fusedOutProjOut, tokens, hidden, outFeatures),
                     "Qwen4 segmented GDN projection failed.");
                 *fusedOutProjDone = true;
             }
             SaveConvHistory<<<(channels + 255) / 256, 256, 0, stream>>>(input, convState, tokens);
-            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN segmented prefill failed.");
+            Q4Check(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN segmented prefill failed.");
             return true;
         }
     }
@@ -1203,9 +1205,9 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
     const size_t packetBytes = chunks * (HK * sizeof(QkChunk) + valueHeads * sizeof(Control));
     struct Workspace {
         void *data = nullptr;
-        ~Workspace() { if (data) FastllmCudaFree(data); }
+        ~Workspace() { if (data) Q4CudaFree(data); }
     } scratch;
-    if (FastllmCudaTryMalloc(&scratch.data, packetBytes + rows * hidden * sizeof(half)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+    if (Q4CudaTryMalloc(&scratch.data, packetBytes + rows * hidden * sizeof(half)) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS)
         return false;
     auto *qk = static_cast<QkChunk *>(scratch.data);
     auto *control = reinterpret_cast<Control *>(qk + HK * chunks);
@@ -1228,8 +1230,8 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
         NormalizeAndGateQuantFp8<<<tokens, 8 * 32, 0, stream>>>(
             core, static_cast<const half *>(z.cudaData), static_cast<const float *>(norm.cudaData), eps,
             static_cast<uint8_t *>(quantPtr), scalesPtr, tokens, tiledOutput);
-        AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill quant failed.");
-        if (FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+        Q4Check(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill quant failed.");
+        if (Q4CudaCutlassLinearFP8E4M3Block128FromPreQuant(
                 quantPtr, scalesPtr, *fusedOutProjWeight, *fusedOutProjOut, tokens, hidden, outFeatures)) {
             *fusedOutProjDone = true;
             return true;
@@ -1240,7 +1242,7 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
     }
     NormalizeAndGate<<<tokens, 8 * 32, 0, stream>>>(core, static_cast<const half *>(z.cudaData),
         static_cast<const float *>(norm.cudaData), eps, static_cast<half *>(output.cudaData), tiledOutput);
-    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill failed.");
+    Q4Check(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN prefill failed.");
     return true;
 }
-}  // namespace fastllm
+}  // namespace q4core

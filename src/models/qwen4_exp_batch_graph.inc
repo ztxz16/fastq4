@@ -6,37 +6,18 @@ struct Qwen4ExpModel::BatchGraph {
     // an independent native expert graph per rank. Keep that boundary eager.
     static bool HostTpVerify(const Qwen4ExpModel &m, int rows = 1) {
         const auto *tp = m.threadTpOwner ? m.threadTpOwner : m.threadTpState.get();
-        return rows > 0 && rows <= FASTLLM_CUDA_MOE_FP8_EP_MAX_ROWS && tp && tp->hasDFlash &&
+        return rows > 0 && rows <= FASTQ4_CUDA_MOE_FP8_EP_MAX_ROWS && tp && tp->hasDFlash &&
             tp->hybrid.expertParallel && !tp->hybrid.hybridEp &&
-            !m.kvMemConfig.enabled && m.dataType == FLOAT16 && HybridGraphEnabled() &&
+            !m.kvMemConfig.enabled && m.dataType == FLOAT16 && GraphPolicy::HybridGraphEnabled() &&
             int(m.weights.size()) >= m.block_cnt &&
             std::all_of(tp->hybrid.hostMoeLayers.begin(), tp->hybrid.hostMoeLayers.end(), [](bool v) { return v; }) &&
-            std::all_of(m.weights.begin(), m.weights.begin() + m.block_cnt, FastllmCudaMoePackedFp8Candidate);
+            std::all_of(m.weights.begin(), m.weights.begin() + m.block_cnt, Q4CudaMoePackedFp8Candidate);
     }
     bool hostTpVerify = false;
-    static bool HybridGraphEnabled() {
-        const char *value = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
-        return !value || std::strcmp(value, "1") == 0;
-    }
-    static bool LocalHybridGraphEnabled(const Qwen4ExpModel &m) {
-        return m.executionMode == ExecutionMode::Hybrid && !m.threadTpState && m.threadTpRank < 0 &&
-            !m.hybridOwnedPp && m.dataType == FLOAT16 && !m.kvMemConfig.enabled &&
-            GetFastllmEnv().cudaGraph && !GetKVCacheInCPU() && m.deviceMap.size() == 1 &&
-            Qwen4CudaOnlyDeviceMap(m.deviceMap) && HybridGraphEnabled();
-    }
-    // Single-row Exchange keeps its adaptive CPU/GPU split. Only the dense
-    // graph and request descriptors are shared with device-only decoding.
-    static bool StagedDecode(const Qwen4ExpModel &m) {
-        return LocalHybridGraphEnabled(m) && !m.dflash && m.attentionDpRank < 0 &&
-            m.linearConvKernel == 4 && m.head_k_dim == 128 && m.head_v_dim == 128 &&
-            m.HasDeviceEmbedding() &&
-            m.stagedNVFP4Layers.size() == size_t(m.block_cnt) && Qwen4HasExchangeExperts(m.weights) &&
-            std::all_of(m.stagedNVFP4Layers.begin(), m.stagedNVFP4Layers.end(), [](bool v) { return v; });
-    }
     // Only the dense backbone is resident. Keep the native expert graphs
     // between dense segments so the host dispatcher still owns each route.
     static bool LocalHybridTarget(const Qwen4ExpModel &m) {
-        if (!LocalHybridGraphEnabled(m) || m.autoWarmupRunning.load() || !m.dflash ||
+        if (!GraphPolicy::LocalHybridGraphEnabled(m) || m.autoWarmupRunning.load() || !m.dflash ||
             !m.MoeCudaCacheRequested() || m.targetMoePlans.size() != size_t(m.block_cnt))
             return false;
         return std::all_of(m.targetMoePlans.begin(), m.targetMoePlans.end(), [](const auto &p) {
@@ -55,7 +36,7 @@ struct Qwen4ExpModel::BatchGraph {
         ~PinnedBuffer() { if (pinnedHost) fastq4::memory::unstage(pinnedHost); }
         void *EnsurePinnedHost(size_t bytes) {
             if (bytes > pinnedBytes) {
-                if (FastllmCudaGraphIsCapturingFast()) return nullptr;
+                if (Q4CudaGraphIsCapturingFast()) return nullptr;
                 if (pinnedHost) fastq4::memory::unstage(pinnedHost);
                 pinnedHost = fastq4::memory::stage(bytes);
                 pinnedBytes = pinnedHost ? bytes : 0;
@@ -84,7 +65,7 @@ struct Qwen4ExpModel::BatchGraph {
                     const auto it = transfer->devices.find(device);
                     if (it != transfer->devices.end()) {
                         it->second->RecordLaunchedUpdates();
-                        FastllmCudaCurrentThreadStreamWaitEvent(it->second->done);
+                        Q4CudaCurrentThreadStreamWaitEvent(it->second->done);
                     }
                 }
             }
@@ -199,12 +180,12 @@ struct Qwen4ExpModel::BatchGraph {
     Data dflashPreComb, dflashPreProj, dflashPreProjBf16, dflashPreCtx, dflashPreHalf, dflashPreAllKvFp16, dflashPreAllKv;
     int dflashPreRows = 0;
     bool dflashPreValid = false;
-    static constexpr int packetWords = 1 + FastllmQwen4PagedDecodeMeta::words;
+    static constexpr int packetWords = 1 + Q4Qwen4PagedDecodeMeta::words;
     std::vector<int32_t> stagedNextInputs;
 
     static void FillDecodeMeta(int32_t *meta, bool paged, int previous, int rows, int budget, int ratio) {
         if (paged) {
-            const auto params = FastllmQwen4PagedDecodeMeta::ForToken(previous, budget, ratio);
+            const auto params = Q4Qwen4PagedDecodeMeta::ForToken(previous, budget, ratio);
             std::memcpy(meta, &params, sizeof(params));
         } else {
             meta[0] = previous;
@@ -225,7 +206,7 @@ struct Qwen4ExpModel::BatchGraph {
             const float nextPosition = *reinterpret_cast<const float*>(position.cpuData) + 1.f;
             auto *packet = stagedNextInputs.data() + i*packetWords;
             std::memcpy(packet, &nextPosition, sizeof(nextPosition));
-            FillDecodeMeta(packet+1, a.attention.decodeMeta.Count(0) == FastllmQwen4PagedDecodeMeta::words,
+            FillDecodeMeta(packet+1, a.attention.decodeMeta.Count(0) == Q4Qwen4PagedDecodeMeta::words,
                            a.previous+1, 1, budget, ratio);
         }
         // Same stream as the graph and its host-mirror transfers. Only scratch
@@ -306,7 +287,7 @@ struct Qwen4ExpModel::BatchGraph {
     bool HasSplitPleGraph() const { return residentExec != nullptr && residentExecPart1 != nullptr; }
     bool Replay() {
         if (staged) staged->WakeForReplay();
-        return residentExec ? FastllmCudaGraphLaunch(residentExec) : complete.Launch();
+        return residentExec ? Q4CudaGraphLaunch(residentExec) : complete.Launch();
     }
     // Candidate scores are optional. Incompatible requests sample the full
     // logits without changing captured addresses or the graph signature.
@@ -339,7 +320,7 @@ struct Qwen4ExpModel::BatchGraph {
         indirectGdnCacheKey.clear();
         indirectSpecFingerprint.clear();
         for (auto &req : requests) if (req) req->pleSyncedState = nullptr;
-        for (void *h : handles) FastllmCudaReleaseNativeMoeFullGraph(h);
+        for (void *h : handles) Q4CudaReleaseNativeMoeFullGraph(h);
         handles.clear(); children.clear();
         recorder.Reset(device);
         inGraphTopKValid = false;
@@ -348,12 +329,12 @@ struct Qwen4ExpModel::BatchGraph {
         inGraphTopKEventValid = false;
         if (draftReady) {
             Qwen4CudaDeviceGuard g({device});
-            FastllmCudaEventDestroy(draftReady);
+            Q4CudaEventDestroy(draftReady);
             draftReady = nullptr;
         }
         if (inGraphTopKReadyEvent) {
             Qwen4CudaDeviceGuard g({device});
-            FastllmCudaEventDestroy(inGraphTopKReadyEvent);
+            Q4CudaEventDestroy(inGraphTopKReadyEvent);
             inGraphTopKReadyEvent = nullptr;
         }
     }
@@ -392,7 +373,7 @@ struct Qwen4ExpModel::BatchGraph {
             const auto previous = layer.output.cudaData;
             layer.moe.outputTarget = &layer.output;
             m.RunMoE(plan, layer.input, result, false, nullptr, &layer.moe, [] {});
-            AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(layer.output, result, device) &&
+            Q4Check(Qwen4PrepareDecodeGraphTensor(layer.output, result, device) &&
                 (!previous || previous == layer.output.cudaData), "Qwen TP expert graph boundary changed storage.");
             ready = false;
             return;
@@ -400,7 +381,7 @@ struct Qwen4ExpModel::BatchGraph {
         const auto runWholeExpert = [&] {
             Data output;
             m.RunMoE(plan, layer.input, output);
-            AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(layer.output, output, device),
+            Q4Check(Qwen4PrepareDecodeGraphTensor(layer.output, output, device),
                 "Qwen batch expert staging failed");
         };
         if (staged) {
@@ -410,7 +391,7 @@ struct Qwen4ExpModel::BatchGraph {
                 !staged->Prepare(plan.deviceLayer, *plan.weights, layer.input,
                                  layer.moe.index, layer.moe.score, layer.output)) {
                 if (!layer.stagingUnavailable) {
-                    FastllmCudaClearLastError();
+                    Q4CudaClearLastError();
                     layer.moe.result.sharedOutput.Resize({});
                 }
                 layer.stagingUnavailable = true;
@@ -420,7 +401,7 @@ struct Qwen4ExpModel::BatchGraph {
             }
         } else
         if (Qwen4ResidentExperts::Get(&m) ||
-            !FastllmCudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), layer.input.dims[1])) {
+            !Q4CudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), layer.input.dims[1])) {
             Dense(key, runWholeExpert);
             return;
         }
@@ -429,21 +410,21 @@ struct Qwen4ExpModel::BatchGraph {
         recorder.RunPrefix(shared, sharedBody, true, tpModel, minWarmups);
         if (staged) {
             const int id = plan.deviceLayer;
-            AssertInFastLLM(staged->Launch(id), "Qwen staged expert launch failed");
+            Q4Check(staged->Launch(id), "Qwen staged expert launch failed");
             ready &= shared.captured;
             if (shared.captured) staged->AppendChildren(children, id, shared.graph);
             return;
         }
         Data x; x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
-        AssertInFastLLM(eager.Run(x, layer.moe.index, layer.moe.score, layer.output,
+        Q4Check(eager.Run(x, layer.moe.index, layer.moe.score, layer.output,
             plan.weights->data(), plan.weights->size(), plan.deviceLayer), "Qwen batch graph expert warmup failed");
         ready &= shared.captured;
         if (shared.captured) {
             void *child = nullptr;
             const auto *storage = layer.output.cudaData;
-            void *handle = FastllmCudaCreateNativeMoeFullGraph(x, layer.moe.index, layer.moe.score,
+            void *handle = Q4CudaCreateNativeMoeFullGraph(x, layer.moe.index, layer.moe.score,
                 layer.output, plan.weights->data(), plan.weights->size(), plan.deviceLayer, shared.graph, &child);
-            AssertInFastLLM(storage == layer.output.cudaData, "Qwen batch graph expert storage changed");
+            Q4Check(storage == layer.output.cudaData, "Qwen batch graph expert storage changed");
             if (handle) handles.push_back(handle);
             if (child) children.push_back(child);
             ready &= handle && child;
@@ -464,7 +445,7 @@ struct Qwen4ExpModel::BatchGraph {
             SharedExpert(m, plan, layer);
             return;
         }
-        if (!staged && !FastllmCudaCanRunMoeHybrid(plan.weights->data(), plan.weights->size())) return;
+        if (!staged && !Q4CudaCanRunMoeHybrid(plan.weights->data(), plan.weights->size())) return;
         Data x, logits;
         x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
         Linear(x, m.weight[plan.mlpPrefix + "gate.weight"], Data(), logits);
@@ -485,9 +466,9 @@ struct Qwen4ExpModel::BatchGraph {
                                : ready && complete.Compose(children, std::move(handles));
         if (tpModel && !tpModel->AgreeGraph(sealed)) { complete.Reset(); residentExec = nullptr; sealed = false; }
         if (sealed)
-            std::fprintf(stderr, "[Fastllm] Qwen cross-request %s full graph ready: requests=%zu rows=%d cuda:%d.\n",
+            std::fprintf(stderr, "[fastq4] Qwen cross-request %s full graph ready: requests=%zu rows=%d cuda:%d.\n",
                 phase, requests.size(), rows, device);
-        for (void *h : handles) FastllmCudaReleaseNativeMoeFullGraph(h);
+        for (void *h : handles) Q4CudaReleaseNativeMoeFullGraph(h);
         handles.clear();
     }
 };

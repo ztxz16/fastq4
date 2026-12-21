@@ -6,7 +6,7 @@
 #include <limits>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 namespace qwen4_tp {
 
 // TopK(..., 1) scans vocabulary rows with 256 lanes. Keeping shard starts
@@ -26,7 +26,7 @@ inline int Top1LaneOrder(int token) {
     return ((lane & 0x0f) << 4) | (lane >> 4);
 }
 
-// FastllmLayerNormKernelTop1 keeps the left side of a tied reduction.
+// Q4LayerNormKernelTop1 keeps the left side of a tied reduction.
 // Its halving tree visits lanes in bit-reversed order, then each lane keeps
 // its first matching vocabulary row. This is not minimum-token-ID argmax.
 inline bool Top1Before(int id, float score, int bestId, float bestScore) {
@@ -54,4 +54,4 @@ inline float MergeTopProbability(const std::vector<std::pair<float, float>> &sha
 }
 
 } // namespace qwen4_tp
-} // namespace fastllm
+} // namespace q4core

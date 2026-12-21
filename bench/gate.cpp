@@ -12,8 +12,8 @@
 #include <vector>
 
 namespace {
-using Meta = fastllm::qwen4::Sm70MoeRouteMeta;
-using Job = fastllm::qwen4::Fp8DownJob;
+using Meta = q4core::qwen4::Sm70MoeRouteMeta;
+using Job = q4core::qwen4::Fp8DownJob;
 using Gate = cudaError_t (*)(uint8_t **, void *, void *, size_t, cudaStream_t);
 constexpr int packedBytes = 1024 * 2048 / 16 * 9 + 128;
 constexpr int repeats = 128;

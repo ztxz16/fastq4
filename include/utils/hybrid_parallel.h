@@ -1,17 +1,18 @@
 #pragma once
+#include "devices/cuda/moe_api.cuh"
 
-#include "fastllm.h"
+#include "core/operators.h"
 #include "utils.h"
 #include <mutex>
 #include <optional>
 #include "utils/cuda_chunked_prefill.h"
-#include "devices/cuda/fastllm-moe-prefetch.h"
+#include "devices/cuda/moe-prefetch.h"
 #include "devices/numas/numasdevice.h"
 #ifdef __linux__
 #include <sched.h>
 #endif
 
-namespace fastllm {
+namespace q4core {
 // The model owns layer/request state; the hybrid runtime owns host-worker
 // exclusion, per-stage NUMA staging and submission-thread placement.
 struct HybridPrefillContext {
@@ -50,12 +51,12 @@ public:
         BindNumasWorkerCpuSet(workerCpus.at(rank));
     }
     ~HybridPrefillScope() {
-        const int previous = FastllmCudaGetDevice();
+        const int previous = Q4CudaGetDevice();
         for (int device : devices) {
-            FastllmCudaSetDevice(device);
-            FastllmCudaClearMoeGGUFHostPrefetch();
+            Q4CudaSetDevice(device);
+            Q4CudaClearMoeGGUFHostPrefetch();
         }
-        FastllmCudaSetDevice(previous);
+        Q4CudaSetDevice(previous);
     }
     std::mutex hostExperts;
 private:
@@ -89,7 +90,7 @@ private:
     std::thread::id boundPeerThread;
     bool peerAccess = false;
     PersistentWorkerGroup workers;
-    std::shared_ptr<FastllmCudaMoeExpertParallel> experts;
+    std::shared_ptr<Q4CudaMoeExpertParallel> experts;
     Data peerInput[2], peerOutput[2], sum[2];
     void *ready[2] = {nullptr, nullptr}, *done[2] = {nullptr, nullptr};
 };

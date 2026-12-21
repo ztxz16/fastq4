@@ -1,3 +1,4 @@
+#include "devices/cpu/alivethreadpool.h"
 #include "utils/host_nvfp4.h"
 #include "gguf.h"
 #include "devices/cpu/cpudevice.h"
@@ -11,7 +12,7 @@
 #ifndef _MSC_VER
 #include <cpuid.h>
 #endif
-#define FASTLLM_HOST_NVFP4_AVX2 1
+#define FASTQ4_HOST_NVFP4_AVX2 1
 #endif
 #include <algorithm>
 #include <atomic>
@@ -33,7 +34,7 @@
 #include <unistd.h>
 #endif
 
-namespace fastllm {
+namespace q4core {
 bool HostExpertPinHeadroom() {
 #if defined(_WIN32)
     MEMORYSTATUSEX m{};
@@ -103,7 +104,7 @@ size_t HostExpertPinBudget(const char *luid, unsigned nodeMask, size_t &pageSize
 }
 
 bool HostNVFP4DecodeSupported(DataType activation) {
-#ifdef FASTLLM_HOST_NVFP4_AVX2
+#ifdef FASTQ4_HOST_NVFP4_AVX2
     extern CPUInstructInfo cpuInstructInfo;
     static const bool fmaAndF16c = [] {
         constexpr unsigned required = (1u << 12) | (1u << 29);
@@ -122,7 +123,7 @@ bool HostNVFP4DecodeSupported(DataType activation) {
 #endif
 }
 
-#ifdef FASTLLM_HOST_NVFP4_AVX2
+#ifdef FASTQ4_HOST_NVFP4_AVX2
 static inline __m128i CompactNVFP4HalfBytes() {
     // Every E2M1 number has a zero low byte when represented as IEEE half.
     return _mm_setr_epi8(0,56,60,62,64,66,68,70,-128,-72,-68,-66,-64,-62,-60,-58);
@@ -268,7 +269,7 @@ static void CompactNVFP4Rows(const Data &w, const float *input, float *output,
 
 void HostNVFP4DecodeRows(const Data &w, const float *input, float *output,
                          int first, int last, bool gate, DataType activation, const uint8_t *payload) {
-#ifdef FASTLLM_HOST_NVFP4_AVX2
+#ifdef FASTQ4_HOST_NVFP4_AVX2
     if (!payload) payload = w.cpuData;
     if (first >= last) return;
     if (gate) {
@@ -296,7 +297,7 @@ static void CanonicalRowDots(const float *weight, const float *input, int cols, 
         for (int i = 0; i < N; ++i) sum[i] = _mm512_fmadd_ps(w, _mm512_loadu_ps(input + size_t(i)*cols + c), sum[i]);
     }
     for (int i = 0; i < N; ++i) values[i] = _mm512_reduce_add_ps(sum[i]);
-#elif defined(FASTLLM_HOST_NVFP4_AVX2)
+#elif defined(FASTQ4_HOST_NVFP4_AVX2)
     __m256 sum[N];
     for (auto &v : sum) v = _mm256_setzero_ps();
     for (; c + 8 <= cols; c += 8) {
@@ -312,7 +313,7 @@ static void CanonicalRowDots(const float *weight, const float *input, int cols, 
     for (int i = 0; i < N; ++i) out[size_t(i)*stride] = values[i];
 }
 
-#if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
+#if defined(__AVX512F__) && defined(FASTQ4_HOST_NVFP4_AVX2)
 // E4M3's seven magnitude bits occupy consecutive FP16 exponent/mantissa
 // positions. The exponent bias difference is exactly eight, including subnormals.
 static inline __m512 ExpandFp8Block(const uint8_t *weight) {
@@ -436,7 +437,7 @@ static void ForProjectionRows(int count, F dot) {
     if (i < count) tile(std::integral_constant<int, 1>{});
 }
 
-#ifdef FASTLLM_HOST_NVFP4_AVX2
+#ifdef FASTQ4_HOST_NVFP4_AVX2
 #ifndef __AVX512F__
 // The seven magnitude bits of E4M3 form a half at 1/256 of the value.
 // Decode in registers and apply the scale before the FMA, just as in the
@@ -511,7 +512,7 @@ static void CanonicalProjection(const Data &w, const uint8_t *payload, const flo
             nullptr, out, count, cols, stride, 0, stride).Run();
         return;
     }
-#ifdef FASTLLM_HOST_NVFP4_AVX2
+#ifdef FASTQ4_HOST_NVFP4_AVX2
 #ifndef __AVX512F__
     if (w.dataType == FP8_E4M3 && count == 1 && cols % 128 == 0 && w.blockM == 128 && w.blockK > 0) {
         for (int row = first; row < last; ++row)
@@ -530,7 +531,7 @@ static void CanonicalProjection(const Data &w, const uint8_t *payload, const flo
         return;
     }
 #endif
-#if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
+#if defined(__AVX512F__) && defined(FASTQ4_HOST_NVFP4_AVX2)
     if (w.dataType == FP8_E4M3 && cols % 16 == 0 && w.blockM > 0 && w.blockM % 16 == 0) {
         const int blocks = (cols + w.blockM - 1) / w.blockM;
         const bool full = count == 1 && w.blockM == 128 && cols % 128 == 0;
@@ -628,7 +629,7 @@ void HostNVFP4HalfToFloat(const uint16_t *src, float *dst, size_t count) {
         }
     }
 #endif
-#ifdef FASTLLM_HOST_NVFP4_AVX2
+#ifdef FASTQ4_HOST_NVFP4_AVX2
     for (; i + 8 <= count; i += 8) {
         __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
         _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h));
@@ -664,7 +665,7 @@ static inline void AccumulateRowLocked(PaddedSpinLock *locks, int lockIdx,
     for (; c + 16 <= width; c += 16) {
         _mm512_storeu_ps(dst + c, _mm512_fmadd_ps(_mm512_loadu_ps(src + c), sv, _mm512_loadu_ps(dst + c)));
     }
-#elif defined(FASTLLM_HOST_NVFP4_AVX2)
+#elif defined(FASTQ4_HOST_NVFP4_AVX2)
     const __m256 sv = _mm256_set1_ps(score);
     for (; c + 8 <= width; c += 8) {
         _mm256_storeu_ps(dst + c, _mm256_fmadd_ps(_mm256_loadu_ps(src + c), sv, _mm256_loadu_ps(dst + c)));

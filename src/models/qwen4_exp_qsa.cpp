@@ -1,3 +1,4 @@
+#include "core/pages.h"
 #include "qwen4_exp_execution.h"
 #include "utils.h"
 #include "qwen4_exp_qsa.h"
@@ -8,7 +9,8 @@
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
-#include "fastllm-cuda.cuh"
+#include "cuda_common.cuh"
+#include "devices/cuda/qwen4_ops.cuh"
 #include "utils/cuda_cache_budget.h"
 #include "moe_cache_config.h"
 #include <algorithm>
@@ -17,12 +19,12 @@
 #include <limits>
 #include <numeric>
 
-namespace fastllm {
+namespace q4core {
     // Optional KV allocations must leave both the configured reserve and
     // the normal runtime headroom available to the rest of the model.
     int64_t Qwen4KvAvailableBytes(int device) {
         uint64_t free = 0, total = 0;
-        if (!FastllmCudaGetMemoryInfo(device, free, total)) return 0;
+        if (!Q4CudaGetMemoryInfo(device, free, total)) return 0;
         uint64_t reserve = 0;
         GetMoeCudaCacheReserve(device, reserve);
         const int64_t available = int64_t(free) - int64_t(std::max(reserve,
@@ -49,21 +51,21 @@ namespace fastllm {
         lease = arena->Allocate(2 * plane);
         if (!lease) return;
         workspace = arena;
-        stream = FastllmCudaAcquireLowPriorityStream(arena->Device());
+        stream = Q4CudaAcquireLowPriorityStream(arena->Device());
         if (!stream) return;
         owner = key.kvMemCache;
-        event = FastllmCudaEventCreate();
-        FastllmCudaEventRecordCurrentThread(event);
-        FastllmCudaStreamWaitEvent(stream, event);
+        event = Q4CudaEventCreate();
+        Q4CudaEventRecordCurrentThread(event);
+        Q4CudaStreamWaitEvent(stream, event);
         const bool copied = storage->StagePrefix(lease, static_cast<uint8_t *>(lease) + plane, previous, stream);
-        FastllmCudaEventRecord(event, stream);
-        AssertInFastLLM(copied, "Qwen4 KV prefetch failed.");
+        Q4CudaEventRecord(event, stream);
+        Q4Check(copied, "Qwen4 KV prefetch failed.");
     }
 
     void Qwen4KvPrefetch::Wait() {
         if (!stream) return;
-        FastllmCudaCurrentThreadStreamWaitEvent(event);
-        FastllmCudaReleaseLowPriorityStream(workspace->Device(), stream);
+        Q4CudaCurrentThreadStreamWaitEvent(event);
+        Q4CudaReleaseLowPriorityStream(workspace->Device(), stream);
         stream = nullptr;
     }
 
@@ -71,7 +73,7 @@ namespace fastllm {
         if (!lease) return;
         Qwen4CudaDeviceGuard guard({workspace->Device()});
         Wait();
-        if (event) FastllmCudaEventDestroy(event);
+        if (event) Q4CudaEventDestroy(event);
         workspace->FreeAfterStream(lease, nullptr, true);
     }
 
@@ -79,10 +81,10 @@ namespace fastllm {
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
         return nullptr;
 #else
-        const int arch = FastllmCudaRuntimeArch();
+        const int arch = Q4CudaRuntimeArch();
         if (arch != 70 && arch < 75) return nullptr;
         size_t capacity = 0;
-        void *arena = FastllmCudaTryGetFlashInferFloatWorkspace(&capacity);
+        void *arena = Q4CudaTryGetFlashInferFloatWorkspace(&capacity);
         return qwen4::QsaValueTail(arena, capacity, bytes);
 #endif
     }
@@ -90,7 +92,7 @@ namespace fastllm {
     // Workspace planning and both prefill entry points must agree on whether
     // sparse attention can address the resident slots directly.
     static bool Qwen4CanUsePrefillSlots(int resident, int headDim) {
-        return resident >= Qwen4KvMem::minPrefillResident && headDim == 256 && FastllmCudaRuntimeArch() >= 75;
+        return resident >= Qwen4KvMem::minPrefillResident && headDim == 256 && Q4CudaRuntimeArch() >= 75;
     }
 
     void Qwen4ExpModel::ReserveKvMemPrefill(int device, int tokens) {
@@ -209,7 +211,7 @@ namespace fastllm {
                         bytes[j] = row * std::min(page, length - p * page);
                     }
                 }
-                AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                Q4Check(Q4CudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
                     dst.data(), src.data(), bytes.data(), int(dst.size())), "Qwen4 KV repack failed.");
             }
 
@@ -286,9 +288,9 @@ namespace fastllm {
                     for (auto &pool : pools) {
                         pool.dataDevice = CUDA;
                         pool.dataDeviceIds = source.dataDeviceIds;
-                        const auto result = FastllmCudaTryMalloc(&pool.cudaData, bytes);
-                        if (result == FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE) { staged = false; break; }
-                        AssertInFastLLM(result == FASTLLM_CUDA_TRY_MALLOC_SUCCESS, "Qwen4 prefill workspace allocation failed.");
+                        const auto result = Q4CudaTryMalloc(&pool.cudaData, bytes);
+                        if (result == FASTQ4_CUDA_TRY_MALLOC_CAPACITY_FAILURE) { staged = false; break; }
+                        Q4Check(result == FASTQ4_CUDA_TRY_MALLOC_SUCCESS, "Qwen4 prefill workspace allocation failed.");
                     }
                     if (!staged) for (auto &pool : pools) pool.FreeSpace();
                 }
@@ -309,7 +311,7 @@ namespace fastllm {
                            (i == 0 ? rowTable.cudaData : kv[0].cudaData));
                 }
                 if (staged && !tileSource && !prefetch)
-                    AssertInFastLLM(storage.StagePrefix(pools[0].cudaData, pools[1].cudaData, length),
+                    Q4Check(storage.StagePrefix(pools[0].cudaData, pools[1].cudaData, length),
                                     "Qwen4 KVMem prefill staging failed.");
             }
 
@@ -431,7 +433,7 @@ namespace fastllm {
 
     void Qwen4ExpModel::MaterializeQsaHostHistory(
             int layer, int length, RequestState &state) {
-        AssertInFastLLM(
+        Q4Check(
             length >= 0 && this->indexerCompressRatio > 0,
             "Qwen4-Exp QSA host history received an invalid length.");
         std::vector<float> &rawKeys = state.indexerRawKeys[layer];
@@ -457,7 +459,7 @@ namespace fastllm {
 
         const int tailCount = length % this->indexerCompressRatio;
         const int completedLength = length - tailCount;
-        AssertInFastLLM(
+        Q4Check(
             rawKeys.size() ==
                     (size_t)completedLength * this->indexerHeadDim &&
                 positions.size() == (size_t)completedLength &&
@@ -466,7 +468,7 @@ namespace fastllm {
         const auto tailKeys = state.indexerTailKeyTensors.find(layer);
         const auto tailPositions =
             state.indexerTailPositionTensors.find(layer);
-        AssertInFastLLM(
+        Q4Check(
             tailKeys != state.indexerTailKeyTensors.end() &&
                 tailKeys->second != nullptr &&
                 tailKeys->second->dataType == DataType::FLOAT32 &&
@@ -523,7 +525,7 @@ namespace fastllm {
                                       const Data *preprojectedIndexQk) {
         const int batch = input.dims[0];
         const int sequence = input.dims[1];
-        AssertInFastLLM(batch == 1 && sequence > 0,
+        Q4Check(batch == 1 && sequence > 0,
                         "Qwen4-Exp QSA currently expects one non-empty request.");
 
         const std::string indexer = attentionPrefix + "indexer.";
@@ -576,12 +578,12 @@ namespace fastllm {
         std::vector<float> &positionCache = state.indexerPositions[layer];
         std::vector<float> &blockKeys = state.indexerBlockKeys[layer];
         auto normIt = this->qsaKeyNormValues.find(layer);
-        AssertInFastLLM(normIt != this->qsaKeyNormValues.end() &&
+        Q4Check(normIt != this->qsaKeyNormValues.end() &&
                         normIt->second.size() ==
                             (size_t)this->indexerHeadDim,
                         "Qwen4-Exp QSA key norm host cache is unavailable.");
         const float *keyNorm = normIt->second.data();
-        AssertInFastLLM(this->rotary_dim > 0 && this->rotary_dim % 2 == 0 &&
+        Q4Check(this->rotary_dim > 0 && this->rotary_dim % 2 == 0 &&
                         this->rotary_dim <= this->indexerHeadDim,
                         "Qwen4-Exp QSA received invalid rotary dimensions.");
         auto rotaryAngle = [&](int position, int column) {
@@ -596,18 +598,18 @@ namespace fastllm {
                 hostKeyLength / this->indexerCompressRatio;
             const bool mropePositions =
                 positionCache.size() == (size_t)hostKeyLength * 3;
-            AssertInFastLLM(
+            Q4Check(
                 rawKeyCache.size() ==
                         (size_t)hostKeyLength * this->indexerHeadDim &&
                     (positionCache.size() == (size_t)hostKeyLength ||
                      mropePositions),
                 "Qwen4-Exp QSA host mirror is inconsistent with the attention cache.");
-            AssertInFastLLM(
+            Q4Check(
                 blockKeys.size() % this->indexerHeadDim == 0,
                 "Qwen4-Exp compressed QSA cache has an invalid shape.");
             const int cachedBlocks = (int)(blockKeys.size() /
                                            this->indexerHeadDim);
-            AssertInFastLLM(
+            Q4Check(
                 cachedBlocks <= hostCompleteKeyBlocks,
                 "Qwen4-Exp compressed QSA cache is ahead of raw keys.");
             blockKeys.resize((size_t)hostCompleteKeyBlocks *
@@ -661,7 +663,7 @@ namespace fastllm {
                             positionCache[mropePositions
                                 ? (size_t)groupStart * 3 + positionAxis
                                 : (size_t)groupStart] + 0.01f);
-                        AssertInFastLLM(position >= 0, "Qwen4-Exp QSA received a negative position.");
+                        Q4Check(position >= 0, "Qwen4-Exp QSA received a negative position.");
                         const float angle = rotaryAngle(position, column);
                         const float sine = ::sin(angle);
                         const float cosine = ::cos(angle);
@@ -698,7 +700,7 @@ namespace fastllm {
             !(positionIds.dims.size() == 2 && positionIds.dims[0] == 3)));
         if (useDeviceQsa) {
             const int ratio = this->indexerCompressRatio;
-            AssertInFastLLM(ratio > 0,
+            Q4Check(ratio > 0,
                             "Qwen4-Exp QSA compression ratio must be positive.");
             const int oldTailCount = previousLength % ratio;
             const int cachedBlocks = previousLength / ratio;
@@ -778,7 +780,7 @@ namespace fastllm {
             const int indexTokens = state.kvMemTokens > 0 ? state.kvMemTokens : kvMemConfig.maxTokens;
             if (!paged && !previousLength && kvMemConfig.enabled &&
                 indexerHeadDim % 4 == 0 && currentKeysFloat.dataDeviceIds.size() == 1 &&
-                !FastllmCudaGraphIsCapturingFast()) {
+                !Q4CudaGraphIsCapturingFast()) {
                 const bool warming = autoWarmupRunning.load();
                 if (!warming && maxBatch == 1 && servingCache) {
                     auto it = servingCache->kvMemIndices.find(layer);
@@ -832,7 +834,7 @@ namespace fastllm {
             // still materialize from the established host representation.
             // Normal CUDA requests never enter this compatibility branch.
             if (!validTailKeys || !validTailPositions || !validBlocks) {
-                AssertInFastLLM(!directIndex, "QSA lost its device tail or compressed index.");
+                Q4Check(!directIndex, "QSA lost its device tail or compressed index.");
                 MaterializeQsaHostHistory(
                     layer, previousLength, state);
                 updateHostBlockCache(previousLength);
@@ -843,7 +845,7 @@ namespace fastllm {
                     this->indexerHeadDim;
                 const size_t expectedBlocks = (size_t)cachedBlocks *
                     this->indexerHeadDim;
-                AssertInFastLLM(
+                Q4Check(
                     raw != state.indexerRawKeys.end() &&
                     raw->second.size() == expectedRaw &&
                     positions != state.indexerPositions.end() &&
@@ -904,7 +906,7 @@ namespace fastllm {
 
             auto finishDeviceQsa = [&]() {
                 const int completeKeyBlocks = keyLength / ratio;
-                AssertInFastLLM(
+                Q4Check(
                     completeKeyBlocks == 0 ||
                     (blockCache != nullptr &&
                      blockCache->dims ==
@@ -950,7 +952,7 @@ namespace fastllm {
                 }
                 Data stagedIndex;
                 if (!shardedSelected && !paged && kvMemConfig.enabled && sequence >= 32 && blockCache &&
-                    blockCache->cudaDataBorrowed && !FastllmCudaGraphIsCapturingFast()) {
+                    blockCache->cudaDataBorrowed && !Q4CudaGraphIsCapturingFast()) {
                     Qwen4CudaDeviceGuard guard(blockCache->dataDeviceIds);
                     // Selection finishes on this stream before attention borrows
                     // the same arena for V. Decode graphs retain the mapped address.
@@ -967,7 +969,7 @@ namespace fastllm {
                     sequence >= 64 && qsaQueryStart >= 0 && keyLength / ratio >= this->indexerBudget / ratio &&
                     query.dataDevice == DataDevice::CUDA &&
                     blockCache != nullptr && blockCache->dataDevice == DataDevice::CUDA &&
-                    !FastllmCudaGraphIsCapturingFast() &&
+                    !Q4CudaGraphIsCapturingFast() &&
                     !qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode) {
                     const int selectedK = this->indexerBudget / ratio;
                     // Balance causal work across TP ranks: work(0..m) ~ m*(2*prev + m).
@@ -994,14 +996,14 @@ namespace fastllm {
                     Qwen4PrefillTemporaries({&selected});
                     selected.ToDevice(DataDevice::CUDA, query.dataDeviceIds, false);
                     selected.Allocate(false);
-                    const bool localOk = FastllmCudaQwen4QSASelectBlocksRange(
+                    const bool localOk = Q4CudaQwen4QSASelectBlocksRange(
                         query, *scoreKeys, selected, keyLength,
                         this->indexerHeads, this->indexerHeadDim,
                         this->indexerBudget, ratio, qsaQueryStart,
                         rowStarts[threadTpRank], rowCounts[threadTpRank]);
                     if (ThreadTpAllTrue(localOk) &&
                         ThreadTpExchangeQsaSlices(selected, rowStarts, rowCounts) &&
-                        FastllmCudaQwen4ExpandSelectedBlocks(
+                        Q4CudaQwen4ExpandSelectedBlocks(
                             selected, keyLength, qsaQueryStart, ratio, qsaIndices, nullptr, 0)) {
                         shardedSelected = true;
                     }
@@ -1032,8 +1034,8 @@ namespace fastllm {
                     // there is no page table. Keep room for padded graph TopK.
                     const int capacity = std::max(indexTokens, indexerBudget);
                     if (!blockCache || Qwen4AxisCapacity(*blockCache, 0) < KvMemIndexBlocks(capacity))
-                        blockCache = AllocateKvMemIndex(layer, FastllmCudaGetDevice(), capacity, blockCache);
-                    AssertInFastLLM(keyLength / ratio <= Qwen4AxisCapacity(*blockCache, 0),
+                        blockCache = AllocateKvMemIndex(layer, Q4CudaGetDevice(), capacity, blockCache);
+                    Q4Check(keyLength / ratio <= Qwen4AxisCapacity(*blockCache, 0),
                                     "Qwen4 KVMem index capacity exceeded.");
                 }
                 auto prepareTail = [&](std::shared_ptr<Data> &tail, const std::vector<int> &capacity) {
@@ -1048,9 +1050,9 @@ namespace fastllm {
                 prepareTail(tailPositions, axes == 3 ? std::vector<int>{ratio, 3} : std::vector<int>{ratio});
                 auto &norm = this->weight[indexer + "k_layernorm.weight"];
                 if (!sameDevice(norm)) norm.ToDevice(CUDA, currentKeysFloat.dataDeviceIds);
-                AssertInFastLLM(sameDevice(norm) && norm.dataType == FLOAT32 && norm.Count(0) == indexerHeadDim,
+                Q4Check(sameDevice(norm) && norm.dataType == FLOAT32 && norm.Count(0) == indexerHeadDim,
                                 "Qwen4 direct QSA requires a device FP32 key norm.");
-                FastllmCudaQwen4AppendPagedIndex(currentKeysFloat, currentPositionsFloat,
+                Q4CudaQwen4AppendPagedIndex(currentKeysFloat, currentPositionsFloat,
                     norm, previousLength, axes,
                     mropeSections[1], mropeSections[2], rms_norm_eps, rope_base, *tailKeys, *tailPositions, *blockCache);
                 const int remaining = keyLength % ratio;
@@ -1065,7 +1067,7 @@ namespace fastllm {
             // incoming rows complete it, keeping the exact CUDA arithmetic.
             if (qwen4::CanCompressQsa(sequence, ratio, indexerHeadDim, rotary_dim)) {
                 const int device = currentKeysFloat.dataDeviceIds.empty()
-                    ? FastllmCudaGetDevice()
+                    ? Q4CudaGetDevice()
                     : currentKeysFloat.dataDeviceIds[0];
                 auto allocateCache = [&](std::shared_ptr<Data> &cache,
                                          const std::vector<int> &capacity,
@@ -1155,12 +1157,12 @@ namespace fastllm {
                     }
 
                     const bool fused =
-                        FastllmCudaQwen4QSAAppendCompress4(
+                        Q4CudaQwen4QSAAppendCompress4(
                             currentKeysFloat, currentPositionsFloat,
                             normWeight, this->rope_base,
                             previousLength, *tailKeys, *tailPositions,
                             *blockCache, this->rms_norm_eps);
-                    AssertInFastLLM(
+                    Q4Check(
                         fused,
                         "Qwen4-Exp exact QSA compression rejected a validated input.");
                     if (completedBlocks > 0 && remainingRows == 0) {
@@ -1221,7 +1223,7 @@ namespace fastllm {
                 bool compressed = false;
                 if (sequence > 1 && combinedKeys->dataDevice == DataDevice::CUDA) {
                     Qwen4CudaDeviceGuard guard(combinedKeys->dataDeviceIds);
-                    compressed = FastllmCudaQwen4CompressPrefillGroups(*combinedKeys, *combinedPositions,
+                    compressed = Q4CudaQwen4CompressPrefillGroups(*combinedKeys, *combinedPositions,
                         this->weight[indexer + "k_layernorm.weight"], ratio, this->rotary_dim,
                         this->rms_norm_eps, this->rope_base, normalized);
                 }
@@ -1270,7 +1272,7 @@ namespace fastllm {
                 // Both compression paths commit the same complete raw prefix.
                 hostTransfer->Queue(*combinedKeys, *combinedPositions, previousLength - oldTailCount,
                     newBlockCount * ratio, this->indexerHeadDim);
-                AssertInFastLLM(
+                Q4Check(
                     cachedBlocks == 0 ||
                     (blockCache != nullptr &&
                      blockCache->dims ==
@@ -1287,7 +1289,7 @@ namespace fastllm {
                     sameDevice(normalized) && sameDevice(*blockCache)) {
                     // The mapped destination is CUDA-accessible, but it is
                     // not device memory. Avoid CatDirect's placement check.
-                    AssertInFastLLM(cachedBlocks + newBlockCount <= Qwen4AxisCapacity(*blockCache, 0),
+                    Q4Check(cachedBlocks + newBlockCount <= Qwen4AxisCapacity(*blockCache, 0),
                                     "Qwen4 KVMem index reservation exceeded.");
                     Qwen4CudaDeviceGuard guard(blockCache->dataDeviceIds);
                     Qwen4KvMem::StageIndex(normalized,
@@ -1298,7 +1300,7 @@ namespace fastllm {
                     CatDirect(*blockCache, normalized, 0);
                 } else if (blockCache == nullptr || blockCache->dims.empty() ||
                            blockCache->dims[0] == 0) {
-                    AssertInFastLLM(
+                    Q4Check(
                         cachedBlocks == 0,
                         "Qwen4-Exp QSA lost a committed compressed block.");
                     blockCache = std::make_shared<Data>();
@@ -1344,7 +1346,7 @@ namespace fastllm {
             storeTail(*combinedPositions, tailPositions, {0});
 
             const int completeKeyBlocks = keyLength / ratio;
-            AssertInFastLLM(
+            Q4Check(
                 completeKeyBlocks == cachedBlocks + newBlockCount &&
                 (completeKeyBlocks == 0 ||
                  (blockCache != nullptr &&
@@ -1376,7 +1378,7 @@ namespace fastllm {
             positionCache.size() == (size_t)previousLength * 3;
         const bool currentMrope = positionsCpu.dims.size() == 2 &&
             positionsCpu.dims[0] == 3;
-        AssertInFastLLM(
+        Q4Check(
             rawKeyCache.size() % this->indexerHeadDim == 0 &&
                 (int)(rawKeyCache.size() / this->indexerHeadDim) ==
                     previousLength &&
@@ -1508,7 +1510,7 @@ namespace fastllm {
             ToDataType(baseMask, maskCpu, DataType::FLOAT32);
             maskCpu.ToDevice(DataDevice::CPU);
             baseMaskValues = reinterpret_cast<const float *>(maskCpu.cpuData);
-            AssertInFastLLM(baseMask.dims.back() == keyLength,
+            Q4Check(baseMask.dims.back() == keyLength,
                             "Qwen4-Exp QSA mask length differs from its KV cache.");
         }
 
@@ -1541,10 +1543,10 @@ namespace fastllm {
         // the whole QSA scorer serially.  Past the 2048-token budget that made
         // index construction quadratic on one CPU core and dominated the
         // complete forward.  Build every block key once, then score independent
-        // query rows across FastLLM's CPU pool.  The arithmetic and TopK
+        // query rows across fastq4's CPU pool.  The arithmetic and TopK
         // tie-break remain identical to the reference path below.
         if (baseMaskValues == nullptr) {
-            AssertInFastLLM(
+            Q4Check(
                 blockKeys.size() == (size_t)completeKeyBlocks *
                                         this->indexerHeadDim,
                 "Qwen4-Exp incremental compressed cache is incomplete.");
@@ -1667,7 +1669,7 @@ namespace fastllm {
                 const int groupStart = visibleIndices[
                     block * this->indexerCompressRatio];
                 const int position = (int)(positionCache[groupStart] + 0.01f);
-                AssertInFastLLM(position >= 0, "Qwen4-Exp QSA received a negative position.");
+                Q4Check(position >= 0, "Qwen4-Exp QSA received a negative position.");
                 std::copy(rotated.begin(), rotated.end(), pooled.begin());
                 for (int column = 0; column < rotaryHalf; column++) {
                     const float angle = rotaryAngle(position, column);
@@ -1839,9 +1841,9 @@ namespace fastllm {
         // Reserve using the final head-major shape before preparing Q/K/V.
         // This lets the fused path write K/V directly into the existing cache.
         const bool quantizedKV = kvCacheDataType == FP8_E4M3 || kvCacheDataType == FP4_E2M1;
-        AssertInFastLLM(!quantizedKV || (!GetKVCacheInCPU() && key.dataDevice == CUDA),
+        Q4Check(!quantizedKV || (!GetKVCacheInCPU() && key.dataDevice == CUDA),
                         "Qwen4 quantized KV requires CUDA attention.");
-        AssertInFastLLM(kvCacheDataType != FP4_E2M1 || head_dim == 128 || head_dim == 256,
+        Q4Check(kvCacheDataType != FP4_E2M1 || head_dim == 128 || head_dim == 256,
                         "Qwen4 FP4 KV requires head_dim 128 or 256.");
         Data keyCacheDesc(quantizedKV ? kvCacheDataType : key.dataType);
         keyCacheDesc.Resize({batch * key.dims.back() / this->head_dim,
@@ -1904,7 +1906,7 @@ namespace fastllm {
                 tieredView = std::make_unique<Qwen4PagedPrefillView>();
                 tieredView->Bind(*storage, pastKey, false, prefetch);
             }
-            fusedPrepared = FastllmCudaQwen4AttentionPrepare(
+            fusedPrepared = Q4CudaQwen4AttentionPrepare(
                 qGate, key, value, qNorm, kNorm, *positions,
                 query, gate, tieredView ? tieredView->kv[0] : pastKey,
                 tieredView ? tieredView->kv[1] : pastValue, this->head_dim, this->rotary_dim,
@@ -1914,7 +1916,7 @@ namespace fastllm {
                 // The upload and append touch disjoint rows. The host backing
                 // stays authoritative even when this layer takes a fallback.
                 if (fusedPrepared) {
-                    AssertInFastLLM(storage->StoreStagedAppend(tieredView->pools[0].cudaData,
+                    Q4Check(storage->StoreStagedAppend(tieredView->pools[0].cudaData,
                         tieredView->pools[1].cudaData, previousLength, sequence), "Qwen4 KV writeback failed.");
                 } else tieredView.reset();
                 prefetch->Wait();
@@ -1949,7 +1951,7 @@ namespace fastllm {
                 value.dataDevice == DataDevice::CUDA &&
                 pastKey.dataDevice == DataDevice::CUDA &&
                 pastValue.dataDevice == DataDevice::CUDA) {
-                appendedWithStridedCudaCache = FastllmCudaQwen4KVAppend(
+                appendedWithStridedCudaCache = Q4CudaQwen4KVAppend(
                     key, value, previousLength, pastKey, pastValue);
             }
         }
@@ -1959,7 +1961,7 @@ namespace fastllm {
             Qwen4ResizeKVCache(pastKey, previousLength + sequence);
             Qwen4ResizeKVCache(pastValue, previousLength + sequence);
         } else {
-            AssertInFastLLM(!quantizedKV && !Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
+            Q4Check(!quantizedKV && !Qwen4IsPagedKV(pastKey) && !pastKey.kvMemCache, "Qwen4 KV append failed.\n");
             CatDirect(pastKey, key, 1);
             CatDirect(pastValue, value, 1);
         }
@@ -1989,7 +1991,7 @@ namespace fastllm {
             1.0f / std::sqrt((float)this->head_dim);
         Data *keyRows = &pastKey, *valueRows = &pastValue;
         if (!tieredView && sequence > 1 && !qwen4MtpDecodeEquivalentTarget && qsaDeviceCompatibleMask &&
-            pastKey.dataType != FP4_E2M1 && !FastllmCudaGraphIsCapturingFast()) {
+            pastKey.dataType != FP4_E2M1 && !Q4CudaGraphIsCapturingFast()) {
             if (auto *storage = Qwen4GetKvMem(pastKey)) {
                 tieredView = std::make_unique<Qwen4PagedPrefillView>();
                 if (servingCache) tieredView->workspace = servingCache->KvPrefillWorkspace(pastKey);
@@ -2020,7 +2022,7 @@ namespace fastllm {
                         fusedOutput = fusedOutProj;
                     }
                     if (!fusedOutput) {
-                        fusedOutput = FastllmCudaQwen4GatedSparsePrefill(
+                        fusedOutput = Q4CudaQwen4GatedSparsePrefill(
                             query, *keyRows, *valueRows, qsaIndices, packedGate ? qGate : gate, gatedContext, attentionScale);
                     }
                 }
@@ -2041,7 +2043,7 @@ namespace fastllm {
                     }
                 } else if (!fusedOutput) {
                     if (packedGate && !qwen4::KeepPackedQsaGate()) unpackGate();
-                    contextReady = FastllmCudaQwen4CausalPrefill(
+                    contextReady = Q4CudaQwen4CausalPrefill(
                         query, *keyRows, *valueRows, qsaIndices, context, attentionGroup,
                         attentionScale, previousLength,
                         std::max(this->indexerBudget, kQwen4SparsePrefillMinContext));
@@ -2055,12 +2057,12 @@ namespace fastllm {
         } else if (Qwen4IsPagedKV(*keyRows) || keyRows->kvMemCache || quantizedKV) {
             const bool pagedDenseTypeOk =
                 query.dataType == FLOAT16
-                || (query.dataType == BFLOAT16 && FastllmCudaFlashInferSupported())
+                || (query.dataType == BFLOAT16 && Q4CudaFlashInferSupported())
                 ;
             const bool pagedDense = Qwen4IsPagedKV(*keyRows) && Qwen4IsPagedKV(*valueRows) &&
                 qsaDeviceCompatibleMask && qsaMask.dims.empty() && pagedDenseTypeOk;
             if (pagedDense && !tieredView && keyRows->pageIndex != valueRows->pageIndex &&
-                (sequence > 1 || alignedPrefix) && !FastllmCudaGraphIsCapturingFast()) {
+                (sequence > 1 || alignedPrefix) && !Q4CudaGraphIsCapturingFast()) {
                 tieredView = std::make_unique<Qwen4PagedPrefillView>();
                 tieredView->Pack(pastKey, pastValue);
                 keyRows = &tieredView->kv[0];
@@ -2087,7 +2089,7 @@ namespace fastllm {
                 denseValue.ToDevice(DataDevice::CUDA, readValue.dataDeviceIds, false);
                 denseKey.Allocate();
                 denseValue.Allocate();
-                AssertInFastLLM(FastllmCudaQwen4GatherKV(readKey, readValue, indices, denseKey, denseValue),
+                Q4Check(Q4CudaQwen4GatherKV(readKey, readValue, indices, denseKey, denseValue),
                                 "Qwen4 masked paged attention gather failed.\n");
                 Attention(query, denseKey, denseValue, qsaMask, context, attentionGroup, attentionScale, denseMaskType);
             }
@@ -2097,7 +2099,7 @@ namespace fastllm {
         }
         if (!fusedOutput && context.dataDevice == DataDevice::CUDA) {
             Qwen4CudaDeviceGuard deviceGuard(context.dataDeviceIds);
-            fusedOutput = FastllmCudaQwen4AttentionOutput(context, packedGate ? qGate : gate, gatedContext);
+            fusedOutput = Q4CudaQwen4AttentionOutput(context, packedGate ? qGate : gate, gatedContext);
         }
         if (!fusedOutput) {
             if (packedGate) unpackGate();
@@ -2166,7 +2168,7 @@ namespace fastllm {
             Qwen4BatchView(v, value, row.start, row.length);
             FullAttentionProjections sliced{&q, &k, &v};
             if (row.graph) {
-                AssertInFastLLM(RunFullAttentionGraph(layer, prefix, part, kv.first, kv.second,
+                Q4Check(RunFullAttentionGraph(layer, prefix, part, kv.first, kv.second,
                     row.state, row.graph, row.graphDevice, row.width, false, true,
                     &row.graph->verification, unused, &sliced, &contexts[i]),
                     "Qwen batch target graph attention failed");

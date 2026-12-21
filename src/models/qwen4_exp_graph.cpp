@@ -1,4 +1,6 @@
 // Shared CUDA graph storage, capture/replay, attention math and state publication.
+#include "devices/cuda/moe_capture.h"
+#include "core/environment.h"
 #include "qwen4_exp_tp.h"
 #include "qwen4_exp_qsa.h"
 #include "executor.h"
@@ -11,40 +13,40 @@
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
-#include "fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-graph-workspace.h"
-#include "fastllm-cuda-mtp.cuh"
-namespace fastllm {
-    void FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
-    bool FastllmCudaMergeMOEUsedGraphUnsafeFallback();
+#include "cuda_common.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/qwen4_ops.cuh"
+#include "devices/cuda/cuda-graph-workspace.h"
+#include "cuda-mtp.cuh"
+namespace q4core {
     static void Qwen4GraphRMSNormRope(Data &input, Data &weight,
             const Data &positions, float eps, int rotateDim, float theta) {
         weight.ToDevice(DataDevice::CUDA, input.dataDeviceIds);
-        if (!FastllmCudaRMSNormRope(input, weight, positions,
+        if (!Q4CudaRMSNormRope(input, weight, positions,
                 eps, rotateDim, theta, 1.0f, true)) {
             RMSNorm(input, weight, eps, input);
             RopeEncoding(input, positions, rotateDim, theta, 1.0f, true);
         }
     }
     void Qwen4ExpModel::DecodeCudaGraphState::DestroyGraphs() {
-        const int previousDevice = FastllmCudaGetDevice();
+        const int previousDevice = Q4CudaGetDevice();
         if (device >= 0) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
         }
         hybridFullGraphs.clear();
         hostExperts.reset();
         for (auto &item : segments) {
             Segment &segment = item.second;
             if (segment.exec != nullptr) {
-                FastllmCudaGraphExecDestroy(segment.exec);
+                Q4CudaGraphExecDestroy(segment.exec);
                 segment.exec = nullptr;
             }
             if (segment.graph != nullptr) {
-                FastllmCudaGraphDestroy(segment.graph);
+                Q4CudaGraphDestroy(segment.graph);
                 segment.graph = nullptr;
             }
             if (!segment.reservedPointers.empty()) {
-                FastllmCudaGraphMemoryPoolRelease(segment.reservedPointers);
+                Q4CudaGraphMemoryPoolRelease(segment.reservedPointers);
                 segment.reservedPointers.clear();
             }
             segment.captured = false;
@@ -53,15 +55,15 @@ namespace fastllm {
         // parent graphs and the child executables that reference it are gone.
         segments.clear();
         if (previousDevice >= 0) {
-            FastllmCudaSetDevice(previousDevice);
+            Q4CudaSetDevice(previousDevice);
         }
     }
 
     void Qwen4ExpModel::DecodeCudaGraphState::Reset(int newDevice) {
         DestroyGraphs();
-        const int previousDevice = FastllmCudaGetDevice();
+        const int previousDevice = Q4CudaGetDevice();
         if (device >= 0) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
         }
         pleEmbedding.FreeSpace();
         hiddenStates[0].FreeSpace();
@@ -91,7 +93,7 @@ namespace fastllm {
             item.second.FreeSpace();
         }
         if (previousDevice >= 0) {
-            FastllmCudaSetDevice(previousDevice);
+            Q4CudaSetDevice(previousDevice);
         }
         linearCachePointers.clear();
         fullCacheSignature.clear();
@@ -108,11 +110,10 @@ namespace fastllm {
     Qwen4ExpModel::DecodeCudaGraphState::~DecodeCudaGraphState() {
         DestroyGraphs();
         if (pinnedDecodeMeta != nullptr) {
-            FastllmCudaHostFree(pinnedDecodeMeta);
+            Q4CudaHostFree(pinnedDecodeMeta);
             pinnedDecodeMeta = nullptr;
         }
     }
-
 
     bool Qwen4ExpModel::RunFullAttentionBatchGraph(int layer, const std::string &attention,
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
@@ -121,7 +122,7 @@ namespace fastllm {
         if (requests.empty() || (kvMemConfig.enabled && Qwen4ResidentExperts::Mode(this) != ExecutionMode::Gpu) || threadTpState ||
             !qwen4::CanBatchQsa(input, dataType, indexerKvHeads, head_dim))
             return false;
-        std::vector<FastllmCudaQwen4QSARequest> batch;
+        std::vector<Q4CudaQwen4QSARequest> batch;
         for (const auto &r : requests) {
             if (!r.state || !r.graph || !r.key || !r.value ||
                 (r.key->dataType != FLOAT16 && r.key->dataType != BFLOAT16 && r.key->dataType != FP8_E4M3 && r.key->dataType != FP4_E2M1) || r.value->dataType != r.key->dataType) return false;
@@ -155,10 +156,10 @@ namespace fastllm {
         auto &ikn = weight[indexer + "k_layernorm.weight"];
         for (Data *norm : {&qn,&kn,&iqn,&ikn}) norm->ToDevice(CUDA, input.dataDeviceIds);
         if (pagedBatchMeta && batch.size() > 1 && std::all_of(batch.begin(), batch.end(), [](const auto &r) {
-                return r.meta->Count(0) == FastllmQwen4PagedDecodeMeta::words;
+                return r.meta->Count(0) == Q4Qwen4PagedDecodeMeta::words;
             })) {
-            if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), FastllmQwen4PagedDecodeMeta::batchStride},
-                    FastllmCudaGetDevice())) return false;
+            if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), Q4Qwen4PagedDecodeMeta::batchStride},
+                    Q4CudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
         const bool forceIndexed = servingCache && servingCache->preCapturingIndexedQsa;
         auto runProjected = [&] {
@@ -169,7 +170,7 @@ namespace fastllm {
                     indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
                     indirectQsaPack, indirectQsaMaxCap, {}, {}, forceIndexed);
             }
-            FastllmQwen4QsaExchange exchange;
+            Q4Qwen4QsaExchange exchange;
             if (Qwen4GetKvMem(*batch.front().key)) {
                 // One selected-ID tensor covers all rows. Short lanes are replicated,
                 // so the owner of any sharded lane can select for the whole batch.
@@ -183,7 +184,7 @@ namespace fastllm {
                     exchange.broadcast = [this, owner](Data &ids) { ThreadTpBroadcastFromRank(ids, owner); };
                 }
             }
-            return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
+            return Q4CudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
                 num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
                 indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta, exchange);
@@ -213,14 +214,14 @@ namespace fastllm {
         }
         // The two projections read the same packed input and have disjoint outputs.
         // Their scratch lifetimes are recorded by the common graph scheduler.
-        const int projectionRegion = projectionsReady ? 0 : FastllmCudaGraphBeginIndependentRegion();
+        const int projectionRegion = projectionsReady ? 0 : Q4CudaGraphBeginIndependentRegion();
         Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected);
         if (projectionRegion) {
-            FastllmCudaGraphMarkParallelFirstDone(projectionRegion);
-            FastllmCudaGraphMarkParallelSecondBegin(projectionRegion);
+            Q4CudaGraphMarkParallelFirstDone(projectionRegion);
+            Q4CudaGraphMarkParallelSecondBegin(projectionRegion);
         }
         if (!projectionsReady) ProjectFullAttention(attention, typed, projections);
-        if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
+        if (projectionRegion) Q4CudaGraphMarkParallelJoin(projectionRegion);
         return runProjected();
     }
 
@@ -281,7 +282,7 @@ namespace fastllm {
         // disjoint state. This applies to ordinary decode, verifier and draft;
         // capture-scoped ids also distinguish repeated layers across requests.
         const int qsaParallelRegion = threadTpRank < 0 && !threadTpState
-            ? FastllmCudaGraphBeginIndependentRegion() : 0;
+            ? Q4CudaGraphBeginIndependentRegion() : 0;
         const bool parallelQsa = qsaParallelRegion != 0;
         Linear(typedInput, this->weight[indexer + "index_qk_proj.weight"], Data(), projected);
         const int queryColumns = this->indexerHeads * this->indexerHeadDim;
@@ -302,7 +303,7 @@ namespace fastllm {
                 rawKeyCapture.cudaData == nullptr ||
                 rawKeyCapture.dataType != DataType::FLOAT32 ||
                 rawKeyCapture.dims != currentKeysFloat.dims ||
-                !FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                !Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
                     rawKeyCapture.cudaData, currentKeysFloat.cudaData,
                     currentKeysFloat.GetBytes())) {
                 return false;
@@ -324,7 +325,7 @@ namespace fastllm {
             // Short draft warmup may not have completed its first QSA group;
             // eager attention has therefore never uploaded this norm yet.
             this->weight[indexer + "k_layernorm.weight"].ToDevice(CUDA, std::vector<int>{device});
-            const bool compressed = FastllmCudaQwen4QSAAppendCompress4RaggedGraph(
+            const bool compressed = Q4CudaQwen4QSAAppendCompress4RaggedGraph(
                 currentKeysFloat, graphState->positionIds,
                 this->weight[indexer + "k_layernorm.weight"], this->rope_base, decodeMeta,
                 tailKeys, tailPositions, blockCache, this->rms_norm_eps, validRows);
@@ -346,7 +347,7 @@ namespace fastllm {
                 Split(graphState->positionIds, 1, token, token + 1, tokenPosition);
                 tokenKey.Reshape({1, this->indexerHeadDim});
                 tokenPosition.Reshape({1});
-                if (!FastllmCudaQwen4QSAAppendRaggedGraph(tokenKey, tokenPosition, decodeMeta, token,
+                if (!Q4CudaQwen4QSAAppendRaggedGraph(tokenKey, tokenPosition, decodeMeta, token,
                                                     ratio, tailKeys, tailPositions, validRows)) {
                     return false;
                 }
@@ -373,7 +374,7 @@ namespace fastllm {
                 RopeEncoding(normalized, firstPosition, this->rotary_dim, this->rope_base, 1.0f,
                              true);
                 normalized.Reshape({1, this->indexerHeadDim});
-                if (!FastllmCudaQwen4QSACommitRaggedGraph(normalized, decodeMeta, token, ratio,
+                if (!Q4CudaQwen4QSACommitRaggedGraph(normalized, decodeMeta, token, ratio,
                                                     blockCache, validRows)) {
                     return false;
                 }
@@ -394,15 +395,15 @@ namespace fastllm {
         const int owner = !wholeDenseGraph && pastKey.kvMemCache
             ? KvMemIndexOwner(layer, requestState.kvMemTokens) : -1;
         if (!wholeDenseGraph && (owner < 0 || threadTpRank == owner) &&
-            !FastllmCudaQwen4QSASelectGraph(indexQuery, blockCache, decodeMeta, scoreWorkspace,
+            !Q4CudaQwen4QSASelectGraph(indexQuery, blockCache, decodeMeta, scoreWorkspace,
                                             selectedWorkspace, qsaIndices, this->indexerHeads,
                                             this->indexerHeadDim, this->indexerBudget, ratio)) {
             return false;
         }
         if (owner >= 0) ThreadTpBroadcastFromRank(qsaIndices, owner);
         if (parallelQsa) {
-            FastllmCudaGraphMarkParallelFirstDone(qsaParallelRegion);
-            FastllmCudaGraphMarkParallelSecondBegin(qsaParallelRegion);
+            Q4CudaGraphMarkParallelFirstDone(qsaParallelRegion);
+            Q4CudaGraphMarkParallelSecondBegin(qsaParallelRegion);
         }
 
         Data qGate, query, key, value, gate;
@@ -428,20 +429,20 @@ namespace fastllm {
         query.Reshape({-1, sequence, this->head_dim});
         key.Reshape({-1, sequence, this->head_dim});
         value.Reshape({-1, sequence, this->head_dim});
-        if (!FastllmCudaQwen4KVAppendGraph(key, value, decodeMeta, pastKey, pastValue)) {
+        if (!Q4CudaQwen4KVAppendGraph(key, value, decodeMeta, pastKey, pastValue)) {
             return false;
         }
         if (parallelQsa) {
-            FastllmCudaGraphMarkParallelJoin(qsaParallelRegion);
+            Q4CudaGraphMarkParallelJoin(qsaParallelRegion);
         }
 
         Data context;
         const int attentionGroup = query.dims[0] / pastKey.dims[0];
         const float attentionScale = 1.0f / std::sqrt((float)this->head_dim);
         const bool sparseDecode = !wholeDenseGraph && (sequence == 1
-            ? FastllmCudaQwen4SparseDecode(query, pastKey, pastValue, qsaIndices, context,
+            ? Q4CudaQwen4SparseDecode(query, pastKey, pastValue, qsaIndices, context,
                                           attentionGroup, attentionScale, decodeMeta)
-            : FastllmCudaQwen4SparseBatchGraph(query, pastKey, pastValue, qsaIndices, context,
+            : Q4CudaQwen4SparseBatchGraph(query, pastKey, pastValue, qsaIndices, context,
                                               attentionGroup, attentionScale, decodeMeta));
         if (!sparseDecode) {
             // Fixed-width sparse selections include invalid padding even for
@@ -465,19 +466,19 @@ namespace fastllm {
                 workspace->ToDevice(DataDevice::CUDA, std::vector<int>({device}), false);
                 workspace->Allocate(false);
             }
-            if (!FastllmCudaQwen4PrepareSparseBatchGraph(
+            if (!Q4CudaQwen4PrepareSparseBatchGraph(
                     query, pastKey, pastValue, qsaIndices, decodeMeta, sequence, packedQuery,
                     compactKey, compactValue, paddingMask, 0, sequence)) {
                 return false;
             }
             Attention(packedQuery, compactKey, compactValue, paddingMask, packedOutput,
                       attentionGroup, attentionScale, 1);
-            if (!FastllmCudaQwen4UnpackSparseBatch(packedOutput, context, 0, sequence)) {
+            if (!Q4CudaQwen4UnpackSparseBatch(packedOutput, context, 0, sequence)) {
                 return false;
             }
         }
         Data gatedContext;
-        const bool fusedOutput = FastllmCudaQwen4AttentionOutput(context, gate, gatedContext);
+        const bool fusedOutput = Q4CudaQwen4AttentionOutput(context, gate, gatedContext);
         if (!fusedOutput) {
             PermuteSelf(context, {1, 0, 2});
             context.Reshape({sequence, batch, -1});
@@ -695,7 +696,7 @@ namespace fastllm {
         const bool hybridDenseGraph = policy.hybridDense;
         // Hybrid policy selects CUDA dense segments plus mailbox graph nodes
         // for NUMA experts, including multi-row MTP verification.
-        if (!GetFastllmEnv().cudaGraph || (boundedStage && !hybridDenseGraph) ||
+        if (!GetBackendOptions().cudaGraph || (boundedStage && !hybridDenseGraph) ||
             (hybridDenseGraph && !startBeforeAttention) || !supportedStart ||
             hiddenStates.dims.size() != 3 || hiddenStates.dims[0] != 1 ||
             (hiddenStates.dims[1] != 1 && !mtpTargetGraph) ||
@@ -710,7 +711,7 @@ namespace fastllm {
             return false;
         }
 
-        int device = hiddenStates.dataDeviceIds.empty() ? FastllmCudaGetDevice()
+        int device = hiddenStates.dataDeviceIds.empty() ? Q4CudaGetDevice()
                                                         : hiddenStates.dataDeviceIds[0];
         if (device < 0 || (int)pastKeyValues.size() < this->block_cnt) {
             return false;
@@ -741,12 +742,12 @@ namespace fastllm {
         }
 
         const Data *requestKey = &pastKeyValues[0].first;
-        // Every nested capture in this backbone uses the FastLLM wrappers.
+        // Every nested capture in this backbone uses the fastq4 wrappers.
         // Match TP's scope so PP eager MoE boundaries do not repeatedly query
         // the CUDA runtime while no capture is active.
         struct ManagedCaptureScope {
-            bool previous = FastllmCudaGraphSetManagedCaptureOnly(true);
-            ~ManagedCaptureScope() { FastllmCudaGraphSetManagedCaptureOnly(previous); }
+            bool previous = Q4CudaGraphSetManagedCaptureOnly(true);
+            ~ManagedCaptureScope() { Q4CudaGraphSetManagedCaptureOnly(previous); }
         } managedCaptureScope;
         DecodeCudaGraphState *graphState = nullptr;
         bool preserveVerifierAttention = false;
@@ -956,7 +957,7 @@ namespace fastllm {
             // stream.  The first verifier segment consumes the staged
             // residual immediately, so retire that producer and its staging
             // copy before entering/replaying the capture domain.
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSyncCurrentThreadStream();
         }
         if (wholeGraphReady) {
             std::vector<void *> tailSnapshotDestinations;
@@ -971,14 +972,14 @@ namespace fastllm {
             }
             if (graphState->pinnedDecodeMeta == nullptr) {
                 graphState->pinnedDecodeMeta =
-                    reinterpret_cast<int32_t *>(FastllmCudaHostMalloc(sizeof(int32_t)));
+                    reinterpret_cast<int32_t *>(Q4CudaHostMalloc(sizeof(int32_t)));
             }
             if (graphState->decodeMeta.cudaData == nullptr ||
                 graphState->pinnedDecodeMeta == nullptr) {
                 return false;
             }
             graphState->pinnedDecodeMeta[0] = decodePreviousLength;
-            if (!FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
+            if (!Q4CudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
                     graphState->decodeMeta.cudaData, graphState->pinnedDecodeMeta,
                     sizeof(int32_t))) {
                 return false;
@@ -996,7 +997,7 @@ namespace fastllm {
                     std::vector<int32_t> indices((size_t)graphSequence * width);
                     for (size_t i = 0; i < indices.size(); ++i)
                         indices[i] = i % width;
-                    FastllmCudaCopyFromHostToDevice(indicesData.cudaData, indices.data(),
+                    Q4CudaCopyFromHostToDevice(indicesData.cudaData, indices.data(),
                                                     indices.size() * sizeof(int32_t));
                 }
             }
@@ -1043,7 +1044,7 @@ namespace fastllm {
                 }
             }
             if (mtpTargetGraph && !tailSnapshotDestinations.empty() &&
-                !FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                !Q4CudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
                     tailSnapshotDestinations.data(), tailSnapshotSources.data(),
                     tailSnapshotSizes.data(), (int)tailSnapshotDestinations.size())) {
                 return false;
@@ -1051,17 +1052,17 @@ namespace fastllm {
         }
 
         auto destroySegment = [&](DecodeCudaGraphState::Segment &segment) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             if (segment.exec != nullptr) {
-                FastllmCudaGraphExecDestroy(segment.exec);
+                Q4CudaGraphExecDestroy(segment.exec);
                 segment.exec = nullptr;
             }
             if (segment.graph != nullptr) {
-                FastllmCudaGraphDestroy(segment.graph);
+                Q4CudaGraphDestroy(segment.graph);
                 segment.graph = nullptr;
             }
             if (!segment.reservedPointers.empty()) {
-                FastllmCudaGraphMemoryPoolRelease(segment.reservedPointers);
+                Q4CudaGraphMemoryPoolRelease(segment.reservedPointers);
                 segment.reservedPointers.clear();
             }
             segment.captured = false;
@@ -1086,7 +1087,7 @@ namespace fastllm {
         };
 
         int capturesAttempted = 0;
-        const char *captureBudgetEnv = std::getenv("FASTLLM_CUDA_GRAPH_CAPTURE_BUDGET");
+        const char *captureBudgetEnv = ::q4core::Environment("FASTQ4_CUDA_GRAPH_CAPTURE_BUDGET");
         // TP ranks already commit each capture together below. Limiting TP
         // to one segment per forward leaves rare verifier lengths only
         // partially captured when the first reusable request is frozen.
@@ -1103,26 +1104,26 @@ namespace fastllm {
                               : (fullHybrid ? 128 : prepareReusableTp || prepareReusableHybrid ? 8 : 1));
         auto runCapturedSegment = [&](int segmentKey, const auto &runBody) {
             DecodeCudaGraphState::Segment &segment = graphState->segments[segmentKey];
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
 
             if (segment.captured) {
-                const bool launched = FastllmCudaGraphLaunch(segment.exec);
+                const bool launched = Q4CudaGraphLaunch(segment.exec);
                 if (threadTpRank >= 0) {
                     // Replay failure already aborts the process; successful
                     // launches need no host vote. Capture/commit decisions
                     // below still rendezvous before choosing eager fallback.
-                    AssertInFastLLM(launched, "Qwen4 TP decode CUDA graph replay failed.");
+                    Q4Check(launched, "Qwen4 TP decode CUDA graph replay failed.");
                 }
                 if (launched)
                     return;
                 std::fprintf(stderr,
-                             "[Fastllm] Qwen4 decode CUDA graph replay failed "
+                             "[fastq4] Qwen4 decode CUDA graph replay failed "
                              "on GPU %d segment %d: %s; using eager fallback.\n",
-                             device, segmentKey, FastllmCudaGraphLastError());
+                             device, segmentKey, Q4CudaGraphLastError());
                 destroySegment(segment);
                 segment.disabled = true;
-                FastllmCudaClearThreadError();
-                FastllmCudaClearGraphError();
+                Q4CudaClearThreadError();
+                Q4CudaClearGraphError();
                 runBody();
                 return;
             }
@@ -1134,16 +1135,16 @@ namespace fastllm {
                 runBody();
                 return;
             }
-            FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
+            Q4CudaMergeMOEClearGraphUnsafeFallbackFlag();
             if (!segment.warmed || segment.disabled) {
                 segment.allocationRequests.clear();
-                FastllmCudaAllocationRecorder record(
+                Q4CudaAllocationRecorder record(
                     (threadTpRank < 0 || prepareReusableTp) ? &segment.allocationRequests : nullptr);
-                FastllmCudaSplitKGraphCounters::Scope counters(
-                    segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Measure);
+                Q4CudaSplitKGraphCounters::Scope counters(
+                    segment.splitKCounters, Q4CudaSplitKGraphCounters::Scope::Measure);
                 runBody();
                 segment.warmed = true;
-                if (FastllmCudaMergeMOEUsedGraphUnsafeFallback()) {
+                if (Q4CudaMergeMOEUsedGraphUnsafeFallback()) {
                     segment.disabled = true;
                 }
                 return;
@@ -1154,7 +1155,7 @@ namespace fastllm {
             }
             ++capturesAttempted;
 
-            FastllmCudaGraphScratchGroup scratchGroup(graphState);
+            Q4CudaGraphScratchGroup scratchGroup(graphState);
             void *capturedGraph = nullptr;
             void *capturedExec = nullptr;
             bool poolActive = false;
@@ -1162,7 +1163,7 @@ namespace fastllm {
             bool recaptureWithoutParallelMarkers = false;
             const bool enableParallelRegions =
                 threadTpRank < 0 && !segment.parallelRegionsUnavailable;
-            bool captureOk = FastllmCudaGraphPrepareCaptureDevice();
+            bool captureOk = Q4CudaGraphPrepareCaptureDevice();
             captureOk = ThreadTpAllTrue(captureOk);
             if (captureOk) {
                 // The capture pool may reuse deferred frees without querying
@@ -1170,48 +1171,48 @@ namespace fastllm {
                 // entering capture; graph replay needs no such synchronization.
                 ForceDeviceSync();
                 segment.splitKCounters.Reserve();
-                captureOk = ThreadTpAllTrue(!FastllmCudaGetThreadError());
+                captureOk = ThreadTpAllTrue(!Q4CudaGetThreadError());
             }
             if (captureOk && (threadTpRank < 0 || prepareReusableTp)) {
                 // Earlier segments pin their temporary allocations. Reserve
                 // each rank's recorded demand before opening the shared pool,
                 // then rendezvous so no peer allocates during capture.
                 captureOk = ThreadTpAllTrue(
-                    FastllmCudaReserveGraphWorkspace(segment.allocationRequests));
+                    Q4CudaReserveGraphWorkspace(segment.allocationRequests));
             }
             if (captureOk) {
                 if (threadTpRank <= 0) {
-                    poolActive = FastllmCudaGraphMemoryPoolBegin();
+                    poolActive = Q4CudaGraphMemoryPoolBegin();
                     captureOk = poolActive;
                 }
                 captureOk = ThreadTpAllTrue(captureOk);
             }
             if (captureOk) {
-                FastllmCudaClearThreadError();
-                FastllmCudaClearGraphError();
-                captureActive = FastllmCudaGraphBeginCapture();
+                Q4CudaClearThreadError();
+                Q4CudaClearGraphError();
+                captureActive = Q4CudaGraphBeginCapture();
                 captureOk = captureActive;
             }
             captureOk = ThreadTpAllTrue(captureOk);
 
             bool bodyThrew = false;
             if (captureOk) {
-                FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
+                Q4CudaMergeMOEClearGraphUnsafeFallbackFlag();
                 const bool previousParallelMarkers =
-                    FastllmCudaGraphSetParallelMarkersEnabled(enableParallelRegions);
+                    Q4CudaGraphSetParallelMarkersEnabled(enableParallelRegions);
                 try {
-                    FastllmCudaSplitKGraphCounters::Scope counters(
-                        segment.splitKCounters, FastllmCudaSplitKGraphCounters::Scope::Capture);
+                    Q4CudaSplitKGraphCounters::Scope counters(
+                        segment.splitKCounters, Q4CudaSplitKGraphCounters::Scope::Capture);
                     runBody();
                 } catch (...) {
                     bodyThrew = true;
                 }
-                FastllmCudaGraphSetParallelMarkersEnabled(previousParallelMarkers);
-                const bool unsafeMoe = FastllmCudaMergeMOEUsedGraphUnsafeFallback();
-                const bool bodyFailed = bodyThrew || unsafeMoe || FastllmCudaGetThreadError() ||
-                                        FastllmCudaGetGraphError() ||
-                                        FastllmCudaGraphCaptureInvalidated();
-                bool endOk = FastllmCudaGraphEndCapture(&capturedGraph);
+                Q4CudaGraphSetParallelMarkersEnabled(previousParallelMarkers);
+                const bool unsafeMoe = Q4CudaMergeMOEUsedGraphUnsafeFallback();
+                const bool bodyFailed = bodyThrew || unsafeMoe || Q4CudaGetThreadError() ||
+                                        Q4CudaGetGraphError() ||
+                                        Q4CudaGraphCaptureInvalidated();
+                bool endOk = Q4CudaGraphEndCapture(&capturedGraph);
                 captureActive = false;
                 captureOk = !bodyFailed && endOk && capturedGraph != nullptr;
                 if (unsafeMoe) {
@@ -1220,9 +1221,9 @@ namespace fastllm {
             }
             if (captureActive) {
                 void *discardedGraph = nullptr;
-                FastllmCudaGraphEndCapture(&discardedGraph);
+                Q4CudaGraphEndCapture(&discardedGraph);
                 if (discardedGraph != nullptr) {
-                    FastllmCudaGraphDestroy(discardedGraph);
+                    Q4CudaGraphDestroy(discardedGraph);
                 }
             }
 
@@ -1230,17 +1231,17 @@ namespace fastllm {
             // transaction containing all device captures and their pointers.
             captureOk = ThreadTpAllTrue(captureOk);
             if (captureOk && threadTpRank <= 0) {
-                captureOk = FastllmCudaGraphMemoryPoolEnd(segment.reservedPointers);
+                captureOk = Q4CudaGraphMemoryPoolEnd(segment.reservedPointers);
                 poolActive = false;
             }
             captureOk = ThreadTpAllTrue(captureOk);
             if (poolActive) {
-                FastllmCudaGraphMemoryPoolAbort();
+                Q4CudaGraphMemoryPoolAbort();
             }
             ThreadTpAllTrue(true);
             if (captureOk && enableParallelRegions) {
-                const int parallelRegions = FastllmCudaGraphOptimizeParallelRegions(capturedGraph);
-                if (parallelRegions == FASTLLM_CUDA_GRAPH_RECAPTURE_WITHOUT_PARALLEL_MARKERS) {
+                const int parallelRegions = Q4CudaGraphOptimizeParallelRegions(capturedGraph);
+                if (parallelRegions == FASTQ4_CUDA_GRAPH_RECAPTURE_WITHOUT_PARALLEL_MARKERS) {
                     // Some CUDA graph node types forbid marker removal. Keep
                     // the segment usable: discard this graph and capture the
                     // original serial topology without markers next token.
@@ -1252,7 +1253,7 @@ namespace fastllm {
                 }
             }
             if (captureOk) {
-                captureOk = FastllmCudaGraphInstantiate(capturedGraph, &capturedExec) &&
+                captureOk = Q4CudaGraphInstantiate(capturedGraph, &capturedExec) &&
                             capturedExec != nullptr;
             }
 
@@ -1262,13 +1263,13 @@ namespace fastllm {
             captureOk = ThreadTpAllTrue(captureOk);
             if (!captureOk) {
                 if (capturedExec != nullptr) {
-                    FastllmCudaGraphExecDestroy(capturedExec);
+                    Q4CudaGraphExecDestroy(capturedExec);
                 }
                 if (capturedGraph != nullptr) {
-                    FastllmCudaGraphDestroy(capturedGraph);
+                    Q4CudaGraphDestroy(capturedGraph);
                 }
                 if (!segment.reservedPointers.empty()) {
-                    FastllmCudaGraphMemoryPoolRelease(segment.reservedPointers);
+                    Q4CudaGraphMemoryPoolRelease(segment.reservedPointers);
                     segment.reservedPointers.clear();
                 }
                 if (!recaptureWithoutParallelMarkers) {
@@ -1277,15 +1278,15 @@ namespace fastllm {
                 if (!recaptureWithoutParallelMarkers && segment.captureFailures >= 3) {
                     segment.disabled = true;
                     std::fprintf(stderr,
-                                 "[Fastllm] Qwen4 decode CUDA graph disabled "
+                                 "[fastq4] Qwen4 decode CUDA graph disabled "
                                  "on GPU %d segment %d after capture failure: %s\n",
-                                 device, segmentKey, FastllmCudaGraphLastError());
+                                 device, segmentKey, Q4CudaGraphLastError());
                 }
-                FastllmCudaClearThreadError();
-                FastllmCudaClearGraphError();
-                FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
+                Q4CudaClearThreadError();
+                Q4CudaClearGraphError();
+                Q4CudaMergeMOEClearGraphUnsafeFallbackFlag();
                 runBody();
-                if (FastllmCudaMergeMOEUsedGraphUnsafeFallback()) {
+                if (Q4CudaMergeMOEUsedGraphUnsafeFallback()) {
                     segment.disabled = true;
                 }
                 return;
@@ -1295,20 +1296,20 @@ namespace fastllm {
             segment.exec = capturedExec;
             segment.captured = true;
             segment.captureFailures = 0;
-            const bool launched = FastllmCudaGraphLaunch(segment.exec);
+            const bool launched = Q4CudaGraphLaunch(segment.exec);
             if (threadTpRank >= 0) {
-                AssertInFastLLM(ThreadTpAllTrue(launched),
+                Q4Check(ThreadTpAllTrue(launched),
                                 "Qwen4 TP decode CUDA graph first launch failed.");
             }
             if (!launched) {
                 std::fprintf(stderr,
-                             "[Fastllm] Qwen4 decode CUDA graph first launch "
+                             "[fastq4] Qwen4 decode CUDA graph first launch "
                              "failed on GPU %d segment %d: %s; using eager fallback.\n",
-                             device, segmentKey, FastllmCudaGraphLastError());
+                             device, segmentKey, Q4CudaGraphLastError());
                 destroySegment(segment);
                 segment.disabled = true;
-                FastllmCudaClearThreadError();
-                FastllmCudaClearGraphError();
+                Q4CudaClearThreadError();
+                Q4CudaClearGraphError();
                 runBody();
                 return;
             }
@@ -1379,7 +1380,7 @@ namespace fastllm {
                 std::shared_ptr<Data> &blockCache = requestState.indexerBlockKeyTensors[layer];
                 const bool mirror = !Qwen4IsPagedIndex(*blockCache) && !UsesDirectKvMemIndex(requestState);
                 if (mirror && mtpTargetGraph && newlyCompletedRows > 0) {
-                    AssertInFastLLM(verificationCapture != nullptr,
+                    Q4Check(verificationCapture != nullptr,
                                     "Qwen4-Exp target graph lost its QSA capture state.");
                     std::shared_ptr<QsaHostMirrorTransfer> &transfer =
                         requestState.indexerHostMirrorTransfers[layer];
@@ -1460,4 +1461,4 @@ namespace fastllm {
         Qwen4BorrowCudaStorage(logits, graphState->logits);
         return true;
     }
-} // namespace fastllm
+} // namespace q4core

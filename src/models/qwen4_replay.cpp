@@ -1,9 +1,10 @@
+#include "devices/cuda/sampling_api.cuh"
 #include "qwen4_replay_internal.h"
 
-#include "devices/cuda/fastllm-cuda-sampling.h"
+#include "devices/cuda/cuda-sampling.h"
 #include "utils.h"
 
-namespace fastllm {
+namespace q4core {
 
 void FastQ4Replay::checkpoint(bool save) {
     auto *at = static_cast<unsigned char *>(snapshot.cudaData);
@@ -138,7 +139,7 @@ void FastQ4Replay::sampleDevice(const float *logits, int mask) {
     auto *row = static_cast<float *>(samplingRows.cudaData);
     check(cudaMemcpyAsync(params, &a, sizeof(a), cudaMemcpyHostToDevice, stream));
     check(fastq4Filter(logits, row, vocab, reinterpret_cast<const uint8_t *>(device+513), mask));
-    if (!FastllmCudaTopKFirstSamplingToDeviceWithRng(row, row+vocab, &params->temperature,
+    if (!Q4CudaTopKFirstSamplingToDeviceWithRng(row, row+vocab, &params->temperature,
             &params->k, &params->p, params->ids, params->factors, n, &params->answer,
             &params->token, 1, vocab, &params->seed, &params->offset,
             samplingScratch.cudaData, samplingBytes)) fail("target sampling");
@@ -282,13 +283,13 @@ void FastQ4Replay::prefill(const std::vector<int> &ids, const Window &w) {
     else check(cudaStreamSynchronize(stream));
 }
 
-} // namespace fastllm
+} // namespace q4core
 
 namespace fastq4 {
 // One submission thread owns the per-thread CUDA stream. Handles can be
 // interleaved, but a caller cannot fetch from a slot after it was recycled.
 class ReplaySlots final : public Replay {
-    using Slot = fastllm::FastQ4Replay;
+    using Slot = q4core::FastQ4Replay;
     std::vector<std::unique_ptr<Slot>> slots;
     Slot *bound = nullptr;
     int nextHandle = 0;
@@ -301,7 +302,7 @@ class ReplaySlots final : public Replay {
         bound = s;
     }
 public:
-    ReplaySlots(fastllm::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix, int drafts, float threshold, fastq4::PrefillPlan plan) {
+    ReplaySlots(q4core::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix, int drafts, float threshold, fastq4::PrefillPlan plan) {
         if (int64_t(m.max_positions) * count > m.tokensLimit)
             throw std::runtime_error("insufficient strict KV pool for batch times context");
         for (int i = 0; i < count; ++i)
@@ -343,7 +344,7 @@ public:
         }
     }
 };
-std::unique_ptr<Replay> prepareReplay(fastllm::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix, int drafts, float threshold, fastq4::PrefillPlan plan) {
+std::unique_ptr<Replay> prepareReplay(q4core::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix, int drafts, float threshold, fastq4::PrefillPlan plan) {
     return std::make_unique<ReplaySlots>(m, rows, chunk, count, prefix, drafts, threshold, plan);
 }
 }

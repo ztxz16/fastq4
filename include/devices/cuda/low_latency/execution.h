@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <limits>
 
-namespace fastllm::cuda::low_latency {
+namespace q4core::cuda::low_latency {
 struct ConstBuffer { const void *data = nullptr; size_t bytes = 0; };
 struct Buffer { void *data = nullptr; size_t bytes = 0; };
 
@@ -23,4 +23,4 @@ inline bool BackendUnavailable(cudaError_t error) {
            error == cudaErrorInvalidDeviceFunction || error == cudaErrorJitCompilerNotFound ||
            error == cudaErrorUnsupportedPtxVersion;
 }
-} // namespace fastllm::cuda::low_latency
+} // namespace q4core::cuda::low_latency

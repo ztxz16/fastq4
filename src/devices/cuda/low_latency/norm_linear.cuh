@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace fastllm::cuda::low_latency::detail {
+namespace q4core::cuda::low_latency::detail {
 using BF16 = __nv_bfloat16;
 __device__ __forceinline__ float RoundBF16(float x) { return float(__float2bfloat16_rn(x)); }
 // A coalesced SIMT specialization for very small row counts. Each warp streams
@@ -92,4 +92,4 @@ __global__ __launch_bounds__(256) void NormLinearSimt(const BF16 *input, const B
     if constexpr (Mirror) if (lane == 0) __threadfence_system();
 }
 
-} // namespace fastllm::cuda::low_latency::detail
+} // namespace q4core::cuda::low_latency::detail

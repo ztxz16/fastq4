@@ -1,22 +1,25 @@
+#include "core/runtime.h"
+#include "core/environment.h"
+#include "devices/cuda/linear_policy.cuh"
+#include "core/operators.h"
+#include "core/pages.h"
 #include "models/qwen4_prefill_capture.h"
 #include "utils/kernel_registry.h"
-#include "utils/qwen38_hybrid.h"
-#include "models/deepseekv41-indexer.cuh"
-#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/prefill-workspace.h"
 #include "gguf.h"
 #include "exl3.h"
-#include "devices/cuda/fastllm-cuda-v41-gguf.h"
+#include "devices/cuda/cuda-v41-gguf.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-compact-head.h"
-#include "devices/cuda/fastllm-cuda-gguf-projections.h"
-#include "devices/cuda/fastllm-cuda-linear-shared.h"
-#include "devices/cuda/fastllm-cuda-gguf-linear-add.h"
-#include "devices/cuda/fastllm-cuda-gdn.h"
-#include "devices/cuda/fastllm-cuda-rmsnorm-small-linear.h"
-#include "devices/cuda/fastllm-cuda-fp8-linear-add.h"
-#include "devices/cuda/fastllm-fp8-fused.h"
-#include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
-#include "devices/cuda/fastllm-cuda-native-prefill.h"
+#include "devices/cuda/cuda-gguf-projections.h"
+#include "devices/cuda/cuda-linear-shared.h"
+#include "devices/cuda/cuda-gguf-linear-add.h"
+#include "devices/cuda/cuda-gdn.h"
+#include "devices/cuda/cuda-rmsnorm-small-linear.h"
+#include "devices/cuda/cuda-fp8-linear-add.h"
+#include "devices/cuda/fp8-fused.h"
+#include "devices/cuda/cuda-nvfp4-fused.h"
+#include "devices/cuda/cuda-native-prefill.h"
 //
 // Created by huangyuyang on 6/14/23.
 //
@@ -24,17 +27,19 @@
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
 
-#include "fastllm-cuda.cuh"
-#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
-#include "devices/cuda/fastllm-fp8-small-sm120.h"
+#include "cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/qwen4_ops.cuh"
+#include "devices/cuda/gdn_api.cuh"
+#include "devices/cuda/moe_api.cuh"
+#ifdef FASTQ4_ENABLE_FP8_SMALL_SM120
+#include "devices/cuda/fp8-small-sm120.h"
 #endif
-#include "devices/cuda/fastllm-cuda-moe-activation.h"
-#include "devices/cuda/fastllm-nvfp4-prefill.h"
-#include "devices/multicuda/fastllm-multicuda.cuh"
-#include "devices/cuda/fastllm-cuda-moe-prefill.h"
-
-extern "C" bool FastllmCudaDeepSeekV41HcPost(const fastllm::Data&, const fastllm::Data&,
-    const fastllm::Data&, const fastllm::Data&, fastllm::Data&);
+#include "devices/cuda/cuda-moe-activation.h"
+#include "devices/cuda/nvfp4-prefill.h"
+#include "devices/multicuda/multicuda.cuh"
+#include "devices/cuda/cuda-moe-prefill.h"
 
 #include "utils.h"
 #include "json11.hpp"
@@ -55,17 +60,17 @@ extern "C" bool FastllmCudaDeepSeekV41HcPost(const fastllm::Data&, const fastllm
 #include <tuple>
 #include <vector>
 
-bool FastllmCudaLinearShared(const fastllm::Data &input,
-        fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
-    using namespace fastllm;
+bool Q4CudaLinearShared(const q4core::Data &input,
+        q4core::Data *const *weights, q4core::Data *const *outputs, int count) {
+    using namespace q4core;
     if (count < 2 || !weights || !outputs || input.dims.empty() || input.dims.back() <= 0) return false;
     for (int i = 0; i < count; ++i) if (!weights[i] || !outputs[i]) return false;
     const DataType type = weights[0]->dataType;
     for (int i = 1; i < count; ++i) if (weights[i]->dataType != type) return false;
     // GGUF owns its packed tensor strides and validates those through ggmlTensor.
-    if (type == DATA_GGUF_FORMAT) return FastllmCudaGGUFLinearShared(input, weights, outputs, count);
+    if (type == DATA_GGUF_FORMAT) return Q4CudaGGUFLinearShared(input, weights, outputs, count);
     if (type != EXL3) return false;
-    const std::vector<int> device{FastllmCudaGetDevice()};
+    const std::vector<int> device{Q4CudaGetDevice()};
     auto resident = [&](const Data &d) {
         if (d.multiDeviceData || d.dataDevice != CUDA || d.dataDeviceIds != device || !d.cudaData ||
             d.dims.empty() || d.strides.size() != d.dims.size()) return false;
@@ -92,7 +97,7 @@ bool FastllmCudaLinearShared(const fastllm::Data &input,
             if (overlap(*weights[j], *outputs[i]) ||
                 (j < i && overlap(*outputs[j], *outputs[i]))) return false;
     }
-    return FastllmCudaExl3LinearShared(input, weights, outputs, count);
+    return Q4CudaExl3LinearShared(input, weights, outputs, count);
 }
 
 #include <arpa/inet.h>
@@ -101,48 +106,42 @@ bool FastllmCudaLinearShared(const fastllm::Data &input,
 #include <sys/types.h>
 #include <unistd.h>
 
-#ifndef FASTLLM_SOURCE_DIR
-#define FASTLLM_SOURCE_DIR "."
+#ifndef FASTQ4_SOURCE_DIR
+#define FASTQ4_SOURCE_DIR "."
 #endif
 
-#ifdef FASTLLM_ENABLE_DEEPGEMM_FP8_SM90
-bool FastllmCudaDeepGemmLinearFp8Sm90(const fastllm::Data &input, fastllm::Data &weight,
-    const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
-#endif
-
-
-namespace fastllm {
+namespace q4core {
     // CUDA graph replay cannot reuse a MergeMOE path that picked experts on CPU.
     static thread_local bool cudaMergeMOEUsedGraphUnsafeFallback = false;
     static thread_local int cudaLinearExactBatchThreshold = 0;
 
-    int FastllmCudaGetLinearExactBatchThreshold() {
+    int Q4CudaGetLinearExactBatchThreshold() {
         return cudaLinearExactBatchThreshold;
     }
 
-    void FastllmCudaSetLinearExactBatchThreshold(int threshold) {
+    void Q4CudaSetLinearExactBatchThreshold(int threshold) {
         cudaLinearExactBatchThreshold = std::max(0, threshold);
     }
 
     static constexpr int kQwen4SparsePrefillTileRows = 128;
 
-    void FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag() {
+    void Q4CudaMergeMOEClearGraphUnsafeFallbackFlag() {
         cudaMergeMOEUsedGraphUnsafeFallback = false;
     }
 
-    bool FastllmCudaMergeMOEUsedGraphUnsafeFallback() {
+    bool Q4CudaMergeMOEUsedGraphUnsafeFallback() {
         return cudaMergeMOEUsedGraphUnsafeFallback;
     }
 
     static bool CudaEnvFlagEnabled(const char *name) {
-        const char *v = std::getenv(name);
+        const char *v = ::q4core::Environment(name);
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0 &&
                strcmp(v, "false") != 0 && strcmp(v, "FALSE") != 0 &&
                strcmp(v, "off") != 0 && strcmp(v, "OFF") != 0;
     }
 
     static bool CudaTpSpecPresent(const char *name) {
-        const char *v = std::getenv(name);
+        const char *v = ::q4core::Environment(name);
         if (v == nullptr || v[0] == '\0') {
             return false;
         }
@@ -153,7 +152,7 @@ namespace fastllm {
     }
 
     static bool CudaEnvFlagDefaultEnabled(const char *name, bool fallback) {
-        const char *v = std::getenv(name);
+        const char *v = ::q4core::Environment(name);
         if (v == nullptr || v[0] == '\0') {
             return fallback;
         }
@@ -161,7 +160,7 @@ namespace fastllm {
     }
 
     static void TraceCudaLinearFp8Path(const char *path, int n, int m, int k) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_LINEAR_FP8_TRACE")) {
+        if (!CudaEnvFlagEnabled("FASTQ4_CUDA_LINEAR_FP8_TRACE")) {
             return;
         }
         static std::mutex mutex;
@@ -169,13 +168,13 @@ namespace fastllm {
         std::lock_guard<std::mutex> guard(mutex);
         int &count = counts[path];
         if (count < 16) {
-            printf("FastLLM CUDA linear fp8 path: %s n=%d m=%d k=%d\n", path, n, m, k);
+            printf("fastq4 CUDA linear fp8 path: %s n=%d m=%d k=%d\n", path, n, m, k);
         }
         count++;
     }
 
     static int CudaEnvInt(const char *name, int fallback) {
-        const char *v = std::getenv(name);
+        const char *v = ::q4core::Environment(name);
         if (v == nullptr || v[0] == '\0') {
             return fallback;
         }
@@ -193,14 +192,14 @@ namespace fastllm {
     }
 
     bool CudaCutlassFp8Allowed(int rows, int defaultMinBatch) {
-        if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true)) return false;
-        return rows >= std::max(CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH",
+        if (!CudaEnvFlagDefaultEnabled("FASTQ4_CUDA_CUTLASS_LINEAR_FP8", true)) return false;
+        return rows >= std::max(CudaEnvInt("FASTQ4_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH",
                                           defaultMinBatch),
-                                FastllmCudaGetLinearExactBatchThreshold());
+                                Q4CudaGetLinearExactBatchThreshold());
     }
 
     static int CudaEnvIntRange(const char *name, int fallback, int minValue, int maxValue) {
-        const char *v = std::getenv(name);
+        const char *v = ::q4core::Environment(name);
         if (v == nullptr || v[0] == '\0') {
             return fallback;
         }
@@ -212,16 +211,6 @@ namespace fastllm {
         return (int)value;
     }
 
-#ifdef FASTLLM_ENABLE_DEEPGEMM_FP8_SM90
-    static bool TryCudaDeepGemmLinearFp8Sm90(
-        Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
-        if (FastllmCudaDeepGemmLinearFp8Sm90(input, weight, bias, output, n, m, k)) {
-            TraceCudaLinearFp8Path("deepgemm-sm90-fp8-block128", n, m, k);
-            return true;
-        }
-        return false;
-    }
-#endif
 
     static bool TryCudaCutlassLinearFp8Block128(
         Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k, bool addResidual = false) {
@@ -243,13 +232,13 @@ namespace fastllm {
         if (!CudaCutlassFp8Allowed(n)) {
             return false;
         }
-        int arch = FastllmCudaRuntimeArch();
+        int arch = Q4CudaRuntimeArch();
         if (arch != 120 && arch != 121) {
             return false;
         }
         bool ok = addResidual
-            ? FastllmCudaCutlassLinearFP8E4M3Block128Add(input, weight, bias, output, n, m, k)
-            : FastllmCudaCutlassLinearFP8E4M3Block128(input, weight, bias, output, n, m, k);
+            ? Q4CudaCutlassLinearFP8E4M3Block128Add(input, weight, bias, output, n, m, k)
+            : Q4CudaCutlassLinearFP8E4M3Block128(input, weight, bias, output, n, m, k);
         if (ok) {
             TraceCudaLinearFp8Path("cutlass-fp8-e4m3-block128", n, m, k);
         }
@@ -260,11 +249,11 @@ namespace fastllm {
         Data &input, Data &weight, const Data &bias, Data &output,
         int n, int m, int k) {
         if (input.dataType == DataType::FLOAT16) {
-            return FastllmCudaHalfMatMulFloatFP8E4M3(
+            return Q4CudaHalfMatMulFloatFP8E4M3(
                 input, weight, bias, output, n, m, k);
         }
         if (input.dataType == DataType::BFLOAT16) {
-            return FastllmCudaBFloat16MatMulFP8E4M3(
+            return Q4CudaBFloat16MatMulFP8E4M3(
                 input, weight, bias, output, n, m, k);
         }
         return false;
@@ -294,13 +283,13 @@ namespace fastllm {
                weight.dims.size() == 2 && weight.dims[0] == k &&
                weight.dims[1] == m && weight.blockK == 1 &&
                weight.blockM >= m && weight.scales.size() == (size_t)k &&
-               !FastllmCudaHasFp8MarlinLayout(weight);
+               !Q4CudaHasFp8MarlinLayout(weight);
     }
 
     static bool RunCudaCutlassLinearFp8PerChannel(
         Data &input, Data &weight, const Data &bias, Data &output,
         int n, int m, int k) {
-        return FastllmCudaCutlassLinearFP8E4M3PerChannel(
+        return Q4CudaCutlassLinearFP8E4M3PerChannel(
             input, weight, bias, output, n, m, k);
     }
 
@@ -316,7 +305,7 @@ namespace fastllm {
                       input, weight, bias, output, n, m, k);
         };
         if (!cudaGraph) {
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSyncCurrentThreadStream();
             auto start = std::chrono::steady_clock::now();
             int completed = 0;
             for (; completed < iterations; ++completed) {
@@ -326,16 +315,16 @@ namespace fastllm {
                     break;
                 }
             }
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSyncCurrentThreadStream();
             auto end = std::chrono::steady_clock::now();
             float elapsedMs = std::chrono::duration<float, std::milli>(
                 end - start).count();
             return elapsedMs / std::max(completed, 1);
         }
 
-        void *start = FastllmCudaEventCreateTiming();
-        void *end = FastllmCudaEventCreateTiming();
-        FastllmCudaEventRecordCurrentThread(start);
+        void *start = Q4CudaEventCreateTiming();
+        void *end = Q4CudaEventCreateTiming();
+        Q4CudaEventRecordCurrentThread(start);
         int completed = 0;
         for (; completed < iterations; ++completed) {
             bool currentOk = run();
@@ -344,11 +333,11 @@ namespace fastllm {
                 break;
             }
         }
-        FastllmCudaEventRecordCurrentThread(end);
-        FastllmCudaEventSynchronize(end);
-        float elapsedMs = FastllmCudaEventElapsedTime(start, end);
-        FastllmCudaEventDestroy(start);
-        FastllmCudaEventDestroy(end);
+        Q4CudaEventRecordCurrentThread(end);
+        Q4CudaEventSynchronize(end);
+        float elapsedMs = Q4CudaEventElapsedTime(start, end);
+        Q4CudaEventDestroy(start);
+        Q4CudaEventDestroy(end);
         return elapsedMs / std::max(completed, 1);
     }
 
@@ -359,10 +348,10 @@ namespace fastllm {
         Data &input, Data &weight, const Data &bias, Data &output,
         int n, int m, int k) {
         if (!CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true) ||
+                "FASTQ4_CUDA_CUTLASS_LINEAR_FP8", true) ||
             !CudaLinearFp8IsPerChannelWeight(weight, m, k) ||
             n <= 0 || (m % 16) != 0 || (k % 4) != 0 ||
-            n < FastllmCudaGetLinearExactBatchThreshold() ||
+            n < Q4CudaGetLinearExactBatchThreshold() ||
             input.dataDevice != DataDevice::CUDA ||
             input.cudaData == nullptr ||
             (input.dataType != DataType::FLOAT16 &&
@@ -375,7 +364,7 @@ namespace fastllm {
         }
         // The compiled CUTLASS 2.x specialization is intentionally limited
         // to Ada. Hopper and newer use different CUTLASS 3.x kernels.
-        if (FastllmCudaRuntimeArch() != 89) {
+        if (Q4CudaRuntimeArch() != 89) {
             return false;
         }
 
@@ -383,15 +372,15 @@ namespace fastllm {
         // native Linear keeps FP16/BF16 activations; switching to W8A8 based
         // only on isolated kernel timing can reduce speculative acceptance.
         int minBatch = std::max(
-            CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8),
-            FastllmCudaGetLinearExactBatchThreshold());
+            CudaEnvInt("FASTQ4_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8),
+            Q4CudaGetLinearExactBatchThreshold());
         if (n < minBatch) {
             return false;
         }
 
-        bool cudaGraph = GetFastllmEnv().cudaGraph;
+        bool cudaGraph = GetBackendOptions().cudaGraph;
         CudaLinearFp8PerChannelAutotuneKey key = {
-            FastllmCudaGetDevice(), (int)input.dataType,
+            Q4CudaGetDevice(), (int)input.dataType,
             cudaGraph ? 1 : 0, bias.dims.empty() ? 0 : 1,
             n, m, k};
         // Model warmup and request execution can run on different host
@@ -431,7 +420,7 @@ namespace fastllm {
         // Synchronizing an event during stream capture is illegal. The graph
         // warmup normally fills this cache; if it did not, retain native until
         // an eager execution can make an evidence-based decision.
-        if (FastllmCudaGraphIsCapturingFast()) {
+        if (Q4CudaGraphIsCapturingFast()) {
             bool ok = RunCudaNativeLinearFp8Block128(
                 input, weight, bias, output, n, m, k);
             if (ok) {
@@ -463,7 +452,7 @@ namespace fastllm {
             nativeOk = RunCudaNativeLinearFp8Block128(
                 input, weight, bias, output, n, m, k) && nativeOk;
         }
-        FastllmCudaSyncCurrentThreadStream();
+        Q4CudaSyncCurrentThreadStream();
 
         int iterations = n >= 32 ? 8 : 16;
         float cutlassMs = BenchmarkCudaLinearFp8PerChannelPath(
@@ -489,8 +478,8 @@ namespace fastllm {
             std::lock_guard<std::mutex> guard(decisionsMutex);
             decisions[key] = useCutlass;
         }
-        if (CudaEnvFlagEnabled("FASTLLM_CUDA_LINEAR_FP8_TRACE")) {
-            printf("FastLLM CUDA FP8 per-channel autotune: "
+        if (CudaEnvFlagEnabled("FASTQ4_CUDA_LINEAR_FP8_TRACE")) {
+            printf("fastq4 CUDA FP8 per-channel autotune: "
                    "n=%d m=%d k=%d cutlass=%.4fms native=%.4fms -> %s\n",
                    n, m, k, cutlassMs, nativeMs,
                    useCutlass ? "cutlass" : "native");
@@ -510,7 +499,7 @@ namespace fastllm {
         return ok;
     }
 
-    bool FastllmCudaChunkGatedDeltaRuleVarlenPrefill(
+    bool Q4CudaChunkGatedDeltaRuleVarlenPrefill(
         Data &q, Data &k, Data &v, Data &g, Data &attn,
         Data &decayMask, Data &kCumdecay, Data &lastRecurrentState,
         bool fuseDecayMask, bool directOutputQk,
@@ -527,7 +516,7 @@ namespace fastllm {
             attn.dataDeviceIds = q.dataDeviceIds;
             attn.Resize({1, keyHeads, totalChunks, 64, 64});
             attn.Allocate(false);
-            if (!FastllmCudaBatchMatMulTransB(
+            if (!Q4CudaBatchMatMulTransB(
                     q, k, attn,
                     64 * 128, 64 * 128, 64 * 64,
                     128, 128, keyHeads * totalChunks,
@@ -535,7 +524,7 @@ namespace fastllm {
                 return false;
             }
         }
-        return ::FastllmChunkGatedDeltaRuleVarlenPrefillNative(
+        return ::Q4ChunkGatedDeltaRuleVarlenPrefillNative(
             q, k, v, g, attn, kCumdecay,
             lastRecurrentState, seqLens, coreAttnOut,
             &decayMask, fuseDecayMask);
@@ -557,158 +546,97 @@ namespace fastllm {
 
     CudaDevice::CudaDevice() {
         this->deviceType = "cuda";
-        this->ops["ToFloat16"] = (BaseOperator*)(new CudaToFloat16());
-        this->ops["ToFloat32"] = (BaseOperator*)(new CudaToFloat32());
-        this->ops["ConvertToFloat16"] = (BaseOperator*)(new CudaConvertToFloat16());
-        this->ops["ConvertToFloat32"] = (BaseOperator*)(new CudaConvertToFloat32());
-        this->ops["ToBFloat16"] = (BaseOperator*)(new CudaToBFloat16());
-        this->ops["ConvertToBFloat16"] = (BaseOperator*)(new CudaConvertToBFloat16());
+        Bind<CudaToFloat16>(Op::ToFloat16);
+        Bind<CudaToFloat32>(Op::ToFloat32);
+        Bind<CudaConvertToFloat16>(Op::ConvertToFloat16);
+        Bind<CudaConvertToFloat32>(Op::ConvertToFloat32);
+        Bind<CudaToBFloat16>(Op::ToBFloat16);
+        Bind<CudaConvertToBFloat16>(Op::ConvertToBFloat16);
 
-        this->ops["Attention"] = (BaseOperator*)(new CudaAttention());
-        // this->ops["MergeAttention"] = (BaseOperator*)(new CudaMergeAttention());
-        this->ops["CopyKVCache"] = (BaseOperator*)(new CudaCopyKVCacheOp());
-        this->ops["Embedding"] = (BaseOperator*)(new CudaEmbedding());
-        this->ops["EmbeddingDirect"] = (BaseOperator*)(new CudaEmbeddingDirect());
-        this->ops["LayerNorm"] = (BaseOperator*)(new CudaLayerNormOp());
-        this->ops["RMSNorm"] = (BaseOperator*)(new CudaRMSNormOp());
-        this->ops["RMSNormPart"] = (BaseOperator*)(new CudaRMSNormPartOp());
-        this->ops["Qwen4GroupedRMSNorm"] = (BaseOperator*)(new CudaQwen4GroupedRMSNormOp());
-        this->ops["Qwen4PLEGate"] = (BaseOperator*)(new CudaQwen4PLEGateOp());
-        this->ops["Qwen4PLECausalConv"] = (BaseOperator*)(new CudaQwen4PLECausalConvOp());
-        this->ops["Qwen4HyperMix"] = (BaseOperator*)(new CudaQwen4HyperMixOp());
-        this->ops["Qwen4HyperProject"] = (BaseOperator*)(new CudaQwen4HyperProjectOp());
-        this->ops["Qwen4HyperPrepare"] = (BaseOperator*)(new CudaQwen4HyperPrepareOp());
-        this->ops["Qwen4HyperInject"] = (BaseOperator*)(new CudaQwen4HyperInjectOp());
-        this->ops["Qwen4HyperCombine"] = (BaseOperator*)(new CudaQwen4HyperCombineOp());
-        this->ops["Qwen4HyperCombineRMSNorm"] = (BaseOperator*)(new CudaQwen4HyperCombineRMSNormOp());
-        this->ops["Qwen4QSASelect"] = (BaseOperator*)(new CudaQwen4QSASelectOp());
-        this->ops["Qwen4QSABuildMask"] = (BaseOperator*)(new CudaQwen4QSABuildMaskOp());
-        this->ops["Qwen4SparseAttention"] = (BaseOperator*)(new CudaQwen4SparseAttentionOp());
-        this->ops["CausalDepthwiseConv1DDecode"] = (BaseOperator*)(new CudaCausalDepthwiseConv1DDecodeOp());
-        this->ops["CausalDepthwiseConv1DPrefill"] = (BaseOperator*)(new CudaCausalDepthwiseConv1DPrefillOp());
-        this->ops["GatedDeltaRuleDecode"] = (BaseOperator*)(new CudaQwen4GatedDeltaRuleDecodeOp());
-        this->ops["GatedDeltaRuleSequence"] = (BaseOperator*)(new CudaQwen4GatedDeltaRuleDecodeOp());
-        this->ops["Qwen4GatedDeltaRuleDecode"] = (BaseOperator*)(new CudaQwen4GatedDeltaRuleDecodeOp());
-        this->ops["Linear"] = (BaseOperator*)(new CudaLinearOp());
-        this->ops["LinearAdd"] = (BaseOperator*)(new CudaLinearAddOp());
-        this->ops["SwigluLinearAdd"] = (BaseOperator*)(new CudaSwigluLinearAddOp());
-        this->ops["RMSNormSmallLinear"] = new CudaRMSNormSmallLinearOp();
-        this->ops["GdnInputConv"] = new CudaGdnInputConvOp();
-        this->ops["LinearSwiglu"] = (BaseOperator*)(new CudaLinearSwigluOp());
-        this->ops["Conv1DPerChannel"] = (BaseOperator*)(new CudaConv1DPerChannel());
-        this->ops["Conv2D"] = (BaseOperator*)(new CudaConv2DOp());
-        this->ops["Split"] = (BaseOperator*)(new CudaSplitOp());
-        this->ops["Repeat"] = (BaseOperator*)(new CudaRepeatOp());
-        this->ops["RepeatAddTo"] = (BaseOperator*)(new CudaRepeatAddToOp());
-        this->ops["Copy"] = (BaseOperator*)(new CudaCopyOp());
-        this->ops["Cat"] = (BaseOperator*)(new CudaCatOp());
-        this->ops["Pad"] = (BaseOperator*)(new CudaPadOp());
-        this->ops["CatDirect"] = (BaseOperator*)(new CudaCatDirectOp());
-        this->ops["MatMul"] = (BaseOperator*)(new CudaMatMulOp());
-        this->ops["MatMulTransB"] = (BaseOperator*)(new CudaMatMulTransBOp());
-        this->ops["SoftMax"] = (BaseOperator*)(new CudaSoftMaxOp());
-        this->ops["Exp"] = (BaseOperator*)(new CudaExpOp());
-        this->ops["Relu"] = (BaseOperator*)(new CudaReluOp());
-        this->ops["Gelu"] = (BaseOperator*)(new CudaGeluOp());
-        this->ops["GeluNew"] = (BaseOperator*)(new CudaGeluNewOp());
-        this->ops["Geglu"] = (BaseOperator*)(new CudaGegluOp());
-        this->ops["Silu"] = (BaseOperator*)(new CudaSiluOp());
-        this->ops["Sigmoid"] = (BaseOperator*)(new CudaSigmoidOp());
-        this->ops["SigmoidMulTo"] = (BaseOperator*)(new CudaSigmoidMulToOp());
-        this->ops["MambaSoftplus"] = (BaseOperator*)(new CudaMambaSoftplusOp());
-        this->ops["SigmoidMambaSoftplus"] = (BaseOperator*)(new CudaSigmoidMambaSoftplusOp());
-        this->ops["Swiglu"] = (BaseOperator*)(new CudaSwigluOp());
-        this->ops["CrossSwiglu"] = (BaseOperator*)(new CudaCrossSwigluOp());
-        this->ops["Add"] = (BaseOperator*)(new CudaAddOp());
-        this->ops["Mul"] = (BaseOperator*)(new CudaMulOp());
-        this->ops["AddTo"] = (BaseOperator*)(new CudaAddToOp());
-        this->ops["MulTo"] = (BaseOperator*)(new CudaMulToOp());
-        this->ops["AttentionMask"] = (BaseOperator*)(new CudaAttentionMaskOp());
-        this->ops["AlibiMask"] = (BaseOperator*)(new CudaAlibiMaskOp());
-        this->ops["TransferAttn"] = (BaseOperator*)(new CudaTransferAttnOp());
-        this->ops["ApplyChunkDecayByLastLogG"] = (BaseOperator*)(new CudaApplyChunkDecayByLastLogGOp());
-        this->ops["CumSumLastDim"] = (BaseOperator*)(new CudaCumSumLastDimOp());
-        this->ops["TopK"] = (BaseOperator*)(new CudaTopKOp());
-        this->ops["SelectExpert"] = (BaseOperator*)(new CudaSelectExpertOp());
-        this->ops["FusedSoftmaxSelectExpert"] = (BaseOperator*)(new CudaFusedSelectExpertOp());
-        this->ops["FusedSigmoidSelectExpert"] = (BaseOperator*)(new CudaFusedSelectExpertOp());
-        this->ops["PermuteSelf"] = (BaseOperator*)(new CudaPermuteSelfOp());
-        this->ops["RotatePosition2D"] = (BaseOperator*)(new CudaRotatePosition2DOp());
-        this->ops["NearlyRotatePosition2D"] = (BaseOperator*)(new CudaNearlyRotatePosition2DOp());
-        this->ops["LlamaRotatePosition2D"] = (BaseOperator*)(new CudaLlamaRotatePosition2DOp());
-        this->ops["LlamaRotatePosition2DPart"] = (BaseOperator*)(new CudaLlamaRotatePosition2DPartOp());
-        this->ops["RopeEncoding"] = (BaseOperator*)(new CudaRopeEncodingOp());
-        this->ops["Llama3RopeEncoding"] = (BaseOperator*)(new CudaLlama3RopeEncodingOp());
-        this->ops["YarnRopeEncoding"] = (BaseOperator*)(new CudaYarnRopeEncodingOp());
-        this->ops["Qwen35InterleavedRope"] = (BaseOperator*)(new CudaQwen35InterleavedRopeOp());
-        this->ops["QKVRMSNormRope"] = (BaseOperator*)(new CudaQKVRMSNormRopeOp());
-        this->ops["QKVRMSNormRopeSplitAppendPagedCache"] = (BaseOperator*)(new CudaQKVRMSNormRopeSplitAppendPagedCacheOp());
-        this->ops["Step3p5QKVRMSNormRopeSplitAppendPagedCache"] = (BaseOperator*)(new CudaQKVRMSNormRopeSplitAppendPagedCacheOp());
-        this->ops["Qwen35QGateKVRMSNormRopeSplitAppendPagedCache"] =
-                (BaseOperator*)(new CudaQwen35QGateKVRMSNormRopeSplitAppendPagedCacheOp());
-        this->ops["RepeatPenalty"] = (BaseOperator*)(new CudaRepeatPenaltyOp());
-        this->ops["ApplyLognAttn"] = (BaseOperator*)(new CudaApplyLognAttnOp());
-        this->ops["MergeMOE"] = (BaseOperator*)(new CudaMergeMOE());
-        this->ops["FusedMOE"] = (BaseOperator*)(new CudaFusedMOE());
-        this->ops["MergeMLA"] = (BaseOperator*)(new CudaMergeMLA());
-        this->ops["MergeMLAPaged"] = (BaseOperator*)(new CudaMergeMLAPaged());
-        this->ops["RecurrentGatedDeltaRule"] = (BaseOperator*)(new CudaRecurrentGatedDeltaRuleOp());
-        this->ops["ChunkGatedDeltaRulePrefill"] = (BaseOperator*)(new CudaChunkGatedDeltaRulePrefillOp());
-        this->ops["CausalMask"] = (BaseOperator*)(new CudaCausalMaskOp());
-        this->ops["MakeDecayMask"] = (BaseOperator*)(new CudaMakeDecayMaskOp());
+        Bind<CudaAttention>(Op::Attention);
+        Bind<CudaEmbedding>(Op::Embedding);
+        Bind<CudaEmbeddingDirect>(Op::EmbeddingDirect);
+        Bind<CudaLayerNormOp>(Op::LayerNorm);
+        Bind<CudaRMSNormOp>(Op::RMSNorm);
+        Bind<CudaQwen4GroupedRMSNormOp>(Op::Qwen4GroupedRMSNorm);
+        Bind<CudaQwen4PLEGateOp>(Op::Qwen4PLEGate);
+        Bind<CudaQwen4PLECausalConvOp>(Op::Qwen4PLECausalConv);
+        Bind<CudaQwen4HyperMixOp>(Op::Qwen4HyperMix);
+        Bind<CudaQwen4HyperProjectOp>(Op::Qwen4HyperProject);
+        Bind<CudaQwen4HyperPrepareOp>(Op::Qwen4HyperPrepare);
+        Bind<CudaQwen4HyperInjectOp>(Op::Qwen4HyperInject);
+        Bind<CudaQwen4HyperCombineOp>(Op::Qwen4HyperCombine);
+        Bind<CudaQwen4HyperCombineRMSNormOp>(Op::Qwen4HyperCombineRMSNorm);
+        Bind<CudaQwen4QSASelectOp>(Op::Qwen4QSASelect);
+        Bind<CudaQwen4QSABuildMaskOp>(Op::Qwen4QSABuildMask);
+        Bind<CudaQwen4SparseAttentionOp>(Op::Qwen4SparseAttention);
+        Bind<CudaCausalDepthwiseConv1DDecodeOp>(Op::CausalDepthwiseConv1DDecode);
+        Bind<CudaCausalDepthwiseConv1DPrefillOp>(Op::CausalDepthwiseConv1DPrefill);
+        Bind<CudaQwen4GatedDeltaRuleDecodeOp>(Op::GatedDeltaRuleDecode);
+        Bind<CudaQwen4GatedDeltaRuleDecodeOp>(Op::GatedDeltaRuleSequence);
+        Bind<CudaLinearOp>(Op::Linear);
+        Bind<CudaRMSNormSmallLinearOp>(Op::RMSNormSmallLinear);
+        Bind<CudaGdnInputConvOp>(Op::GdnInputConv);
+        Bind<CudaLinearSwigluOp>(Op::LinearSwiglu);
+        Bind<CudaSplitOp>(Op::Split);
+        Bind<CudaRepeatOp>(Op::Repeat);
+        Bind<CudaRepeatAddToOp>(Op::RepeatAddTo);
+        Bind<CudaCopyOp>(Op::Copy);
+        Bind<CudaCatOp>(Op::Cat);
+        Bind<CudaPadOp>(Op::Pad);
+        Bind<CudaCatDirectOp>(Op::CatDirect);
+        Bind<CudaMatMulOp>(Op::MatMul);
+        Bind<CudaMatMulTransBOp>(Op::MatMulTransB);
+        Bind<CudaSoftMaxOp>(Op::SoftMax);
+        Bind<CudaExpOp>(Op::Exp);
+        Bind<CudaGeluOp>(Op::Gelu);
+        Bind<CudaGeluNewOp>(Op::GeluNew);
+        Bind<CudaGegluOp>(Op::Geglu);
+        Bind<CudaSiluOp>(Op::Silu);
+        Bind<CudaSigmoidOp>(Op::Sigmoid);
+        Bind<CudaSigmoidMulToOp>(Op::SigmoidMulTo);
+        Bind<CudaMambaSoftplusOp>(Op::MambaSoftplus);
+        Bind<CudaSigmoidMambaSoftplusOp>(Op::SigmoidMambaSoftplus);
+        Bind<CudaSwigluOp>(Op::Swiglu);
+        Bind<CudaMulOp>(Op::Mul);
+        Bind<CudaAddToOp>(Op::AddTo);
+        Bind<CudaMulToOp>(Op::MulTo);
+        Bind<CudaTransferAttnOp>(Op::TransferAttn);
+        Bind<CudaCumSumLastDimOp>(Op::CumSumLastDim);
+        Bind<CudaTopKOp>(Op::TopK);
+        Bind<CudaSelectExpertOp>(Op::SelectExpert);
+        Bind<CudaFusedSelectExpertOp>(Op::FusedSoftmaxSelectExpert);
+        Bind<CudaFusedSelectExpertOp>(Op::FusedSigmoidSelectExpert);
+        Bind<CudaPermuteSelfOp>(Op::PermuteSelf);
+        Bind<CudaRopeEncodingOp>(Op::RopeEncoding);
+        Bind<CudaInterleavedRopeOp>(Op::InterleavedRope);
+        Bind<CudaMergeMOE>(Op::MergeMOE);
+        Bind<CudaChunkGatedDeltaRulePrefillOp>(Op::ChunkGatedDeltaRulePrefill);
+        Bind<CudaCausalMaskOp>(Op::CausalMask);
+        Bind<CudaMakeDecayMaskOp>(Op::MakeDecayMask);
 
-        this->ops["SplitBatch"] = (BaseOperator*)(new CudaSplitBatchOp());
-        this->ops["CatBatch"] = (BaseOperator*)(new CudaCatBatchOp());
-        this->ops["MulBatch"] = (BaseOperator*)(new CudaMulBatchOp());
-        this->ops["MatMulBatch"] = (BaseOperator*)(new CudaMatMulBatchOp());
-        this->ops["MatMulTransBBatch"] = (BaseOperator*)(new CudaMatMulTransBBatchOp());
-        this->ops["SoftMaxBatch"] = (BaseOperator*)(new CudaSoftmaxBatchOp());
-        this->ops["CatDirectBatch"] = (BaseOperator*)(new CudaCatDirectBatchOp());
-        this->ops["AppendKVCachebatch"] = (BaseOperator*)(new CudaAppendKVCacheBatchOp());
-        this->ops["AttentionBatch"] = (BaseOperator*)(new CudaAttentionBatchOp());
 
-        this->ops["AttentionPaged"] = (BaseOperator*)(new CudaAttentionPagedOp());
-        this->ops["AppendPagedCache"] = (BaseOperator*)(new CudaAppendPagedCacheOp());
-        this->ops["AppendPagedCacheBatch"] = (BaseOperator*)(new CudaAppendPagedCacheBatchOp());
-        this->ops["AttentionPagedBatch"] = (BaseOperator*)(new CudaAttentionPagedBatchOp());
-        this->ops["GeneratePagedBatchParams"] = (BaseOperator*)(new CudaGeneratePagedBatchParamsOp());
-        this->ops["GenerateAppendPagedCacheBatchParams"] = (BaseOperator*)(new CudaGenerateAppendPagedCacheBatchParamsOp());
-    }
-
-    bool CudaDevice::Malloc(void **ret, size_t size) {
-        *ret = FastllmCudaMalloc(size);
-        return true;
-    }
-
-    bool CudaDevice::Free(void *ret) {
-        FastllmCudaFree(ret);
-        return true;
-    }
-
-    bool CudaDevice::CopyDataFromCPU(void *dst, void *src, size_t size) {
-        FastllmCudaCopyFromHostToDevice(dst, src, size);
-        return true;
-    }
-
-    bool CudaDevice::CopyDataToCPU(void *dst, void *src, size_t size) {
-        FastllmCudaCopyFromDeviceToHost(dst, src, size);
-        return true;
+        Bind<CudaAttentionPagedOp>(Op::AttentionPaged);
+        Bind<CudaAppendPagedCacheOp>(Op::AppendPagedCache);
+        Bind<CudaAttentionPagedBatchOp>(Op::AttentionPagedBatch);
+        Bind<CudaGeneratePagedBatchParamsOp>(Op::GeneratePagedBatchParams);
+        Bind<CudaGenerateAppendPagedCacheBatchParamsOp>(Op::GenerateAppendPagedCacheBatchParams);
     }
 
     static void RunCudaCast(DataType source, void *src, Data &output, uint64_t count) {
         // Failed captures carry borrowed placeholders until the TP abort barrier.
-        if (FastllmCudaGetThreadError() && FastllmCudaGraphIsCapturingFast()) return;
+        if (Q4CudaGetThreadError() && Q4CudaGraphIsCapturingFast()) return;
         const DataType target = output.dataType;
         void *dst = output.cudaData;
         if (!src || !dst) throw std::runtime_error("Missing CUDA type conversion buffer");
-        if (source == target) FastllmCudaCopyFromDeviceToDevice(dst, src, output.GetBytes());
+        if (source == target) Q4CudaCopyFromDeviceToDevice(dst, src, output.GetBytes());
         else if (count > INT_MAX) throw std::runtime_error("CUDA type conversion exceeds kernel index range");
-        else if (source == FLOAT32 && target == FLOAT16) FastllmFloatToHalf(src, dst, count);
-        else if (source == FLOAT32 && target == BFLOAT16) FastllmFloatToBF16(src, dst, count);
-        else if (source == FLOAT16 && target == FLOAT32) FastllmHalfToFloat(src, dst, count);
-        else if (source == BFLOAT16 && target == FLOAT32) FastllmBF16ToFloat(src, dst, count);
-        else if (source == FLOAT16 && target == BFLOAT16) FastllmHalfToBF16(src, dst, count);
-        else if (source == BFLOAT16 && target == FLOAT16) FastllmBF16ToHalf(src, dst, count);
+        else if (source == FLOAT32 && target == FLOAT16) Q4FloatToHalf(src, dst, count);
+        else if (source == FLOAT32 && target == BFLOAT16) Q4FloatToBF16(src, dst, count);
+        else if (source == FLOAT16 && target == FLOAT32) Q4HalfToFloat(src, dst, count);
+        else if (source == BFLOAT16 && target == FLOAT32) Q4BF16ToFloat(src, dst, count);
+        else if (source == FLOAT16 && target == BFLOAT16) Q4HalfToBF16(src, dst, count);
+        else if (source == BFLOAT16 && target == FLOAT16) Q4BF16ToHalf(src, dst, count);
         else throw std::runtime_error("Unsupported CUDA type conversion");
     }
 
@@ -738,8 +666,8 @@ namespace fastllm {
         if (!count) return;
         RunCudaCast(source, old, data, count);
         if (allocate && !borrowed) {
-            if (data.directMemory) FastllmCudaDirectFree(old);
-            else FastllmCudaFree(old);
+            if (data.directMemory) Q4CudaDirectFree(old);
+            else Q4CudaFree(old);
         }
         InvalidateCpuMirror(data);
     }
@@ -770,48 +698,48 @@ namespace fastllm {
         RunCudaCast(input.dataType, input.cudaData, output, input.Count(0));
     }
 
-    void CudaToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaToFloat16::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         CastCudaTensor(*datas.at("input"), FLOAT16);
     }
 
-    void CudaToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaToFloat32::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         CastCudaTensor(*datas.at("input"), FLOAT32);
     }
 
-    void CudaConvertToFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToFloat16::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         ReshapeCudaCast(datas, FLOAT16);
     }
 
-    void CudaConvertToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToFloat16::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         ConvertCudaTensor(datas);
     }
 
-    void CudaConvertToFloat32::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToFloat32::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         ReshapeCudaCast(datas, FLOAT32);
     }
 
-    void CudaConvertToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToFloat32::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         ConvertCudaTensor(datas);
     }
 
-    void CudaToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaToBFloat16::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         CastCudaTensor(*datas.at("input"), BFLOAT16);
     }
 
-    void CudaConvertToBFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToBFloat16::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         ReshapeCudaCast(datas, BFLOAT16);
     }
 
-    void CudaConvertToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToBFloat16::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         ConvertCudaTensor(datas);
     }
 
@@ -821,23 +749,23 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaAttention::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttention::Reshape(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
         Data &output = *(datas.find("output")->second);
         int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : q.dims[0] / k.dims[0];
 
-        AssertInFastLLM(q.dims.size() == 3 && k.dims.size() == 3 && v.dims.size() == 3, "Attention: dims of q, k, v should be 3.\n");
-        AssertInFastLLM(q.dims[2] == k.dims[2], "Attention: q.dims[2] should be equal to k.dims[2].\n");
-        AssertInFastLLM(k.dims[1] == v.dims[1], "Attention: k.dims[1] should be equal to v.dims[1].\n");
-        AssertInFastLLM(k.dims[0] == v.dims[0], "Attention: k.dims[0] should be equal to v.dims[0].\n");
-        AssertInFastLLM(q.dims[0] == k.dims[0] * group, "Attention: q.dims[0] should be equal to k.dims[0] * group.\n");
+        Q4Check(q.dims.size() == 3 && k.dims.size() == 3 && v.dims.size() == 3, "Attention: dims of q, k, v should be 3.\n");
+        Q4Check(q.dims[2] == k.dims[2], "Attention: q.dims[2] should be equal to k.dims[2].\n");
+        Q4Check(k.dims[1] == v.dims[1], "Attention: k.dims[1] should be equal to v.dims[1].\n");
+        Q4Check(k.dims[0] == v.dims[0], "Attention: k.dims[0] should be equal to v.dims[0].\n");
+        Q4Check(q.dims[0] == k.dims[0] * group, "Attention: q.dims[0] should be equal to k.dims[0] * group.\n");
 
-        AssertInFastLLM(q.dataType == k.dataType && q.dataType == v.dataType,
+        Q4Check(q.dataType == k.dataType && q.dataType == v.dataType,
                         "Attention: q, k, v's datatype should be same.\n");
-        AssertInFastLLM(q.dataType == DataType::FLOAT32 ||
+        Q4Check(q.dataType == DataType::FLOAT32 ||
                         q.dataType == DataType::FLOAT16 ||
                         q.dataType == DataType::BFLOAT16,
                         "Attention's input's type should be float32, float16 or bfloat16.\n");
@@ -848,7 +776,7 @@ namespace fastllm {
     void DoCudaAttention(Data &q, Data &k, Data &v, Data &mask, Data &output, int group, float scale, int maskType) {
         output.Allocate(false);
         if (q.dataType == DataType::FLOAT32) {
-            FastllmCudaAttention(q, k, v, mask, output, group, scale, maskType);
+            Q4CudaAttention(q, k, v, mask, output, group, scale, maskType);
         } else if (q.dataType == DataType::FLOAT16) {
 #ifdef CUDA_NO_TENSOR_CORE
             Data q32, k32, v32, mask32, output32;
@@ -861,10 +789,10 @@ namespace fastllm {
             output32.Allocate(false);
             if (mask.dims.size() > 0)
                 ToDataType(mask, mask32, DataType::FLOAT32);
-            FastllmCudaAttention(q32, k32, v32, mask32, output32, group, scale, maskType);
+            Q4CudaAttention(q32, k32, v32, mask32, output32, group, scale, maskType);
             ToDataType(output32, output, DataType::FLOAT16);
 #else
-            FastllmCudaHalfAttention(q, k, v, mask, output, group, scale, maskType);
+            Q4CudaHalfAttention(q, k, v, mask, output, group, scale, maskType);
 #endif
         } else if (q.dataType == DataType::BFLOAT16) {
             Data q32, k32, v32, mask32, output32;
@@ -877,13 +805,13 @@ namespace fastllm {
             output32.Allocate(false);
             if (mask.dims.size() > 0)
                 ToDataType(mask, mask32, DataType::FLOAT32);
-            FastllmCudaAttention(q32, k32, v32, mask32, output32, group, scale, maskType);
+            Q4CudaAttention(q32, k32, v32, mask32, output32, group, scale, maskType);
             ToDataType(output32, output, DataType::BFLOAT16);
         }
     }
 
-    void CudaAttention::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttention::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data emptyData;
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
@@ -897,43 +825,18 @@ namespace fastllm {
         DoCudaAttention(q, k, v, mask, output, group, scale, maskType);
     }
 
-    void CudaCopyKVCacheOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                   const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        return;
-    }
-
-    void CudaCopyKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &oldCache = *(datas.find("oldCache")->second);
-        Data &newCache = *(datas.find("newCache")->second);
-
-        int oldBsStart = intParams.find("oldBsStart") != intParams.end() ? intParams.find("oldBsStart")->second : -1;
-        int newBsStart = intParams.find("newBsStart") != intParams.end() ? intParams.find("newBsStart")->second : -1;
-        int bs = intParams.find("bs") != intParams.end() ? intParams.find("bs")->second : -1;
-        int offset = intParams.find("offset") != intParams.end() ? intParams.find("offset")->second : -1;
-
-        int unitSize = oldCache.unitSize;
-
-        FastllmCudaMemcpy2DDeviceToDevice((uint8_t *) newCache.cudaData + newBsStart * newCache.strides[0] * unitSize
-                                                                          + offset * newCache.strides[1] * unitSize,
-                                          newCache.strides[0] * unitSize,
-                                          (uint8_t *) oldCache.cudaData + oldBsStart * oldCache.strides[0] * unitSize,
-                                          oldCache.strides[0] * unitSize,
-                                          oldCache.dims[1] * oldCache.dims[2] * unitSize, bs);
-    }
-
-    bool CudaRMSNormOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaRMSNormOp::CanRun(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         return true;
     }
 
-    void CudaRMSNormOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRMSNormOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "RMSNorm error: datatype should be float32 or float16 or bfloat16.");
@@ -941,31 +844,7 @@ namespace fastllm {
         output.Allocate(false);
 
         float eps = floatParams.find("eps") != floatParams.end() ? floatParams.find("eps")->second : 1e-5;
-        FastllmCudaRMSNorm(input, weight, output, eps);
-    }
-
-    bool CudaRMSNormPartOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        return true;
-    }
-
-    void CudaRMSNormPartOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &output = *(datas.find("output")->second);
-
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
-                        input.dataType == DataType::FLOAT16 ||
-                        input.dataType == DataType::BFLOAT16,
-                        "RMSNormPart error: datatype should be float32 or float16 or bfloat16.");
-
-        output.Allocate();
-
-        float eps = floatParams.find("eps") != floatParams.end() ? floatParams.find("eps")->second : 1e-5;
-        int start = intParams.find("start")->second;
-        int end = intParams.find("end")->second;
-        FastllmCudaRMSNormPart(input, weight, output, eps, start, end);
+        Q4CudaRMSNorm(input, weight, output, eps);
     }
 
     namespace {
@@ -982,7 +861,7 @@ namespace fastllm {
     }
 
     bool CudaQwen4GroupedRMSNormOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -995,7 +874,7 @@ namespace fastllm {
     }
 
     void CudaQwen4GroupedRMSNormOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -1004,15 +883,15 @@ namespace fastllm {
         const float eps = floatParams.find("eps") == floatParams.end()
             ? 1e-6f : floatParams.find("eps")->second;
         output.Allocate(false);
-        if (!FastllmCudaQwen4GroupedRMSNorm(
+        if (!Q4CudaQwen4GroupedRMSNorm(
                 input, weight, output, eps, groups)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4GroupedRMSNorm CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4PLEGateOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &key = *datas.find("key")->second;
         Data &query = *datas.find("query")->second;
@@ -1032,7 +911,7 @@ namespace fastllm {
     }
 
     void CudaQwen4PLEGateOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &key = *datas.find("key")->second;
         Data &query = *datas.find("query")->second;
@@ -1040,15 +919,15 @@ namespace fastllm {
         Data &output = *datas.find("output")->second;
         const int groups = CudaQwen4Groups(intParams);
         output.Allocate(false);
-        if (!FastllmCudaQwen4PLEGate(
+        if (!Q4CudaQwen4PLEGate(
                 key, query, value, output, groups)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4PLEGate CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4PLECausalConvOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &gated = *datas.find("gated")->second;
@@ -1069,7 +948,7 @@ namespace fastllm {
     }
 
     void CudaQwen4PLECausalConvOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &gated = *datas.find("gated")->second;
@@ -1081,16 +960,16 @@ namespace fastllm {
         const int dilation = intParams.find("dilation")->second;
         output.Allocate(false);
         newHistory.Allocate(false);
-        if (!FastllmCudaQwen4PLECausalConv(
+        if (!Q4CudaQwen4PLECausalConv(
                 input, gated, weight, history, output, newHistory,
                 kernel, dilation)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4PLECausalConv CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4HyperMixOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &mixLogits = *datas.find("mixLogits")->second;
@@ -1125,7 +1004,7 @@ namespace fastllm {
     }
 
     void CudaQwen4HyperMixOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &mixLogits = *datas.find("mixLogits")->second;
@@ -1135,20 +1014,20 @@ namespace fastllm {
         bool ok;
         if (weightIt == datas.end()) {
             output.Allocate(false);
-            ok = FastllmCudaQwen4HyperMix(
+            ok = Q4CudaQwen4HyperMix(
                 input, mixLogits, output, groups);
         } else {
-            ok = FastllmCudaQwen4HyperMixProjected(
+            ok = Q4CudaQwen4HyperMixProjected(
                 input, mixLogits, *weightIt->second, output, groups);
         }
         if (!ok) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4HyperMix CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4HyperProjectOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &downWeight = *datas.find("downWeight")->second;
@@ -1173,7 +1052,7 @@ namespace fastllm {
     }
 
     void CudaQwen4HyperProjectOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &downWeight = *datas.find("downWeight")->second;
@@ -1183,16 +1062,16 @@ namespace fastllm {
         const int groups = CudaQwen4Groups(intParams);
         activated.Allocate(false);
         injection.Allocate(false);
-        if (!FastllmCudaQwen4HyperProject(
+        if (!Q4CudaQwen4HyperProject(
                 input, downWeight, injectionWeight,
                 activated, injection, groups)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4HyperProject CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4HyperPrepareOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         const int groups = CudaQwen4Groups(intParams);
@@ -1201,21 +1080,21 @@ namespace fastllm {
     }
 
     void CudaQwen4HyperPrepareOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &activated = *datas.find("output")->second;
         const int groups = CudaQwen4Groups(intParams);
         activated.Allocate(false);
-        if (!FastllmCudaQwen4HyperPrepare(
+        if (!Q4CudaQwen4HyperPrepare(
                 input, activated, groups)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4HyperPrepare CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4HyperInjectOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         const int groups = CudaQwen4Groups(intParams);
@@ -1225,20 +1104,20 @@ namespace fastllm {
     }
 
     void CudaQwen4HyperInjectOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &output = *datas.find("output")->second;
         const int groups = CudaQwen4Groups(intParams);
         output.Allocate(false);
-        if (!FastllmCudaQwen4HyperInject(input, output, groups)) {
-            ErrorInFastLLM(
+        if (!Q4CudaQwen4HyperInject(input, output, groups)) {
+            Q4Error(
                 "Qwen4HyperInject CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4HyperCombineOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &blockOutput = *datas.find("blockOutput")->second;
@@ -1258,7 +1137,7 @@ namespace fastllm {
     }
 
     void CudaQwen4HyperCombineOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &blockOutput = *datas.find("blockOutput")->second;
@@ -1266,15 +1145,15 @@ namespace fastllm {
         Data &output = *datas.find("output")->second;
         const int groups = CudaQwen4Groups(intParams);
         output.Allocate(false);
-        if (!FastllmCudaQwen4HyperCombine(
+        if (!Q4CudaQwen4HyperCombine(
                 input, blockOutput, injection, output, groups)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4HyperCombine CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4HyperCombineRMSNormOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &blockOutput = *datas.find("blockOutput")->second;
@@ -1306,7 +1185,7 @@ namespace fastllm {
     }
 
     void CudaQwen4HyperCombineRMSNormOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &blockOutput = *datas.find("blockOutput")->second;
@@ -1325,17 +1204,17 @@ namespace fastllm {
         if (normalizedStorage != nullptr) {
             normalizedStorage->Allocate(false);
         }
-        if (!FastllmCudaQwen4HyperCombineRMSNorm(
+        if (!Q4CudaQwen4HyperCombineRMSNorm(
                 input, blockOutput, injection, weight,
                 output, normalized, eps, groups,
                 normalizedStorage)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4HyperCombineRMSNorm CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4QSASelectOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &query = *datas.find("query")->second;
         Data &compressedKeys = *datas.find("compressedKeys")->second;
@@ -1365,13 +1244,13 @@ namespace fastllm {
     }
 
     void CudaQwen4QSASelectOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &query = *datas.find("query")->second;
         Data &compressedKeys = *datas.find("compressedKeys")->second;
         Data &output = *datas.find("output")->second;
         output.Allocate(false);
-        if (!FastllmCudaQwen4QSASelect(
+        if (!Q4CudaQwen4QSASelect(
                 query, compressedKeys, output,
                 intParams.find("keyLength")->second,
                 intParams.find("heads")->second,
@@ -1380,13 +1259,13 @@ namespace fastllm {
                 intParams.find("compressRatio")->second,
                 intParams.find("queryStart") == intParams.end()
                     ? -1 : intParams.find("queryStart")->second)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4QSASelect CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4QSABuildMaskOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &indices = *datas.find("indices")->second;
         Data &reference = *datas.find("reference")->second;
@@ -1399,22 +1278,22 @@ namespace fastllm {
     }
 
     void CudaQwen4QSABuildMaskOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &indices = *datas.find("indices")->second;
         Data &reference = *datas.find("reference")->second;
         Data &output = *datas.find("output")->second;
         output.Allocate(false);
-        if (!FastllmCudaQwen4QSABuildMask(
+        if (!Q4CudaQwen4QSABuildMask(
                 indices, reference, output,
                 intParams.find("keyLength")->second)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4QSABuildMask CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4SparseAttentionOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &query = *datas.find("query")->second;
         Data &key = *datas.find("key")->second;
@@ -1437,7 +1316,7 @@ namespace fastllm {
     }
 
     void CudaQwen4SparseAttentionOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &query = *datas.find("query")->second;
         Data &key = *datas.find("key")->second;
@@ -1448,11 +1327,11 @@ namespace fastllm {
         const int sequence = query.dims[1];
         const int group = intParams.at("group");
         const float scale = floatParams.at("scale");
-        if (sequence == 1 && FastllmCudaQwen4SparseDecode(query, key, value, indices, output, group, scale)) {
+        if (sequence == 1 && Q4CudaQwen4SparseDecode(query, key, value, indices, output, group, scale)) {
             return;
         }
         if (sequence > 1 || key.dataType == FP8_E4M3 || key.dataType == FP4_E2M1) {
-            if (FastllmCudaQwen4SparsePrefill(
+            if (Q4CudaQwen4SparsePrefill(
                     query, key, value, indices, output,
                     group, scale)) {
                 return;
@@ -1479,11 +1358,11 @@ namespace fastllm {
                 compactKey.Allocate(false);
                 compactValue.Allocate(false);
                 paddingMask.Allocate(false);
-                if (!FastllmCudaQwen4PrepareSparseBatch(
+                if (!Q4CudaQwen4PrepareSparseBatch(
                         query, key, value, indices, packedQuery,
                         compactKey, compactValue, paddingMask,
                         rowStart, rows)) {
-                    ErrorInFastLLM(
+                    Q4Error(
                         "Qwen4SparseAttention CUDA error: batched gather "
                         "rejected input.\n");
                 }
@@ -1494,9 +1373,9 @@ namespace fastllm {
                 DoCudaAttention(
                     packedQuery, compactKey, compactValue, paddingMask,
                     packedOutput, group, scale, 1);
-                if (!FastllmCudaQwen4UnpackSparseBatch(
+                if (!Q4CudaQwen4UnpackSparseBatch(
                         packedOutput, output, rowStart, rows)) {
-                    ErrorInFastLLM(
+                    Q4Error(
                         "Qwen4SparseAttention CUDA error: output unpack "
                         "rejected input.\n");
                 }
@@ -1511,9 +1390,9 @@ namespace fastllm {
         compactValue.ToDevice(DataDevice::CUDA, false);
         compactKey.Allocate(false);
         compactValue.Allocate(false);
-        if (!FastllmCudaQwen4GatherKV(
+        if (!Q4CudaQwen4GatherKV(
                 key, value, indices, compactKey, compactValue)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "Qwen4SparseAttention CUDA error: KV gather rejected input.\n");
         }
         Data emptyMask;
@@ -1523,7 +1402,7 @@ namespace fastllm {
     }
 
     bool CudaCausalDepthwiseConv1DDecodeOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -1544,7 +1423,7 @@ namespace fastllm {
     }
 
     void CudaCausalDepthwiseConv1DDecodeOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -1556,16 +1435,16 @@ namespace fastllm {
         const bool initializeState = state.cudaData == nullptr;
         state.Allocate(false);
         output.Allocate(false);
-        if (!FastllmCudaCausalDepthwiseConv1DDecode(
+        if (!Q4CudaCausalDepthwiseConv1DDecode(
                 input, weight, state, output,
                 kernel, silu, initializeState)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "CausalDepthwiseConv1DDecode CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaCausalDepthwiseConv1DPrefillOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -1590,7 +1469,7 @@ namespace fastllm {
     }
 
     void CudaCausalDepthwiseConv1DPrefillOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -1602,16 +1481,16 @@ namespace fastllm {
         const bool initializeState = state.cudaData == nullptr;
         state.Allocate(false);
         output.Allocate(false);
-        if (!FastllmCudaCausalDepthwiseConv1DPrefill(
+        if (!Q4CudaCausalDepthwiseConv1DPrefill(
                 input, weight, state, output,
                 kernel, silu, initializeState)) {
-            ErrorInFastLLM(
+            Q4Error(
                 "CausalDepthwiseConv1DPrefill CUDA error: kernel rejected input.\n");
         }
     }
 
     bool CudaQwen4GatedDeltaRuleDecodeOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &qkv = *datas.find("input")->second;
         Data &alpha = *datas.find("alpha")->second;
@@ -1650,7 +1529,7 @@ namespace fastllm {
     }
 
     void CudaQwen4GatedDeltaRuleDecodeOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &qkv = *datas.find("input")->second;
         Data &alpha = *datas.find("alpha")->second;
@@ -1672,309 +1551,17 @@ namespace fastllm {
         if (stateOutput != nullptr) {
             stateOutput->Allocate(false);
         }
-        if (!FastllmCudaGatedDeltaRuleSequence(
+        if (!Q4CudaGatedDeltaRuleSequence(
                 qkv, alpha, beta, aLog, dtBias, state, output,
                 keyHeads, valueHeads, keyDim, valueDim, recurrentEps,
                 stateOutput, intParams.count("betaIsProbability") && intParams.at("betaIsProbability"))) {
-            ErrorInFastLLM(
+            Q4Error(
                 "GatedDeltaRuleSequence CUDA error: kernel rejected input.\n");
         }
     }
 
-    namespace {
-        bool CudaKimiK3HasType(const DataDict &datas, const char *name,
-                               DataType type) {
-            auto it = datas.find(name);
-            return it != datas.end() && it->second != nullptr &&
-                   it->second->dataType == type;
-        }
-    }
-
-    bool CudaKimiK3RMSNormOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "input", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "weight", DataType::FLOAT32);
-    }
-
-    void CudaKimiK3RMSNormOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &) {
-        Data &input = *datas.find("input")->second;
-        Data &weight = *datas.find("weight")->second;
-        Data &output = *datas.find("output")->second;
-        float eps = floatParams.find("eps") == floatParams.end() ?
-                    1e-5f : floatParams.find("eps")->second;
-        AssertInFastLLM(!input.dims.empty() &&
-                        weight.Count(0) == (uint64_t)input.dims.back(),
-                        "CUDA KimiK3RMSNorm shape mismatch.");
-        output.Allocate(false);
-        AssertInFastLLM(
-            FastllmCudaKimiK3RMSNorm(input, weight, output, eps),
-            "CUDA KimiK3RMSNorm launch failed.");
-    }
-
-    bool CudaKimiK3CausalConv1DOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "input", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "weight", DataType::FLOAT32);
-    }
-
-    void CudaKimiK3CausalConv1DOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &intParams) {
-        Data &input = *datas.find("input")->second;
-        Data &weight = *datas.find("weight")->second;
-        Data &output = *datas.find("output")->second;
-        auto cacheIt = datas.find("cache");
-        Data *cache = cacheIt == datas.end() ? nullptr : cacheIt->second;
-        int kernelSize = intParams.find("kernelSize")->second;
-        AssertInFastLLM(
-            input.dims.size() == 3 && weight.dims.size() == 3 &&
-            weight.dims[1] == 1 && weight.dims[2] == kernelSize &&
-            input.dims[2] == weight.dims[0] && kernelSize > 0,
-            "CUDA KimiK3CausalConv1D shape mismatch.");
-        bool initializeCache = cache != nullptr && cache->cudaData == nullptr;
-        if (cache != nullptr) {
-            cache->Allocate(false);
-        }
-        output.Allocate(false);
-        AssertInFastLLM(
-            FastllmCudaKimiK3CausalConv1D(
-                input, weight, cache, output, kernelSize, initializeCache),
-            "CUDA KimiK3CausalConv1D launch failed.");
-    }
-
-    bool CudaKimiK3UpdatePackedConvCacheOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "q", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "k", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "v", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "cache", DataType::BFLOAT16);
-    }
-
-    void CudaKimiK3UpdatePackedConvCacheOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &intParams) {
-        Data &q = *datas.find("q")->second;
-        Data &k = *datas.find("k")->second;
-        Data &v = *datas.find("v")->second;
-        Data &cache = *datas.find("cache")->second;
-        const int history = intParams.find("history")->second;
-        const int tokens = intParams.find("tokens")->second;
-        AssertInFastLLM(
-            FastllmCudaKimiK3UpdatePackedConvCache(
-                q, k, v, cache, history, tokens),
-            "CUDA KimiK3UpdatePackedConvCache launch failed.");
-    }
-
-    bool CudaKimiK3L2NormOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "input", DataType::BFLOAT16);
-    }
-
-    void CudaKimiK3L2NormOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &) {
-        Data &input = *datas.find("input")->second;
-        Data &output = *datas.find("output")->second;
-        float eps = floatParams.find("eps") == floatParams.end() ?
-                    1e-6f : floatParams.find("eps")->second;
-        output.Allocate(false);
-        AssertInFastLLM(
-            FastllmCudaKimiK3L2Norm(input, output, eps),
-            "CUDA KimiK3L2Norm launch failed.");
-    }
-
-    bool CudaKimiK3RecurrentKDAOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "q", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "k", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "v", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "rawGate", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "rawBeta", DataType::FLOAT32) &&
-               CudaKimiK3HasType(datas, "aLog", DataType::FLOAT32) &&
-               CudaKimiK3HasType(datas, "dtBias", DataType::FLOAT32);
-    }
-
-    void CudaKimiK3RecurrentKDAOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &intParams) {
-        Data &q = *datas.find("q")->second;
-        Data &k = *datas.find("k")->second;
-        Data &v = *datas.find("v")->second;
-        Data &rawGate = *datas.find("rawGate")->second;
-        Data &rawBeta = *datas.find("rawBeta")->second;
-        Data &aLog = *datas.find("aLog")->second;
-        Data &dtBias = *datas.find("dtBias")->second;
-        Data &state = *datas.find("state")->second;
-        Data &output = *datas.find("output")->second;
-        Data &decay = *datas.find("decay")->second;
-        Data &beta = *datas.find("beta")->second;
-        float lowerBound =
-            floatParams.find("lowerBound") == floatParams.end() ?
-            -5.0f : floatParams.find("lowerBound")->second;
-        const bool stateOnly =
-            intParams.find("stateOnly") != intParams.end() &&
-            intParams.find("stateOnly")->second != 0;
-        const bool outputAux =
-            intParams.find("outputAux") == intParams.end() ||
-            intParams.find("outputAux")->second != 0;
-        const int tokenLimit =
-            intParams.find("tokenLimit") == intParams.end() ? -1 :
-            intParams.find("tokenLimit")->second;
-        const bool normalizeQKInFp32 =
-            intParams.find("normalizeQKInFp32") != intParams.end() &&
-            intParams.find("normalizeQKInFp32")->second != 0;
-        const bool roundBetaToBfloat16 =
-            intParams.find("roundBetaToBfloat16") != intParams.end() &&
-            intParams.find("roundBetaToBfloat16")->second != 0;
-        AssertInFastLLM(
-            q.dims.size() == 4 && q.dims == k.dims && q.dims == v.dims &&
-            q.dims == rawGate.dims,
-            "CUDA KimiK3RecurrentKDA q/k/v/g shape mismatch.");
-        bool initializeState = state.cudaData == nullptr;
-        state.Allocate(false);
-        if (!stateOnly) {
-            output.Allocate(false);
-            if (outputAux) {
-                decay.Allocate(false);
-                beta.Allocate(false);
-            }
-        }
-        AssertInFastLLM(
-            FastllmCudaKimiK3RecurrentKDA(
-                q, k, v, rawGate, rawBeta, aLog, dtBias, state, output,
-                decay, beta, lowerBound, initializeState,
-                tokenLimit, stateOnly, outputAux, normalizeQKInFp32,
-                roundBetaToBfloat16),
-            "CUDA KimiK3RecurrentKDA launch failed.");
-    }
-
-    bool CudaKimiK3RMSNormSigmoidGateOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "input", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "gate", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "weight", DataType::FLOAT32);
-    }
-
-    void CudaKimiK3RMSNormSigmoidGateOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &) {
-        Data &input = *datas.find("input")->second;
-        Data &gate = *datas.find("gate")->second;
-        Data &weight = *datas.find("weight")->second;
-        Data &output = *datas.find("output")->second;
-        float eps = floatParams.find("eps") == floatParams.end() ?
-                    1e-5f : floatParams.find("eps")->second;
-        AssertInFastLLM(input.dims == gate.dims && !input.dims.empty() &&
-                        weight.Count(0) == (uint64_t)input.dims.back(),
-                        "CUDA KimiK3RMSNormSigmoidGate shape mismatch.");
-        output.Allocate(false);
-        AssertInFastLLM(
-            FastllmCudaKimiK3RMSNormSigmoidGate(
-                input, gate, weight, output, eps),
-            "CUDA KimiK3RMSNormSigmoidGate launch failed.");
-    }
-
-    bool CudaKimiK3AttnResOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "prefixSum", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "blockResidual", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "projection", DataType::FLOAT32) &&
-               CudaKimiK3HasType(datas, "norm", DataType::FLOAT32);
-    }
-
-    void CudaKimiK3AttnResOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &) {
-        Data &prefixSum = *datas.find("prefixSum")->second;
-        Data &blockResidual = *datas.find("blockResidual")->second;
-        Data &projection = *datas.find("projection")->second;
-        Data &norm = *datas.find("norm")->second;
-        Data &output = *datas.find("output")->second;
-        float eps = floatParams.find("eps") == floatParams.end() ?
-                    1e-5f : floatParams.find("eps")->second;
-        int dimension = prefixSum.dims.back();
-        int rows = (int)(prefixSum.Count(0) / dimension);
-        AssertInFastLLM(
-            blockResidual.dims.size() == 3 &&
-            blockResidual.dims[0] == rows &&
-            blockResidual.dims[2] == dimension &&
-            blockResidual.dims[1] > 0 &&
-            projection.Count(0) == (uint64_t)dimension &&
-            norm.Count(0) == (uint64_t)dimension,
-            "CUDA KimiK3AttnRes shape mismatch.");
-        output.Allocate(false);
-        AssertInFastLLM(
-            FastllmCudaKimiK3AttnRes(
-                prefixSum, blockResidual, projection, norm, output, eps),
-            "CUDA KimiK3AttnRes launch failed.");
-    }
-
-    bool CudaKimiK3SiTUAndMulOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "gate", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "up", DataType::BFLOAT16);
-    }
-
-    void CudaKimiK3SiTUAndMulOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &) {
-        Data &gate = *datas.find("gate")->second;
-        Data &up = *datas.find("up")->second;
-        Data &output = *datas.find("output")->second;
-        float beta = floatParams.find("beta") == floatParams.end() ?
-                     1.0f : floatParams.find("beta")->second;
-        float linearBeta =
-            floatParams.find("linearBeta") == floatParams.end() ?
-            0.0f : floatParams.find("linearBeta")->second;
-        AssertInFastLLM(gate.dims == up.dims && beta > 0.0f,
-                        "CUDA KimiK3SiTUAndMul shape/parameter mismatch.");
-        output.Allocate(false);
-        AssertInFastLLM(
-            FastllmCudaKimiK3SiTUAndMul(
-                gate, up, output, beta, linearBeta),
-            "CUDA KimiK3SiTUAndMul launch failed.");
-    }
-
-    bool CudaKimiK3CausalAttentionOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        return CudaKimiK3HasType(datas, "q", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "k", DataType::BFLOAT16) &&
-               CudaKimiK3HasType(datas, "v", DataType::BFLOAT16);
-    }
-
-    void CudaKimiK3CausalAttentionOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &) {
-        Data &q = *datas.find("q")->second;
-        Data &k = *datas.find("k")->second;
-        Data &v = *datas.find("v")->second;
-        Data &output = *datas.find("output")->second;
-        float scale = floatParams.find("scale") == floatParams.end() ?
-                      1.0f : floatParams.find("scale")->second;
-        bool standardCache = k.dims.size() == 3 && v.dims.size() == 3;
-        bool currentTensors = k.dims.size() == 4 && v.dims.size() == 4;
-        AssertInFastLLM(q.dims.size() == 4 &&
-                        (standardCache || currentTensors),
-                        "CUDA KimiK3CausalAttention q/k/v rank mismatch.");
-        output.Allocate(false);
-        AssertInFastLLM(
-            FastllmCudaKimiK3CausalAttention(q, k, v, output, scale),
-            "CUDA KimiK3CausalAttention launch failed.");
-    }
-
-    bool CudaLayerNormOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaLayerNormOp::CanRun(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
         int dimsLen = input.dims.size();
@@ -1983,8 +1570,8 @@ namespace fastllm {
         return inner == 1;
     }
 
-    void CudaLayerNormOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLayerNormOp::Run(Op opType, const q4core::DataDict &datas,
+                             const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &gamma = *(datas.find("gamma")->second);
@@ -1994,10 +1581,10 @@ namespace fastllm {
         int dimsLen = input.dims.size();
         axis = (axis % dimsLen + dimsLen) % dimsLen;
         output.Allocate();
-        FastllmCudaLayerNorm(input, gamma, beta, output, axis);
+        Q4CudaLayerNorm(input, gamma, beta, output, axis);
     }
 
-    bool CudaEmbedding::CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+    bool CudaEmbedding::CanRun(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
         const Data &weight = *datas.at("weight");
         if (GetLowMemMode() || (!GetCudaEmbedding() && !weight.IsMappedCudaEmbedding()) || weight.lockInCPU ||
             (weight.dataType == DataType::DATA_GGUF_FORMAT &&
@@ -2013,17 +1600,17 @@ namespace fastllm {
         return true;
     }
 
-    void CudaEmbedding::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaEmbedding::Run(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
         output.Allocate();
 
-        FastllmCudaEmbedding(input, weight, output);
+        Q4CudaEmbedding(input, weight, output);
     }
 
-    bool CudaEmbeddingDirect::CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
+    bool CudaEmbeddingDirect::CanRun(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
         if (GetLowMemMode() || !GetCudaEmbedding() || datas.at("weight")->lockInCPU) {
             return false;
         }
@@ -2034,57 +1621,14 @@ namespace fastllm {
         return true;
     }
 
-    void CudaEmbeddingDirect::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaEmbeddingDirect::Run(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
         output.Allocate();
 
-        FastllmCudaEmbeddingDirect(input, weight, output);
-    }
-
-    void CudaConv1DPerChannel::Run(const std::string &opType, const fastllm::DataDict &datas,
-                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &bias = *(datas.find("bias")->second);
-
-        int inputChannels = intParams.find("inputChannels")->second;    
-        int outputChannels = intParams.find("outputChannels")->second; 
-        int kernelSize = intParams.find("kernel")->second;
-        int padding = intParams.find("pad")->second; 
-        int stride = intParams.find("stride")->second;
-        int groups = inputChannels;  // 组数等于通道数，实现逐通道卷积
-
-        output.Allocate(false);
-        FastllmCudaConv1DPerChannelFloat32(input, weight, bias, inputChannels, outputChannels, kernelSize, stride, padding, output);
-    }
-
-    void CudaConv2DOp::Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &bias = *(datas.find("bias")->second);
-
-        output.Allocate();
-
-        int inputChannels = intParams.find("inputChannels")->second;
-        int outputChannels = intParams.find("outputChannels")->second;
-        int kernelH = intParams.find("kernelH")->second;
-        int kernelW = intParams.find("kernelW")->second;
-        int padH = intParams.find("padH")->second;
-        int padW = intParams.find("padW")->second;
-        int strideH = intParams.find("strideH")->second;
-        int strideW = intParams.find("strideW")->second;
-        
-        std::vector <int> dims = input.dims;
-        int inputHeight = dims[2], inputWidth = dims[3];
-        int outputHeight = (inputHeight + padH + padH - kernelH) / strideH + 1;
-        int outputWidth = (inputWidth + padW + padW - kernelW) / strideW + 1;
-
-        FastllmCudaConv2DFloat32(input, weight, bias, inputChannels, outputChannels, kernelH, kernelW, strideH, strideW, padH, padW, output);
+        Q4CudaEmbeddingDirect(input, weight, output);
     }
 
     void DoCudaLinearReshape(Data &input, Data &weight, Data &output) {
@@ -2096,19 +1640,19 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaLinearOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearOp::Reshape(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
 
-        AssertInFastLLM(weight.dims.size() == 2, "Linear's weight's shape's size should be 2.\n");
-        AssertInFastLLM(input.dims.back() == weight.dims[1], "Linear's weight's shape error.\n");
+        Q4Check(weight.dims.size() == 2, "Linear's weight's shape's size should be 2.\n");
+        Q4Check(input.dims.back() == weight.dims[1], "Linear's weight's shape error.\n");
         DoCudaLinearReshape(input, weight, output);
     }
 
-    bool CudaLinearOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaLinearOp::CanRun(Op opType, const q4core::DataDict &datas,
+                              const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         if (intParams.find("exType") != intParams.end()) {
             return false;
         }
@@ -2205,7 +1749,7 @@ namespace fastllm {
                 partial.Resize(shape);
                 if (!project(decoded, partial)) return false;
                 auto *dst = static_cast<uint8_t *>(output.cudaData) + element * first;
-                AssertInFastLLM(FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
+                Q4Check(Q4CudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
                     dst, element * vocab, partial.cudaData, element * count, element * count, rows),
                     "Failed to assemble Qwen4 output logits.");
                 first += count;
@@ -2243,12 +1787,12 @@ namespace fastllm {
     } // namespace qwen4
 
     void DoCudaLinear(Data &input, Data &weight, const Data &bias, Data &output) {
-        if (weight.dataType == FLOAT16 && (weight.cudaHeadStorage || FastllmCudaGraphIsCapturingFast()) &&
+        if (weight.dataType == FLOAT16 && (weight.cudaHeadStorage || Q4CudaGraphIsCapturingFast()) &&
             qwen4::TryCompactHeadLinear(input, weight, bias, output)) return;
-        if (weight.cudaNativeNvfp4Layout && input.dataType != DataType::FLOAT16) FastllmCudaRestoreNativeNvfp4(weight);
+        if (weight.cudaNativeNvfp4Layout && input.dataType != DataType::FLOAT16) Q4CudaRestoreNativeNvfp4(weight);
         output.Allocate(false);
         if (weight.dataType == DataType::EXL3) {
-            AssertInFastLLM(FastllmCudaExl3Linear(input, weight, bias, output), "EXL3 CUDA linear failed.");
+            Q4Check(Q4CudaExl3Linear(input, weight, bias, output), "EXL3 CUDA linear failed.");
             return;
         }
         int n = input.Count(0) / input.dims.back();
@@ -2258,142 +1802,136 @@ namespace fastllm {
                                    ", weight.dataType = " + GetDataTypeName(weight.dataType) +
                                    ", bias.dataType = " + GetDataTypeName(bias.dataType) + ".";
         if (!IsCudaLinearDataTypeSupported(input.dataType, weight.dataType, bias.dataType)) {
-            ErrorInFastLLM("Linear error: unsupported dataType combination." + dataTypeInfo);
+            Q4Error("Linear error: unsupported dataType combination." + dataTypeInfo);
         } else if (input.dataType == DataType::FLOAT16) {
             if (weight.dataType == DataType::FLOAT32) {
-                FastllmCudaHalfMatMulFloat32(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloat32(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FLOAT16) {
-                FastllmCudaHalfMatMulFloat16(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloat16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::BFLOAT16) {
-                FastllmCudaHalfMatMulBFloat16(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulBFloat16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT8) {
-                FastllmCudaHalfMatMulFloatInt8(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatInt8(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4_GROUP) {
-                FastllmCudaHalfMatMulFloatInt4Group(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatInt4Group(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4_GROUP32) {
-                FastllmCudaHalfMatMulFloatInt4Group32(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatInt4Group32(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4_GROUP128) {
-                FastllmCudaHalfMatMulFloatInt4Group128(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatInt4Group128(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4_NOZERO) {
-                FastllmCudaHalfMatMulFloatInt4NoZero(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatInt4NoZero(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3) {
                 if (
-#ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
-                    !TryFastllmCudaSm120SmallFp8Linear(input, weight, bias, output, n, m, k) &&
-#endif
-#ifdef FASTLLM_ENABLE_DEEPGEMM_FP8_SM90
-                    !TryCudaDeepGemmLinearFp8Sm90(input, weight, bias, output, n, m, k) &&
+#ifdef FASTQ4_ENABLE_FP8_SMALL_SM120
+                    !TryQ4CudaSm120SmallFp8Linear(input, weight, bias, output, n, m, k) &&
 #endif
                     !TryCudaCutlassLinearFp8PerChannel(input, weight, bias, output, n, m, k) &&
                     !TryCudaCutlassLinearFp8Block128(input, weight, bias, output, n, m, k)) {
                     TraceCudaLinearFp8Path("native-fp8-e4m3", n, m, k);
-                    FastllmCudaHalfMatMulFloatFP8E4M3(input, weight, bias, output, n, m, k);
+                    Q4CudaHalfMatMulFloatFP8E4M3(input, weight, bias, output, n, m, k);
                 }
             } else if (weight.dataType == DataType::FP8_E4M3_BLOCK_128) {
                     TraceCudaLinearFp8Path("native-fp8-e4m3-packed-block128", n, m, k);
-                    FastllmCudaHalfMatMulFloatFP8E4M3Block128(input, weight, bias, output, n, m, k);
+                    Q4CudaHalfMatMulFloatFP8E4M3Block128(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3_PERCHANNEL) {
                 TraceCudaLinearFp8Path("native-fp8-e4m3-packed-perchannel", n, m, k);
-                FastllmCudaHalfMatMulFloatFP8E4M3PerChannel(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatFP8E4M3PerChannel(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4) {
-                FastllmCudaHalfMatMulFloatNVFP4(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatNVFP4(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16 ||
                        weight.dataType == DataType::NVFP4_BLOCK_16_PLANAR ||
                        weight.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
-                FastllmCudaHalfMatMulFloatNVFP4Block16(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatNVFP4Block16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16_E8M0 ||
                        weight.dataType == DataType::NVFP4_BLOCK_32_E8M0) {
-                FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulFloatNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
-                FastllmCudaHalfMatMulGGUF(input, weight, bias, output, n, m, k);
+                Q4CudaHalfMatMulGGUF(input, weight, bias, output, n, m, k);
             } else {
-                ErrorInFastLLM("Linear error: unsupport weight's dataType." + dataTypeInfo);
+                Q4Error("Linear error: unsupport weight's dataType." + dataTypeInfo);
             }
         } else if (input.dataType == DataType::FLOAT32) {
             if (weight.dataType == DataType::FLOAT32) {
-                FastllmCudaMatMulFloat32(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloat32(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FLOAT16) {
-                FastllmCudaMatMulFloat16(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloat16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::BFLOAT16) {
-                FastllmCudaMatMulBFloat16(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulBFloat16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT8) {
-                FastllmCudaMatMulFloatInt8(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatInt8(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4) {
-                FastllmCudaMatMulFloatInt4(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatInt4(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4_NOZERO) {
-                FastllmCudaMatMulFloatInt4NoZero(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatInt4NoZero(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4_GROUP) {
-                FastllmCudaMatMulFloatInt4Group(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatInt4Group(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4_GROUP32) {
-                FastllmCudaMatMulFloatInt4Group32(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatInt4Group32(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3) {
-                FastllmCudaMatMulFloatFP8E4M3(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatFP8E4M3(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
-                FastllmCudaMatMulFloatGGUF(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatGGUF(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3_BLOCK_128) {
-                FastllmCudaMatMulFloatFP8E4M3Block128(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatFP8E4M3Block128(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3_PERCHANNEL) {
-                FastllmCudaMatMulFloatFP8E4M3PerChannel(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatFP8E4M3PerChannel(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4) {
-                FastllmCudaMatMulFloatNVFP4(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatNVFP4(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16 ||
                        weight.dataType == DataType::NVFP4_BLOCK_16_PLANAR ||
                        weight.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
-                FastllmCudaMatMulFloatNVFP4Block16(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatNVFP4Block16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16_E8M0 ||
                        weight.dataType == DataType::NVFP4_BLOCK_32_E8M0) {
-                FastllmCudaMatMulFloatNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
+                Q4CudaMatMulFloatNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
             } else {
-                ErrorInFastLLM("Linear error: unsupport weight's dataType." + dataTypeInfo);
+                Q4Error("Linear error: unsupport weight's dataType." + dataTypeInfo);
             }
         } else if (input.dataType == DataType::BFLOAT16) {
             if (weight.dataType == DataType::BFLOAT16) {
-                FastllmCudaBFloat16MatMulBFloat16(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulBFloat16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FLOAT32) {
-                FastllmCudaBFloat16MatMulFloat32(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulFloat32(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FLOAT16) {
-                FastllmCudaBFloat16MatMulFloat16(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulFloat16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::INT4_GROUP32) {
-                FastllmCudaBFloat16MatMulInt4Group32(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulInt4Group32(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3) {
                 if (
-#ifdef FASTLLM_ENABLE_DEEPGEMM_FP8_SM90
-                    !TryCudaDeepGemmLinearFp8Sm90(input, weight, bias, output, n, m, k) &&
-#endif
                     !TryCudaCutlassLinearFp8PerChannel(input, weight, bias, output, n, m, k) &&
                     !TryCudaCutlassLinearFp8Block128(input, weight, bias, output, n, m, k)) {
                     TraceCudaLinearFp8Path("native-fp8-e4m3", n, m, k);
-                    FastllmCudaBFloat16MatMulFP8E4M3(input, weight, bias, output, n, m, k);
+                    Q4CudaBFloat16MatMulFP8E4M3(input, weight, bias, output, n, m, k);
                 }
             } else if (weight.dataType == DataType::FP8_E4M3_BLOCK_128) {
                     TraceCudaLinearFp8Path("native-fp8-e4m3-packed-block128", n, m, k);
-                    FastllmCudaBFloat16MatMulFP8E4M3Block128(input, weight, bias, output, n, m, k);
+                    Q4CudaBFloat16MatMulFP8E4M3Block128(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::FP8_E4M3_PERCHANNEL) {
                 TraceCudaLinearFp8Path("native-fp8-e4m3-packed-perchannel", n, m, k);
-                FastllmCudaBFloat16MatMulFP8E4M3PerChannel(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulFP8E4M3PerChannel(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4) {
-                FastllmCudaBFloat16MatMulNVFP4(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulNVFP4(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16 ||
                        weight.dataType == DataType::NVFP4_BLOCK_16_PLANAR ||
                        weight.dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
-                FastllmCudaBFloat16MatMulNVFP4Block16(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulNVFP4Block16(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::NVFP4_BLOCK_16_E8M0 ||
                        weight.dataType == DataType::NVFP4_BLOCK_32_E8M0) {
-                FastllmCudaBFloat16MatMulNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulNVFP4Block16E8M0(input, weight, bias, output, n, m, k);
             } else if (weight.dataType == DataType::DATA_GGUF_FORMAT) {
-                FastllmCudaBFloat16MatMulGGUF(input, weight, bias, output, n, m, k);
+                Q4CudaBFloat16MatMulGGUF(input, weight, bias, output, n, m, k);
             } else {
-                ErrorInFastLLM("Linear error: unsupport weight's dataType for BFLOAT16 input." + dataTypeInfo);
+                Q4Error("Linear error: unsupport weight's dataType for BFLOAT16 input." + dataTypeInfo);
             }
         } else {
-            ErrorInFastLLM("Linear error: unsupport input's dataType." + dataTypeInfo);
+            Q4Error("Linear error: unsupport input's dataType." + dataTypeInfo);
         }
     }
 
     bool DoCudaLinearAdd(Data &input, Data &weight, const Data &bias, Data &output) {
-        if (FastllmCudaGGUFLinearAdd(input, weight, bias, output)) return true;
-        if (FastllmCudaFP8LinearAddCanRun(input, weight, bias, output)) {
-            FastllmCudaFP8LinearAdd(input, weight, bias, output);
+        if (Q4CudaGGUFLinearAdd(input, weight, bias, output)) return true;
+        if (Q4CudaFP8LinearAddCanRun(input, weight, bias, output)) {
+            Q4CudaFP8LinearAdd(input, weight, bias, output);
             return true;
         }
         int n = input.Count(0) / input.dims.back();
@@ -2403,10 +1941,10 @@ namespace fastllm {
             return false;
         } else if (input.dataType == DataType::FLOAT16) {
             if (weight.dataType == DataType::FLOAT16) {
-                FastllmCudaHalfMatMulFloat16(input, weight, bias, output, n, m, k, true);
+                Q4CudaHalfMatMulFloat16(input, weight, bias, output, n, m, k, true);
             } else if (weight.dataType == DataType::FP8_E4M3_BLOCK_128 &&
                        bias.dims.empty() &&
-                       FastllmCudaHalfMatMulFloatFP8E4M3Block128AddTo(
+                       Q4CudaHalfMatMulFloatFP8E4M3Block128AddTo(
                            input, weight, output, 1.0f, false, n, m, k)) {
                 // Batch-1 decode can accumulate the packed FP8 projection
                 // directly into the residual, avoiding a second AddTo launch.
@@ -2420,7 +1958,7 @@ namespace fastllm {
         } else if (input.dataType == DataType::BFLOAT16) {
             if (weight.dataType == DataType::FP8_E4M3_BLOCK_128 &&
                 bias.dims.empty() &&
-                FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(
+                Q4CudaBFloat16MatMulFP8E4M3Block128AddTo(
                     input, weight, output, 1.0f, false, n, m, k)) {
                 // See the FLOAT16 path above.
             } else {
@@ -2432,8 +1970,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaLinearOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearOp::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -2441,74 +1979,21 @@ namespace fastllm {
         DoCudaLinear(input, weight, bias, output);
     }
 
-    void CudaLinearAddOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-
-        AssertInFastLLM(weight.dims.size() == 2, "LinearAdd's weight's shape's size should be 2.\n");
-        AssertInFastLLM(input.dims.back() == weight.dims[1], "LinearAdd's weight's shape error.\n");
-
-        // output 已经存在且形状正确，不需要 resize
-        // 但需要验证 output 的最后一维与 weight.dims[0] 一致
-        AssertInFastLLM(output.dims.back() == weight.dims[0], "LinearAdd's output's shape doesn't match weight.\n");
-
-        weight.weightType = WeightType::LINEAR;
-    }
-
-    bool CudaLinearAddOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        return true;
-    }
-
-    void CudaLinearAddOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &middle = *(datas.find("middle")->second);
-        Data &bias = *(datas.find("bias")->second);
-
-        if (FastllmCudaNativeFp8FusedCanRun(input, weight, bias, output, false) &&
-            FastllmCudaNativeFp8Fused(input, weight, output, false)) return;
-        if (weight.dataType == DataType::NVFP4_BLOCK_16) {
-            CudaNvfp4LinearAddBlock(input, weight, bias, middle, output);
-            return;
-        }
-        if (DoCudaLinearAdd(input, weight, bias, output)) {
-            return;
-        }
-        DoCudaLinearReshape(input, weight, middle);
-        if (weight.dataType == DataType::FP8_E4M3) {
-            // Smaller captures may need the unfused scratch at this same address.
-            middle.Allocate(false);
-            int m = input.dims.back();
-            int n = input.Count(0) / m;
-            if (TryCudaCutlassLinearFp8Block128(input, weight, bias, output, n, m, weight.dims[0], true)) {
-                return;
-            }
-            if (TryFastllmCudaBlockFp8LinearAdd(input, weight, bias, output)) return;
-        }
-        DoCudaLinear(input, weight, bias, middle);
-        FastllmCudaAddTo(output, middle, 1.0f);
-    }
-
     bool CanUseCudaCutlassSwigluLinear(int rows, bool tensorParallel) {
-        if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true) ||
-            !CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT", true)) {
+        if (!CudaEnvFlagDefaultEnabled("FASTQ4_CUDA_CUTLASS_LINEAR_FP8", true) ||
+            !CudaEnvFlagDefaultEnabled("FASTQ4_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT", true)) {
             return false;
         }
-        int minBatch = std::max(FastllmCudaGetLinearExactBatchThreshold(),
-            CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8));
+        int minBatch = std::max(Q4CudaGetLinearExactBatchThreshold(),
+            CudaEnvInt("FASTQ4_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8));
         if (tensorParallel) {
-            if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT_TP", true)) {
+            if (!CudaEnvFlagDefaultEnabled("FASTQ4_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT_TP", true)) {
                 return false;
             }
             minBatch = std::max(minBatch,
-                CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT_TP_MIN_BATCH", 128));
+                CudaEnvInt("FASTQ4_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT_TP_MIN_BATCH", 128));
         }
-        return rows >= minBatch && FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluAvailable();
+        return rows >= minBatch && Q4CudaCutlassLinearFP8E4M3Block128FromSwigluAvailable();
     }
 
     static bool CanUseCudaSwigluLinearAdd(
@@ -2522,7 +2007,7 @@ namespace fastllm {
         }
         int n = input.Count(0) / gateup;
         if (!CanUseCudaCutlassSwigluLinear(n)) {
-            if (!CanFastllmCudaBlockFp8SwigluLinear(input, weight, bias, output)) return false;
+            if (!CanQ4CudaBlockFp8SwigluLinear(input, weight, bias, output)) return false;
         }
         int inter = gateup / 2;
         int hidden = output.dims.back();
@@ -2535,85 +2020,15 @@ namespace fastllm {
                (bias.dims.empty() || bias.dataType == DataType::FLOAT32);
     }
 
-    void CudaSwigluLinearAddOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearSwigluOp::Reshape(Op opType, const q4core::DataDict &datas,
+                                     const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &middle = *(datas.find("middle")->second);
 
-        AssertInFastLLM(input.dims.size() > 0 && (input.dims.back() % 2) == 0,
-                        "SwigluLinearAdd's input last dimension should be even.\n");
-        AssertInFastLLM(weight.dims.size() == 2, "SwigluLinearAdd's weight's shape's size should be 2.\n");
-        AssertInFastLLM(input.dims.back() / 2 == weight.dims[1], "SwigluLinearAdd's weight's shape error.\n");
-        AssertInFastLLM(output.dims.size() > 0 && output.dims.back() == weight.dims[0],
-                        "SwigluLinearAdd's output's shape doesn't match weight.\n");
-
-        std::vector<int> dims = input.dims;
-        dims.back() = weight.dims[0];
-        middle.dataType = input.dataType;
-        middle.Resize(dims);
-        weight.weightType = WeightType::LINEAR;
-    }
-
-    bool CudaSwigluLinearAddOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        auto inputIt = datas.find("input");
-        auto weightIt = datas.find("weight");
-        auto biasIt = datas.find("bias");
-        auto outputIt = datas.find("output");
-        if (inputIt == datas.end() || weightIt == datas.end() ||
-            biasIt == datas.end() || outputIt == datas.end() ||
-            inputIt->second == nullptr || weightIt->second == nullptr ||
-            biasIt->second == nullptr || outputIt->second == nullptr) {
-            return false;
-        }
-        return CanUseCudaSwigluLinearAdd(
-            *inputIt->second, *weightIt->second, *biasIt->second, *outputIt->second);
-    }
-
-    void CudaSwigluLinearAddOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &middle = *(datas.find("middle")->second);
-        Data &bias = *(datas.find("bias")->second);
-
-        int n = input.Count(0) / input.dims.back();
-        int m = input.dims.back() / 2;
-        int k = weight.dims[0];
-        const bool cutlass = CanUseCudaCutlassSwigluLinear(n);
-        if (cutlass && FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluAdd(input, weight, bias, output, n, m, k))
-            return;
-        middle.Allocate(false);
-        bool ok = (cutlass &&
-                   FastllmCudaCutlassLinearFP8E4M3Block128FromSwiglu(input, weight, bias, middle, n, m, k));
-        if (!ok) {
-            if (!cutlass && TryFastllmCudaBlockFp8SwigluLinear(input, weight, bias, output, n, m, k, true)) return;
-            Data swiglu;
-            DoCudaSwigluReshape(input, swiglu);
-            DoCudaSwiglu(input, swiglu);
-            if (DoCudaLinearAdd(swiglu, weight, bias, output)) {
-                return;
-            }
-            DoCudaLinearReshape(swiglu, weight, middle);
-            DoCudaLinear(swiglu, weight, bias, middle);
-        }
-        AssertInFastLLM(middle.dataType == output.dataType,
-                        "SwigluLinearAdd fallback requires middle and output dtype to match.\n");
-        FastllmCudaAddTo(output, middle, 1.0f);
-    }
-
-    void CudaLinearSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &middle = *(datas.find("middle")->second);
-
-        AssertInFastLLM(weight.dims.size() == 2, "LinearSwiglu's weight's shape's size should be 2.\n");
-        AssertInFastLLM(input.dims.back() == weight.dims[1], "LinearSwiglu's weight's shape error.\n");
+        Q4Check(weight.dims.size() == 2, "LinearSwiglu's weight's shape's size should be 2.\n");
+        Q4Check(input.dims.back() == weight.dims[1], "LinearSwiglu's weight's shape error.\n");
 
         // middle = Linear(input, weight, bias), shape: [..., weight.dims[0]]
         DoCudaLinearReshape(input, weight, middle);
@@ -2622,16 +2037,16 @@ namespace fastllm {
         DoCudaSwigluReshape(middle, output);
     }
 
-    bool CudaLinearSwigluOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaLinearSwigluOp::CanRun(Op opType, const q4core::DataDict &datas,
+                                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         return true;
     }
 
     bool DoCudaLinearSwiglu(Data &input, Data &weight, const Data &bias, Data &middle, Data &output) {
         if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED &&
-            FastllmCudaTryCompactNvfp4LinearSwiglu(input, weight, bias, output)) return true;
+            Q4CudaTryCompactNvfp4LinearSwiglu(input, weight, bias, output)) return true;
         if (weight.dataType == DataType::FP8_E4M3 &&
-            TryFastllmCudaBlockFp8LinearSwiglu(input, weight, bias, output)) return true;
+            TryQ4CudaBlockFp8LinearSwiglu(input, weight, bias, output)) return true;
         int n = input.Count(0) / input.dims.back();
         int m = input.dims.back();
         int k = weight.dims[0];
@@ -2639,7 +2054,7 @@ namespace fastllm {
             return false;
         } else if (input.dataType == DataType::FLOAT16) {
             if (weight.dataType == DataType::FLOAT16) {
-                return FastllmCudaHalfMatMulFloat16Swiglu(input, weight, bias, output, n, m, output.dims.back());
+                return Q4CudaHalfMatMulFloat16Swiglu(input, weight, bias, output, n, m, output.dims.back());
             } else {
                 return false;
             }
@@ -2657,16 +2072,16 @@ namespace fastllm {
         return true;
     }
 
-    void CudaLinearSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearSwigluOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &middle = *(datas.find("middle")->second);
         Data &bias = *(datas.find("bias")->second);
 
-        if (FastllmCudaNativeFp8FusedCanRun(input, weight, bias, output, true) &&
-            FastllmCudaNativeFp8Fused(input, weight, output, true)) return;
+        if (Q4CudaNativeFp8FusedCanRun(input, weight, bias, output, true) &&
+            Q4CudaNativeFp8Fused(input, weight, output, true)) return;
         if (weight.dataType == DataType::NVFP4_BLOCK_16) {
             CudaNvfp4LinearSwigluBlock(input, weight, bias, middle, output);
             return;
@@ -2692,8 +2107,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaSplitOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSplitOp::Reshape(Op opType, const q4core::DataDict &datas,
+                              const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -2713,19 +2128,19 @@ namespace fastllm {
         int outer = input.Count(0) / input.Count(axis);
         // FP4 snapshots copy whole rows so their block scales travel with the values.
         if (input.dataType == FP4_E2M1)
-            AssertInFastLLM(axis < dimsLen - 1, "FP4 KV split requires complete rows.");
+            Q4Check(axis < dimsLen - 1, "FP4 KV split requires complete rows.");
         auto strideBytes = [&](uint64_t elements) -> size_t {
             return input.dataType == FP4_E2M1 ? GetDataBytes(FP4_E2M1, 1, elements)
                                               : elements * input.unitSize;
         };
         const size_t innerBytes = strideBytes(input.strides[axis]);
-        FastllmCudaMemcpy2DDeviceToDevice(output.cudaData, strideBytes(output.Count(axis)),
+        Q4CudaMemcpy2DDeviceToDevice(output.cudaData, strideBytes(output.Count(axis)),
             static_cast<const uint8_t *>(input.cudaData) + start * innerBytes,
             strideBytes(input.Count(axis)), (end - start) * innerBytes, outer);
     }
 
-    void CudaSplitOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSplitOp::Run(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -2734,8 +2149,8 @@ namespace fastllm {
         DoCudaSplit(input, axis, start, end, output);
     }
 
-    void CudaRepeatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRepeatOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -2751,13 +2166,13 @@ namespace fastllm {
         int channels = input.dims[axis];
         int inner = input.strides[axis];
         int unitSize = input.unitSize;
-        FastllmCudaRepeat(input.cudaData, output.cudaData, outer, repeatTimes, inputStride * unitSize, outputStride * unitSize, channels * inner * unitSize, channels * inner * unitSize);
+        Q4CudaRepeat(input.cudaData, output.cudaData, outer, repeatTimes, inputStride * unitSize, outputStride * unitSize, channels * inner * unitSize, channels * inner * unitSize);
     }
 
     void CudaRepeatAddToOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams,
+            const q4core::IntDict &intParams) {
         Data &input0 = *datas.find("input0")->second;
         Data &input1 = *datas.find("input1")->second;
         const float alpha = floatParams.find("alpha") != floatParams.end()
@@ -2767,13 +2182,13 @@ namespace fastllm {
         const int repeatTimes =
             intParams.find("repeatTimes") != intParams.end()
                 ? intParams.find("repeatTimes")->second : 1;
-        AssertInFastLLM(
+        Q4Check(
             input0.dataType == input1.dataType &&
             (input0.dataType == DataType::FLOAT32 ||
              input0.dataType == DataType::FLOAT16 ||
              input0.dataType == DataType::BFLOAT16),
             "RepeatAddTo requires equal float32, float16 or bfloat16 types.\n");
-        AssertInFastLLM(
+        Q4Check(
             !input0.dims.empty() &&
             input0.dims.size() == input1.dims.size() &&
             repeatTimes > 0,
@@ -2783,35 +2198,35 @@ namespace fastllm {
         for (int i = 0; i < (int)input0.dims.size(); i++) {
             const int expected = i == axis
                 ? input1.dims[i] * repeatTimes : input1.dims[i];
-            AssertInFastLLM(
+            Q4Check(
                 input0.dims[i] == expected,
                 "RepeatAddTo shape does not match Repeat(input1).\n");
         }
         const int outputStride = input0.Count(axis);
         const int inputStride = input1.Count(axis);
         const int outer = input0.Count(0) / outputStride;
-        AssertInFastLLM(
-            FastllmCudaRepeatAddTo(
+        Q4Check(
+            Q4CudaRepeatAddTo(
                 input0, input1, outer, outputStride,
                 inputStride, alpha),
             "RepeatAddTo CUDA kernel rejected its inputs.\n");
     }
 
-    void CudaCopyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCopyOp::Run(Op opType, const q4core::DataDict &datas,
+                         const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         if (&input == &output) {
             return;
         }
         output.Allocate();
-        if (!FastllmCudaCopy(input, output)) {
-            ErrorInFastLLM("Copy CUDA error: kernel rejected input.\n");
+        if (!Q4CudaCopy(input, output)) {
+            Q4Error("Copy CUDA error: kernel rejected input.\n");
         }
     }
 
-    void CudaCatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCatOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -2838,21 +2253,21 @@ namespace fastllm {
         int inner = input0.strides[axis];
         int unitSize = input0.unitSize;
 
-        FastllmCudaMemcpy2DDeviceToDevice((uint8_t *) output.cudaData, outputStride * unitSize,
+        Q4CudaMemcpy2DDeviceToDevice((uint8_t *) output.cudaData, outputStride * unitSize,
                                             (uint8_t *) input0.cudaData, input0Stride * unitSize,
                                             input0.dims[axis] * inner * unitSize, outer);
-        FastllmCudaMemcpy2DDeviceToDevice((uint8_t *) output.cudaData + input0.dims[axis] * inner * unitSize, outputStride * unitSize,
+        Q4CudaMemcpy2DDeviceToDevice((uint8_t *) output.cudaData + input0.dims[axis] * inner * unitSize, outputStride * unitSize,
                                             (uint8_t *) input1.cudaData, input1Stride * unitSize,
                                             input1.dims[axis] * inner * unitSize, outer);
     }
 
-    void CudaPadOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaPadOp::Run(Op opType, const q4core::DataDict &datas,
+                        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
         int padSize = intParams.find("padSize") != intParams.end() ? intParams.find("padSize")->second : 0;
-        AssertInFastLLM(padSize >= 0, "Pad Error: padSize should be non-negative.");
+        Q4Check(padSize >= 0, "Pad Error: padSize should be non-negative.");
         if (input.dims.empty() || padSize == 0) {
             output.CopyFrom(input);
             return;
@@ -2863,7 +2278,7 @@ namespace fastllm {
         axis = (axis % dimsLen + dimsLen) % dimsLen;
 
         output.Allocate();
-        FastllmCudaMemset0(output.cudaData, output.GetBytes());
+        Q4CudaMemset0(output.cudaData, output.GetBytes());
 
         int outer = output.Count(0) / output.Count(axis);
         int inputStride = input.Count(axis);
@@ -2871,23 +2286,23 @@ namespace fastllm {
         int inner = input.strides[axis];
         int unitSize = input.unitSize;
 
-        FastllmCudaMemcpy2DDeviceToDevice((uint8_t *) output.cudaData, outputStride * unitSize,
+        Q4CudaMemcpy2DDeviceToDevice((uint8_t *) output.cudaData, outputStride * unitSize,
                                           (uint8_t *) input.cudaData, inputStride * unitSize,
                                           input.dims[axis] * inner * unitSize, outer);
     }
 
     void DoCudaCatDirect(Data &input0, Data &input1, int axis) {
-        AssertInFastLLM(input0.dataType == input1.dataType &&
+        Q4Check(input0.dataType == input1.dataType &&
                         (input0.dataType == DataType::FLOAT32 ||
                          input0.dataType == DataType::FLOAT16 ||
                          input0.dataType == DataType::BFLOAT16 ||
                          input0.dataType == DataType::INT8),
                         "CatDirect's inputs should have the same float or int8 type.\n");
-        AssertInFastLLM(input0.dataDevice == input1.dataDevice, "CatDirect error: inputs should use same device.\n");
+        Q4Check(input0.dataDevice == input1.dataDevice, "CatDirect error: inputs should use same device.\n");
 
         if (input0.dims.size() == 0) {
             input0.Resize(input1.dims);
-            AssertInFastLLM(input0.expansionDims.size() == input1.dims.size() &&
+            Q4Check(input0.expansionDims.size() == input1.dims.size() &&
                             input1.dims[axis] <= input0.expansionDims[axis],
                             "CatDirect Error: input0's expansion size is not enough.\n");
             int outer = input1.Count(0) / input1.Count(axis);
@@ -2895,19 +2310,19 @@ namespace fastllm {
             int input1Stride = input1.Count(axis);
             int inner = input0.strides[axis];
             int unitSize = input0.unitSize;
-            FastllmCudaMemcpy2DDeviceToDevice((uint8_t *) input0.cudaData, input0Stride * unitSize,
+            Q4CudaMemcpy2DDeviceToDevice((uint8_t *) input0.cudaData, input0Stride * unitSize,
                                               (uint8_t *) input1.cudaData, input1Stride * unitSize,
                                               input1.dims[axis] * inner * unitSize, outer);
             return;
         }
 
-        AssertInFastLLM(input0.dims.size() == input1.dims.size(), "Cat Error: input's shape's size should be same.\n");
+        Q4Check(input0.dims.size() == input1.dims.size(), "Cat Error: input's shape's size should be same.\n");
         int dimsLen = input0.dims.size();
         axis = (axis % dimsLen + dimsLen) % dimsLen;
 
         for (int i = 0; i < dimsLen; i++) {
             if (i != axis) {
-                AssertInFastLLM(input0.dims[i] == input1.dims[i], "Cat Error: input's shape doesn't match.");
+                Q4Check(input0.dims[i] == input1.dims[i], "Cat Error: input's shape doesn't match.");
             }
         }
 
@@ -2917,7 +2332,7 @@ namespace fastllm {
         // 追加分支原来没有容量检查（上面的"空 input0"分支是有的）。容量不够时
         // Resize 不会重新分配，下面的 memcpy2D 直接写出界，只会在之后某个不相关的
         // CUDA 调用上报 illegal address。这里按空分支同样的方式先拦住。
-        AssertInFastLLM(input0.expansionDims.size() == dims.size() &&
+        Q4Check(input0.expansionDims.size() == dims.size() &&
                         dims[axis] <= input0.expansionDims[axis],
                         "CatDirect Error: input0's expansion size is not enough.\n");
         input0.Resize(dims);
@@ -2928,14 +2343,14 @@ namespace fastllm {
         int inner = input0.strides[axis];
         int unitSize = input0.unitSize;
 
-        FastllmCudaMemcpy2DDeviceToDevice((uint8_t *) input0.cudaData + oldDims[axis] * inner * unitSize,
+        Q4CudaMemcpy2DDeviceToDevice((uint8_t *) input0.cudaData + oldDims[axis] * inner * unitSize,
                                           input0Stride * unitSize,
                                           (uint8_t *) input1.cudaData, input1Stride * unitSize,
                                           input1.dims[axis] * inner * unitSize, outer);
     }
 
-    void CudaCatDirectOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCatDirectOp::Run(Op opType, const q4core::DataDict &datas,
+                             const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
 
@@ -2943,29 +2358,29 @@ namespace fastllm {
         DoCudaCatDirect(input0, input1, axis);
     }
 
-    void CudaMatMulOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulOp::Reshape(Op opType, const q4core::DataDict &datas,
+                              const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
 
-        AssertInFastLLM(input0.dataDevice == input1.dataDevice, "MatMul error: inputs should use same device.\n");
-        AssertInFastLLM((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
+        Q4Check(input0.dataDevice == input1.dataDevice, "MatMul error: inputs should use same device.\n");
+        Q4Check((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
                         (input0.dataType == DataType::FLOAT16 && input1.dataType == DataType::FLOAT16) ||
                         (input0.dataType == DataType::BFLOAT16 && input1.dataType == DataType::BFLOAT16) ||
                         (input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT16),
                         "MatMul's inputs should be matching float32, float16 or bfloat16.\n");
-        AssertInFastLLM(input0.dims.size() >= 2 && input1.dims.size() >= 2,
+        Q4Check(input0.dims.size() >= 2 && input1.dims.size() >= 2,
                         "MatMul's input's shape's size should be >= 2.\n");
-        AssertInFastLLM(input0.dims.back() == input1.dims[input1.dims.size() - 2],
+        Q4Check(input0.dims.back() == input1.dims[input1.dims.size() - 2],
                         "MatMul's shape error.\n");
         int input0Spatial = input0.Count(input0.dims.size() - 2);
         int input1Spatial = input1.Count(input1.dims.size() - 2);
         int batch0 = input0.Count(0) / input0Spatial;
         int batch1 = input1.Count(0) / input1Spatial;
         int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : 1;
-        AssertInFastLLM(batch0 == batch1 * group, "MatMul: input0.dims[1] should be equal to input1.dims[0] * group.\n");
-        // AssertInFastLLM(batch0 == batch1, "MatMul's shape error.\n");
+        Q4Check(batch0 == batch1 * group, "MatMul: input0.dims[1] should be equal to input1.dims[0] * group.\n");
+        // Q4Check(batch0 == batch1, "MatMul's shape error.\n");
 
         std::vector <int> dims = input0.dims;
         dims.back() = input1.dims[input1.dims.size() - 1];
@@ -2981,8 +2396,8 @@ namespace fastllm {
                         elementsWritten != output.Count(0));
     }
 
-    void CudaMatMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulOp::Run(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -3001,34 +2416,34 @@ namespace fastllm {
 
         int outputSpatial = output.Count(output.dims.size() - 2) * group;
         AllocateCudaOverwrite(output, uint64_t(batch1) * n * k);
-        FastllmCudaBatchMatMul(input0, input1, output,
+        Q4CudaBatchMatMul(input0, input1, output,
                                input0Spatial, input1Spatial, outputSpatial, input0Stride, input1Stride,
                                batch1, n, m, k, alpha);
     }
 
-    void CudaMatMulTransBOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulTransBOp::Reshape(Op opType, const q4core::DataDict &datas,
+                                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
 
-        AssertInFastLLM(input0.dataDevice == input1.dataDevice, "MatMulTransB error: inputs should use same device.\n");
-        AssertInFastLLM((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
+        Q4Check(input0.dataDevice == input1.dataDevice, "MatMulTransB error: inputs should use same device.\n");
+        Q4Check((input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) ||
                         (input0.dataType == DataType::FLOAT16 && input1.dataType == DataType::FLOAT16) ||
                         (input0.dataType == DataType::BFLOAT16 && input1.dataType == DataType::BFLOAT16) ||
                         (input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT16),
                         "MatMulTransB's inputs should be matching float32, float16 or bfloat16.\n");
-        AssertInFastLLM(input0.dims.size() >= 2 && input1.dims.size() >= 2,
+        Q4Check(input0.dims.size() >= 2 && input1.dims.size() >= 2,
                         "MatMulTransB's input's shape's size should be >= 2.\n");
-        AssertInFastLLM(input0.dims.back() == input1.dims.back(),
+        Q4Check(input0.dims.back() == input1.dims.back(),
                         "MatMulTransB's shape error.\n");
         int input0Spatial = input0.Count(input0.dims.size() - 2);
         int input1Spatial = input1.Count(input1.dims.size() - 2);
         int batch0 = input0.Count(0) / input0Spatial;
         int batch1 = input1.Count(0) / input1Spatial;
         int group = intParams.find("group") != intParams.end() ? intParams.find("group")->second : 1;
-        AssertInFastLLM(batch0 == batch1 * group, "MatMulTransB: input0.dims[0] should be equal to input1.dims[0] * group.\n");
-        // AssertInFastLLM(batch0 == batch1, "MatMulTransB's shape error.\n");
+        Q4Check(batch0 == batch1 * group, "MatMulTransB: input0.dims[0] should be equal to input1.dims[0] * group.\n");
+        // Q4Check(batch0 == batch1, "MatMulTransB's shape error.\n");
 
         std::vector <int> dims = input0.dims;
         dims.back() = input1.dims[input1.dims.size() - 2];
@@ -3036,8 +2451,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaMatMulTransBOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulTransBOp::Run(Op opType, const q4core::DataDict &datas,
+                                const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -3056,13 +2471,13 @@ namespace fastllm {
 
         int outputSpatial = output.Count(output.dims.size() - 2) * group;
         AllocateCudaOverwrite(output, uint64_t(batch1) * n * k);
-        FastllmCudaBatchMatMulTransB(input0, input1, output,
+        Q4CudaBatchMatMulTransB(input0, input1, output,
                                      input0Spatial, input1Spatial, outputSpatial, input0Stride, input1Stride,
                                      batch1, n, m, k, alpha);
     }
 
-    bool CudaSoftMaxOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaSoftMaxOp::CanRun(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -3075,47 +2490,47 @@ namespace fastllm {
         return true;
     }
 
-    void CudaSoftMaxOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSoftMaxOp::Run(Op opType, const q4core::DataDict &datas,
+                            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate(false);
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16, 
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16,
                         "Softmax error: Data's type should be float32 or float16.\n");
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
         int dimsLen = input.dims.size();
         axis = (axis % dimsLen + dimsLen) % dimsLen;
-        FastllmCudaSoftmax(input, output, axis);
+        Q4CudaSoftmax(input, output, axis);
     }
 
-    void CudaGeluNewOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGeluNewOp::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16,
                         "GeluNew error: Data's type should be float32 or float16.\n");
-        FastllmCudaGeluNew(input, output);
+        Q4CudaGeluNew(input, output);
     }
 
-    void CudaGeluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGeluOp::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16, "Gelu error: Data's type should be float32 or float16.\n");
-        FastllmCudaGelu(input, output);
+        Q4CudaGelu(input, output);
     }
 
     void DoCudaGegluReshape(Data &input, Data &output) {
         DoCudaSwigluReshape(input, output);
     }
 
-    void CudaGegluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGegluOp::Reshape(Op opType, const q4core::DataDict &datas,
+                              const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         DoCudaGegluReshape(input, output);
@@ -3123,38 +2538,29 @@ namespace fastllm {
 
     void DoCudaGeglu(Data &input, Data &output) {
         output.Allocate();
-        FastllmCudaGeglu(input, output);
+        Q4CudaGeglu(input, output);
     }
 
-    void CudaGegluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGegluOp::Run(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Geglu error: Data's type should be float32, float16 or bfloat16.\n");
         DoCudaGeglu(input, output);
     }
 
-    void CudaExpOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaExpOp::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                 "Exp error: Data's type should be float32, float16 or bfloat16\n");
-        FastllmCudaExp(input, output);
-    }
-
-    void CudaReluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32, "Relu error: Data's type should be float32\n");
-        FastllmCudaRelu(input, output);
+        Q4CudaExp(input, output);
     }
 
     void DoCudaSwigluReshape(Data &input, Data &output) {
@@ -3164,8 +2570,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSwigluOp::Reshape(Op opType, const q4core::DataDict &datas,
+                              const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         DoCudaSwigluReshape(input, output);
@@ -3173,66 +2579,48 @@ namespace fastllm {
 
     void DoCudaSwiglu(Data &input, Data &output) {
         output.Allocate(false);
-        FastllmCudaSwiglu(input, output);
+        Q4CudaSwiglu(input, output);
     }
 
-    void CudaSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSwigluOp::Run(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16, 
                         "Swiglu error: Data's type should be float32, float16 or bfloat16.\n");
         DoCudaSwiglu(input, output);
     }
 
-    void CudaCrossSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        DoCudaSwigluReshape(input, output);
-    }
-
-    void CudaCrossSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
-                        input.dataType == DataType::FLOAT16, 
-                        "CrossSwiglu error: Data's type should be float32 or float16.\n");
-        output.Allocate();
-        FastllmCudaCrossSwiglu(input, output);
-    }
-
-    void CudaSiluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSiluOp::Run(Op opType, const q4core::DataDict &datas,
+                            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Silu error: Data's type should be float32, float16 or bfloat16.\n");
-        FastllmCudaSilu(input, output);
+        Q4CudaSilu(input, output);
     }
 
-    void CudaSigmoidOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSigmoidOp::Run(Op opType, const q4core::DataDict &datas,
+                            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Sigmoid error: Data's type should be float32, float16 or bfloat16.\n");
-        FastllmCudaSigmoid(input, output);
+        Q4CudaSigmoid(input, output);
     }
 
     void CudaSigmoidMulToOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams,
+            const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &gate = *(datas.find("gate")->second);
         auto supportedType = [](DataType type) {
@@ -3240,88 +2628,75 @@ namespace fastllm {
                    type == DataType::FLOAT16 ||
                    type == DataType::BFLOAT16;
         };
-        AssertInFastLLM(
+        Q4Check(
             supportedType(input.dataType) && supportedType(gate.dataType),
             "CUDA SigmoidMulTo input and gate should be float32, "
             "float16 or bfloat16.");
-        AssertInFastLLM(
+        Q4Check(
             input.Count(0) > 0 && gate.Count(0) > 0 &&
             (input.dims == gate.dims || gate.Count(0) == 1 ||
              input.Count(0) % gate.Count(0) == 0),
             "CUDA SigmoidMulTo gate shape cannot broadcast to input.");
-        AssertInFastLLM(
-            FastllmCudaSigmoidMulTo(input, gate),
+        Q4Check(
+            Q4CudaSigmoidMulTo(input, gate),
             "CUDA SigmoidMulTo launch failed.");
     }
 
-    void CudaMambaSoftplusOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMambaSoftplusOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &aLogData = *(datas.find("aLog")->second);
         Data &dtBiasData = *(datas.find("dtBias")->second);
         output.Allocate();
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
+        Q4Check(input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "CudaMambaSoftplusOp error: Data's type should be float32, float16 or bfloat16.\n");
-        AssertInFastLLM(aLogData.dataType == DataType::FLOAT32 && dtBiasData.dataType == DataType::FLOAT32,
+        Q4Check(aLogData.dataType == DataType::FLOAT32 && dtBiasData.dataType == DataType::FLOAT32,
                         "CudaMambaSoftplusOp error: alog's type and dtbias's type should be float32.\n");
         
         float outputScale = floatParams.find("outputScale") != floatParams.end() ?
             floatParams.find("outputScale")->second : 1.0f;
-        FastllmCudaMambaSoftplus(input, output, aLogData, dtBiasData, outputScale);
+        Q4CudaMambaSoftplus(input, output, aLogData, dtBiasData, outputScale);
     }
 
-    void CudaSigmoidMambaSoftplusOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSigmoidMambaSoftplusOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &sigmoidInputOutput = *(datas.find("sigmoidInputOutput")->second);
         Data &softplusInput = *(datas.find("softplusInput")->second);
         Data &softplusOutput = *(datas.find("softplusOutput")->second);
         Data &aLogData = *(datas.find("aLog")->second);
         Data &dtBiasData = *(datas.find("dtBias")->second);
-        AssertInFastLLM(sigmoidInputOutput.dataType == DataType::FLOAT32 ||
+        Q4Check(sigmoidInputOutput.dataType == DataType::FLOAT32 ||
                         sigmoidInputOutput.dataType == DataType::FLOAT16 ||
                         sigmoidInputOutput.dataType == DataType::BFLOAT16,
                         "CudaSigmoidMambaSoftplusOp error: input type should be float32, float16 or bfloat16.\n");
-        AssertInFastLLM(softplusInput.dataType == sigmoidInputOutput.dataType,
+        Q4Check(softplusInput.dataType == sigmoidInputOutput.dataType,
                         "CudaSigmoidMambaSoftplusOp error: sigmoid and softplus input types should match.\n");
-        AssertInFastLLM(aLogData.dataType == DataType::FLOAT32 && dtBiasData.dataType == DataType::FLOAT32,
+        Q4Check(aLogData.dataType == DataType::FLOAT32 && dtBiasData.dataType == DataType::FLOAT32,
                         "CudaSigmoidMambaSoftplusOp error: alog and dtbias types should be float32.\n");
         softplusOutput.dataType = softplusInput.dataType;
         softplusOutput.Resize(softplusInput.dims);
         softplusOutput.Allocate();
-        FastllmCudaSigmoidMambaSoftplus(sigmoidInputOutput, softplusInput, softplusOutput, aLogData, dtBiasData);
+        Q4CudaSigmoidMambaSoftplus(sigmoidInputOutput, softplusInput, softplusOutput, aLogData, dtBiasData);
     }
 
-    void CudaAddOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate();
-
-        float v = floatParams.find("v") != floatParams.end() ? floatParams.find("v")->second : 1.0;
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
-                        input.dataType == DataType::FLOAT16, 
-                        "Mul error: Data's type should be float32 or float16.\n");
-        FastllmCudaAdd(input, v, output);
-    }
-
-    void CudaMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMulOp::Run(Op opType, const q4core::DataDict &datas,
+                       const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         AllocateCudaOverwrite(output, input.Count(0));
 
         float v = floatParams.find("v") != floatParams.end() ? floatParams.find("v")->second : 1.0;
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "Mul error: Data's type should be float32, float16 or bfloat16.\n");
-        FastllmCudaMul(input, v, output);
+        Q4CudaMul(input, v, output);
     }
 
-    void CudaAddToOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAddToOp::Run(Op opType, const q4core::DataDict &datas,
+                         const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         float alpha = floatParams.find("alpha") != floatParams.end() ? floatParams.find("alpha")->second : 1.0;
@@ -3348,79 +2723,47 @@ namespace fastllm {
                 oss << input1.dims[i];
             }
             oss << "] alpha=" << alpha;
-            ErrorInFastLLM(oss.str());
+            Q4Error(oss.str());
         }
-        AssertInFastLLM(input0.dims == input1.dims, "AddTo error: input's shape should be same.\n");
-        FastllmCudaAddTo(input0, input1, alpha);
+        Q4Check(input0.dims == input1.dims, "AddTo error: input's shape should be same.\n");
+        Q4CudaAddTo(input0, input1, alpha);
     }
 
-    void CudaMulToOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMulToOp::Run(Op opType, const q4core::DataDict &datas,
+                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         float alpha = floatParams.find("alpha") != floatParams.end() ? floatParams.find("alpha")->second : 1.0;
-        AssertInFastLLM(
+        Q4Check(
             input0.dataType == input1.dataType &&
             (input0.dataType == DataType::FLOAT32 ||
              input0.dataType == DataType::FLOAT16 ||
              input0.dataType == DataType::BFLOAT16),
             "MulTo error: inputs should have the same float32, float16 or bfloat16 type.\n");
-        AssertInFastLLM(input0.dims == input1.dims || input1.Count(0) == 1
+        Q4Check(input0.dims == input1.dims || input1.Count(0) == 1
                         || input0.Count(0) % input1.Count(0) == 0, "MulTo error: input's shape should be same.\n");
-        FastllmCudaMulTo(input0, input1, alpha);
+        Q4CudaMulTo(input0, input1, alpha);
     }
 
-    void CudaAttentionMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaTransferAttnOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
-        Data &mask = *(datas.find("mask")->second);
-        float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
-        FastllmCudaAttentionMask(input, mask, maskValue);
+        Q4CudaTransferAttn(input);
     }
 
-    void CudaAlibiMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCumSumLastDimOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
-        Data &mask = *(datas.find("mask")->second);
-        float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
-        FastllmCudaAlibiMask(input, mask, maskValue);
+        Q4CudaCumSumLastDim(input);
     }
 
-    void CudaTransferAttnOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        FastllmCudaTransferAttn(input);
-    }
-
-    void CudaApplyChunkDecayByLastLogGOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &g = *(datas.find("g")->second);
-        AssertInFastLLM((input.dataType == DataType::FLOAT32 && g.dataType == DataType::FLOAT32) ||
-                        (input.dataType == DataType::FLOAT16 && g.dataType == DataType::FLOAT16) ||
-                        (input.dataType == DataType::BFLOAT16 && g.dataType == DataType::BFLOAT16),
-                        "ApplyChunkDecayByLastLogG's input's type should be float32, float16 or bfloat16.\n");
-        AssertInFastLLM(input.dims.size() >= 2 && g.dims.size() >= 1,
-                        "ApplyChunkDecayByLastLogG error: invalid dims.\n");
-        int dim = input.dims[input.dims.size() - 2];
-        AssertInFastLLM(g.dims.back() == dim && input.Count(0) == g.Count(0) * input.dims.back(),
-                        "ApplyChunkDecayByLastLogG error: input and g shape mismatch.\n");
-        FastllmCudaApplyChunkDecayByLastLogG(input, g);
-    }
-
-    void CudaCumSumLastDimOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        FastllmCudaCumSumLastDim(input);
-    }
-
-    void CudaTopKOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaTopKOp::Reshape(Op opType, const q4core::DataDict &datas,
+                            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32, "TopK error: Data's type should be float32.\n");
+        Q4Check(input.dataType == DataType::FLOAT32, "TopK error: Data's type should be float32.\n");
         if (input.dims.empty()) throw std::invalid_argument("TopK input shape is empty.");
         
         int dimsLen = input.dims.size();
@@ -3431,8 +2774,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    bool CudaTopKOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaTopKOp::CanRun(Op opType, const q4core::DataDict &datas,
+                            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
         if (topk > 50) {
             return false;
@@ -3440,23 +2783,23 @@ namespace fastllm {
         return true;
     }
 
-    void CudaTopKOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaTopKOp::Run(Op opType, const q4core::DataDict &datas,
+                        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate(false);
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : -1;
-        FastllmCudaTopK(input, output, topk);
+        Q4CudaTopK(input, output, topk);
     }
 
-    void CudaSelectExpertOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSelectExpertOp::Reshape(Op opType, const q4core::DataDict &datas,
+                                      const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
 
-        AssertInFastLLM(logits.dataType == DataType::FLOAT32, "SelectExpert error: logits's type should be float32.\n");
+        Q4Check(logits.dataType == DataType::FLOAT32, "SelectExpert error: logits's type should be float32.\n");
         
         int dimsLen = logits.dims.size();
         int n = logits.Count(0) / logits.dims[dimsLen - 1]; // number of tokens
@@ -3471,8 +2814,8 @@ namespace fastllm {
         score.Resize({n, topk});
     }
 
-    bool CudaSelectExpertOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaSelectExpertOp::CanRun(Op opType, const q4core::DataDict &datas,
+                                     const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
         if (topk > 50) {
             return false; // 回退到 CPU 实现
@@ -3480,8 +2823,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaSelectExpertOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSelectExpertOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -3494,21 +2837,21 @@ namespace fastllm {
         index.Allocate(false);
         score.Allocate(false);
         
-        bool success = FastllmCudaSelectExpert(logits, gateBias, index, score, topk, needNorm, routeScale);
+        bool success = Q4CudaSelectExpert(logits, gateBias, index, score, topk, needNorm, routeScale);
         if (!success) {
-            ErrorInFastLLM("CudaSelectExpert failed, topk may be too large (> 50).\n");
+            Q4Error("CudaSelectExpert failed, topk may be too large (> 50).\n");
         }
     }
 
     void CudaFusedSelectExpertOp::Reshape(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
 
-        AssertInFastLLM(!logits.dims.empty(),
+        Q4Check(!logits.dims.empty(),
                         "FusedSelectExpert requires non-empty logits.\n");
         int experts = logits.dims.back();
         int tokens = logits.Count(0) / experts;
@@ -3519,8 +2862,8 @@ namespace fastllm {
     }
 
     bool CudaFusedSelectExpertOp::CanRun(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         auto logitsIt = datas.find("logits");
         auto indexIt = datas.find("index");
         auto scoreIt = datas.find("score");
@@ -3531,7 +2874,7 @@ namespace fastllm {
         }
         const Data &logits = *logitsIt->second;
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
-        bool sigmoid = opType == "FusedSigmoidSelectExpert";
+        bool sigmoid = opType == Op::FusedSigmoidSelectExpert;
         const bool validType =
             logits.dataType == DataType::FLOAT16 ||
             logits.dataType == DataType::BFLOAT16 ||
@@ -3545,7 +2888,7 @@ namespace fastllm {
             !sigmoid && !logits.dims.empty() &&
             logits.dims.back() == 512 && topk == 10 &&
             logits.dataType == DataType::FLOAT32;
-        if ((!sigmoid && opType != "FusedSoftmaxSelectExpert") ||
+        if ((!sigmoid && opType != Op::FusedSoftmaxSelectExpert) ||
             logits.Count(0) == 0 ||
             (!supported256 && !supportedQwen4)) {
             return false;
@@ -3567,8 +2910,8 @@ namespace fastllm {
     }
 
     void CudaFusedSelectExpertOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -3580,12 +2923,12 @@ namespace fastllm {
 
         index.Allocate(false);
         score.Allocate(false);
-        bool success = opType == "FusedSigmoidSelectExpert" ?
-            FastllmCudaFusedSigmoidSelectExpert(
+        bool success = opType == Op::FusedSigmoidSelectExpert ?
+            Q4CudaFusedSigmoidSelectExpert(
                 logits, gateBias, index, score, topk, needNorm, routeScale) :
-            FastllmCudaFusedSoftmaxSelectExpert(
+            Q4CudaFusedSoftmaxSelectExpert(
                 logits, gateBias, index, score, topk, needNorm, routeScale);
-        AssertInFastLLM(success,
+        Q4Check(success,
                         "CudaFusedSelectExpert received an unsupported input.\n");
     }
 
@@ -3606,11 +2949,11 @@ namespace fastllm {
             input.Resize(new_dims);
             return;
         }
-        FastllmCudaPermute(input, axis);
+        Q4CudaPermute(input, axis);
     }
 
-    void CudaPermuteSelfOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaPermuteSelfOp::Run(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &axisData = *(datas.find("axis")->second);
         std::vector <int> axis;
@@ -3618,62 +2961,16 @@ namespace fastllm {
             axis.push_back(((int32_t *) axisData.cpuData)[i]);
         }
 
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                                 input.dataType == DataType::FLOAT16 ||
                                 input.dataType == DataType::BFLOAT16,
                                 "Permute error: datatype should be float32, float16 or bfloat16.");
-        AssertInFastLLM(axis.size() == input.dims.size(), "Permute error: axis's size should be equal to data's shape's size.");
+        Q4Check(axis.size() == input.dims.size(), "Permute error: axis's size should be equal to data's shape's size.");
         DoCudaPermuteSelf(input, axis);
     }
 
-    void CudaRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 64;
-
-        FastllmCudaRotatePosition2D(data, positionIds, sinData, cosData, rotaryDim);
-    }
-
-    void CudaNearlyRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 64;
-        int positionStride = intParams.find("positionStride") != intParams.end() ? intParams.find("positionStride")->second : 1;
-
-        FastllmCudaNearlyRotatePosition2D(data, positionIds, sinData, cosData, rotaryDim, positionStride);
-    }
-
-    void CudaLlamaRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-
-        FastllmCudaLlamaRotatePosition2D(data, positionIds, sinData, cosData, rotaryDim);
-    }
-
-    void CudaLlamaRotatePosition2DPartOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &sinData = *(datas.find("sin")->second);
-        Data &cosData = *(datas.find("cos")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        int part = intParams.find("part") != intParams.end() ? intParams.find("part")->second : 128;
-
-        FastllmCudaLlamaRotatePosition2DPart(data, positionIds, sinData, cosData, rotaryDim, part);
-    }
-
-    void CudaRopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRopeEncodingOp::Run(Op opType, const q4core::DataDict &datas,
+                                     const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -3681,44 +2978,11 @@ namespace fastllm {
         float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
 
         const bool preciseFreq = intParams.count("preciseFreq") && intParams.at("preciseFreq");
-        FastllmCudaRopeEncoding(data, positionIds, rotaryDim, ropeTheta, ropeScale, preciseFreq);
+        Q4CudaRopeEncoding(data, positionIds, rotaryDim, ropeTheta, ropeScale, preciseFreq);
     }
 
-    void CudaLlama3RopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float factor = floatParams.find("factor") != floatParams.end() ? floatParams.find("factor")->second : 1.0f;
-        float originalMaxPosition = floatParams.find("originalMaxPosition") != floatParams.end() ? floatParams.find("originalMaxPosition")->second : 131072.0f;
-        float lowFreqFactor = floatParams.find("lowFreqFactor") != floatParams.end() ? floatParams.find("lowFreqFactor")->second : 1.0f;
-        float highFreqFactor = floatParams.find("highFreqFactor") != floatParams.end() ? floatParams.find("highFreqFactor")->second : 32.0f;
-
-        FastllmCudaLlama3RopeEncoding(data, positionIds, rotaryDim, ropeTheta, factor,
-                                      originalMaxPosition, lowFreqFactor, highFreqFactor);
-    }
-
-    void CudaYarnRopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float factor = floatParams.find("factor") != floatParams.end() ? floatParams.find("factor")->second : 1.0f;
-        float attentionFactor = floatParams.find("attentionFactor") != floatParams.end() ? floatParams.find("attentionFactor")->second : 1.0f;
-        float correctionLow = floatParams.find("correctionLow") != floatParams.end() ? floatParams.find("correctionLow")->second : 0.0f;
-        float correctionHigh = floatParams.find("correctionHigh") != floatParams.end() ? floatParams.find("correctionHigh")->second : 1.0f;
-
-        FastllmCudaYarnRopeEncoding(data, positionIds, rotaryDim, ropeTheta, factor,
-                                    attentionFactor, correctionLow, correctionHigh,
-                                    intParams.count("mrope") ? intParams.at("mrope") : 0,
-                                    intParams.count("sectionH") ? intParams.at("sectionH") : 0,
-                                    intParams.count("sectionW") ? intParams.at("sectionW") : 0);
-    }
-
-    void CudaQwen35InterleavedRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaInterleavedRopeOp::Run(Op opType, const q4core::DataDict &datas,
+                                          const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -3728,245 +2992,11 @@ namespace fastllm {
         float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
         float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
 
-        FastllmCudaQwen35InterleavedRope(data, positionIds, rotaryDim, sectionT, sectionH, sectionW, ropeTheta, ropeScale);
+        Q4CudaInterleavedRope(data, positionIds, rotaryDim, sectionT, sectionH, sectionW, ropeTheta, ropeScale);
     }
 
-    void CudaQKVRMSNormRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qkv = *(datas.find("qkv")->second);
-        Data &qNormWeight = *(datas.find("qNormWeight")->second);
-        Data &kNormWeight = *(datas.find("kNormWeight")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        int q_heads = intParams.find("q_heads")->second;
-        int k_heads = intParams.find("k_heads")->second;
-        int head_dim = intParams.find("head_dim")->second;
-        int rotateDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        float eps = floatParams.find("eps")->second;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
-
-        FastllmCudaQKVRMSNormRope(qkv, qNormWeight, kNormWeight, positionIds,
-                                   q_heads, k_heads, head_dim, rotateDim, eps, ropeTheta, ropeScale);
-    }
-
-    void CudaQKVRMSNormRopeSplitAppendPagedCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qkv = *(datas.find("qkv")->second);
-        Data &qNormWeight = *(datas.find("qNormWeight")->second);
-        Data &kNormWeight = *(datas.find("kNormWeight")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &qOutput = *(datas.find("qOutput")->second);
-        Data &pagedKCacheData = *(datas.find("pagedKCacheData")->second);
-        Data &pagedVCacheData = *(datas.find("pagedVCacheData")->second);
-        Data &insertIndexs = *(datas.find("insertIndexs")->second);
-        Data &insertPositions = *(datas.find("insertPositions")->second);
-        Data *lastPageLens = nullptr;
-        auto lastPageLensIt = datas.find("lastPageLens");
-        if (lastPageLensIt != datas.end()) {
-            lastPageLens = lastPageLensIt->second;
-        }
-
-        int q_heads = intParams.find("q_heads")->second;
-        int k_heads = intParams.find("k_heads")->second;
-        int head_dim = intParams.find("head_dim")->second;
-        int rotateDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        int pageLen = intParams.find("pageLen")->second;
-        int batch = intParams.find("batch")->second;
-        float eps = floatParams.find("eps")->second;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
-
-        int doQKNorm = intParams.find("doQKNorm") != intParams.end() ? intParams.find("doQKNorm")->second : 1;
-        int useLlama3 = intParams.find("useLlama3") != intParams.end() ? intParams.find("useLlama3")->second : 0;
-        float llama3Factor = floatParams.find("llama3Factor") != floatParams.end() ? floatParams.find("llama3Factor")->second : 1.0f;
-        float llama3OriginalMaxPosition = floatParams.find("llama3OriginalMaxPosition") != floatParams.end() ?
-            floatParams.find("llama3OriginalMaxPosition")->second : 131072.0f;
-        float llama3LowFreqFactor = floatParams.find("llama3LowFreqFactor") != floatParams.end() ?
-            floatParams.find("llama3LowFreqFactor")->second : 1.0f;
-        float llama3HighFreqFactor = floatParams.find("llama3HighFreqFactor") != floatParams.end() ?
-            floatParams.find("llama3HighFreqFactor")->second : 32.0f;
-        int useYarn = intParams.find("useYarn") != intParams.end() ? intParams.find("useYarn")->second : 0;
-        float yarnFactor = floatParams.find("yarnFactor") != floatParams.end() ?
-            floatParams.find("yarnFactor")->second : 1.0f;
-        float yarnAttentionFactor = floatParams.find("yarnAttentionFactor") != floatParams.end() ?
-            floatParams.find("yarnAttentionFactor")->second : 1.0f;
-        float yarnCorrectionLow = floatParams.find("yarnCorrectionLow") != floatParams.end() ?
-            floatParams.find("yarnCorrectionLow")->second : 0.0f;
-        float yarnCorrectionHigh = floatParams.find("yarnCorrectionHigh") != floatParams.end() ?
-            floatParams.find("yarnCorrectionHigh")->second : 1.0f;
-
-        AssertInFastLLM(batch > 0 && pageLen > 0,
-                        "CudaQKVRMSNormRopeSplitAppendPagedCacheOp: batch and pageLen must be positive.\n");
-        AssertInFastLLM(qkv.dims.size() == 3 && qkv.dims[0] * qkv.dims[1] == batch,
-                        "CudaQKVRMSNormRopeSplitAppendPagedCacheOp: qkv token count must match logical batch.\n");
-        AssertInFastLLM(pagedKCacheData.dims.size() == 4 && pagedVCacheData.dims.size() == 4,
-                        "CudaQKVRMSNormRopeSplitAppendPagedCacheOp: paged KV cache data should have 4 dimensions.\n");
-        AssertInFastLLM(pagedKCacheData.dims[0] == pagedVCacheData.dims[0] &&
-                        pagedKCacheData.dims[1] == pageLen &&
-                        pagedVCacheData.dims[1] == pageLen,
-                        "CudaQKVRMSNormRopeSplitAppendPagedCacheOp: paged KV cache shape mismatch.\n");
-        AssertInFastLLM(insertIndexs.dims.size() == 1 && insertIndexs.dims[0] == batch &&
-                        insertPositions.dims.size() == 1 && insertPositions.dims[0] == batch,
-                        "CudaQKVRMSNormRopeSplitAppendPagedCacheOp: insert meta length should match batch.\n");
-        int maxPages = pagedKCacheData.dims[0];
-        if ((int)insertIndexs.cpuIntDatas.size() >= batch &&
-            (int)insertPositions.cpuIntDatas.size() >= batch) {
-            for (int i = 0; i < batch; i++) {
-                AssertInFastLLM(insertIndexs.cpuIntDatas[i] >= 0 && insertIndexs.cpuIntDatas[i] < maxPages,
-                                "CudaQKVRMSNormRopeSplitAppendPagedCacheOp: insert page index out of range.\n");
-                AssertInFastLLM(insertPositions.cpuIntDatas[i] >= 0 && insertPositions.cpuIntDatas[i] < pageLen,
-                                "CudaQKVRMSNormRopeSplitAppendPagedCacheOp: insert page offset out of range.\n");
-            }
-        }
-
-        // 分配 qOutput 内存
-        qOutput.Allocate();
-
-        if (lastPageLens != nullptr) {
-            if (lastPageLens->isFake) {
-                lastPageLens->isFake = false;
-                lastPageLens->cudaData = nullptr;
-                lastPageLens->cpuData = nullptr;
-                lastPageLens->expansionSize = 0;
-                lastPageLens->expansionBytes = 0;
-            }
-            for (auto &it : lastPageLens->multiDeviceDatas) {
-                delete it.second;
-            }
-            lastPageLens->multiDeviceDatas.clear();
-            lastPageLens->multiDeviceData = false;
-            lastPageLens->ClearTensorParallelLayout();
-            lastPageLens->dataType = DataType::INT32;
-            lastPageLens->dataDevice = DataDevice::CUDA;
-            lastPageLens->dataDeviceIds = {FastllmCudaGetDevice()};
-            lastPageLens->Resize({batch});
-            lastPageLens->Allocate(false);
-        }
-
-        AssertInFastLLM(FastllmCudaQKVRMSNormRopeSplitAppendPagedCache(
-            qkv, qNormWeight, kNormWeight, positionIds,
-            qOutput,
-            (uint8_t*)pagedKCacheData.cudaData, (uint8_t*)pagedVCacheData.cudaData,
-            (int32_t*)insertIndexs.cudaData, (int32_t*)insertPositions.cudaData,
-            lastPageLens != nullptr ? (int32_t*)lastPageLens->cudaData : nullptr,
-            q_heads, k_heads, head_dim, rotateDim, eps, ropeTheta, ropeScale,
-            pageLen, maxPages, pagedKCacheData.dataType, batch, doQKNorm,
-            useLlama3, llama3Factor, llama3OriginalMaxPosition,
-            llama3LowFreqFactor, llama3HighFreqFactor,
-            useYarn, yarnFactor, yarnAttentionFactor,
-            yarnCorrectionLow, yarnCorrectionHigh),
-            "CudaQKVRMSNormRopeSplitAppendPagedCacheOp: CUDA fused append failed.\n");
-    }
-
-    void CudaQwen35QGateKVRMSNormRopeSplitAppendPagedCacheOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qgatekv = *(datas.find("qgatekv")->second);
-        Data &qNormWeight = *(datas.find("qNormWeight")->second);
-        Data &kNormWeight = *(datas.find("kNormWeight")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-        Data &qOutput = *(datas.find("qOutput")->second);
-        Data &gateOutput = *(datas.find("gateOutput")->second);
-        Data &pagedKCacheData = *(datas.find("pagedKCacheData")->second);
-        Data &pagedVCacheData = *(datas.find("pagedVCacheData")->second);
-        Data &insertIndexs = *(datas.find("insertIndexs")->second);
-        Data &insertPositions = *(datas.find("insertPositions")->second);
-        Data *lastPageLens = nullptr;
-        auto lastPageLensIt = datas.find("lastPageLens");
-        if (lastPageLensIt != datas.end()) {
-            lastPageLens = lastPageLensIt->second;
-        }
-
-        int qHeads = intParams.find("q_heads")->second;
-        int kHeads = intParams.find("k_heads")->second;
-        int headDim = intParams.find("head_dim")->second;
-        int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
-        int sectionT = intParams.find("sectionT") != intParams.end() ? intParams.find("sectionT")->second : 0;
-        int sectionH = intParams.find("sectionH") != intParams.end() ? intParams.find("sectionH")->second : 0;
-        int sectionW = intParams.find("sectionW") != intParams.end() ? intParams.find("sectionW")->second : 0;
-        int pageLen = intParams.find("pageLen")->second;
-        int batch = intParams.find("batch")->second;
-        int doQKNorm = intParams.find("doQKNorm") != intParams.end() ? intParams.find("doQKNorm")->second : 1;
-        float eps = floatParams.find("eps")->second;
-        float ropeTheta = floatParams.find("ropeTheta") != floatParams.end() ? floatParams.find("ropeTheta")->second : 10000.0f;
-        float ropeScale = floatParams.find("ropeScale") != floatParams.end() ? floatParams.find("ropeScale")->second : 1.0f;
-
-        qOutput.Allocate();
-        gateOutput.Allocate();
-
-        if (lastPageLens != nullptr) {
-            if (lastPageLens->isFake) {
-                lastPageLens->isFake = false;
-                lastPageLens->cudaData = nullptr;
-                lastPageLens->cpuData = nullptr;
-                lastPageLens->expansionSize = 0;
-                lastPageLens->expansionBytes = 0;
-            }
-            for (auto &it : lastPageLens->multiDeviceDatas) {
-                delete it.second;
-            }
-            lastPageLens->multiDeviceDatas.clear();
-            lastPageLens->multiDeviceData = false;
-            lastPageLens->ClearTensorParallelLayout();
-            lastPageLens->dataType = DataType::INT32;
-            lastPageLens->dataDevice = DataDevice::CUDA;
-            lastPageLens->dataDeviceIds = {FastllmCudaGetDevice()};
-            lastPageLens->Resize({batch});
-            lastPageLens->Allocate(false);
-        }
-
-        FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
-            qgatekv, qNormWeight, kNormWeight, positionIds,
-            qOutput, gateOutput,
-            (uint8_t*)pagedKCacheData.cudaData, (uint8_t*)pagedVCacheData.cudaData,
-            (int32_t*)insertIndexs.cudaData, (int32_t*)insertPositions.cudaData,
-            lastPageLens != nullptr ? (int32_t*)lastPageLens->cudaData : nullptr,
-            qHeads, kHeads, headDim, rotaryDim,
-            sectionT, sectionH, sectionW,
-            eps, ropeTheta, ropeScale, pageLen,
-            pagedKCacheData.dataType, batch, doQKNorm,
-            intParams.count("useYarn") ? intParams.at("useYarn") : 0,
-            floatParams.count("yarnFactor") ? floatParams.at("yarnFactor") : 1,
-            floatParams.count("yarnAttentionFactor") ? floatParams.at("yarnAttentionFactor") : 1,
-            floatParams.count("yarnCorrectionLow") ? floatParams.at("yarnCorrectionLow") : 0,
-            floatParams.count("yarnCorrectionHigh") ? floatParams.at("yarnCorrectionHigh") : 1);
-    }
-
-    void CudaRepeatPenaltyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &penalty = *(datas.find("penalty")->second);
-        Data &penaltyScale = *(datas.find("penaltyScale")->second);
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 && penalty.dataType == DataType::FLOAT32 && penaltyScale.dataType == DataType::FLOAT32,
-                        "Repeat Penalty error: Data's type should be float32.\n");
-        FastllmCudaRepeatPenalty(input, penalty, penaltyScale);
-    }
-
-    void CudaApplyLognAttnOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &lognAttn = *(datas.find("lognAttn")->second);
-        Data &positionIds = *(datas.find("positionIds")->second);
-
-        FastllmCudaApplyLognAttn(input, lognAttn, positionIds);
-    }
-
-    void CudaRecurrentGatedDeltaRuleOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &q = *(datas.find("q")->second);
-        Data &k = *(datas.find("k")->second);
-        Data &v = *(datas.find("v")->second);
-        Data &g = *(datas.find("g")->second);
-        Data &b = *(datas.find("b")->second);
-        Data &last_recurrent_state = *(datas.find("last_recurrent_state")->second);
-        Data &core_attn_out = *(datas.find("core_attn_out")->second);
-        float qScale = floatParams.find("qScale") != floatParams.end() ? floatParams.find("qScale")->second : 1.0f;
-        core_attn_out.Allocate();
-        FastllmRecurrentGatedDeltaRule(q, k, v, g, b, last_recurrent_state, core_attn_out, qScale);
-    }
-
-    void CudaChunkGatedDeltaRulePrefillOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaChunkGatedDeltaRulePrefillOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -3982,29 +3012,29 @@ namespace fastllm {
             intParams.find("fuse_decay_mask") != intParams.end() &&
             intParams.find("fuse_decay_mask")->second != 0;
         if (decayMask != nullptr && fuseDecayMask) {
-            AssertInFastLLM(
-                FastllmCudaMulToCausalMask(
+            Q4Check(
+                Q4CudaMulToCausalMask(
                     attn, *decayMask, 1.0f, 1, 0.0f),
                 "CUDA chunk GDN prefill failed to apply decay mask "
                 "before native fallback.\n");
         }
-        FastllmChunkGatedDeltaRulePrefill(q, k, v, g, attn, k_cumdecay, last_recurrent_state, core_attn_out);
+        Q4ChunkGatedDeltaRulePrefill(q, k, v, g, attn, k_cumdecay, last_recurrent_state, core_attn_out);
     }
 
-    void CudaCausalMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCausalMaskOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int base = intParams.find("base") != intParams.end() ? intParams.find("base")->second : 0;
         float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
-        FastllmCudaCausalMask(input, base, maskValue);
+        Q4CudaCausalMask(input, base, maskValue);
     }
 
-    void CudaMakeDecayMaskOp::Reshape(const std::string &opType, const DataDict &datas,
+    void CudaMakeDecayMaskOp::Reshape(Op opType, const DataDict &datas,
                                      const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &output = *datas.find("output")->second;
         // CUDA supports BF16; the inherited CPU reshape only permits FP32/FP16.
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                        input.dataType == DataType::FLOAT16 || input.dataType == DataType::BFLOAT16,
                        "CudaMakeDecayMaskOp input must be float32, float16 or bfloat16.\n");
         std::vector<int> dims = input.dims;
@@ -4013,143 +3043,18 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaMakeDecayMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMakeDecayMaskOp::Run(Op opType, const q4core::DataDict &datas,
+                                 const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         AllocateCudaOverwrite(output, input.Count(0) * input.dims.back());
-        FastllmCudaMakeDecayMask(input, output);
-    }
-
-    void CudaMergeMLA::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qNope = *(datas.find("qNope")->second);
-        Data &output = *(datas.find("output")->second);
-        // int b = qNope.dims[0], s = q_nope.dims[1], h = q_nope.dims[2], d = q_nope.dims[3], c = qNope.dims.back();
-        output.dataType = qNope.dataType;
-        output.Resize(qNope.dims);
-    }
-
-    void CudaMergeMLA::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qNope = *(datas.find("qNope")->second);
-        Data &qPe = *(datas.find("qPe")->second);
-        Data &kvCache = *(datas.find("kvCache")->second);
-        Data &peCache = *(datas.find("peCache")->second);
-        Data &mask = *(datas.find("mask")->second);
-        Data &output = *(datas.find("output")->second);
-        float softmaxScale = floatParams.find("softmaxScale") != floatParams.end() ? floatParams.find("softmaxScale")->second : 1.0f;        
-        int b = qPe.dims[0], s = qPe.dims[1], h = qPe.dims[2], c = qNope.dims.back(), t = kvCache.dims[1], r = qPe.dims[3];
-        output.Allocate();
-
-        // qNope: {b * s, h, c}
-        // qPe: {b, s, h, r}
-        // kvCache : {1, t, r}
-        // peCache : {1, t, c}
-        // output : {b * s, h, c}
-
-        Data score0, score1;
-        if (b == 1 && s == 1 && mask.dims.size() == 0) {
-            FastllmCudaMLA(qNope, qPe, kvCache, peCache, score0, output, softmaxScale);
-        } else {
-            if ((double)b * s * h * t * 2 * 4 > 1e9) {
-                int parth = 1;
-                Data qNopePart, qPePart;
-                std::vector <Data> outputParts;
-                std::vector <Data*> outputPartPointers;
-                outputParts.resize((h - 1) / parth + 1);
-                for (int i = 0; i < outputParts.size(); i++) {
-                    outputPartPointers.push_back(&outputParts[i]);
-                }
-                for (int sth = 0; sth < h; sth += parth) {
-                    int idx = sth / parth;
-                    int curh = std::min(parth, h - sth);
-                    Split(qNope, 1, sth, sth + curh, qNopePart);
-                    Split(qPe, 2, sth, sth + curh, qPePart);
-                    qNopePart.Reshape({b, s * curh, c});
-                    MatMulTransB(qNopePart, peCache, score0);
-                    score0.Reshape({b, s, curh, t});
-                    qPePart.Reshape({b, s * curh, r});
-                    MatMulTransB(qPePart, kvCache, score1);
-                    score1.Reshape({b, s, curh, t});
-                    AddTo(score1, score0);
-                    Mul(score1, softmaxScale, score0);
-                    if (mask.dims.size() > 0) {
-                        score0.Reshape({b * s, curh, t});
-                        ToDataType(mask, qNope.dataType);
-                        AttentionMask(score0, mask, -10000);
-                    }
-
-                    Softmax(score0, score0, -1);
-                    score0.Reshape({b, s * curh, t});
-                    MatMul(score0, peCache, outputParts[idx]);
-                    outputParts[idx].Reshape({b, s, curh, c});
-                }
-                CatBatch(outputPartPointers, 2, output);
-                output.Reshape({b * s, h, c});
-            } else {
-                qNope.Reshape({b, s * h, c});
-                MatMulTransB(qNope, peCache, score0);
-                score0.Reshape({b, s, h, t});
-
-                qPe.Reshape({qPe.dims[0], -1, qPe.dims[3]});
-                MatMulTransB(qPe, kvCache, score1);
-                score1.Reshape({b, s, h, t});
-                AddTo(score1, score0);
-                Mul(score1, softmaxScale, score0);
-
-                if (mask.dims.size() > 0) {
-                    score0.Reshape({b * s, h, t});
-                    ToDataType(mask, qNope.dataType);
-                    AttentionMask(score0, mask, -10000);
-                }
-
-                Softmax(score0, score0, -1);
-                score0.Reshape({b, s * h, t});
-                MatMul(score0, peCache, output);
-            }
-        }
-    }
-
-    void CudaMergeMLAPaged::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qNope = *(datas.find("qNope")->second);
-        Data &output = *(datas.find("output")->second);
-        output.dataType = qNope.dataType;
-        output.Resize(qNope.dims);
-    }
-
-    void CudaMergeMLAPaged::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &qNope = *(datas.find("qNope")->second);
-        Data &qPe = *(datas.find("qPe")->second);
-        Data &kvCachePaged = *(datas.find("kvCachePaged")->second);
-        Data &peCachePaged = *(datas.find("peCachePaged")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate();
-
-        float softmaxScale = floatParams.find("softmaxScale") != floatParams.end() ? floatParams.find("softmaxScale")->second : 1.0f;
-        int kvLen = intParams.find("kvLen") != intParams.end() ?
-            intParams.find("kvLen")->second : -1;
-
-        AssertInFastLLM(kvCachePaged.isPagedKVCache && peCachePaged.isPagedKVCache,
-            "CudaMergeMLAPaged: kvCachePaged and peCachePaged must be paged KV cache (isPagedKVCache=true).\n");
-        if (qNope.dataType != DataType::FLOAT16 &&
-            qNope.dataType != DataType::BFLOAT16) {
-            printf("CudaMergeMLAPaged: qNope must be FLOAT16 or BFLOAT16.\n");
-            return;
-        }
-
-        bool ok = FastllmCudaMLAPaged(
-            qNope, qPe, kvCachePaged, peCachePaged,
-            output, softmaxScale, kvLen);
-        AssertInFastLLM(ok, "CudaMergeMLAPaged: FastllmCudaMLAPaged failed.\n");
+        Q4CudaMakeDecayMask(input, output);
     }
 
     // 将 output.cpuData 中的值拷入 GPU，按数据类型加到 output.cudaData 中，然后将结果拷回 CPU
     void ReduceSumFromCPU(Data &output) {
         int len = output.Count(0);
-        FastllmCudaAddHostToDevice(output.cudaData, output.cpuData, len, output.dataType);
+        Q4CudaAddHostToDevice(output.cudaData, output.cpuData, len, output.dataType);
     }
 
     static inline void ApplyCudaMoeGate(Data &input, Data &output, MoeGateType gateType, bool isCrossSwiglu = false, float swigluLimit = 0.0f) {
@@ -4159,14 +3064,14 @@ namespace fastllm {
             return;
         }
         if (swigluLimit > 0.0f) {
-            AssertInFastLLM(!isCrossSwiglu && FastllmCudaSwigluClamped(input, swigluLimit, output),
+            Q4Check(!isCrossSwiglu && Q4CudaSwigluClamped(input, swigluLimit, output),
                            "CUDA clamped SwiGLU failed.");
             return;
         }
         DoCudaSwigluReshape(input, output);
         if (isCrossSwiglu) {
             output.Allocate();
-            FastllmCudaCrossSwiglu(input, output);
+            Q4CudaCrossSwiglu(input, output);
         } else {
             DoCudaSwiglu(input, output);
         }
@@ -4174,9 +3079,6 @@ namespace fastllm {
 
     struct CudaMergeMoeFromCpuWorkspace {
         std::mutex mutex;
-#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
-        Data mxfp4Scratch;
-#endif
         Data ggufGate;
         Data ggufWorkspace;
         Data tempInput;
@@ -4219,7 +3121,7 @@ namespace fastllm {
         MoeGateType gateType, bool deepSeekV4Mode, float swigluLimit,
         int activationQuantBlock, bool quantizeSharedExpert, bool cacheAdmission) {
         const bool deepSeekV41Mode = deepSeekV4Mode && activationQuantBlock == 32;
-        int curDeviceId = FastllmCudaGetDevice();
+        int curDeviceId = Q4CudaGetDevice();
         CudaMergeMoeFromCpuWorkspace &workspace =
             GetCudaMergeMoeFromCpuWorkspace(curDeviceId);
         std::lock_guard<std::mutex> workspaceGuard(workspace.mutex);
@@ -4237,20 +3139,17 @@ namespace fastllm {
                     ReleasePrefillTemporary(*data);
                 ReleasePrefillTemporary(work.ggufGate);
                 ReleasePrefillTemporary(work.ggufWorkspace);
-#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
-                ReleasePrefillTemporary(work.mxfp4Scratch);
-#endif
             }
         } releaseWorkspace {workspace,
             input.dims[0] >= 32 &&
-            FastllmCudaMoeCacheIsQwen38(weights, 4) &&
-            std::getenv("FASTLLM_QWEN38_PREFILL_REUSE") &&
-            std::string(std::getenv("FASTLLM_QWEN38_PREFILL_REUSE")) == "1" &&
-            !FastllmCudaGraphIsCapturingFast()
+            Q4CudaMoeCacheIsQwen38(weights, 4) &&
+            ::q4core::Environment("FASTQ4_QWEN38_PREFILL_REUSE") &&
+            std::string(::q4core::Environment("FASTQ4_QWEN38_PREFILL_REUSE")) == "1" &&
+            !Q4CudaGraphIsCapturingFast()
         };
         // Decode and graph replay never borrow prefill storage.
-        auto prefillWorkspace = input.dims[0] > 32 && !FastllmCudaGraphIsCapturingFast()
-            ? FastllmCudaGetMoeWorkspace(weights[2]) : nullptr;
+        auto prefillWorkspace = input.dims[0] > 32 && !Q4CudaGraphIsCapturingFast()
+            ? Q4CudaGetMoeWorkspace(weights[2]) : nullptr;
         if (prefillWorkspace) {
             releaseWorkspace.enabled = true;
             for (Data *data : {&workspace.tempInput, &workspace.tempMiddle,
@@ -4272,16 +3171,16 @@ namespace fastllm {
         if (output.cudaData != nullptr) {
             int outputPtrDevice = GetPointerDeviceId(output.cudaData);
             if (outputPtrDevice >= 0 && outputPtrDevice != curDeviceId) {
-                FastllmCudaSetDevice(outputPtrDevice);
-                FastllmCudaFree(output.cudaData);
-                FastllmCudaSetDevice(curDeviceId);
-                output.cudaData = FastllmCudaMalloc(output.expansionBytes);
+                Q4CudaSetDevice(outputPtrDevice);
+                Q4CudaFree(output.cudaData);
+                Q4CudaSetDevice(curDeviceId);
+                output.cudaData = Q4CudaMalloc(output.expansionBytes);
             }
         }
         if (setZero) {
             output.Allocate();
             output.ToCudaTemporary({}, false);
-            FastllmCudaMemset0(output.cudaData, output.GetBytes());
+            Q4CudaMemset0(output.cudaData, output.GetBytes());
         } else {
             output.ToCudaTemporary({}, true);
         }
@@ -4309,7 +3208,7 @@ namespace fastllm {
         // model math together before allocating or launching grouped MMQ.
         if (setZero && gateType == MoeGateSwiglu &&
             output.dataType == input.dataType && output.dims == input.dims &&
-            FastllmCudaMergeMOEGGUFHost(input, workspace.ggufGate,
+            Q4CudaMergeMOEGGUFHost(input, workspace.ggufGate,
                 workspace.ggufWorkspace, output, weights, m, indexData,
                 scoreData, topk, experts, isCrossSwiglu, deepSeekV4Mode,
                 swigluLimit, activationQuantBlock)) {
@@ -4330,7 +3229,7 @@ namespace fastllm {
 
         // Cache transport is shared across model families. Numerical semantics
         // remain in the existing projection/activation/reduction code below.
-        FastllmCudaMoePrefillCache prefillCache;
+        Q4CudaMoePrefillCache prefillCache;
         // Native GGUF records belong to the scored model path. Ordinary
         // projections (including speed probes) may restore a different layout
         // and must retain their temporary storage instead of aliasing the cache.
@@ -4411,7 +3310,7 @@ namespace fastllm {
                 accurateWorkspaceBatch = std::max(
                     accurateWorkspaceBatch, (int)expertTasks[i].size());
             }
-            AssertInFastLLM(
+            Q4Check(
                 accurateWorkspaceExpert >= 0 && accurateWorkspaceBatch > 0,
                 "CUDA NUMA MoE has no valid FP8 expert workspace.");
         }
@@ -4427,19 +3326,19 @@ namespace fastllm {
             }
         }
 
-        int *cudaIndex = (int*)FastllmCudaMalloc(indexVec.size() * sizeof(int));
-        float *cudaScales = (float*)FastllmCudaMalloc(scales.size() * sizeof(float));
+        int *cudaIndex = (int*)Q4CudaMalloc(indexVec.size() * sizeof(int));
+        float *cudaScales = (float*)Q4CudaMalloc(scales.size() * sizeof(float));
         float *cudaUnitScales = nullptr;
-        FastllmCudaCopyFromHostToDevice(cudaIndex, indexVec.data(), indexVec.size() * sizeof(int));
-        FastllmCudaCopyFromHostToDevice(cudaScales, scales.data(), scales.size() * sizeof(float));
+        Q4CudaCopyFromHostToDevice(cudaIndex, indexVec.data(), indexVec.size() * sizeof(int));
+        Q4CudaCopyFromHostToDevice(cudaScales, scales.data(), scales.size() * sizeof(float));
         if (deepSeekV4Mode) {
-            AssertInFastLLM(
+            Q4Check(
                 isCrossSwiglu && gateType == MoeGateSwiglu,
                 "DeepSeek-V4 CUDA NUMA MoE requires cross-SwiGLU weights.");
             std::vector<float> unitScales(scales.size(), 1.0f);
-            cudaUnitScales = (float*)FastllmCudaMalloc(
+            cudaUnitScales = (float*)Q4CudaMalloc(
                 unitScales.size() * sizeof(float));
-            FastllmCudaCopyFromHostToDevice(
+            Q4CudaCopyFromHostToDevice(
                 cudaUnitScales, unitScales.data(),
                 unitScales.size() * sizeof(float));
         }
@@ -4488,7 +3387,7 @@ namespace fastllm {
             floatOutput.ToDevice(
                 output.dataDevice, std::vector<int>{curDeviceId}, false);
             floatOutput.Allocate();
-            FastllmCudaMemset0(
+            Q4CudaMemset0(
                 floatOutput.cudaData, floatOutput.GetBytes());
         } else {
             tempMiddle.Resize({input.dims[0], weights[2]->dims[0]});
@@ -4512,7 +3411,7 @@ namespace fastllm {
         }
 
         if (deepSeekV41Mode) {
-            AssertInFastLLM(input.dataType == DataType::BFLOAT16 &&
+            Q4Check(input.dataType == DataType::BFLOAT16 &&
                             (output.dataType == DataType::BFLOAT16 || output.dataType == DataType::FLOAT32),
                             "V4.1 NUMA GPU prefill requires BF16 input and BF16/FP32 output.");
             tempFloatOutput.dataType = DataType::FLOAT32;
@@ -4523,10 +3422,10 @@ namespace fastllm {
             floatOutput.Resize(output.dims);
             floatOutput.ToDevice(DataDevice::CUDA, {curDeviceId}, false);
             floatOutput.Allocate(false);
-            if (setZero) FastllmCudaMemset0(floatOutput.cudaData, floatOutput.GetBytes());
+            if (setZero) Q4CudaMemset0(floatOutput.cudaData, floatOutput.GetBytes());
             else if (output.dataType == DataType::FLOAT32)
-                FastllmCudaCopyFromDeviceToDevice(floatOutput.cudaData, output.cudaData, output.GetBytes());
-            else FastllmBF16ToFloat(output.cudaData, floatOutput.cudaData, output.Count(0));
+                Q4CudaCopyFromDeviceToDevice(floatOutput.cudaData, output.cudaData, output.GetBytes());
+            else Q4BF16ToFloat(output.cudaData, floatOutput.cudaData, output.Count(0));
         }
 
         // Temporary uploads preserve host storage; disk-cache residents have
@@ -4541,8 +3440,8 @@ namespace fastllm {
             Data *weight = weights[slot];
             if (weight->cpuData || !weight->numasData.empty()) weight->FreeCudaTemporary({}, false);
         };
-        void *copyStream = FastllmCudaStreamCreate(true);
-        void *computeDoneEvent = FastllmCudaEventCreate();
+        void *copyStream = Q4CudaStreamCreate(true);
+        void *computeDoneEvent = Q4CudaEventCreate();
         int curExpert = findNextValidExpert(-1);
 
         if (curExpert >= 0) {
@@ -4561,7 +3460,7 @@ namespace fastllm {
 
             int i = curExpert;
             tempInput.Resize({(int)expertTasks[i].size(), tempInput.dims[1]});
-            FastllmCudaPickInput (
+            Q4CudaPickInput (
                 (uint8_t*)input.cudaData, 
                 (uint8_t*)tempInput.cudaData, 
                 expertTasks[i].size(), 
@@ -4576,8 +3475,8 @@ namespace fastllm {
                 int outputDim = weights[i * 2 + 1]->dims[0];
 
                 tempFloatMiddle.Resize({expertBatch, gateUp});
-                AssertInFastLLM(
-                    FastllmCudaBFloat16MatMulFP8E4M3Block128ToFloat(
+                Q4Check(
+                    Q4CudaBFloat16MatMulFP8E4M3Block128ToFloat(
                         tempInput, *weights[i * 2], *GetEmptyData(),
                         tempFloatMiddle, expertBatch, hidden, gateUp),
                     "CUDA NUMA MoE failed its FP32 gate/up projection.");
@@ -4588,13 +3487,13 @@ namespace fastllm {
                 // The down projection consumes BF16 activations on the CPU
                 // reference path, so keep this single precision boundary.
                 tempSwiglu.Resize({expertBatch, inter});
-                FastllmFloatToBF16(
+                Q4FloatToBF16(
                     tempFloatSwiglu.cudaData, tempSwiglu.cudaData,
                     tempFloatSwiglu.Count(0));
 
                 tempFloatOutput.Resize({expertBatch, outputDim});
-                AssertInFastLLM(
-                    FastllmCudaBFloat16MatMulFP8E4M3Block128ToFloat(
+                Q4Check(
+                    Q4CudaBFloat16MatMulFP8E4M3Block128ToFloat(
                         tempSwiglu, *weights[i * 2 + 1],
                         *GetEmptyData(), tempFloatOutput,
                         expertBatch, inter, outputDim),
@@ -4603,11 +3502,6 @@ namespace fastllm {
                 DoCudaLinearReshape(
                     tempInput, *weights[i * 2], tempMiddle);
                 bool nativeGate = false;
-#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
-                if (deepSeekV41Mode && i != 0)
-                    nativeGate = FastllmCudaV41Mxfp4Linear(tempInput, *weights[i * 2],
-                        tempMiddle, workspace.mxfp4Scratch);
-#endif
                 if (!nativeGate) DoCudaLinear(tempInput, *weights[i * 2], *GetEmptyData(), tempMiddle);
 
                 {
@@ -4618,28 +3512,23 @@ namespace fastllm {
                 DoCudaLinearReshape(
                     tempSwiglu, *weights[i * 2 + 1], tempOutput);
                 bool nativeDown = false;
-#ifdef FASTLLM_ENABLE_DSV41_MXFP4_SM120
-                if (deepSeekV41Mode && i != 0)
-                    nativeDown = FastllmCudaV41Mxfp4Linear(tempSwiglu, *weights[i * 2 + 1],
-                        tempOutput, workspace.mxfp4Scratch);
-#endif
                 if (!nativeDown) DoCudaLinear(tempSwiglu, *weights[i * 2 + 1], *GetEmptyData(), tempOutput);
             }
 
             if (deepSeekV41Mode) {
                 tempFloatOutput.Resize(tempOutput.dims);
-                FastllmBF16ToFloat(tempOutput.cudaData, tempFloatOutput.cudaData, tempOutput.Count(0));
-                FastllmCudaPickOutputFloat((float*)tempFloatOutput.cudaData, (float*)floatOutput.cudaData,
+                Q4BF16ToFloat(tempOutput.cudaData, tempFloatOutput.cudaData, tempOutput.Count(0));
+                Q4CudaPickOutputFloat((float*)tempFloatOutput.cudaData, (float*)floatOutput.cudaData,
                     expertTasks[i].size(), output.dims[1], cudaIndex + startIdx[i], cudaUnitScales + startIdx[i]);
             } else if (accurateFp8Moe) {
-                FastllmCudaPickOutputFloat(
+                Q4CudaPickOutputFloat(
                     (float*)tempFloatOutput.cudaData,
                     (float*)floatOutput.cudaData,
                     expertTasks[i].size(), output.dims[1],
                     cudaIndex + startIdx[i],
                     cudaScales + startIdx[i]);
             } else {
-                FastllmCudaPickOutput (
+                Q4CudaPickOutput (
                     (uint8_t*)tempOutput.cudaData,
                     (uint8_t*)output.cudaData,
                     expertTasks[i].size(),
@@ -4652,11 +3541,11 @@ namespace fastllm {
             }
 
             if (cachedPrefill) prefillCache.Store(i - 1);
-            FastllmCudaEventRecord(computeDoneEvent);
-            FastllmCudaStreamWaitEvent(copyStream, computeDoneEvent);
+            Q4CudaEventRecord(computeDoneEvent);
+            Q4CudaStreamWaitEvent(copyStream, computeDoneEvent);
 
             if (nextExpert >= 0) {
-                FastllmCudaStreamSynchronize(copyStream);
+                Q4CudaStreamSynchronize(copyStream);
             }
 
             if (prevExpert >= 0) {
@@ -4669,263 +3558,26 @@ namespace fastllm {
         }
 
         if (prevExpert >= 0) {
-            FastllmCudaEventSynchronize(computeDoneEvent);
+            Q4CudaEventSynchronize(computeDoneEvent);
             releaseWeight(prevExpert * 2);
             releaseWeight(prevExpert * 2 + 1);
         }
         if (cachedPrefill) prefillCache.Finish();
         if (accurateFp8Moe || deepSeekV41Mode) {
             if (output.dataType == DataType::FLOAT32)
-                FastllmCudaCopyFromDeviceToDevice(output.cudaData, floatOutput.cudaData, output.GetBytes());
-            else FastllmFloatToBF16(floatOutput.cudaData, output.cudaData, output.Count(0));
+                Q4CudaCopyFromDeviceToDevice(output.cudaData, floatOutput.cudaData, output.GetBytes());
+            else Q4FloatToBF16(floatOutput.cudaData, output.cudaData, output.Count(0));
         }
-        FastllmCudaEventDestroy(computeDoneEvent);
-        FastllmCudaStreamDestroy(copyStream);
+        Q4CudaEventDestroy(computeDoneEvent);
+        Q4CudaStreamDestroy(copyStream);
 
-        FastllmCudaFree(cudaIndex);
-        FastllmCudaFree(cudaScales);
+        Q4CudaFree(cudaIndex);
+        Q4CudaFree(cudaScales);
         if (cudaUnitScales != nullptr) {
-            FastllmCudaFree(cudaUnitScales);
+            Q4CudaFree(cudaUnitScales);
         }
 
         input.FreeCudaTemporary({}, false);
-    }
-
-    void DoCudaKimiK3RoutedExpertsFromCPU(
-            Data &input, Data &output,
-            const int32_t *indexData, const float *scoreData, int topk,
-            Data **w1s, Data **w2s, Data **w3s, int expertCount,
-            float beta, float linearBeta, bool setZero,
-            const std::unordered_set<int> &experts) {
-        AssertInFastLLM(
-            input.dataType == DataType::BFLOAT16 &&
-            input.dataDevice == DataDevice::CUDA &&
-            input.cudaData != nullptr && input.dims.size() == 2 &&
-            output.dataType == DataType::BFLOAT16 &&
-            indexData != nullptr && scoreData != nullptr && topk > 0,
-            "CUDA KimiK3 routed-expert input is invalid.");
-
-        const int gpuId = FastllmCudaGetDevice();
-        output.ToDevice(DataDevice::CUDA, std::vector<int>{gpuId}, false);
-        output.Allocate(false);
-        if (setZero) {
-            FastllmCudaMemset0(output.cudaData, output.GetBytes());
-        }
-
-        const int tokens = input.dims[0];
-        std::vector<std::vector<std::pair<int, float>>> expertTasks(
-            expertCount);
-        for (int token = 0; token < tokens; token++) {
-            for (int slot = 0; slot < topk; slot++) {
-                const int expert = indexData[(size_t)token * topk + slot];
-                if (experts.find(expert) != experts.end()) {
-                    expertTasks[expert].emplace_back(
-                        token, scoreData[(size_t)token * topk + slot]);
-                }
-            }
-        }
-
-        std::vector<int> hostIndices;
-        std::vector<float> hostScales;
-        std::vector<int> expertOffsets(expertCount, -1);
-        int maxExpertRows = 0;
-        for (int expert = 0; expert < expertCount; expert++) {
-            if (expertTasks[expert].empty()) {
-                continue;
-            }
-            maxExpertRows = std::max(
-                maxExpertRows, (int)expertTasks[expert].size());
-            expertOffsets[expert] = (int)hostIndices.size();
-            for (const auto &task : expertTasks[expert]) {
-                hostIndices.push_back(task.first);
-                hostScales.push_back(task.second);
-            }
-        }
-        if (hostIndices.empty()) {
-            return;
-        }
-        constexpr int maxCudaExpertBatchRows = 1024;
-        const int cudaBufferRows = std::min(
-            maxExpertRows, maxCudaExpertBatchRows);
-
-        int *cudaIndices = (int*)FastllmCudaMalloc(
-            hostIndices.size() * sizeof(int));
-        float *cudaScales = (float*)FastllmCudaMalloc(
-            hostScales.size() * sizeof(float));
-        FastllmCudaCopyFromHostToDevice(
-            cudaIndices, hostIndices.data(),
-            hostIndices.size() * sizeof(int));
-        FastllmCudaCopyFromHostToDevice(
-            cudaScales, hostScales.data(),
-            hostScales.size() * sizeof(float));
-
-        const int inputDimension = input.dims[1];
-        const int intermediateDimension = w1s[0]->dims[0];
-        const int outputDimension = output.dims[1];
-        // These buffers are only live while routed experts are executing.
-        // Keeping them static pins roughly one micro-batch of input, three
-        // intermediate tensors and one output tensor across the rest of the
-        // decoder layer.  Large Kimi prefill chunks need that headroom for
-        // full hidden-state rows, and the allocator can reuse local buffers
-        // from its pool on the next routed-expert call.
-        Data tempInput, tempGate, tempUp, tempActivated, tempOutput;
-        auto prepareBuffer = [gpuId](
-                Data &buffer, DataType dataType,
-                const std::vector<int> &dims) {
-            buffer.dataType = dataType;
-            buffer.Resize(dims);
-            buffer.ToDevice(
-                DataDevice::CUDA, std::vector<int>{gpuId}, false);
-            buffer.Allocate(false);
-        };
-        prepareBuffer(
-            tempInput, input.dataType,
-            {cudaBufferRows, inputDimension});
-        prepareBuffer(
-            tempGate, input.dataType,
-            {cudaBufferRows, intermediateDimension});
-        prepareBuffer(
-            tempUp, input.dataType,
-            {cudaBufferRows, intermediateDimension});
-        prepareBuffer(
-            tempActivated, input.dataType,
-            {cudaBufferRows, intermediateDimension});
-        prepareBuffer(
-            tempOutput, input.dataType,
-            {cudaBufferRows, outputDimension});
-
-        auto isValidExpert = [&](int expert) {
-            return expert >= 0 && expert < expertCount &&
-                   !expertTasks[expert].empty() &&
-                   experts.find(expert) != experts.end() &&
-                   w1s[expert] != nullptr && w2s[expert] != nullptr &&
-                   w3s[expert] != nullptr;
-        };
-        auto findNextExpert = [&](int after) {
-            for (int expert = after + 1; expert < expertCount; expert++) {
-                if (isValidExpert(expert)) {
-                    return expert;
-                }
-            }
-            return -1;
-        };
-        auto loadExpert = [&](int expert, void *stream) {
-            w1s[expert]->ToCudaTemporary({}, true, stream);
-            w2s[expert]->ToCudaTemporary({}, true, stream);
-            w3s[expert]->ToCudaTemporary({}, true, stream);
-        };
-        auto freeExpert = [&](int expert) {
-            w1s[expert]->FreeCudaTemporary({}, false);
-            w2s[expert]->FreeCudaTemporary({}, false);
-            w3s[expert]->FreeCudaTemporary({}, false);
-        };
-
-        void *copyStream = FastllmCudaStreamCreate(true);
-        void *computeDoneEvent = FastllmCudaEventCreate();
-        int currentExpert = findNextExpert(-1);
-        if (currentExpert >= 0) {
-            loadExpert(currentExpert, nullptr);
-        }
-
-        int previousExpert = -1;
-        while (currentExpert >= 0) {
-            // The copy stream was synchronized at the end of the preceding
-            // iteration, after waiting for its compute-done event.  The
-            // previous expert is therefore no longer in use and can be
-            // released before prefetching another one.  This preserves the
-            // current-compute/next-copy overlap while reducing steady-state
-            // residency from three expert triplets to two.
-            if (previousExpert >= 0) {
-                freeExpert(previousExpert);
-                previousExpert = -1;
-            }
-            const int nextExpert = findNextExpert(currentExpert);
-            bool nextExpertPrefetched = false;
-            if (nextExpert >= 0) {
-                const long long nextWeightBytes =
-                    (long long)w1s[nextExpert]->GetBytes() +
-                    (long long)w2s[nextExpert]->GetBytes() +
-                    (long long)w3s[nextExpert]->GetBytes();
-                const long long freeBytes = FastllmCudaGetFreeSize();
-                // Keep asynchronous PCIe prefetch in the normal case, but
-                // do not let speculative residency consume the last memory
-                // needed by a full-chunk decoder activation.
-                if (freeBytes >= nextWeightBytes + (128LL << 20)) {
-                    loadExpert(nextExpert, copyStream);
-                    nextExpertPrefetched = true;
-                }
-            }
-
-            const int expertRows =
-                (int)expertTasks[currentExpert].size();
-            for (int rowStart = 0; rowStart < expertRows;
-                 rowStart += maxCudaExpertBatchRows) {
-                const int rows = std::min(
-                    maxCudaExpertBatchRows, expertRows - rowStart);
-                const int routeOffset =
-                    expertOffsets[currentExpert] + rowStart;
-                tempInput.Resize({rows, inputDimension});
-                FastllmCudaPickInput(
-                    (uint8_t*)input.cudaData,
-                    (uint8_t*)tempInput.cudaData,
-                    rows,
-                    GetDataBytes(
-                        input.dataType, 1, inputDimension),
-                    cudaIndices + routeOffset);
-
-                DoCudaLinearReshape(
-                    tempInput, *w1s[currentExpert], tempGate);
-                DoCudaLinear(
-                    tempInput, *w1s[currentExpert],
-                    *GetEmptyData(), tempGate);
-                DoCudaLinearReshape(
-                    tempInput, *w3s[currentExpert], tempUp);
-                DoCudaLinear(
-                    tempInput, *w3s[currentExpert],
-                    *GetEmptyData(), tempUp);
-                tempActivated.Resize(tempGate.dims);
-                AssertInFastLLM(
-                    FastllmCudaKimiK3SiTUAndMul(
-                        tempGate, tempUp, tempActivated,
-                        beta, linearBeta),
-                    "CUDA KimiK3 SiTU activation failed.");
-                DoCudaLinearReshape(
-                    tempActivated, *w2s[currentExpert], tempOutput);
-                DoCudaLinear(
-                    tempActivated, *w2s[currentExpert],
-                    *GetEmptyData(), tempOutput);
-                FastllmCudaPickOutput(
-                    (uint8_t*)tempOutput.cudaData,
-                    (uint8_t*)output.cudaData,
-                    rows, outputDimension,
-                    cudaIndices + routeOffset,
-                    cudaScales + routeOffset,
-                    tempOutput.dataType);
-            }
-
-            FastllmCudaEventRecord(computeDoneEvent);
-            if (nextExpertPrefetched) {
-                FastllmCudaStreamWaitEvent(copyStream, computeDoneEvent);
-                FastllmCudaStreamSynchronize(copyStream);
-                previousExpert = currentExpert;
-            } else {
-                FastllmCudaEventSynchronize(computeDoneEvent);
-                freeExpert(currentExpert);
-                if (nextExpert >= 0) {
-                    loadExpert(nextExpert, nullptr);
-                }
-            }
-            currentExpert = nextExpert;
-        }
-
-        if (previousExpert >= 0) {
-            FastllmCudaEventSynchronize(computeDoneEvent);
-            freeExpert(previousExpert);
-        }
-        FastllmCudaEventDestroy(computeDoneEvent);
-        FastllmCudaStreamDestroy(copyStream);
-        FastllmCudaFree(cudaIndices);
-        FastllmCudaFree(cudaScales);
     }
 
     static bool IsCudaMergeMoeFp8InputType(DataType dataType) {
@@ -4957,7 +3609,7 @@ namespace fastllm {
             weights[2]->dataType != DataType::INT8) {
             return false;
         }
-        return FastllmCudaHalfMergeMOEInt8Batch1Indexed(
+        return Q4CudaHalfMergeMOEInt8Batch1Indexed(
             input, scratch, output, weights, weightsBatch,
             (const int32_t*)index.cudaData, (const float*)score.cudaData, topk);
     }
@@ -4976,7 +3628,7 @@ namespace fastllm {
             weights[2]->dataType != DataType::INT4_GROUP) {
             return false;
         }
-        return FastllmCudaHalfMergeMOEInt4GroupBatch1Indexed(
+        return Q4CudaHalfMergeMOEInt4GroupBatch1Indexed(
             input, scratch, output, weights, weightsBatch,
             (const int32_t*)index.cudaData, (const float*)score.cudaData, topk);
     }
@@ -4986,7 +3638,7 @@ namespace fastllm {
             int batch, int topk, Data &scratch, Data **weights, int weightsBatch,
             MoeGateType gateType) {
         if (!CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_MOE_INT4_GROUP_SMALL_BATCH", true) ||
+                "FASTQ4_CUDA_MOE_INT4_GROUP_SMALL_BATCH", true) ||
             gateType != MoeGateSwiglu || input.dataType != DataType::FLOAT16 ||
             input.dataDevice != DataDevice::CUDA || input.dims.size() != 2 ||
             input.dims[0] != batch || batch <= 1 || batch > 64 ||
@@ -4998,7 +3650,7 @@ namespace fastllm {
             weights[2]->dataType != DataType::INT4_GROUP) {
             return false;
         }
-        return FastllmCudaHalfMergeMOEInt4GroupSmallBatchIndexed(
+        return Q4CudaHalfMergeMOEInt4GroupSmallBatchIndexed(
             input, scratch, output, weights, weightsBatch,
             (const int32_t*)index.cudaData, (const float*)score.cudaData,
             batch, topk);
@@ -5025,7 +3677,7 @@ namespace fastllm {
             "AWQ grouped-Marlin " + std::string(stage) +
             " failed after the compact expert weights were released; "
             "the legacy INT4_GROUP fallback is unavailable.";
-        FastllmCudaSetThreadError();
+        Q4CudaSetThreadError();
         throw std::runtime_error(message);
     }
 
@@ -5057,7 +3709,7 @@ namespace fastllm {
             }
             return false;
         }
-        bool success = FastllmCudaHalfMergeMOEInt4GroupMarlinIndexed(
+        bool success = Q4CudaHalfMergeMOEInt4GroupMarlinIndexed(
             input, gateOutput, activation, output, weights, weightsBatch,
             (const int32_t *)index.cudaData, (const float *)score.cudaData,
             batch, topk);
@@ -5092,7 +3744,7 @@ namespace fastllm {
             "NVFP4 E4M3 grouped-Marlin " + std::string(stage) +
             " failed after the compact expert weights were released; "
             "the source-layout fallback is unavailable.";
-        FastllmCudaSetThreadError();
+        Q4CudaSetThreadError();
         throw std::runtime_error(message);
     }
 
@@ -5145,16 +3797,16 @@ namespace fastllm {
             const Data &input, Data &output, const Data &index,
             const Data &score, Data &gateOutput,
             Data **weights, int weightsBatch, MoeGateType gateType) {
-        if (!FastllmCudaCanRunMoeCacheSmallBatch(
+        if (!Q4CudaCanRunMoeCacheSmallBatch(
                 input, index, score, weights, weightsBatch, gateType)) {
             return false;
         }
         const bool success =
-            FastllmCudaMergeMOECache(
+            Q4CudaMergeMOECache(
                 input, gateOutput, output, weights, weightsBatch,
                 reinterpret_cast<const int32_t *>(index.cudaData),
                 reinterpret_cast<const float *>(score.cudaData), index.dims[1]);
-        AssertInFastLLM(
+        Q4Check(
             success,
             "Prepared CUDA expert cache failed during decode.");
         return true;
@@ -5174,7 +3826,7 @@ namespace fastllm {
             (weights[0] != nullptr && sharedScale != 0.0f)) {
             return false;
         }
-        return FastllmCudaMergeMOEGGUFResidentIndexed(
+        return Q4CudaMergeMOEGGUFResidentIndexed(
             input, gateOutput, workspace, output, weights, weightsBatch,
             reinterpret_cast<const int32_t *>(index.cudaData),
             reinterpret_cast<const float *>(score.cudaData), index.dims[1]);
@@ -5238,16 +3890,16 @@ namespace fastllm {
             }
             if (canGroupFp8 && inter > 0) {
                 bool groupOk = input.dataType == DataType::FLOAT16 ?
-                    FastllmCudaHalfMergeMOEFP8E4M3Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter) :
-                    FastllmCudaBFloat16MergeMOEFP8E4M3Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter);
+                    Q4CudaHalfMergeMOEFP8E4M3Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter) :
+                    Q4CudaBFloat16MergeMOEFP8E4M3Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter);
                 if (groupOk) {
                     return true;
                 }
             }
             if (canGroupNVFP4 && inter > 0) {
                 bool groupOk = input.dataType == DataType::FLOAT16 ?
-                    FastllmCudaHalfMergeMOENVFP4Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter) :
-                    FastllmCudaBFloat16MergeMOENVFP4Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter);
+                    Q4CudaHalfMergeMOENVFP4Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter) :
+                    Q4CudaBFloat16MergeMOENVFP4Batch1(input, w1, output, gateups.data(), downs.data(), scoreData, scoresOnCuda, topk, hidden, inter);
                 if (groupOk) {
                     return true;
                 }
@@ -5285,12 +3937,12 @@ namespace fastllm {
             bool swigluOk = false;
             if (input.dataType == DataType::FLOAT16) {
                 swigluOk = isFp8Block128 ?
-                    FastllmCudaHalfMatMulFloatFP8E4M3Block128Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter) :
-                    FastllmCudaHalfMatMulFloatFP8E4M3Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter);
+                    Q4CudaHalfMatMulFloatFP8E4M3Block128Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter) :
+                    Q4CudaHalfMatMulFloatFP8E4M3Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter);
             } else {
                 swigluOk = isFp8Block128 ?
-                    FastllmCudaBFloat16MatMulFP8E4M3Block128Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter) :
-                    FastllmCudaBFloat16MatMulFP8E4M3Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter);
+                    Q4CudaBFloat16MatMulFP8E4M3Block128Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter) :
+                    Q4CudaBFloat16MatMulFP8E4M3Swiglu(input, *gateup, *GetEmptyData(), w1, 1, hidden, inter);
             }
             if (!swigluOk) {
                 return false;
@@ -5301,12 +3953,12 @@ namespace fastllm {
             bool downOk = false;
             if (input.dataType == DataType::FLOAT16) {
                 downOk = isFp8Block128 ?
-                    FastllmCudaHalfMatMulFloatFP8E4M3Block128AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden) :
-                    FastllmCudaHalfMatMulFloatFP8E4M3AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden);
+                    Q4CudaHalfMatMulFloatFP8E4M3Block128AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden) :
+                    Q4CudaHalfMatMulFloatFP8E4M3AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden);
             } else {
                 downOk = isFp8Block128 ?
-                    FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden) :
-                    FastllmCudaBFloat16MatMulFP8E4M3AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden);
+                    Q4CudaBFloat16MatMulFP8E4M3Block128AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden) :
+                    Q4CudaBFloat16MatMulFP8E4M3AddTo(w1, *down, output, scoreData[j], !wroteOutput, 1, inter, hidden);
             }
             if (!downOk) {
                 return false;
@@ -5378,13 +4030,13 @@ namespace fastllm {
         }
 
         if (input.dataType == DataType::FLOAT32) {
-            return FastllmCudaFloatMergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
+            return Q4CudaFloatMergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
                                                       scoreData, scoresOnCuda, topk, hidden, inter);
         } else if (input.dataType == DataType::FLOAT16) {
-            return FastllmCudaHalfMergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
+            return Q4CudaHalfMergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
                                                      scoreData, scoresOnCuda, topk, hidden, inter);
         }
-        return FastllmCudaBFloat16MergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
+        return Q4CudaBFloat16MergeMOEGGUFBatch1(input, w1, output, gateups.data(), downs.data(),
                                                      scoreData, scoresOnCuda, topk, hidden, inter);
     }
 
@@ -5422,39 +4074,39 @@ namespace fastllm {
         }
         if (isFp8) {
             return input.dataType == DataType::FLOAT16 ?
-                FastllmCudaHalfMergeMOEFP8E4M3Batch1Indexed(input, w1, output, weights, weightsBatch,
+                Q4CudaHalfMergeMOEFP8E4M3Batch1Indexed(input, w1, output, weights, weightsBatch,
                                                             (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                             topk, hidden, inter) :
-                FastllmCudaBFloat16MergeMOEFP8E4M3Batch1Indexed(input, w1, output, weights, weightsBatch,
+                Q4CudaBFloat16MergeMOEFP8E4M3Batch1Indexed(input, w1, output, weights, weightsBatch,
                                                                 (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                                 topk, hidden, inter);
         }
         if (isFp8Block128) {
             return input.dataType == DataType::FLOAT16 ?
-                FastllmCudaHalfMergeMOEFP8E4M3Block128Batch1Indexed(input, w1, output, weights, weightsBatch,
+                Q4CudaHalfMergeMOEFP8E4M3Block128Batch1Indexed(input, w1, output, weights, weightsBatch,
                                                                     (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                                     topk, hidden, inter) :
-                FastllmCudaBFloat16MergeMOEFP8E4M3Block128Batch1Indexed(input, w1, output, weights, weightsBatch,
+                Q4CudaBFloat16MergeMOEFP8E4M3Block128Batch1Indexed(input, w1, output, weights, weightsBatch,
                                                                         (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                                         topk, hidden, inter);
         }
         bool ok;
         if (hasSharedExpert) {
             ok = input.dataType == DataType::FLOAT16 ?
-                FastllmCudaHalfMergeMOENVFP4Batch1IndexedSharedFP8(
+                Q4CudaHalfMergeMOENVFP4Batch1IndexedSharedFP8(
                     input, w1, output, weights, weightsBatch,
                     (const int32_t*)index.cudaData, (const float*)score.cudaData,
                     sharedScale, topk, hidden, inter) :
-                FastllmCudaBFloat16MergeMOENVFP4Batch1IndexedSharedFP8(
+                Q4CudaBFloat16MergeMOENVFP4Batch1IndexedSharedFP8(
                     input, w1, output, weights, weightsBatch,
                     (const int32_t*)index.cudaData, (const float*)score.cudaData,
                     sharedScale, topk, hidden, inter);
         } else {
             ok = input.dataType == DataType::FLOAT16 ?
-                FastllmCudaHalfMergeMOENVFP4Batch1Indexed(input, w1, output, weights, weightsBatch,
+                Q4CudaHalfMergeMOENVFP4Batch1Indexed(input, w1, output, weights, weightsBatch,
                                                           (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                           topk, hidden, inter) :
-                FastllmCudaBFloat16MergeMOENVFP4Batch1Indexed(input, w1, output, weights, weightsBatch,
+                Q4CudaBFloat16MergeMOENVFP4Batch1Indexed(input, w1, output, weights, weightsBatch,
                                                               (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                               topk, hidden, inter);
         }
@@ -5493,18 +4145,18 @@ namespace fastllm {
         int inter = down->dims[1];
         if (isFp8) {
             return input.dataType == DataType::FLOAT16 ?
-                FastllmCudaHalfMergeMOEFP8E4M3SmallBatchIndexed(input, w1, output, weights, weightsBatch,
+                Q4CudaHalfMergeMOEFP8E4M3SmallBatchIndexed(input, w1, output, weights, weightsBatch,
                                                                 (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                                 batch, topk, hidden, inter) :
-                FastllmCudaBFloat16MergeMOEFP8E4M3SmallBatchIndexed(input, w1, output, weights, weightsBatch,
+                Q4CudaBFloat16MergeMOEFP8E4M3SmallBatchIndexed(input, w1, output, weights, weightsBatch,
                                                                     (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                                     batch, topk, hidden, inter);
         }
         bool ok = input.dataType == DataType::FLOAT16 ?
-            FastllmCudaHalfMergeMOENVFP4SmallBatchIndexed(input, w1, output, weights, weightsBatch,
+            Q4CudaHalfMergeMOENVFP4SmallBatchIndexed(input, w1, output, weights, weightsBatch,
                                                           (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                           batch, topk, hidden, inter) :
-            FastllmCudaBFloat16MergeMOENVFP4SmallBatchIndexed(input, w1, output, weights, weightsBatch,
+            Q4CudaBFloat16MergeMOENVFP4SmallBatchIndexed(input, w1, output, weights, weightsBatch,
                                                               (const int32_t*)index.cudaData, (const float*)score.cudaData,
                                                               batch, topk, hidden, inter);
         return ok;
@@ -5513,7 +4165,7 @@ namespace fastllm {
     static bool TryCudaMergeMOELargeBatchFp8Grouped(
         Data &input, Data &output, const int32_t *indexData, const float *scoreData, int batch, int topk,
         Data &w1, Data &w2, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
-        int minGroupedBatch = CudaEnvInt("FASTLLM_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH", 16);
+        int minGroupedBatch = CudaEnvInt("FASTQ4_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH", 16);
         if (batch < minGroupedBatch || gateType != MoeGateSwiglu || !IsCudaMergeMoeFp8InputType(input.dataType) ||
             input.dims.size() == 0 || weightsBatch < 4 || (weightsBatch & 1) ||
             indexData == nullptr || scoreData == nullptr) {
@@ -5583,21 +4235,21 @@ namespace fastllm {
             }
         }
         if (input.dataType == DataType::FLOAT16) {
-            bool ok = isFp8 ? FastllmCudaHalfMergeMOEFP8E4M3GroupedIndexed(
+            bool ok = isFp8 ? Q4CudaHalfMergeMOEFP8E4M3GroupedIndexed(
                 input, w1, w2, output, weights, weightsBatch,
                 routeRows.data(), routeScales.data(), routePositions.data(), expertStarts.data(), expertCounts.data(),
                 batch, topk, totalTasks, maxExpertTasks, hidden, inter) :
-                FastllmCudaHalfMergeMOENVFP4GroupedIndexed(
+                Q4CudaHalfMergeMOENVFP4GroupedIndexed(
                     input, w1, w2, output, weights, weightsBatch,
                     routeRows.data(), routeScales.data(), routePositions.data(), expertStarts.data(), expertCounts.data(),
                     batch, topk, totalTasks, maxExpertTasks, hidden, inter);
             return ok;
         }
-        bool ok = isFp8 ? FastllmCudaBFloat16MergeMOEFP8E4M3GroupedIndexed(
+        bool ok = isFp8 ? Q4CudaBFloat16MergeMOEFP8E4M3GroupedIndexed(
                 input, w1, w2, output, weights, weightsBatch,
                 routeRows.data(), routeScales.data(), routePositions.data(), expertStarts.data(), expertCounts.data(),
                 batch, topk, totalTasks, maxExpertTasks, hidden, inter) :
-                FastllmCudaBFloat16MergeMOENVFP4GroupedIndexed(
+                Q4CudaBFloat16MergeMOENVFP4GroupedIndexed(
                     input, w1, w2, output, weights, weightsBatch,
                     routeRows.data(), routeScales.data(), routePositions.data(), expertStarts.data(), expertCounts.data(),
                     batch, topk, totalTasks, maxExpertTasks, hidden, inter);
@@ -5626,14 +4278,14 @@ namespace fastllm {
         // supports exactly this topology with one owner, without collectives.
         // deepSeekV41=true preserves W4A8 rounding, clamping, pre-down routing
         // weights and the FP32 expert sum.
-        const bool ok = FastllmCudaBFloat16MergeMOEVllmMarlinBatch1ExpertParallel(
+        const bool ok = Q4CudaBFloat16MergeMOEVllmMarlinBatch1ExpertParallel(
             input, activation, output, weights, weightsBatch,
             (const int32_t *)index.cudaData, (const float *)score.cudaData,
             index.dims[1], 0, 1, true, swigluLimit);
         if (!ok && weights[2]->cudaData == nullptr) {
             // Repacking transfers ownership to the Marlin cache. Never run
             // a source-layout fallback after that transfer.
-            FastllmCudaSetThreadError();
+            Q4CudaSetThreadError();
             throw std::runtime_error(
                 "V4.1 MXFP4 Marlin failed after releasing compact expert weights.");
         }
@@ -5686,8 +4338,8 @@ namespace fastllm {
             weights[2]->blockM % 4 || weights[3]->blockM % 4 || weights[2]->dims[1] != hidden ||
             weights[2]->dims[0] != 2 * inter || weights[3]->dims[0] != hidden) return false;
         if (rows > 64) {
-#ifdef FASTLLM_HAS_GROUPED_BLOCK_FP8_SM120
-            if (FastllmCudaRuntimeArch() == 120 &&
+#ifdef FASTQ4_HAS_GROUPED_BLOCK_FP8_SM120
+            if (Q4CudaRuntimeArch() == 120 &&
                 RunCudaGroupedBlockFp8Moe(input, index, score, middle, output, weights, count)) return true;
 #endif
             // Keep dynamic expert IDs on the device in both fixed-shape passes.
@@ -5695,7 +4347,7 @@ namespace fastllm {
             if (FastQ4FixedPrefillCapture() && input.dataType == FLOAT16)
                 return RunCudaBlockFp8MarlinMoe(input, index, score, middle, projection, routing,
                                                 output, weights, count);
-            if (!FastQ4FixedPrefillCapture() && !FastllmCudaGraphIsCapturingFast()) return false;
+            if (!FastQ4FixedPrefillCapture() && !Q4CudaGraphIsCapturingFast()) return false;
         }
         return RunCudaResidentFp8Swiglu(input, index, score, middle, output, weights, count);
     }
@@ -5706,7 +4358,7 @@ namespace fastllm {
             // Decode and prefill share these weights. An in-place dense GEMM
             // repack would invalidate the indexed gate and down kernels.
             output.Allocate(false);
-            AssertInFastLLM(FastllmCudaHalfExpertLinearNVFP4Block16(input, weight, output),
+            Q4Check(Q4CudaHalfExpertLinearNVFP4Block16(input, weight, output),
                 "CUDA NVFP4 expert linear failed.");
             return;
         }
@@ -5715,16 +4367,16 @@ namespace fastllm {
 
     static void RunCudaMergeMOE(Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3,
                         Data **weights, Data **biass, float sharedScale, MoeGateType gateType, int weightsBatch, float swigluLimit, bool deepSeekV41, MoeActivationPrecision precision) {
-        int curDeviceId = FastllmCudaGetDevice();
+        int curDeviceId = Q4CudaGetDevice();
         auto clearIfOnOtherDevice = [curDeviceId](Data &data) {
             if (data.cudaData == nullptr) {
                 return;
             }
             int ptrDevice = GetPointerDeviceId(data.cudaData);
             if (ptrDevice >= 0 && ptrDevice != curDeviceId) {
-                FastllmCudaSetDevice(ptrDevice);
-                FastllmCudaFree(data.cudaData);
-                FastllmCudaSetDevice(curDeviceId);
+                Q4CudaSetDevice(ptrDevice);
+                Q4CudaFree(data.cudaData);
+                Q4CudaSetDevice(curDeviceId);
                 data.cudaData = nullptr;
             }
         };
@@ -5733,7 +4385,7 @@ namespace fastllm {
         clearIfOnOtherDevice(w3);
         clearIfOnOtherDevice(output);
         if (weightsBatch >= 4 && weights[2] && weights[2]->dataType == FP8_E4M3_MARLIN) {
-            AssertInFastLLM(gateType == MoeGateSwiglu && swigluLimit == 0.f && !deepSeekV41 &&
+            Q4Check(gateType == MoeGateSwiglu && swigluLimit == 0.f && !deepSeekV41 &&
                 (!weights[0] || sharedScale == 0.f) && precision == MoeActivationPrecision::AllowQuantized &&
                 RunCudaBlockFp8MarlinMoe(input, index, score, w1, w2, w3, output, weights, weightsBatch),
                 "Unsupported packed block FP8 MoE activation.");
@@ -5741,7 +4393,7 @@ namespace fastllm {
         }
         if (weightsBatch >= 4 && weights[2] &&
             (weights[2]->dataType == NVFP4_BLOCK_16_S884 || weights[2]->dataType == NVFP4_BLOCK_16_S884_E4M3)) {
-            AssertInFastLLM(gateType == MoeGateSwiglu && swigluLimit == 0.f && !deepSeekV41 &&
+            Q4Check(gateType == MoeGateSwiglu && swigluLimit == 0.f && !deepSeekV41 &&
                             (!weights[0] || sharedScale == 0.f), "Unsupported Volta packed MoE activation.");
             RunCudaSm70PackedMoe(input, index, score, output, w1, w2, w3, weights, weightsBatch);
             return;
@@ -5777,14 +4429,14 @@ namespace fastllm {
                 // capture into data-dependent expert launches.
                 if (weightsBatch >= 4 && weights && weights[2] && weights[2]->dataType == BFLOAT16 &&
                     (batch <= 4 || int64_t(batch) * marlinTopk <= weightsBatch / 2 - 1 ||
-                     FastllmCudaGraphIsCapturingFast()) &&
-                    FastllmCudaFloat32MergeMOEBFloat16Indexed(
+                     Q4CudaGraphIsCapturingFast()) &&
+                    Q4CudaFloat32MergeMOEBFloat16Indexed(
                         input, index, score, w3, w1, w2, output, weights, weightsBatch)) return;
                 if (TryCudaSm70Nvfp4Decode(input, index, score, w1, output, weights, weightsBatch, sharedScale)) return;
             }
             if (weightsBatch >= 4 && weights && weights[2] && weights[2]->dataType == FP8_E4M3 &&
                 gateType == MoeGateSwiglu && swigluLimit == 0.f && (!weights[0] || sharedScale == 0.f) &&
-                precision == MoeActivationPrecision::AllowQuantized && FastllmCudaRuntimeArch() == 75 &&
+                precision == MoeActivationPrecision::AllowQuantized && Q4CudaRuntimeArch() == 75 &&
                 RunCudaBlockFp8MarlinMoe(input, index, score, w1, w2, w3, output, weights, weightsBatch)) return;
             if (swigluLimit == 0.f && precision == MoeActivationPrecision::AllowQuantized &&
                 TryCudaResidentFp8MoE(input, output, index, score, w1, w2, w3, weights, weightsBatch, sharedScale, gateType)) return;
@@ -5869,7 +4521,7 @@ namespace fastllm {
                     const float value = shared ? sharedScale : scoreData[at];
                     if (value == 0.f || (!shared && indexData[at] < 0)) continue;
                     const size_t slot = shared ? 0 : size_t(indexData[at]) + 1;
-                    AssertInFastLLM(weightsBatch < 0 || slot < size_t(weightsBatch / 2),
+                    Q4Check(weightsBatch < 0 || slot < size_t(weightsBatch / 2),
                                     "Invalid CUDA MoE expert index.");
                     if (weights[2 * slot] && weights[2 * slot + 1]) visit(slot, value);
                 }
@@ -5895,27 +4547,27 @@ namespace fastllm {
                     if (!wroteOutput) {
                         output.dataType = w2.dataType;
                         output.Resize(w2.dims);
-                        FastllmCudaMul(w2, value, output);
+                        Q4CudaMul(w2, value, output);
                         wroteOutput = true;
                     } else {
-                        FastllmCudaAddTo(output, w2, value);
+                        Q4CudaAddTo(output, w2, value);
                     }
                 });
                 if (!wroteOutput) {
                     output.dataType = input.dataType;
                     output.Resize(input.dims);
                     output.Allocate(false);
-                    FastllmCudaMemset0(output.cudaData, output.GetBytes());
+                    Q4CudaMemset0(output.cudaData, output.GetBytes());
                 }
             } else {
 
-                if (swigluLimit == 0.0f && CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_GROUPED_INDEXED") &&
+                if (swigluLimit == 0.0f && CudaEnvFlagEnabled("FASTQ4_CUDA_MOE_GROUPED_INDEXED") &&
                     TryCudaMergeMOELargeBatchFp8Grouped(input, output, indexData, scoreData, batch, topk,
                                                         w1, w2, weights, weightsBatch, sharedScale, gateType)) {
                     return;
                 }
 
-                FastllmCudaMemset0(output.cudaData, output.GetBytes());
+                Q4CudaMemset0(output.cudaData, output.GetBytes());
 
                 // Visits are ordered by token. Coalesce duplicates so an expert
                 // gathers each token once and never races its own scatter.
@@ -5947,8 +4599,8 @@ namespace fastllm {
                 indices.Allocate(false);
                 factors.Allocate(false);
                 tempInput.Allocate(false);
-                FastllmCudaCopyFromHostToDevice(indices.cudaData, rows.data(), indices.GetBytes());
-                FastllmCudaCopyFromHostToDevice(factors.cudaData, scales.data(), factors.GetBytes());
+                Q4CudaCopyFromHostToDevice(indices.cudaData, rows.data(), indices.GetBytes());
+                Q4CudaCopyFromHostToDevice(factors.cudaData, scales.data(), factors.GetBytes());
 
                 size_t offset = 0;
                 for (size_t i = 0; i < expertTasks.size(); ++i) {
@@ -5957,12 +4609,12 @@ namespace fastllm {
                     auto *ids = static_cast<int *>(indices.cudaData) + offset;
                     auto *scores = static_cast<float *>(factors.cudaData) + offset;
                     tempInput.Resize({count, input.dims[1]});
-                    FastllmCudaPickInput(static_cast<uint8_t *>(input.cudaData), static_cast<uint8_t *>(tempInput.cudaData),
+                    Q4CudaPickInput(static_cast<uint8_t *>(input.cudaData), static_cast<uint8_t *>(tempInput.cudaData),
                                          count, GetDataBytes(input.dataType, 1, input.dims[1]), ids);
                     RunCudaExpertLinear(tempInput, *weights[i * 2], tempMiddle);
                     ApplyCudaMoeGate(tempMiddle, tempSwiglu, gateType, false, swigluLimit);
                     RunCudaExpertLinear(tempSwiglu, *weights[i * 2 + 1], tempOutput);
-                    FastllmCudaPickOutput(static_cast<uint8_t *>(tempOutput.cudaData), static_cast<uint8_t *>(output.cudaData),
+                    Q4CudaPickOutput(static_cast<uint8_t *>(tempOutput.cudaData), static_cast<uint8_t *>(output.cudaData),
                                           count, output.dims[1], ids, scores, output.dataType);
                     offset += count;
                 }
@@ -5983,7 +4635,7 @@ namespace fastllm {
             // count can overstate the capacity even when this request fits.
             if (output.isFake || output.cudaDataBorrowed) {
                 const auto bytes = output.GetBytes();
-                AssertInFastLLM(input.GetBytes() <= bytes, "MoE output exceeds its borrowed CUDA view.");
+                Q4Check(input.GetBytes() <= bytes, "MoE output exceeds its borrowed CUDA view.");
                 output.expansionSize = bytes * input.unitSizeDiv / input.unitSize;
             } else {
                 output.FreeSpace();
@@ -5993,12 +4645,12 @@ namespace fastllm {
         output.Resize(input.dims);
     }
 
-    void CudaMergeMOE::Reshape(const std::string &, const DataDict &datas, const FloatDict &, const IntDict &) {
+    void CudaMergeMOE::Reshape(Op, const DataDict &datas, const FloatDict &, const IntDict &) {
         ResizeCudaMoeOutput(*datas.at("input"), *datas.at("output"));
     }
 
-    void CudaMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeMOE::Run(Op opType, const q4core::DataDict &datas,
+                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &index = *(datas.find("index")->second);
@@ -6014,7 +4666,7 @@ namespace fastllm {
         int weightsBatch = intParams.find("weights___batch") != intParams.end() ? intParams.find("weights___batch")->second : -1;
 
         const float swigluLimit = floatParams.count("swigluLimit") ? floatParams.at("swigluLimit") : 0.0f;
-        AssertInFastLLM(std::isfinite(swigluLimit) && swigluLimit >= 0.0f,
+        Q4Check(std::isfinite(swigluLimit) && swigluLimit >= 0.0f,
                        "CUDA MoE swigluLimit must be finite and non-negative.");
         const bool deepSeekV41 = intParams.count("deepSeekV4Mode") &&
             intParams.at("deepSeekV4Mode") && intParams.count("activationQuantBlock") &&
@@ -6025,16 +4677,16 @@ namespace fastllm {
         // HC supplies FP32. The Pascal block-16 experts consume FP16 and return the routed sum to HC.
         if (allowQuantized && input.dataType == FLOAT32 && weightsBatch >= 4 && weights[2] &&
             weights[2]->dataType == NVFP4_BLOCK_16 && !deepSeekV41 && gateType == MoeGateSwiglu &&
-            swigluLimit == 0.f && input.Count(0) <= INT_MAX && FastllmCudaRuntimeArch() == 60) {
+            swigluLimit == 0.f && input.Count(0) <= INT_MAX && Q4CudaRuntimeArch() == 60) {
             Data halfInput(FLOAT16, input.dims), halfOutput(FLOAT16, output.dims);
             halfInput.ToDevice(CUDA, input.dataDeviceIds, false);
             halfOutput.ToDevice(CUDA, input.dataDeviceIds, false);
             halfInput.Allocate(false);
-            FastllmFloatToHalf(input.cudaData, halfInput.cudaData, input.Count(0));
+            Q4FloatToHalf(input.cudaData, halfInput.cudaData, input.Count(0));
             RunCudaMergeMOE(halfInput, halfOutput, index, score, w1, w2, w3, weights, biass,
                             sharedScale, gateType, weightsBatch, swigluLimit, false, MoeActivationPrecision::Preserve);
             output.Allocate(false);
-            FastllmHalfToFloat(halfOutput.cudaData, output.cudaData, halfOutput.Count(0));
+            Q4HalfToFloat(halfOutput.cudaData, output.cudaData, halfOutput.Count(0));
             return;
         }
         RunCudaMergeMOE(
@@ -6047,10 +4699,10 @@ namespace fastllm {
                         Data &gate, Data &up, Data &down, Data &w1,
                         MoeGateType gateType, float swigluLimit) {
         if (gateType != MoeGateSwiglu) {
-            ErrorInFastLLM("CudaFusedMOE only supports swiglu gate type.\n");
+            Q4Error("CudaFusedMOE only supports swiglu gate type.\n");
         }
         if (swigluLimit < 0.0f) {
-            ErrorInFastLLM("CudaFusedMOE swigluLimit should be non-negative.\n");
+            Q4Error("CudaFusedMOE swigluLimit should be non-negative.\n");
         }
         bool isFp8 = gate.dataType == DataType::FP8_E4M3 &&
                      up.dataType == DataType::FP8_E4M3 &&
@@ -6065,7 +4717,7 @@ namespace fastllm {
             (!isFp8 && !isFp8Block128) ||
             input.dims.size() < 2 || index.dims.size() < 2 ||
             gate.dims.size() != 3 || up.dims.size() != 3 || down.dims.size() != 3) {
-            ErrorInFastLLM("CudaFusedMOE only supports CUDA fp16/bf16 input, CUDA int32 index, CUDA fp32 score and 3D FP8 weights.\n");
+            Q4Error("CudaFusedMOE only supports CUDA fp16/bf16 input, CUDA int32 index, CUDA fp32 score and 3D FP8 weights.\n");
         }
 
         int hidden = input.dims.back();
@@ -6079,27 +4731,27 @@ namespace fastllm {
             gate.dims[2] != hidden ||
             up.dims[0] != experts || up.dims[1] != inter || up.dims[2] != hidden ||
             down.dims[0] != experts || down.dims[1] != hidden || down.dims[2] != inter) {
-            ErrorInFastLLM("CudaFusedMOE input/index/weight shapes mismatch.\n");
+            Q4Error("CudaFusedMOE input/index/weight shapes mismatch.\n");
         }
         if (isFp8) {
             if (gate.blockM <= 0 || gate.blockK <= 0 ||
                 up.blockM != gate.blockM || up.blockK != gate.blockK ||
                 down.blockM <= 0 || down.blockK <= 0 ||
                 gate.extraCudaData.empty() || up.extraCudaData.empty() || down.extraCudaData.empty()) {
-                ErrorInFastLLM("CudaFusedMOE FP8 scales should be prepared on CUDA before running the operator.\n");
+                Q4Error("CudaFusedMOE FP8 scales should be prepared on CUDA before running the operator.\n");
             }
         }
 
-        int curDeviceId = FastllmCudaGetDevice();
+        int curDeviceId = Q4CudaGetDevice();
         auto clearIfOnOtherDevice = [curDeviceId](Data &data) {
             if (data.cudaData == nullptr) {
                 return;
             }
             int ptrDevice = GetPointerDeviceId(data.cudaData);
             if (ptrDevice >= 0 && ptrDevice != curDeviceId) {
-                FastllmCudaSetDevice(ptrDevice);
-                FastllmCudaFree(data.cudaData);
-                FastllmCudaSetDevice(curDeviceId);
+                Q4CudaSetDevice(ptrDevice);
+                Q4CudaFree(data.cudaData);
+                Q4CudaSetDevice(curDeviceId);
                 data.cudaData = nullptr;
             }
         };
@@ -6110,57 +4762,24 @@ namespace fastllm {
         bool ok = false;
         if (isFp8Block128) {
             ok = input.dataType == DataType::FLOAT16 ?
-                FastllmCudaHalfFusedMOEFP8E4M3Block128(input, gate, up, down, index, score, w1, output,
+                Q4CudaHalfFusedMOEFP8E4M3Block128(input, gate, up, down, index, score, w1, output,
                                                        batch, topk, hidden, inter, experts, swigluLimit) :
-                FastllmCudaBFloat16FusedMOEFP8E4M3Block128(input, gate, up, down, index, score, w1, output,
+                Q4CudaBFloat16FusedMOEFP8E4M3Block128(input, gate, up, down, index, score, w1, output,
                                                            batch, topk, hidden, inter, experts, swigluLimit);
         } else {
             ok = input.dataType == DataType::FLOAT16 ?
-                FastllmCudaHalfFusedMOEFP8E4M3(input, gate, up, down, index, score, w1, output,
+                Q4CudaHalfFusedMOEFP8E4M3(input, gate, up, down, index, score, w1, output,
                                                batch, topk, hidden, inter, experts, swigluLimit) :
-                FastllmCudaBFloat16FusedMOEFP8E4M3(input, gate, up, down, index, score, w1, output,
+                Q4CudaBFloat16FusedMOEFP8E4M3(input, gate, up, down, index, score, w1, output,
                                                    batch, topk, hidden, inter, experts, swigluLimit);
         }
         if (!ok) {
-            ErrorInFastLLM("CudaFusedMOE failed.\n");
+            Q4Error("CudaFusedMOE failed.\n");
         }
     }
 
-    void CudaFusedMOE::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &index = *(datas.find("index")->second);
-        Data &gate = *(datas.find("gate")->second);
-        Data &w1 = *(datas.find("w1")->second);
-        Data &output = *(datas.find("output")->second);
-        output.dataType = input.dataType;
-        output.Resize(input.dims);
-        if (index.dims.size() >= 2 && gate.dims.size() == 3) {
-            w1.dataType = input.dataType;
-            w1.Resize({(int)index.Count(0), gate.dims[1]});
-        }
-    }
-
-    void CudaFusedMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        Data &index = *(datas.find("index")->second);
-        Data &score = *(datas.find("score")->second);
-        Data &gate = *(datas.find("gate")->second);
-        Data &up = *(datas.find("up")->second);
-        Data &down = *(datas.find("down")->second);
-        Data &w1 = *(datas.find("w1")->second);
-        MoeGateType gateType = intParams.find("gateType") != intParams.end() ?
-            (MoeGateType) intParams.find("gateType")->second : MoeGateSwiglu;
-        float swigluLimit = floatParams.find("swigluLimit") != floatParams.end() ?
-            floatParams.find("swigluLimit")->second : 0.0f;
-        DoCudaFusedMOE(input, output, index, score, gate, up, down, w1,
-                       gateType, swigluLimit);
-    }
-
-    void CudaMergeAttention::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeAttention::Reshape(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight1 = *(datas.find("weight1")->second);
         Data &output = *(datas.find("output")->second);
@@ -6170,8 +4789,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaMergeAttention::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeAttention::Run(Op opType, const q4core::DataDict &datas,
+                           const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight0 = *(datas.find("weight0")->second);
         Data &bias0 = *(datas.find("bias0")->second);
@@ -6214,8 +4833,8 @@ namespace fastllm {
         k.Reshape(qkvSize);
         v.Reshape(qkvSize);
 
-        FastllmCudaLlamaRotatePosition2D(q, positionIds, sinData, cosData, rotDim);
-        FastllmCudaLlamaRotatePosition2D(k, positionIds, sinData, cosData, rotDim);
+        Q4CudaLlamaRotatePosition2D(q, positionIds, sinData, cosData, rotDim);
+        Q4CudaLlamaRotatePosition2D(k, positionIds, sinData, cosData, rotDim);
 
         DoCudaPermuteSelf(q, {0, 2, 1, 3});
         DoCudaPermuteSelf(k, {0, 2, 1, 3});
@@ -6266,22 +4885,22 @@ namespace fastllm {
         DoCudaLinear(qkv, weight1, bias1, output);
     }
 
-    void CudaAppendPagedCacheOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAppendPagedCacheOp::Reshape(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
         PagedCacheManager &pagedCacheManager = *((PagedCacheManager*)datas.find("pagedCacheManager")->second);
 
-        AssertInFastLLM(cache.dataType == DataType::FLOAT32 ||
+        Q4Check(cache.dataType == DataType::FLOAT32 ||
                         cache.dataType == DataType::FLOAT16 ||
                         cache.dataType == DataType::BFLOAT16 ||
                         cache.dataType == DataType::FP8_E4M3 || cache.dataType == DataType::FP4_E2M1,
                         "CudaAppendPagedCacheOp's cache's type should be float32, float16, bfloat16, fp8_e4m3 or fp4_e2m1.\n");
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
+        Q4Check(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16 ||
                         input.dataType == DataType::BFLOAT16,
                         "CudaAppendPagedCacheOp's input type should be float32, float16 or bfloat16.\n");
-        AssertInFastLLM(input.dims.size() == 3,
+        Q4Check(input.dims.size() == 3,
                         "CudaAppendPagedCacheOp's input should have 3 dimensions [numHeads, seqLen, headDim].\n");
 
         cache.isPagedKVCache = true;
@@ -6295,13 +4914,13 @@ namespace fastllm {
         }
         cache.pageLen = pagedCacheManager.pageLen;
 
-        AssertInFastLLM(cache.pagedKVCacheData->dims.size() == 4,
+        Q4Check(cache.pagedKVCacheData->dims.size() == 4,
                         "CudaAppendPagedCacheOp's pagedKVCacheData should have 4 dimensions.\n");
-        AssertInFastLLM(cache.pagedKVCacheData->dims[1] == cache.pageLen,
+        Q4Check(cache.pagedKVCacheData->dims[1] == cache.pageLen,
                         "CudaAppendPagedCacheOp's pagedKVCacheData pageLen mismatch.\n");
-        AssertInFastLLM(cache.pagedKVCacheData->dims[2] == numHeads,
+        Q4Check(cache.pagedKVCacheData->dims[2] == numHeads,
                         "CudaAppendPagedCacheOp's pagedKVCacheData numHeads mismatch.\n");
-        AssertInFastLLM(cache.pagedKVCacheData->dims[3] == headDim,
+        Q4Check(cache.pagedKVCacheData->dims[3] == headDim,
                         "CudaAppendPagedCacheOp's pagedKVCacheData headDim mismatch.\n");
 
         int currentUsedTokens = 0;
@@ -6312,7 +4931,7 @@ namespace fastllm {
         int totalNeededPages = (totalNeededTokens + cache.pageLen - 1) / cache.pageLen;
         int maxPages = cache.pagedKVCacheData->dims[0];
         if (totalNeededPages > maxPages) {
-            ErrorInFastLLM("CudaAppendPagedCacheOp: No more pages available. Need to resize pagedKVCacheData. "
+            Q4Error("CudaAppendPagedCacheOp: No more pages available. Need to resize pagedKVCacheData. "
                            "seqLen = " + std::to_string(seqLen) +
                            ", currentUsedTokens = " + std::to_string(currentUsedTokens) +
                            ", pageLen = " + std::to_string(cache.pageLen) +
@@ -6328,8 +4947,8 @@ namespace fastllm {
         }
     }
 
-    void CudaAppendPagedCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAppendPagedCacheOp::Run(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
 
@@ -6361,7 +4980,7 @@ namespace fastllm {
             (remainingAfterFirst + pageLen - 1) / pageLen;
         bool useMultiPageCopy =
             CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_PAGED_CACHE_MULTI_PAGE_COPY", true) &&
+                "FASTQ4_CUDA_PAGED_CACHE_MULTI_PAGE_COPY", true) &&
             seqLen > 0 && appendPageCount > 1 && appendPageCount <= 256;
         if (useMultiPageCopy) {
             std::vector<int> appendPages;
@@ -6382,11 +5001,11 @@ namespace fastllm {
                 cache.lastPageLen = copyLen;
                 remaining -= copyLen;
             }
-            bool launched = FastllmCudaPagedCacheCopyMultiPage(
+            bool launched = Q4CudaPagedCacheCopyMultiPage(
                 pagedData, appendPages.data(), (int)appendPages.size(),
                 firstPageOffset, pageLen, numHeads, headDim,
                 pagedKVCache->dataType, inputData, input.dataType, seqLen);
-            AssertInFastLLM(
+            Q4Check(
                 launched,
                 "CudaAppendPagedCacheOp failed to launch multi-page copy.\n");
             return;
@@ -6405,7 +5024,7 @@ namespace fastllm {
             
             // kernel复制 input 到 pagedKVCacheData 的当前 page 的剩余空间
             // input: [numHeads, seqLen, headDim], pagedKVCacheData: [maxPages, pageLen, numHeads, headDim]
-            FastllmCudaPagedCacheCopy(
+            Q4CudaPagedCacheCopy(
                 pagedData, // dst: pagedKVCache->cudaData
                 currentPageIdx, // page idx
                 pageLen,
@@ -6433,7 +5052,7 @@ namespace fastllm {
 
             // kernel复制 input 的一个 page 到 pagedKVCacheData 的新 page
             // input: [numHeads, seqLen, headDim], pagedKVCacheData: [maxPages, pageLen, numHeads, headDim]
-            FastllmCudaPagedCacheCopy(
+            Q4CudaPagedCacheCopy(
                 pagedData, // dst: pagedKVCache->cudaData
                 newPageIdx, // page idx
                 pageLen,
@@ -6455,11 +5074,11 @@ namespace fastllm {
     }
 
     void DoCudaAttentionPaged(Data &q, Data &k, Data &v, Data &output, int group, float scale, bool inited) {
-        FastllmCudaHalfPagedAttention(q, k, v, output, group, scale, inited);
+        Q4CudaHalfPagedAttention(q, k, v, output, group, scale, inited);
     }
 
-    void CudaAttentionPagedOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttentionPagedOp::Run(Op opType, const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -6471,77 +5090,8 @@ namespace fastllm {
         DoCudaAttentionPaged(q, k, v, output, group, scale, inited);
     }
 
-    void CudaAppendPagedCacheBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data **currentCaches = (Data**)(datas.find("currentCaches")->second);
-        Data &insertIndexs = *(datas.find("insertIndexs")->second);
-        Data &insertPositions = *(datas.find("insertPositions")->second);
-        PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
-
-        AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
-                        input.dataType == DataType::FLOAT16 ||
-                        input.dataType == DataType::BFLOAT16,
-                        "CudaAppendPagedCacheBatchOp's input type should be float32, float16 or bfloat16.\n");
-        AssertInFastLLM(((Data*)&manager)->dataType == DataType::FLOAT32 ||
-                        ((Data*)&manager)->dataType == DataType::FLOAT16 ||
-                        ((Data*)&manager)->dataType == DataType::BFLOAT16 ||
-                        ((Data*)&manager)->dataType == DataType::FP8_E4M3 ||
-                        ((Data*)&manager)->dataType == DataType::FP4_E2M1,
-                        "CudaAppendPagedCacheBatchOp's cache type should be float32, float16, bfloat16, fp8_e4m3 or fp4_e2m1.\n");
-        AssertInFastLLM(input.dims.size() == 3,
-                        "CudaAppendPagedCacheBatchOp's input should have 3 dimensions [batch, numHeads, headDim].\n");
-        AssertInFastLLM(insertIndexs.dims.size() == 1 && insertIndexs.dims[0] == input.dims[0],
-                        "CudaAppendPagedCacheBatchOp's insertIndexs length should match batch.\n");
-        AssertInFastLLM(insertPositions.dims.size() == 1 && insertPositions.dims[0] == input.dims[0],
-                        "CudaAppendPagedCacheBatchOp's insertPositions length should match batch.\n");
-        AssertInFastLLM(((Data*)&manager)->dims.size() == 4,
-                        "CudaAppendPagedCacheBatchOp's pagedCacheManager storage should have 4 dimensions.\n");
-
-        int batch = input.dims[0];
-        for (int i = 0; i < batch; i++) {
-            Data *currentCache = currentCaches[i];
-            int pageLen = currentCache->pageLen;
-            if (currentCache->pageIndex.empty() || currentCache->lastPageLen >= pageLen) {
-                currentCache->pageIndex.push_back(manager.GetUnusedPageIndex(true));
-                currentCache->lastPageLen = 1;
-            } else {
-                currentCache->lastPageLen++;
-            }
-        }
-    }
-
-    void CudaAppendPagedCacheBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second); // batch, num_heads, head_dim
-        Data &insertIndexs = *(datas.find("insertIndexs")->second);
-        Data &insertPositions = *(datas.find("insertPositions")->second);
-        PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
-
-        int batch = input.dims[0], numHeads = input.dims[1], headDim = input.dims[2];
-        int pageLen = ((Data*)&manager)->dims[1];
-        int unitSize = input.unitSize;
-        uint8_t *pagedData = (uint8_t*)((Data*)&manager)->cudaData;
-        uint8_t *inputData = (uint8_t*)input.cudaData;
-        int32_t *idxDataCuda = (int32_t*)insertIndexs.cudaData;
-        int32_t *posDataCuda = (int32_t*)insertPositions.cudaData;
-        // 使用batch函数一次性处理所有batch
-        FastllmCudaPagedCacheCopyBatch(
-            pagedData,
-            idxDataCuda,
-            posDataCuda,
-            pageLen,
-            batch,
-            numHeads,
-            headDim,
-            ((Data*)&manager)->dataType,
-            inputData,
-            input.dataType
-        );
-    }
-
-    void CudaGenerateAppendPagedCacheBatchParamsOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGenerateAppendPagedCacheBatchParamsOp::Run(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
@@ -6550,7 +5100,7 @@ namespace fastllm {
         if (batch <= 0 && intParams.find("batch") != intParams.end()) {
             batch = intParams.find("batch")->second;
         }
-        AssertInFastLLM(batch > 0, "CudaGenerateAppendPagedCacheBatchParamsOp: batch must be positive.\n");
+        Q4Check(batch > 0, "CudaGenerateAppendPagedCacheBatchParamsOp: batch must be positive.\n");
 
         insertIndexs.dataType = DataType::INT32;
         insertPositions.dataType = DataType::INT32;
@@ -6573,7 +5123,7 @@ namespace fastllm {
 
         std::vector<int> previewNewPages;
         manager.PreviewUnusedPageIndices(newPageCount, previewNewPages);
-        AssertInFastLLM((int)previewNewPages.size() >= newPageCount,
+        Q4Check((int)previewNewPages.size() >= newPageCount,
                         "CudaGenerateAppendPagedCacheBatchParamsOp: no enough pages for batch append.\n");
 
         int newPageOffset = 0;
@@ -6593,7 +5143,7 @@ namespace fastllm {
         }
 
         auto prepareCudaInt = [](Data &data, int count) {
-            int currentDevice = FastllmCudaGetDevice();
+            int currentDevice = Q4CudaGetDevice();
             if (data.isFake) {
                 data.isFake = false;
                 data.cudaData = nullptr;
@@ -6627,16 +5177,16 @@ namespace fastllm {
 
         prepareCudaInt(insertIndexs, batch);
         prepareCudaInt(insertPositions, batch);
-        FastllmCudaCopyFromHostToDevice(insertIndexs.cudaData, (void*)idxDataHost.data(), batch * sizeof(int32_t));
-        FastllmCudaCopyFromHostToDevice(insertPositions.cudaData, (void*)posDataHost.data(), batch * sizeof(int32_t));
+        Q4CudaCopyFromHostToDevice(insertIndexs.cudaData, (void*)idxDataHost.data(), batch * sizeof(int32_t));
+        Q4CudaCopyFromHostToDevice(insertPositions.cudaData, (void*)posDataHost.data(), batch * sizeof(int32_t));
     }
 
     void DoCudaAttentionPagedBatch(Data &q, Data &kCaches, Data &vCaches, Data &qSizes, Data &pageSizes, Data &pageIndexs, Data &lastPageLens, Data &output, int group, float scale, int attentionType, bool inited, bool sync = true, bool enableCudaGraph = false, int flashInferCudaGraph = -1, int windowLeft = -1) {
-        FastllmCudaHalfPagedAttentionBatch(q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens, output, group, scale, attentionType, inited, sync, enableCudaGraph, flashInferCudaGraph, windowLeft);
+        Q4CudaHalfPagedAttentionBatch(q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens, output, group, scale, attentionType, inited, sync, enableCudaGraph, flashInferCudaGraph, windowLeft);
     }
 
-    void CudaAttentionPagedBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttentionPagedBatchOp::Run(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &kCaches = *(datas.find("kCaches")->second);
         Data &vCaches = *(datas.find("vCaches")->second);
@@ -6657,8 +5207,8 @@ namespace fastllm {
         DoCudaAttentionPagedBatch(q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens, output, group, scale, attentionType, inited, sync, enableCudaGraph, flashInferCudaGraph, windowLeft);
     }
 
-    void CudaGeneratePagedBatchParamsOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGeneratePagedBatchParamsOp::Run(Op opType, const q4core::DataDict &datas,
+        const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data &qSizes = *(datas.find("qSizes")->second);
@@ -6667,7 +5217,7 @@ namespace fastllm {
         Data &lastPageLens = *(datas.find("lastPageLens")->second);
         
         int batch = intParams.find("pastKeys___batch") != intParams.end() ? intParams.find("pastKeys___batch")->second : 1;
-        AssertInFastLLM(batch > 0, "CudaGeneratePagedBatchParamsOp: batch must be positive.\n");
+        Q4Check(batch > 0, "CudaGeneratePagedBatchParamsOp: batch must be positive.\n");
         
         // 先在CPU上计算，然后拷贝到GPU
         auto &qSizesHost = qSizes.cpuIntDatas;
@@ -6739,7 +5289,7 @@ namespace fastllm {
         }
 
         auto prepareCudaInt = [](Data &data, int count) {
-            int currentDevice = FastllmCudaGetDevice();
+            int currentDevice = Q4CudaGetDevice();
             if (data.isFake) {
                 data.isFake = false;
                 data.cudaData = nullptr;
@@ -6782,8 +5332,8 @@ namespace fastllm {
         if (batch == 1 && !lastPageLensOnDevice &&
             totalPageSlots <= 256 &&
             CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_PAGED_BATCH_PARAMS_SINGLE_KERNEL", true)) {
-            singleBatchPrepared = FastllmCudaPreparePagedBatchParamsSingle(
+                "FASTQ4_CUDA_PAGED_BATCH_PARAMS_SINGLE_KERNEL", true)) {
+            singleBatchPrepared = Q4CudaPreparePagedBatchParamsSingle(
                 (int32_t*)qSizes.cudaData,
                 (int32_t*)pageSizes.cudaData,
                 (int32_t*)pageIndexs.cudaData,
@@ -6795,7 +5345,7 @@ namespace fastllm {
             // Upstream #722: the pageable H2D copies in the fallback below
             // hold the CUDA driver lock; the kernel-parameter upload removes
             // that window.
-            bool kernelUploaded = FastllmCudaUploadPagedIntParams(
+            bool kernelUploaded = Q4CudaUploadPagedIntParams(
                     (int32_t*)qSizes.cudaData, batch + 1,
                     (int32_t*)pageSizes.cudaData, batch + 1,
                     (int32_t*)pageIndexs.cudaData, totalPageSlots,
@@ -6806,11 +5356,11 @@ namespace fastllm {
                     (const int*)pageIndexsHost.data(),
                     (const int*)lastPageLensHost.data());
             if (!kernelUploaded) {
-                FastllmCudaCopyFromHostToDevice(qSizes.cudaData, (void*)qSizesHost.data(), (batch + 1) * sizeof(int32_t));
-                FastllmCudaCopyFromHostToDevice(pageSizes.cudaData, (void*)pageSizesHost.data(), (batch + 1) * sizeof(int32_t));
-                FastllmCudaCopyFromHostToDevice(pageIndexs.cudaData, (void*)pageIndexsHost.data(), totalPageSlots * sizeof(int32_t));
+                Q4CudaCopyFromHostToDevice(qSizes.cudaData, (void*)qSizesHost.data(), (batch + 1) * sizeof(int32_t));
+                Q4CudaCopyFromHostToDevice(pageSizes.cudaData, (void*)pageSizesHost.data(), (batch + 1) * sizeof(int32_t));
+                Q4CudaCopyFromHostToDevice(pageIndexs.cudaData, (void*)pageIndexsHost.data(), totalPageSlots * sizeof(int32_t));
                 if (!lastPageLensOnDevice) {
-                    FastllmCudaCopyFromHostToDevice(lastPageLens.cudaData, (void*)lastPageLensHost.data(), batch * sizeof(int32_t));
+                    Q4CudaCopyFromHostToDevice(lastPageLens.cudaData, (void*)lastPageLensHost.data(), batch * sizeof(int32_t));
                 }
             }
         }

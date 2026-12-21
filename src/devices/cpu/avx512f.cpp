@@ -11,9 +11,9 @@
 #endif
 
 #include "utils.h"
-#include "fastllm.h"
+#include "core/operators.h"
 
-namespace fastllm {
+namespace q4core {
 #ifdef __AVX512F__
     // SIMD lanes are independent output columns. Keep the scalar reference's
     // K order and its separate product/block-scale rounding in every lane.

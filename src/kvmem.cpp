@@ -6,7 +6,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace fastllm {
+namespace q4core {
     void KvMemConfig::Validate(int pageLen) const {
         if (!enabled) return;
         if (retrievalInterval <= 0) {

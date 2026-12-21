@@ -3,9 +3,9 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
-#include "fastllm.h"
+#include "core/tensor.h"
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 
 // Both formats use the same row permutation. The Q8_0 layout stores the
 // 32 signed values of every block before a single plane of half scales.
@@ -84,4 +84,4 @@ __device__ __forceinline__ void FetchHyperPacked(
 }
 #endif
 
-} // namespace fastllm::qwen4
+} // namespace q4core::qwen4

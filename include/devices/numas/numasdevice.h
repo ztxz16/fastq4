@@ -2,15 +2,15 @@
 // Created by huangyuyang on 10/15/25.
 //
 
-#ifndef FASTLLM_NUMASDEVICE_H
-#define FASTLLM_NUMASDEVICE_H
+#ifndef FASTQ4_NUMASDEVICE_H
+#define FASTQ4_NUMASDEVICE_H
 
 #include "device.h"
 #include "devices/cpu/cpudevice.h"
 #include <functional>
 #include <mutex>
 
-namespace fastllm {
+namespace q4core {
     // Placement is independent of expert arithmetic/cache policy. Nested
     // calls and CUDA CPU coordinators select it from the immutable weights.
     class HostMoePlacementScope {
@@ -63,39 +63,22 @@ namespace fastllm {
         const std::vector<int> &devices);
     bool BindNumasWorkerCpuSet(const std::vector<int> &cpus);
 
-    class NumasDevice : BaseDevice {
+    class NumasDevice : public BaseDevice {
     public:
         NumasDevice();
 
         // numa use cpu DDR
-        bool Malloc (void **ret, size_t size);
-        bool Free(void *ret);
 
-        bool CopyDataToCPU(void *dst, void *src, size_t size);
-        bool CopyDataFromCPU(void *dst, void *src, size_t size);
     };
 
-    class NumasLinearOp : CpuLinearOp {
-        void Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
-        long long int Ops(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
+    class NumasLinearOp : public CpuLinearOp {
+        void Run(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
+        long long int Ops(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
     };
 
-    class NumasMergeMOE : CpuMergeMOE {
+    class NumasMergeMOE : public CpuMergeMOE {
     public:
-        void Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
-    };
-
-    class NumasDeepSeekV4WoAOp : public CpuDeepSeekV4WoAOp {
-    protected:
-        void Run(const std::string &opType, const DataDict &datas,
-                 const FloatDict &floatParams,
-                 const IntDict &intParams) override;
-    };
-
-    class NumasFusedMOE : BaseOperator {
-        bool CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
-        void Reshape(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
-        void Run(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
+        void Run(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
     };
 
     // Register a large set of ordinary row-major linear weights in a small
@@ -255,14 +238,6 @@ namespace fastllm {
     bool PrefetchNumasMoeDecodeInput(
         const Data &input, const Data &index, const Data &score, int layer);
 
-    class NumasKimiK3RoutedExpertsOp : BaseOperator {
-        bool CanRun(const std::string &opType, const DataDict &datas,
-                    const FloatDict &floatParams, const IntDict &intParams);
-        void Reshape(const std::string &opType, const DataDict &datas,
-                     const FloatDict &floatParams, const IntDict &intParams);
-        void Run(const std::string &opType, const DataDict &datas,
-                 const FloatDict &floatParams, const IntDict &intParams);
-    };
 }
 
 #endif

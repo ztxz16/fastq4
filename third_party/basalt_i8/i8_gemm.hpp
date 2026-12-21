@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace fastllm::basalt_i8 {
+namespace q4core::basalt_i8 {
 
 /// Bytes of a plane of `rows` rows of `cols` values: the codes, then the scales.
 size_t plane_bytes(int64_t rows, int64_t cols);
@@ -48,4 +48,4 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 constexpr int kGemvMaxT = 8;
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream);
 
-}  // namespace fastllm::basalt_i8
+}  // namespace q4core::basalt_i8

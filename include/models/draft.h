@@ -1,6 +1,8 @@
 #pragma once
-#include "basellm.h"
-#include "devices/cuda/fastllm-dflash-graph.h"
+#include "core/generation.h"
+#include "core/weights.h"
+#include "model_runtime.h"
+#include "devices/cuda/dflash-graph.h"
 #include "cmath"
 #include "utils/persistent_worker_group.h"
 
@@ -14,8 +16,8 @@
 #include <unordered_map>
 #include <vector>
 
-namespace fastllm {
-    inline bool Qwen35DFlashDraftFitsContext(
+namespace q4core {
+    inline bool DFlashDraftFitsContext(
             int maxPositions, int checkpointBlockSize,
             int64_t committedTokens) {
         // The checkpoint always evaluates its full trained block, even when
@@ -28,10 +30,8 @@ namespace fastllm {
     }
 
     class CudaWorkspace;
-    int Qwen35ConfiguredMtpDrafts();
-    int Qwen35MtpProfileInterval();
     inline constexpr char QwenDFlashCheckpointHead[] = "dflash.source_lm_head.weight";
-    struct Qwen35DFlashDeviceProposal;
+    struct DFlashDeviceProposal;
     struct DFlashDeviceProposalView {
         const void *tokensCuda = nullptr;
         const int *hostTokens = nullptr;
@@ -42,9 +42,8 @@ namespace fastllm {
         int topK = 0;
         bool pending = false;
     };
-    struct Qwen35DFlashBatchReadback;
-    struct Qwen35VisionTPState;
-    struct Qwen35DFlashTpMlpWorkspace;
+    struct DFlashBatchReadback;
+    struct DFlashTpMlpWorkspace;
 
 
     class DraftWeights {
@@ -68,8 +67,8 @@ namespace fastllm {
         long long DFlashCacheBytes(int chunkRows) const;
         long long DFlashWindowReserveBytes(int batch, int chunkRows) const;
         struct DFlashContext {
-            std::shared_ptr<Qwen35DFlashDeviceProposal> deviceProposal;
-            std::shared_ptr<Qwen35DFlashBatchReadback> batchReadback;
+            std::shared_ptr<DFlashDeviceProposal> deviceProposal;
+            std::shared_ptr<DFlashBatchReadback> batchReadback;
             int readbackRow = 0;
             int committedTokens = 0;
             std::vector <std::pair <Data, Data> > draftKeyValues;
@@ -120,7 +119,7 @@ namespace fastllm {
         int dflashSelectorRank = 0;
         int dflashSelectorTopK = 0;
         std::mutex dflashProposalMutex;
-        std::vector<std::shared_ptr<Qwen35DFlashDeviceProposal>> dflashProposalSlots;
+        std::vector<std::shared_ptr<DFlashDeviceProposal>> dflashProposalSlots;
         void ReserveDFlashProposalSlots(int device, int count);
         int dflashSlidingWindow = 0;
         float dflashRmsNormEps = 1e-6f;
@@ -158,7 +157,7 @@ namespace fastllm {
         bool RunDFlashTensorParallelMlp(int device, Data &input,
                                        Data &gateupWeight,
                                        Data &downWeight, Data &output,
-                                       Qwen35DFlashTpMlpWorkspace *workspace = nullptr);
+                                       DFlashTpMlpWorkspace *workspace = nullptr);
         void RunDFlashDynamicConvolutionFallback(
                 const Data &source, Data &dynamicProjection,
                 Data &baseKernel, int side, int blockSize, Data &output);

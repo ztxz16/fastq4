@@ -1,8 +1,8 @@
 // Host-side policy for the FP32 residual stores in Qwen4FactoredPrefillNorm.
-#include "devices/cuda/fastllm-cuda-device-scope.h"
+#include "devices/cuda/cuda-device-scope.h"
 #include <set>
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 namespace {
 std::mutex prefillL2Mutex;
 std::set<int> prefillL2Devices;
@@ -50,7 +50,7 @@ void PrefillL2Scope::Restore() {
         cudaError_t status = cudaSetDevice(rank.device);
         if (status == cudaSuccess) status = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, rank.original);
         if (status != cudaSuccess)
-            std::fprintf(stderr, "[FastLLM] Cannot restore GPU %d prefill L2 limit: %s\n",
+            std::fprintf(stderr, "[fastq4] Cannot restore GPU %d prefill L2 limit: %s\n",
                          rank.device, cudaGetErrorString(status));
     }
 }
@@ -109,7 +109,7 @@ std::shared_ptr<const PrefillL2Policy> TunePrefillL2(const std::vector<int> &dev
     const double baseline2 = measurePrefillMs();
     const bool use = std::max(candidate1, candidate2) < std::min(baseline1, baseline2);
     for (const auto &rank : choice->ranks)
-        std::printf("[FastLLM] HC prefill L2 GPU %d, %d rows: default %.1f MiB %.2f/%.2f ms, "
+        std::printf("[fastq4] HC prefill L2 GPU %d, %d rows: default %.1f MiB %.2f/%.2f ms, "
                     "candidate %.1f MiB %.2f/%.2f ms, selected %s.\n", rank.device, rows,
                     rank.original / 1048576., baseline1, baseline2, rank.candidate / 1048576.,
                     candidate1, candidate2, use ? "candidate" : "default");

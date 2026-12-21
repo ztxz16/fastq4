@@ -1,5 +1,5 @@
-#ifndef FASTLLM_PERSISTENT_WORKER_GROUP_H
-#define FASTLLM_PERSISTENT_WORKER_GROUP_H
+#ifndef FASTQ4_PERSISTENT_WORKER_GROUP_H
+#define FASTQ4_PERSISTENT_WORKER_GROUP_H
 
 #include "utils/decode_graph.h"
 #include <condition_variable>
@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
     class PersistentWorkerGroup {
     public:
         PersistentWorkerGroup() = default;

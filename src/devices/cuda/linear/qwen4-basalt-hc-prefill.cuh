@@ -2,7 +2,7 @@
 // src/models/qwen4exp/prefill/kernels_body.inc. See third_party/basalt_i8 for MIT and Apache notices.
 #include <array>
 #include <cmath>
-namespace fastllm {
+namespace q4core {
 namespace hc_prefill {
 constexpr int HC = 4, N = 2048, D = 8192, LR = 256;
 __device__ __forceinline__ float2 rv2(const float *p) { return *reinterpret_cast<const float2 *>(p); }
@@ -285,10 +285,10 @@ bool TryBasaltHcPrefill(const Data &input, const Data &block, const Data &previo
         residual.dataType != FLOAT32 || affine.dataType != FLOAT32 || injection.dataType != FLOAT32 ||
         inject.dataType != FLOAT16 || residual.Count(0) != rows * D || affine.Count(0) != D ||
         mix.Count(0) != rows * N || injection.Count(0) != rows * HC || inject.Count(0) != HC * D ||
-        down.dims != std::vector<int>{LR, D} || up.dims != std::vector<int>{D, LR} || FastllmCudaRuntimeArch() != 120 ||
-        FastllmCudaGraphIsCapturingFast())
+        down.dims != std::vector<int>{LR, D} || up.dims != std::vector<int>{D, LR} || Q4CudaRuntimeArch() != 120 ||
+        Q4CudaGraphIsCapturingFast())
         return false;
-    const int device = FastllmCudaGetDevice();
+    const int device = Q4CudaGetDevice();
     for (const Data *item :
          std::array<const Data *, 8>{&input, &block, &previous, &residual, &affine, &inject, &mix, &injection})
         if (!denseOn(*item, device))
@@ -312,11 +312,11 @@ bool TryBasaltHcPrefill(const Data &input, const Data &block, const Data &previo
     const size_t bytesA = (basalt_i8::plane_bytes(rows, D) + 255) & ~size_t(255),
                  bytesB = (basalt_i8::plane_bytes(rows, LR) + 255) & ~size_t(255);
     void *raw = nullptr;
-    if (FastllmCudaTryMalloc(&raw, bytesA + bytesB + rows * LR * sizeof(float)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+    if (Q4CudaTryMalloc(&raw, bytesA + bytesB + rows * LR * sizeof(float)) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS)
         return false;
     struct Scratch {
         void *p;
-        ~Scratch() { FastllmCudaFree(p); }
+        ~Scratch() { Q4CudaFree(p); }
     } scratch{raw};
     // Both activation planes must start on a tensor-core-aligned address for partial prompt tiles.
     auto *b = static_cast<char *>(raw) + bytesA;
@@ -354,4 +354,4 @@ bool TryBasaltHcPrefill(const Data &input, const Data &block, const Data &previo
         throw std::runtime_error("HC INT8 prefill launch failed");
     return true;
 }
-} // namespace fastllm
+} // namespace q4core

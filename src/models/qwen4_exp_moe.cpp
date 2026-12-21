@@ -1,18 +1,19 @@
 // Expert execution plans are separate from the model-wide forward policy.
+#include "devices/cuda/moe_api.cuh"
 #include "qwen4_exp_execution.h"
 #include "qwen4_exp_tp.h"
 #include "utils.h"
 #include "executor.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 
-bool FastllmCudaFp32HalfMatMulFloat32(const void *input, const void *weight, void *output, int n, int m, int k);
-namespace fastllm {
+bool Q4CudaFp32HalfMatMulFloat32(const void *input, const void *weight, void *output, int n, int m, int k);
+namespace q4core {
     void Qwen4ExpModel::PrepareMoEExecutionPlans() {
         auto prepare = [&](int layer, const std::string &prefix, std::vector<Data *> &weights,
                            std::vector<Data *> &bias) {
             auto device =
                 SelectSpecialWeightDevice(prefix + "experts.0.gateup_proj.weight", layer);
-            if (device.empty()) device = ((Executor *)GetExecutor())->GetFirstDeviceType();
+            if (device.empty()) device = GetExecutor()->GetFirstDeviceType();
             const bool gpu = ExecutionDeviceIsGpu(device);
             return MoEExecutionPlan{gpu ? ExecutionMode::Gpu : ExecutionMode::Hybrid, layer, prefix,
                                     &weights, &bias};
@@ -59,7 +60,7 @@ namespace fastllm {
                          this->norm_topk_prob, this->routed_scaling_factor, nullptr);
         }
         if (hybridEpWorld > 1 && !Qwen4ResidentExperts::Get(this) && expertIndex.dataDevice == DataDevice::CUDA && expertIndex.cudaData) {
-            FastllmCudaFilterExpertParallelRoutes(
+            Q4CudaFilterExpertParallelRoutes(
                 reinterpret_cast<int32_t *>(expertIndex.cudaData),
                 (int)expertIndex.Count(0), hybridEpRank, hybridEpWorld);
         }
@@ -67,7 +68,7 @@ namespace fastllm {
     void Qwen4ExpModel::RunSharedExpert(const std::string &mlp, Data &flattened, Data &sharedGateUp,
                                         Data &sharedHidden, Data &sharedGate, Data &sharedResult,
                                         bool deferGate) {
-        if (!deferGate && FastllmCudaQwen4SharedExpert(flattened,
+        if (!deferGate && Q4CudaQwen4SharedExpert(flattened,
                                          this->weight[mlp + "shared_expert.gateup_proj.weight"],
                                          this->weight[mlp + "shared_expert.down_proj.weight"],
                                          this->weight[mlp + "shared_expert_gate.weight"],
@@ -86,13 +87,13 @@ namespace fastllm {
             flattened.dims.size() == 2 && gateW.dims.size() == 2 && gateW.dims[0] == 1 &&
             flattened.dims[1] == gateW.dims[1] && flattened.dims[0] >= 1 && flattened.dims[0] <= 256 &&
             flattened.dataDeviceIds.size() == 1 && flattened.dataDeviceIds == gateW.dataDeviceIds &&
-            flattened.dataDeviceIds.front() == FastllmCudaGetDevice()) {
+            flattened.dataDeviceIds.front() == Q4CudaGetDevice()) {
             sharedGate.dataType = FLOAT32;
             sharedGate.dataDevice = CUDA;
             sharedGate.dataDeviceIds = flattened.dataDeviceIds;
             sharedGate.Resize({flattened.dims[0], 1});
             sharedGate.Allocate(false);
-            gatedFast = FastllmCudaFp32HalfMatMulFloat32(
+            gatedFast = Q4CudaFp32HalfMatMulFloat32(
                 flattened.cudaData, gateW.cudaData, sharedGate.cudaData,
                 flattened.dims[0], flattened.dims[1], 1);
         }
@@ -115,4 +116,4 @@ namespace fastllm {
             SelectMoEExperts(routerLogits, prepared.index, prepared.score);
         }
     }
-} // namespace fastllm
+} // namespace q4core

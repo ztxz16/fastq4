@@ -11,7 +11,7 @@
 using namespace fastq4;
 
 static void draftCoverage() {
-    fastllm::dflash::DraftCoverage recent;
+    q4core::dflash::DraftCoverage recent;
     assert(recent.useMask());
     recent.observe(false);
     assert(!recent.useMask());
@@ -30,7 +30,7 @@ static void draftCoverage() {
 }
 
 static void verificationBudget() {
-    using fastllm::dflash::VerificationBudget;
+    using q4core::dflash::VerificationBudget;
     VerificationBudget certain, diffuse, mixed;
     for (int i=0; i<15; ++i) assert(certain.extend(i, 1.f));
     assert(diffuse.extend(0, 1.f/16) && !diffuse.extend(1, 1.f/16));
@@ -42,7 +42,7 @@ static void verificationBudget() {
 // draft is verified and rejected with nonzero probability. Enumerate the
 // draws and check both conditional target distributions, including bonuses.
 static void adaptiveRejection() {
-    using namespace fastllm::dflash;
+    using namespace q4core::dflash;
     const int ids[] = {0,1,2,3, 0,1,2,3};
     const int counts[] = {2,2,1}, target[][2] = {{0,1},{0,1},{2,0}};
     int joint[2][2]{};
@@ -80,14 +80,14 @@ static void rejection() {
     for (int i=0; i<100000; ++i) {
         const float v = u(rng);
         int proposal = v < .6f ? 0 : v < .7f ? 1 : 2, out[2]{};
-        int n = fastllm::dflash::RejectProposals(1,4,&proposal,ids,q,count,target,p,out,[&]{ return u(rng); });
+        int n = q4core::dflash::RejectProposals(1,4,&proposal,ids,q,count,target,p,out,[&]{ return u(rng); });
         assert((out[0] == 0 || out[0] == 1) && (!n || (out[0] == proposal && out[1] == 3)));
         accepted += n;
         zero += out[0] == 0;
     }
     assert(std::abs(accepted-30000) < 700 && std::abs(zero-20000) < 700);
     float logits[] = {1,0,0,-1}, probs[4];
-    assert(fastllm::dflash::FilterTopP(4,.6f,[&](int i){ return logits[i]; },probs) == 3);
+    assert(q4core::dflash::FilterTopP(4,.6f,[&](int i){ return logits[i]; },probs) == 3);
     assert(std::abs(probs[0]+probs[1]+probs[2]-1.f) < 1e-6f);
 }
 

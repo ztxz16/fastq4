@@ -1,9 +1,9 @@
-#ifndef FASTLLM_GGUF_DIRECT_MERGE_H
-#define FASTLLM_GGUF_DIRECT_MERGE_H
+#ifndef FASTQ4_GGUF_DIRECT_MERGE_H
+#define FASTQ4_GGUF_DIRECT_MERGE_H
 
 #include "gguf.h"
 
-namespace fastllm {
+namespace q4core {
     // Concatenation uses the source storage layout, independent of quantization
     // type. Conversion, padding/strides and incompatible shapes use the loader's
     // existing per-tensor import/merge path instead.

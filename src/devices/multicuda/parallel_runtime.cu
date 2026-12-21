@@ -1,8 +1,9 @@
+#include "core/runtime.h"
 #include "parallel/cuda_runtime.h"
-#include "devices/multicuda/fastllm-multicuda.cuh"
+#include "devices/multicuda/multicuda.cuh"
 #include "devices/multicuda/ncclsubmitrendezvous.h"
 #include "executor.h"
-#include "fastllm-cuda.cuh"
+#include "cuda_common.cuh"
 #include <cuda_runtime.h>
 #include <nccl.h>
 #include <atomic>
@@ -13,7 +14,7 @@
 #include <mutex>
 #include <thread>
 
-namespace fastllm { namespace parallel {
+namespace q4core { namespace parallel {
 namespace {
 void Check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -258,9 +259,9 @@ struct CudaRuntime::Impl {
         // Preserve the first failure before any potentially blocking teardown.
         try { std::rethrow_exception(error); }
         catch (const std::exception &e) {
-            fprintf(stderr, "[Fastllm] parallel GPU rank %d failed: %s\n", activeRank, e.what());
+            fprintf(stderr, "[fastq4] parallel GPU rank %d failed: %s\n", activeRank, e.what());
         } catch (...) {
-            fprintf(stderr, "[Fastllm] parallel GPU rank %d failed: unknown exception\n", activeRank);
+            fprintf(stderr, "[fastq4] parallel GPU rank %d failed: unknown exception\n", activeRank);
         }
         fflush(stderr);
         for (auto &state : groups) if (state.rendezvous)
@@ -279,7 +280,7 @@ struct CudaRuntime::Impl {
         }
         Check(cudaSetDevice(callerDevice));
         bool ok = MultiCudaRunDeviceCallbacksEnqueueOnly(topology.devices, [&](int rank, int device) {
-            Executor *previous = (Executor*)GetExecutor();
+            Executor *previous = GetExecutor();
             try {
                 if (owners[rank] == std::thread::id{}) owners[rank] = std::this_thread::get_id();
                 if (owners[rank] != std::this_thread::get_id()) throw std::logic_error("GPU worker changed");
@@ -288,10 +289,10 @@ struct CudaRuntime::Impl {
                 if (handoff[rank]) Check(cudaStreamWaitEvent(cudaStreamPerThread, handoff[rank], 0));
                 // Joining via an event also has to update the local operator
                 // capture flag on the owning worker (it is thread-local).
-                FastllmCudaGraphIsCapturing();
+                Q4CudaGraphIsCapturing();
                 callback(rank, device);
                 Check(cudaGetLastError());
-                if (FastllmCudaGetThreadError()) throw std::runtime_error("parallel local CUDA operator failed");
+                if (Q4CudaGetThreadError()) throw std::runtime_error("parallel local CUDA operator failed");
             } catch (...) { Fail(std::current_exception()); }
             // A local operator may temporarily select a tensor's device.
             // The worker registry records completion on this rank's event.
@@ -433,16 +434,16 @@ struct CudaRowTransfer::Impl {
             const auto &indices = this->rows.localToGlobal[runtime.Layout().AttentionOwner(rank)];
             if (!indices.empty()) {
                 if (s.selectCapacity < indices.size()) {
-                    FastllmCudaDirectFree(s.select); s.select = nullptr; s.selectCapacity = 0;
-                    Check(FastllmCudaCheckedMalloc((void **)&s.select, indices.size() * sizeof(int), __FILE__, __LINE__));
+                    Q4CudaDirectFree(s.select); s.select = nullptr; s.selectCapacity = 0;
+                    Check(Q4CudaCheckedMalloc((void **)&s.select, indices.size() * sizeof(int), __FILE__, __LINE__));
                     s.selectCapacity = indices.size();
                 }
                 Check(cudaMemcpyAsync(s.select, indices.data(), indices.size() * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
             }
             if (this->rows.Rows()) {
                 if (s.unpackCapacity < size_t(this->rows.Rows())) {
-                    FastllmCudaDirectFree(s.unpack); s.unpack = nullptr; s.unpackCapacity = 0;
-                    Check(FastllmCudaCheckedMalloc((void **)&s.unpack, this->rows.Rows() * sizeof(int), __FILE__, __LINE__));
+                    Q4CudaDirectFree(s.unpack); s.unpack = nullptr; s.unpackCapacity = 0;
+                    Check(Q4CudaCheckedMalloc((void **)&s.unpack, this->rows.Rows() * sizeof(int), __FILE__, __LINE__));
                     s.unpackCapacity = this->rows.Rows();
                 }
                 Check(cudaMemcpyAsync(s.unpack, this->rows.globalToPadded.data(), this->rows.Rows() * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -453,8 +454,8 @@ struct CudaRowTransfer::Impl {
     ~Impl() {
         runtime.impl->Release([&](int rank, int) {
             auto &s = scratch[rank];
-            FastllmCudaDirectFree(s.select); FastllmCudaDirectFree(s.unpack);
-            FastllmCudaDirectFree(s.send); FastllmCudaDirectFree(s.gather);
+            Q4CudaDirectFree(s.select); Q4CudaDirectFree(s.unpack);
+            Q4CudaDirectFree(s.send); Q4CudaDirectFree(s.gather);
             for (int i = 0; i < 2; ++i) {
                 if (s.mapsCopied[i]) cudaEventDestroy(s.mapsCopied[i]);
                 if (s.hostMaps[i]) cudaFreeHost(s.hostMaps[i]);
@@ -497,8 +498,8 @@ void CudaRowTransfer::PublishReplayRows(int rank) {
     // host buffer intact when the next roster is ready before its earlier DMA.
     const auto copied = cudaEventQuery(s.mapsCopied[i]);
     if (copied == cudaErrorNotReady) {
-        if (!FastllmCudaUploadHostSnapshot(s.select, local.data(), local.size() * sizeof(int)) ||
-            !FastllmCudaUploadHostSnapshot(s.unpack, global.data(), global.size() * sizeof(int)))
+        if (!Q4CudaUploadHostSnapshot(s.select, local.data(), local.size() * sizeof(int)) ||
+            !Q4CudaUploadHostSnapshot(s.unpack, global.data(), global.size() * sizeof(int)))
             throw std::runtime_error("Cannot submit the next rank row map");
         s.mapsPending = false;
         return;
@@ -525,10 +526,10 @@ void CudaRowTransfer::Reserve(size_t maxRowBytes) {
     impl->runtime.Run([&](int rank, int) {
         auto &s = impl->scratch[rank];
         if (s.capacity >= capacity) return;
-        FastllmCudaDirectFree(s.send); FastllmCudaDirectFree(s.gather);
+        Q4CudaDirectFree(s.send); Q4CudaDirectFree(s.gather);
         s.send = s.gather = nullptr; s.capacity = 0;
-        Check(FastllmCudaCheckedMalloc((void **)&s.send, Bytes(impl->rows.bucket, maxRowBytes), __FILE__, __LINE__));
-        Check(FastllmCudaCheckedMalloc((void **)&s.gather, capacity, __FILE__, __LINE__));
+        Check(Q4CudaCheckedMalloc((void **)&s.send, Bytes(impl->rows.bucket, maxRowBytes), __FILE__, __LINE__));
+        Check(Q4CudaCheckedMalloc((void **)&s.gather, capacity, __FILE__, __LINE__));
         s.capacity = capacity;
     });
     impl->reserved = capacity;
@@ -547,16 +548,16 @@ void CudaRowTransfer::ReserveFixed(size_t maxRows, size_t maxRowBytes) {
     impl->runtime.Run([&](int rank, int) {
         auto &s = impl->scratch[rank];
         if (s.capacity < capacity) {
-            FastllmCudaDirectFree(s.send); FastllmCudaDirectFree(s.gather);
+            Q4CudaDirectFree(s.send); Q4CudaDirectFree(s.gather);
             s.send = s.gather = nullptr; s.capacity = 0;
-            Check(FastllmCudaCheckedMalloc((void **)&s.send, sendBytes, __FILE__, __LINE__)); Check(FastllmCudaCheckedMalloc((void **)&s.gather, capacity, __FILE__, __LINE__));
+            Check(Q4CudaCheckedMalloc((void **)&s.send, sendBytes, __FILE__, __LINE__)); Check(Q4CudaCheckedMalloc((void **)&s.gather, capacity, __FILE__, __LINE__));
             s.capacity = capacity;
         }
         for (auto entry : {std::make_pair(&s.select, &s.selectCapacity),
                            std::make_pair(&s.unpack, &s.unpackCapacity)}) {
             if (*entry.second >= maxRows) continue;
-            FastllmCudaDirectFree(*entry.first); *entry.first = nullptr; *entry.second = 0;
-            Check(FastllmCudaCheckedMalloc((void **)entry.first, indexBytes, __FILE__, __LINE__)); *entry.second = maxRows;
+            Q4CudaDirectFree(*entry.first); *entry.first = nullptr; *entry.second = 0;
+            Check(Q4CudaCheckedMalloc((void **)entry.first, indexBytes, __FILE__, __LINE__)); *entry.second = maxRows;
         }
         for (int i = 0; i < 2; ++i) {
             Check(cudaMallocHost((void **)&s.hostMaps[i], Bytes(indexBytes, 2)));
@@ -612,7 +613,7 @@ void CudaRowTransfer::Collect(int rank, const Field *fields, size_t count) {
         topology.attentionDP == topology.Size() && topology.attentionDP > 1 &&
         (rowBytes & 15) == 0 && (sendBytes & 15) == 0 &&
         gatherBytes / 2 <= size_t(std::numeric_limits<int>::max()) &&
-        FastllmCudaCustomAllReduceMatches(topology.devices);
+        Q4CudaCustomAllReduceMatches(topology.devices);
     if (topology.AttentionRank(rank) == 0) {
         void *gatherInput = tryCustomAllGather
             ? static_cast<unsigned char *>(s.gather) + size_t(rank) * sendBytes : s.send;
@@ -633,7 +634,7 @@ void CudaRowTransfer::Collect(int rank, const Field *fields, size_t count) {
         if (owner >= 0) {
             impl->runtime.Broadcast(topology.leaders, rank, broadcastSlot, sendBytes, ScalarType::Byte, owner);
         } else if (!tryCustomAllGather ||
-                   !FastllmCudaCustomAllGatherRows(s.gather, int(gatherBytes / 2), int(rowBytes / 2),
+                   !Q4CudaCustomAllGatherRows(s.gather, int(gatherBytes / 2), int(rowBytes / 2),
                        BFLOAT16, topology.devices[rank])) {
             impl->runtime.AllGather(topology.leaders, rank, gatherInput, s.gather, sendBytes, ScalarType::Byte);
         }
@@ -649,4 +650,4 @@ void CudaRowTransfer::Collect(int rank, const Field *fields, size_t count) {
     }
 }
 
-}} // namespace fastllm::parallel
+}} // namespace q4core::parallel

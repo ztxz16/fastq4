@@ -2,14 +2,16 @@
 #include "qwen4_exp_execution.h"
 #include "utils.h"
 #include "qwen4_exp_tp.h"
-#include "fastllm-cuda.cuh"
+#include "cuda_common.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/gdn_api.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
-#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/prefill-workspace.h"
 #include "models/qwen4_paged_cache.h"
 #include <cmath>
 
-namespace fastllm {
+namespace q4core {
     namespace {
         constexpr int kGdnChunkSize = 64;
         qwen4::GdnProjectionPass GdnProjectionPass() {
@@ -37,10 +39,10 @@ namespace fastllm {
             if (input.dataDevice == DataDevice::CUDA) {
                 Qwen4CudaDeviceGuard deviceGuard(input.dataDeviceIds);
                 const int device = input.dataDeviceIds.empty()
-                    ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
-                AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(tiled, input.dataType,
+                    ? Q4CudaGetDevice() : input.dataDeviceIds[0];
+                Q4Check(Qwen4PrepareDecodeGraphWorkspace(tiled, input.dataType,
                         {grouped.dims[0], grouped.dims[2], grouped.dims[1], grouped.dims[3]}, device) &&
-                    FastllmCudaPermuteTo(grouped, tiled, {0, 2, 1, 3}),
+                    Q4CudaPermuteTo(grouped, tiled, {0, 2, 1, 3}),
                     "Qwen4 GGUF GDN activation permutation failed.");
             } else
             {
@@ -112,7 +114,7 @@ namespace fastllm {
             ToDataType(qkv, DataType::FLOAT32);
 
         qkv.Reshape({batch, sequence, -1});
-        if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) {
+        if (Q4CudaGraphIsCapturingFast() && Q4CudaGetThreadError()) {
             return;
         }
         if (convInputCapture && convInputCapture != &qkv) convInputCapture->CopyFrom(qkv);
@@ -130,7 +132,7 @@ namespace fastllm {
         Qwen4PrefillTemporaries({&currentConvolved});
         if (fusedDecode) {
             PermuteSelf(qkv, {0, 2, 1});
-            fastllm::CausalDepthwiseConv1DDecode(
+            q4core::CausalDepthwiseConv1DDecode(
                 qkv, this->weight[linear + "conv1d.weight"],
                 pastConv, this->linearConvKernel, true, currentConvolved);
         } else {
@@ -139,8 +141,8 @@ namespace fastllm {
                 batch == 1 &&
                 this->head_k_dim == 128 && this->head_v_dim == 128 &&
                 qkv.dataDevice == DataDevice::CUDA && qkv.dataType == DataType::FLOAT16 &&
-                qwen4::SupportsGdnConvPrefill(sequence) && (FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast());
-            fastllm::CausalDepthwiseConv1DPrefill(
+                qwen4::SupportsGdnConvPrefill(sequence) && (FastQ4FixedPrefillCapture() || !Q4CudaGraphIsCapturingFast());
+            q4core::CausalDepthwiseConv1DPrefill(
                 qkv, this->weight[linear + "conv1d.weight"],
                 pastConv, this->linearConvKernel, true, currentConvolved,
                 (mixedGdnPrefill || halfSeqGdn)
@@ -171,12 +173,12 @@ namespace fastllm {
         const int sequence = input.dims[1];
 
         if (convInputCapture != nullptr) {
-            AssertInFastLLM(
+            Q4Check(
                 qwen4MtpDecodeEquivalentTarget && sequence <= 9,
                 "Qwen4-Exp can capture GDN replay inputs only during MTP verification.");
         }
         if (recurrentStateOutput != nullptr) {
-            AssertInFastLLM(
+            Q4Check(
                 qwen4MtpDecodeEquivalentTarget && sequence > 1 &&
                 sequence <= 9,
                 "Qwen4-Exp can use out-of-place GDN state only for batched MTP verification.");
@@ -203,7 +205,7 @@ namespace fastllm {
         bool deferredFusedConvPostConv = false;
         const bool canDeferFusedConvPostConv =
             !projections && !convInputCapture &&
-            (FastQ4FixedPrefillCapture() || !FastllmCudaGraphIsCapturingFast()) && !qwen4MtpDecodeEquivalentTarget &&
+            (FastQ4FixedPrefillCapture() || !Q4CudaGraphIsCapturingFast()) && !qwen4MtpDecodeEquivalentTarget &&
             !GetKVCacheInCPU() && sequence >= kGdnChunkSize &&
             this->head_k_dim == 128 && this->head_v_dim == 128 &&
             this->linearConvKernel == 4 &&
@@ -251,7 +253,7 @@ namespace fastllm {
         }
         const bool trimPrefill = prefillReservation && executionMode == ExecutionMode::Gpu && batch == 1 &&
             sequence >= kGdnChunkSize && input.dataDevice == CUDA && !capture && !projections &&
-            !FastQ4FixedPrefillCapture() && !FastllmCudaGraphIsCapturingFast();
+            !FastQ4FixedPrefillCapture() && !Q4CudaGraphIsCapturingFast();
         if (trimPrefill) {
             ReleasePrefillTemporary(typedInput);
             if (!deferredFusedConvPostConv) ReleasePrefillTemporary(localQkv);
@@ -260,7 +262,7 @@ namespace fastllm {
         const bool sequentialGdn = convolution.sequential;
         const bool mixedGdnPrefill = convolution.mixedPrefill;
         Data &currentConvolved = convolution.values;
-        if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
+        if (Q4CudaGraphIsCapturingFast() && Q4CudaGetThreadError()) return;
         pastRecurrent.isKVCache = true;
         pastRecurrent.isLinearAttention = true;
         if (pastRecurrent.dims.empty() && pastRecurrent.dataType != FLOAT32) {
@@ -306,7 +308,7 @@ namespace fastllm {
             Data core;
             Qwen4PrefillTemporaries({&core});
             if (fusedDecode) {
-                fastllm::GatedDeltaRuleDecode(
+                q4core::GatedDeltaRuleDecode(
                     currentConvolved, alpha, beta,
                     this->weight[linear + "A_log"],
                     this->weight[linear + "dt_bias"],
@@ -319,7 +321,7 @@ namespace fastllm {
                     capturedUpdates = qwen4::TryCaptureGdn(currentConvolved, alpha, beta, weight[linear + "A_log"],
                         weight[linear + "dt_bias"], pastRecurrent, *recurrentStateOutput, heads, core, *recurrentUpdates);
                 }
-                if (!capturedUpdates) fastllm::GatedDeltaRuleSequence(
+                if (!capturedUpdates) q4core::GatedDeltaRuleSequence(
                     currentConvolved, alpha, beta,
                     this->weight[linear + "A_log"],
                     this->weight[linear + "dt_bias"],
@@ -458,7 +460,7 @@ namespace fastllm {
                     return;
                 }
             }
-            fusedPostConv = FastllmCudaQwen35GdnConvPostConvExactFloat16(
+            fusedPostConv = Q4CudaGdnConvPostConvExactFloat16(
                 qkv, convWeight, pastConv, *invScale, decay, beta,
                 batch, sequence, this->num_k_heads, this->num_v_heads,
                 this->head_k_dim, this->head_v_dim,
@@ -600,7 +602,7 @@ namespace fastllm {
         Data fusedCore;
         Data *gatedCore = &allCore;
         if (mixedGdnPrefill && this->dataType == FLOAT16 &&
-            FastllmCudaQwen4TryGdnChunkOutput(allCore, z, this->weight[linear + "norm.weight"],
+            Q4CudaQwen4TryGdnChunkOutput(allCore, z, this->weight[linear + "norm.weight"],
                 fusedCore, this->rms_norm_eps)) {
             gatedCore = &fusedCore;
         } else
@@ -695,7 +697,7 @@ namespace fastllm {
             !GdnOutputUsesTiledLayout(weight[prefix + "out_proj.weight"])) {
             auto &outProjWeight = weight[prefix + "out_proj.weight"];
             if (!batchedSeqConv) ProjectLinearAttention(layer, typed, projections);
-            const int gdnDev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds.front();
+            const int gdnDev = typed.dataDeviceIds.empty() ? Q4CudaGetDevice() : typed.dataDeviceIds.front();
             // On a decline, the normal sequence path reuses the convolved
             // rows so the history and rollback capture are updated only once.
             if (qwen4::TryFusedGdnVerify(

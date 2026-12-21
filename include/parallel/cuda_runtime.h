@@ -1,12 +1,12 @@
-#ifndef FASTLLM_PARALLEL_CUDA_RUNTIME_H
-#define FASTLLM_PARALLEL_CUDA_RUNTIME_H
+#ifndef FASTQ4_PARALLEL_CUDA_RUNTIME_H
+#define FASTQ4_PARALLEL_CUDA_RUNTIME_H
 
 #include "parallel/topology.h"
 #include <cstdint>
 #include <functional>
 #include <memory>
 
-namespace fastllm {
+namespace q4core {
 class Data;
 namespace parallel {
 
@@ -75,5 +75,5 @@ private:
     std::unique_ptr<Impl> impl;
 };
 
-}} // namespace fastllm::parallel
+}} // namespace q4core::parallel
 #endif

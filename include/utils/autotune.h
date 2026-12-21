@@ -5,7 +5,7 @@
 #include <memory>
 #include <string>
 
-namespace fastllm {
+namespace q4core {
 // Explicitly enabled by a disposable tuning worker, never by --auto or an env var.
 extern std::atomic<bool> autotuneRecording;
 inline bool AutotuneRecording() { return autotuneRecording.load(std::memory_order_relaxed); }
@@ -29,7 +29,7 @@ class AutotuneOpScope {
     std::unique_ptr<Impl> impl;
     bool entered = false;
 public:
-    AutotuneOpScope(const std::string &op, const std::string &backend,
+    AutotuneOpScope(Op op, const std::string &backend,
                     const DataDict &datas, const IntDict &params);
     ~AutotuneOpScope();
 };

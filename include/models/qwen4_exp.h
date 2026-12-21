@@ -2,10 +2,12 @@
 // Qwen4-Exp / Qwen3.8-Flash-Next text model.
 //
 
-#ifndef FASTLLM_QWEN4_EXP_H
-#define FASTLLM_QWEN4_EXP_H
+#ifndef FASTQ4_QWEN4_EXP_H
+#define FASTQ4_QWEN4_EXP_H
 
-#include "basellm.h"
+#include "core/generation.h"
+#include "core/pages.h"
+#include "model_runtime.h"
 #include "models/qwen4_options.h"
 #include "parallel/model.h"
 #include "parallel/prefill_combine.h"
@@ -26,8 +28,8 @@
 #include <string>
 #include <vector>
 
-struct FastllmMtpDraftOutput;
-namespace fastllm {
+struct Q4MtpDraftOutput;
+namespace q4core {
     namespace qwen4 { struct PrefillL2Policy; }
     class CudaWorkspace;
     class Qwen4KvMem;
@@ -47,7 +49,7 @@ namespace fastllm {
     struct Qwen4RuntimeTensorTransfer;
     struct Qwen4TargetCommitPlan;
     struct Qwen4KvPrefetch;
-    class Qwen4ExpModel : public basellm, public parallel::AttentionParallelModel {
+    class Qwen4ExpModel : public ModelRuntime, public parallel::AttentionParallelModel {
     public:
         Qwen4ExpModel();
         ~Qwen4ExpModel() override;
@@ -78,7 +80,7 @@ namespace fastllm {
         bool SupportsSharedPagedKVPool() const override { return false; }
         bool DeferHistoryCacheRestore() const override { return kvMemConfig.enabled; }
         bool SupportsKvMem() const override { return executionMode == ExecutionMode::Gpu || executionMode == ExecutionMode::Hybrid; }
-        void ValidateKvMemModel(const KvMemConfig &config) const override;
+        void ValidateKvMemModel(const KvMemConfig &config) const;
 
         std::map<std::string, std::vector<std::pair<std::string, DataType>>>
         GetTensorMap(const std::vector<std::string> &tensorNames) override;
@@ -211,6 +213,7 @@ namespace fastllm {
         struct ThreadTpState;
         struct DecodeServingSlot;
         struct RequestBatchState;
+        struct GraphPolicy;
         struct RequestState;
         struct PrefillStageContext;
         std::map<const Data *, std::unique_ptr<DecodeServingSlot>> decodeServingSlots;
@@ -276,7 +279,7 @@ namespace fastllm {
         void ThreadTpAllReduce(Data &data);
         bool ThreadTpExchangeQsaSlices(Data &selected, const std::vector<int> &rowStarts,
                                        const std::vector<int> &rowCounts);
-        bool ThreadTpReduceScatterRows(Data &data, const fastllm::TpPrefillCombine &combine = {});
+        bool ThreadTpReduceScatterRows(Data &data, const q4core::TpPrefillCombine &combine = {});
         bool ThreadTpAllGatherRows(const Data &local, Data &full, int rows = 0);
         void ThreadTpBroadcastFromRank(Data &data, int rootRank);
         int ThreadTpWorldSize() const;
@@ -626,7 +629,7 @@ namespace fastllm {
             int plePrefetchP1 = -1;
             int plePrefetchP2 = -1;
             size_t plePrefetchSlot = 0;
-            FastllmMtpDraftOutput PrepareDraftOutput(int vocab, int device, float *peak = nullptr);
+            Q4MtpDraftOutput PrepareDraftOutput(int vocab, int device, float *peak = nullptr);
             float LastProposalPeak() const;
             bool MatchesSampledPrefix(const std::vector<int> &inputTokens, int drafts, int vocab) const;
             std::vector<float> draftPeaks;
@@ -1301,4 +1304,4 @@ namespace fastllm {
     };
 }
 
-#endif // FASTLLM_QWEN4_EXP_H
+#endif // FASTQ4_QWEN4_EXP_H

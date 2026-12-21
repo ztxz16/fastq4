@@ -1,7 +1,7 @@
 #pragma once
-#include "fastllm.h"
+#include "core/tensor.h"
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 // Dense aliases pin the source layout. Copies never inherit device-specific storage.
 void ShareHeadStorage(const Data &source, Data &view);
 bool IsCompactHead(const Data &weight);

@@ -1,4 +1,4 @@
-#include "fastllm-gguf-mmq-common.cuh"
+#include "gguf-mmq-common.cuh"
 
 struct mma_int_A_I16K4 {
     static constexpr int I  = 16;

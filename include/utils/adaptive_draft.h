@@ -5,7 +5,7 @@
 #include <cmath>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 
 // One owner per execution shape (model, draft algorithm and live batch size).
 // The caller supplies wall times in milliseconds. No device or sampler state
@@ -299,4 +299,4 @@ public:
     }
 };
 
-} // namespace fastllm
+} // namespace q4core

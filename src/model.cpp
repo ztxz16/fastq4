@@ -1,3 +1,6 @@
+#include "core/environment.h"
+#include "core/weights.h"
+#include "devices/cpu/alivethreadpool.h"
 #include "weights/pack.h"
 #include "weights/placement.h"
 #include "weights/reader.h"
@@ -7,7 +10,7 @@
 #include "json11.hpp"
 
 #include "model.h"
-#include "fastllm.h"
+#include "core/operators.h"
 #include "weights/safetensors_source.h"
 #include "weights/projection_quantization.h"
 #include "weights/row_concat.h"
@@ -16,6 +19,7 @@
 #include <sstream>
 #include <fstream>
 #include <future>
+#include <tuple>
 #include <regex>
 #include <iomanip>
 #include <cstdlib>
@@ -41,21 +45,22 @@
 #include "basalt.h"
 
 
-#include "devices/cuda/fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-cuda-moe-policy.h"
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/moe_api.cuh"
+#include "devices/cuda/cuda-moe-policy.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/fastllm-nvfp4-prefill.h"
-#include "devices/cuda/fastllm-moe-exchange.h"
-#include "devices/multicuda/fastllm-multicuda.cuh"
+#include "devices/cuda/nvfp4-prefill.h"
+#include "devices/cuda/moe-exchange.h"
+#include "devices/multicuda/multicuda.cuh"
 
-namespace fastllm {
-    void RegisterNumas(fastllm::Data *data, std::string weightType);
+namespace q4core {
+    void RegisterNumas(q4core::Data *data, std::string weightType);
     extern BF16ToFP16Manager bf16tofp16;
 
     std::string ReadAllFile(const std::string &fileName) {
         std::ifstream t(fileName.c_str(), std::ios::in);
         if (!t.good()) {
-            ErrorInFastLLM("Read error: can't find \"" + fileName + "\".");
+            Q4Error("Read error: can't find \"" + fileName + "\".");
         }
 
         std::string ret((std::istreambuf_iterator<char>(t)), std::istreambuf_iterator<char>());
@@ -71,11 +76,11 @@ namespace fastllm {
             } else if (dstDtype == DataType::FLOAT16 || dstDtype == DataType::BFLOAT16) {
                 unitSize = 2;
             } else {
-                ErrorInFastLLM("ConvertDataType Failed. (" + std::to_string(srcDtype) + " -> " + std::to_string(dstDtype) + ")");    
+                Q4Error("ConvertDataType Failed. (" + std::to_string(srcDtype) + " -> " + std::to_string(dstDtype) + ")");
             }
             memcpy(dst, src, len * unitSize);
         } else if (srcDtype == DataType::FP8_E4M3 && dstDtype == DataType::FLOAT16) {
-            ErrorInFastLLM("ConvertDataType Failed. (" + std::to_string(srcDtype) + " -> " + std::to_string(dstDtype) + ")");
+            Q4Error("ConvertDataType Failed. (" + std::to_string(srcDtype) + " -> " + std::to_string(dstDtype) + ")");
         } else if (srcDtype == DataType::BFLOAT16 && dstDtype == DataType::FLOAT32) {
             uint16_t *u16dst = (uint16_t*)dst;
             uint16_t *u16src = (uint16_t*)src;
@@ -96,16 +101,11 @@ namespace fastllm {
                 fdst[i] = half_to_float(u16src[i]);
             }
         } else {
-            ErrorInFastLLM("ConvertDataType Failed. (" + std::to_string(srcDtype) + " -> " + std::to_string(dstDtype) + ")");
+            Q4Error("ConvertDataType Failed. (" + std::to_string(srcDtype) + " -> " + std::to_string(dstDtype) + ")");
         }
     }
 
-    void basellm::LoadFromFile(const std::string &fileName) {
-        this->weight.LoadFromFile(fileName);
-        this->InitParams();
-    }
-
-    void basellm::InitParams() {
+    void ModelRuntime::InitParams() {
         {
             std::lock_guard<std::mutex> lock(toolCallConstraintCacheMutex);
             toolCallConstraintCache.reset();
@@ -190,18 +190,18 @@ namespace fastllm {
         this->ngramDevice = GetNgramDevice();
     }
 
-    void basellm::AddSpecialWeight(const std::string &weightName, const std::string &weightType, int layerId) {
+    void ModelRuntime::AddSpecialWeight(const std::string &weightName, const std::string &weightType, int layerId) {
         this->specialWeights[weightName] = weightType;
         this->specialWeightLayerIds[weightName] = layerId;
     }
 
-    std::string basellm::SelectSpecialWeightDevice(const std::string &weightName,
+    std::string ModelRuntime::SelectSpecialWeightDevice(const std::string &weightName,
                                                    int layerId) const {
         (void)weightName;
         return this->SelectMoeDeviceForLayer(layerId);
     }
 
-    bool basellm::UseLayeredMoeDevice(int layerId) const {
+    bool ModelRuntime::UseLayeredMoeDevice(int layerId) const {
         if (this->moeDeviceLayers < 0 || this->layeredMoeDeviceMap.empty() ||
             this->block_cnt <= 0 || layerId < 0) {
             return false;
@@ -214,7 +214,7 @@ namespace fastllm {
         return layerId >= firstLayer && layerId < this->block_cnt;
     }
 
-    std::string basellm::SelectMoeDeviceForLayer(int layerId) const {
+    std::string ModelRuntime::SelectMoeDeviceForLayer(int layerId) const {
         if (this->block_cnt <= 0) {
             if (!this->moeDeviceMap.empty()) {
                 return SelectDeviceFromMap(this->moeDeviceMap, 1, 1);
@@ -237,24 +237,24 @@ namespace fastllm {
         return SelectDeviceFromMap(frontMap, std::min(layerId + 1, frontLayers), frontLayers);
     }
 
-    void basellm::ApplyMoeDeviceMapForLayer(int layerId) const {
+    void ModelRuntime::ApplyMoeDeviceMapForLayer(int layerId) const {
         std::string selectedDevice = this->SelectMoeDeviceForLayer(layerId);
         if (selectedDevice.empty()) {
             return;
         }
-        ((Executor*)GetExecutor())->SetFirstDevice(selectedDevice);
+        GetExecutor()->SetFirstDevice(selectedDevice);
     }
 
-    bool basellm::MoeCudaCacheRequested() const {
-        return FastllmCudaMoeCacheRequested();
+    bool ModelRuntime::MoeCudaCacheRequested() const {
+        return Q4CudaMoeCacheRequested();
     }
 
-    bool basellm::PrepareMoeCudaCache(
+    bool ModelRuntime::PrepareMoeCudaCache(
             const std::vector<std::vector<Data *>> &layerWeights) {
-        if (!FastllmCudaMoeCacheRequested() || layerWeights.empty()) {
+        if (!Q4CudaMoeCacheRequested() || layerWeights.empty()) {
             return false;
         }
-        std::vector<FastllmCudaMoeCacheLayer> layers;
+        std::vector<Q4CudaMoeCacheLayer> layers;
         layers.reserve(layerWeights.size());
         bool allNuma = true, allCpu = true;
         for (int layer = 0; layer < static_cast<int>(layerWeights.size()); ++layer) {
@@ -275,37 +275,37 @@ namespace fastllm {
         if (allNuma) {
             registerNumaWeights = [this] { WarmupNumaMoeWeights(); };
         }
-        return FastllmCudaPrepareMoeCacheWithBudgets(layers.data(), int(layers.size()),
-            registerNumaWeights, false, {}, false, allCpu ? FastllmCompactHostWeights::BorrowImmutable
-                                                          : FastllmCompactHostWeights::Snapshot);
+        return Q4CudaPrepareMoeCacheWithBudgets(layers.data(), int(layers.size()),
+            registerNumaWeights, false, {}, false, allCpu ? Q4CompactHostWeights::BorrowImmutable
+                                                          : Q4CompactHostWeights::Snapshot);
     }
 
-    bool basellm::TryApplyMoeCudaCache(
+    bool ModelRuntime::TryApplyMoeCudaCache(
             const Data &input, const Data &index, const Data &score,
             std::vector<Data *> &weights,
             const std::string &outputDevice, MoeGateType gateType) const {
         const bool cudaOutput = outputDevice == "cuda" ||
             outputDevice.compare(0, 5, "cuda:") == 0;
-        if (cudaOutput && FastllmCudaCanRunMoeCacheSmallBatch(
+        if (cudaOutput && Q4CudaCanRunMoeCacheSmallBatch(
                 input, index, score, weights.data(),
                 static_cast<int>(weights.size()), gateType)) {
-            ((Executor*)GetExecutor())->SetFirstDevice(outputDevice);
+            GetExecutor()->SetFirstDevice(outputDevice);
             return true;
         }
         return false;
     }
 
-    bool basellm::MoeCudaCacheAvailable(
+    bool ModelRuntime::MoeCudaCacheAvailable(
             std::vector<Data *> &weights) const {
-        return FastllmCudaCanRunMoeCache(
+        return Q4CudaCanRunMoeCache(
             weights.data(), static_cast<int>(weights.size()));
     }
 
-    void basellm::ReleaseMoeCudaCache(
+    void ModelRuntime::ReleaseMoeCudaCache(
             std::vector<std::vector<Data *>> &layerWeights) const {
         for (auto &weights : layerWeights) {
             if (!weights.empty()) {
-                FastllmCudaReleaseMoeCache(
+                Q4CudaReleaseMoeCache(
                     weights.data(), static_cast<int>(weights.size()));
             }
         }
@@ -320,7 +320,7 @@ namespace fastllm {
                deviceName[deviceType.size()] == ':';
     }
 
-    static std::string GetSpecialWeightSelectedDevice(const basellm *model, const std::string &weightName) {
+    static std::string GetSpecialWeightSelectedDevice(const ModelRuntime *model, const std::string &weightName) {
         if (model->specialWeights.find(weightName) == model->specialWeights.end()) {
             return "";
         }
@@ -390,7 +390,7 @@ namespace fastllm {
         std::unordered_map<std::string, std::vector<size_t>> rulesByInput;
     };
 
-    static std::string GetMoeWeightSelectedDevice(const basellm *model, const std::string &weightName,
+    static std::string GetMoeWeightSelectedDevice(const ModelRuntime *model, const std::string &weightName,
                                                  const WeightMergeIndex &mergeIndex) {
         if (model == nullptr) {
             return "";
@@ -427,7 +427,7 @@ namespace fastllm {
         return "";
     }
 
-    void basellm::WarmupNumaMoeWeights(bool includeCpu) {
+    void ModelRuntime::WarmupNumaMoeWeights(bool includeCpu) {
         std::vector<std::pair<Data*, std::string>> pending, pendingCpu;
         uint64_t totalBytes = 0;
         int moeSpecialCount = 0;
@@ -470,15 +470,15 @@ namespace fastllm {
                 continue;
             }
             if (IsMoeExchangeWeight(&data)) continue;
-            AssertInFastLLM(
+            Q4Check(
                 !data.isDiskWeight && data.cpuData != nullptr && data.dims.size() == 2,
                 "AutoWarmup can't register NUMA MoE weight: " + weightName + "\n");
             (unbound ? pendingCpu : pending).push_back({&data, specialWeight.second});
             totalBytes += data.GetBytes();
         }
 
-        if (std::getenv("FASTLLM_PROFILE_NUMAS_MOE") != nullptr) {
-            printf("[fastllm-profile-numas-moe] warmup_scan special=%zu moe_special=%d numa_selected=%d found=%d already_registered=%d pending=%zu\n",
+        if (::q4core::Environment("FASTQ4_PROFILE_NUMAS_MOE") != nullptr) {
+            printf("[fastq4-profile-numas-moe] warmup_scan special=%zu moe_special=%d numa_selected=%d found=%d already_registered=%d pending=%zu\n",
                    this->specialWeights.size(), moeSpecialCount, numaSelectedCount,
                    foundWeightCount, alreadyRegisteredCount, pending.size());
             fflush(stdout);
@@ -494,14 +494,14 @@ namespace fastllm {
         }
 #endif
         if (!pendingCpu.empty()) {
-            printf("[Fastllm] AutoWarmup host MoE: registering %zu CPU expert weights (unbound, shared compute/cache).\n",
+            printf("[fastq4] AutoWarmup host MoE: registering %zu CPU expert weights (unbound, shared compute/cache).\n",
                    pendingCpu.size());
             fflush(stdout);
             RegisterHostMoeWeightBatch(pendingCpu, true);
         }
         if (pending.empty()) return;
 
-        printf("[Fastllm] AutoWarmup NUMA MoE: registering %zu expert weights (%.2f GiB).\n",
+        printf("[fastq4] AutoWarmup NUMA MoE: registering %zu expert weights (%.2f GiB).\n",
                pending.size(), totalBytes / 1024.0 / 1024.0 / 1024.0);
         fflush(stdout);
         int lastProgress = -1;
@@ -509,7 +509,7 @@ namespace fastllm {
         RegisterNumasMoeWeightBatch(pending, [&](size_t completed) {
             int progress = (int)(completed * 100 / pending.size());
             if (progress != lastProgress) {
-                printf("\r[Fastllm] AutoWarmup NUMA MoE: %d%%", progress);
+                printf("\r[fastq4] AutoWarmup NUMA MoE: %d%%", progress);
                 fflush(stdout);
                 lastProgress = progress;
             }
@@ -517,16 +517,16 @@ namespace fastllm {
 #if defined(__linux__) && defined(__GLIBC__)
         malloc_trim(0);
 #endif
-        printf("\n[Fastllm] AutoWarmup NUMA MoE: all expert weights registered.\n");
+        printf("\n[fastq4] AutoWarmup NUMA MoE: all expert weights registered.\n");
         fflush(stdout);
     }
 
-    bool basellm::ShouldRegisterSpecialWeightForDeviceType(const std::string &weightName, const std::string &deviceType) const {
+    bool ModelRuntime::ShouldRegisterSpecialWeightForDeviceType(const std::string &weightName, const std::string &deviceType) const {
         return this->ShouldRegisterSpecialWeightForDeviceTypes(weightName, {deviceType});
     }
 
-    bool basellm::ShouldRegisterSpecialWeightForDeviceTypes(const std::string &weightName, const std::vector<std::string> &deviceTypes) const {
-        if (!GetFastllmEnv().activateNuma || this->specialWeights.find(weightName) == this->specialWeights.end()) {
+    bool ModelRuntime::ShouldRegisterSpecialWeightForDeviceTypes(const std::string &weightName, const std::vector<std::string> &deviceTypes) const {
+        if (!GetBackendOptions().activateNuma || this->specialWeights.find(weightName) == this->specialWeights.end()) {
             return false;
         }
         if (this->ShouldDelaySpecialWeightNumaRegistration(weightName)) {
@@ -549,7 +549,7 @@ namespace fastllm {
         return false;
     }
 
-    bool basellm::MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const {
+    bool ModelRuntime::MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const {
         if (this->ShouldDelaySpecialWeightCudaMove(weightName)) {
             return false;
         }
@@ -566,32 +566,32 @@ namespace fastllm {
         std::vector <int> deviceIds = ParseDeviceIds(selectedDevice,
             selectedMultiCuda ? "multicuda" : "cuda", ratios);
         if (selectedCuda && deviceIds.size() <= 1) {
-            FastllmCudaPackSm70Nvfp4Expert(data, model_type, weightName,
-                deviceIds.empty() ? FastllmCudaGetDevice() : deviceIds.front());
+            Q4CudaPackSm70Nvfp4Expert(data, model_type, weightName,
+                deviceIds.empty() ? Q4CudaGetDevice() : deviceIds.front());
         }
         if (data.dataType == DataType::NVFP4_BLOCK_16_E4M3) {
             std::vector<int> capabilityDeviceIds = deviceIds;
             if (capabilityDeviceIds.empty()) {
                 if (selectedMultiCuda) {
-                    const int deviceCount = FastllmCudaGetDeviceCount();
+                    const int deviceCount = Q4CudaGetDeviceCount();
                     for (int deviceId = 0; deviceId < deviceCount;
                          deviceId++) {
                         capabilityDeviceIds.push_back(deviceId);
                     }
                 } else {
-                    capabilityDeviceIds.push_back(FastllmCudaGetDevice());
+                    capabilityDeviceIds.push_back(Q4CudaGetDevice());
                 }
             }
             bool groupedLayoutSupported = !capabilityDeviceIds.empty();
             for (int deviceId : capabilityDeviceIds) {
                 groupedLayoutSupported = groupedLayoutSupported &&
                     deviceId >= 0 &&
-                    FastllmCudaNVFP4E4M3GroupedMoeSupported(deviceId);
+                    Q4CudaNVFP4E4M3GroupedMoeSupported(deviceId);
             }
             if (!groupedLayoutSupported) {
                 // The compact planar checkpoint layout is consumed directly
                 // only by grouped Marlin (SM80+ with sufficient dynamic
-                // shared memory).  Expand it losslessly to FastLLM's standard
+                // shared memory).  Expand it losslessly to fastq4's standard
                 // block-16 layout before moving the weight so every CUDA
                 // architecture supported by the build retains the ordinary
                 // NVFP4 linear/MoE fallbacks.
@@ -611,7 +611,7 @@ namespace fastllm {
         return true;
     }
 
-    void basellm::MaterializeDeferredWeights() {
+    void ModelRuntime::MaterializeDeferredWeights() {
         std::lock_guard<std::mutex> lock(deferredDenseWeightsMutex);
         const size_t total = deferredDenseWeights.size();
         uint64_t bytes = 0;
@@ -640,30 +640,10 @@ namespace fastllm {
             bytes += part.bytes;
             it = deferredDenseWeights.erase(it);
         }
-        if (total) printf("[Fastllm] Loaded %zu deferred tensors (%.1f MiB).\n", total, bytes / 1048576.0);
+        if (total) printf("[fastq4] Loaded %zu deferred tensors (%.1f MiB).\n", total, bytes / 1048576.0);
     }
 
-    void basellm::SaveLowBitModel(const std::string &fileName, int bit) {
-        MaterializeDeferredWeights();
-        this->weight.SaveLowBitModel(fileName, bit);
-    }
-
-    void basellm::SaveModel(const std::string &fileName) {
-        if (this->weight.tokenizer.chatTemplate.empty()) {
-            if (this->weight.dicts.find("pre_prompt") == this->weight.dicts.end())
-                this->weight.dicts["pre_prompt"] = pre_prompt;
-            if (this->weight.dicts.find("user_role") == this->weight.dicts.end())
-                this->weight.dicts["user_role"] = user_role;
-            if (this->weight.dicts.find("bot_role") == this->weight.dicts.end())
-                this->weight.dicts["bot_role"] = bot_role;
-            if (this->weight.dicts.find("history_sep") == this->weight.dicts.end())
-                this->weight.dicts["history_sep"] = history_sep;
-        }
-        MaterializeDeferredWeights();
-        this->weight.SaveLowBitModel(fileName, 0);
-    }
-
-    fastllm::basellm *CreateModelWithType(const std::string &modelType) {
+    q4core::ModelRuntime *CreateModelWithType(const std::string &modelType) {
         if (modelType == "qwen4_exp" || modelType == "qwen4_exp_text" ||
             modelType == "qwen4_moe" || modelType == "qwen4_moe_text" ||
             modelType == "qwen3_8_flash_next" || modelType == "qwen3_8_flash_next_text")
@@ -735,6 +715,14 @@ namespace fastllm {
             this->fileName = fileName;
 
             this->dtype = config["dtype"].string_value();
+            const auto &offsets = config["data_offsets"].array_items();
+            if (offsets.size() != 2 || offsets[0].ll_value() < 0 ||
+                offsets[1].ll_value() < offsets[0].ll_value() ||
+                uint64_t(offsets[1].ll_value()) > UINT64_MAX - baseOffset)
+                throw std::runtime_error("Invalid safetensors offsets: " + tensorName);
+            data_offsets.reserve(2);
+            shape.reserve(config["shape"].array_items().size());
+            intShape.reserve(config["shape"].array_items().size());
             for (auto &it : config["data_offsets"].array_items()) {
                 this->data_offsets.push_back(baseOffset + it.ll_value());
             }
@@ -754,12 +742,12 @@ namespace fastllm {
 
         void CreateBufferWithScale(DataType dstType, SafeTensorItem &scale, SafeTensorItem *scale2 = nullptr) {
             bool isScalarScale = scale.len == 1 && scale.shape.size() <= 1;
-            AssertInFastLLM(this->shape.size() >= 2 && (isScalarScale || scale.shape.size() >= 2),
+            Q4Check(this->shape.size() >= 2 && (isScalarScale || scale.shape.size() >= 2),
                             "CreateBufferWithScale error: weight shape should be >= 2 and scale should be scalar or >= 2.");
             bool isFp8 = this->dtype == "F8_E4M3";
             bool isPackedFp4 = this->dtype == "I8" || this->dtype == "U8";
             if (!isFp8 && !isPackedFp4) {
-                ErrorInFastLLM("CreateBufferWithScale error: dtype should be FP8_E4M3 or packed FP4 I8/U8");
+                Q4Error("CreateBufferWithScale error: dtype should be FP8_E4M3 or packed FP4 I8/U8");
             }
             long long n64 = 1, ns64 = 1;
             for (int i = 0; i + 1 < (int)this->shape.size(); i++) {
@@ -770,7 +758,7 @@ namespace fastllm {
                     ns64 *= scale.shape[i];
                 }
             }
-            AssertInFastLLM(n64 <= INT_MAX && ns64 <= INT_MAX &&
+            Q4Check(n64 <= INT_MAX && ns64 <= INT_MAX &&
                             this->shape.back() <= INT_MAX &&
                             (isScalarScale || scale.shape.back() <= INT_MAX),
                             "CreateBufferWithScale error: shape is too large.");
@@ -803,14 +791,14 @@ namespace fastllm {
                 dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
                 dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
                 if (dstType == DataType::FP8_E4M3 && !isFp8) {
-                    ErrorInFastLLM("CreateBufferWithScale error: packed FP4 cannot be loaded as FP8_E4M3.");
+                    Q4Error("CreateBufferWithScale error: packed FP4 cannot be loaded as FP8_E4M3.");
                 }
                 if (dstType == DataType::NVFP4 && !isPackedFp4) {
-                    ErrorInFastLLM("CreateBufferWithScale error: only packed FP4 I8/U8 can be loaded as NVFP4.");
+                    Q4Error("CreateBufferWithScale error: only packed FP4 I8/U8 can be loaded as NVFP4.");
                 }
                 if (dstType == DataType::NVFP4 &&
                     scale.dtype != "F8_E8M0" && scale.dtype != "U8") {
-                    ErrorInFastLLM(
+                    Q4Error(
                         "CreateBufferWithScale error: NVFP4 scale should be "
                         "F8_E8M0 or raw U8 E8M0.");
                 }
@@ -818,10 +806,10 @@ namespace fastllm {
                      dstType == DataType::NVFP4_BLOCK_16_E8M0 ||
                      dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
                      dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) && !isPackedFp4) {
-                    ErrorInFastLLM("CreateBufferWithScale error: only packed FP4 I8/U8 can be loaded as NVFP4_BLOCK_16.");
+                    Q4Error("CreateBufferWithScale error: only packed FP4 I8/U8 can be loaded as NVFP4_BLOCK_16.");
                 }
                 if (isScalarScale && dstType != DataType::FP8_E4M3) {
-                    ErrorInFastLLM("CreateBufferWithScale error: scalar scale is only supported for FP8_E4M3.");
+                    Q4Error("CreateBufferWithScale error: scalar scale is only supported for FP8_E4M3.");
                 }
                 this->blockK = blockN;
                 this->blockM = blockM;
@@ -829,26 +817,26 @@ namespace fastllm {
                     dstType == DataType::NVFP4_BLOCK_16_E8M0 ||
                     dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
                     dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) {
-                    AssertInFastLLM(blockM == 16,
+                    Q4Check(blockM == 16,
                                     "CreateBufferWithScale error: NVFP4_BLOCK_16 requires blockM = 16.");
-                    AssertInFastLLM(scale.bytes == (size_t)ns * ms,
+                    Q4Check(scale.bytes == (size_t)ns * ms,
                                     "CreateBufferWithScale error: NVFP4_BLOCK_16 scale bytes mismatch.");
                     if ((dstType == DataType::NVFP4_BLOCK_16 ||
                          dstType == DataType::NVFP4_BLOCK_16_E4M3 ||
                          dstType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) && scale.dtype != "F8_E4M3") {
-                        ErrorInFastLLM("CreateBufferWithScale error: NVFP4_BLOCK_16 scale should be F8_E4M3.");
+                        Q4Error("CreateBufferWithScale error: NVFP4_BLOCK_16 scale should be F8_E4M3.");
                     }
                     if (dstType == DataType::NVFP4_BLOCK_16_E8M0 && scale.dtype != "F8_E8M0") {
-                        ErrorInFastLLM("CreateBufferWithScale error: NVFP4_BLOCK_16_E8M0 scale should be F8_E8M0.");
+                        Q4Error("CreateBufferWithScale error: NVFP4_BLOCK_16_E8M0 scale should be F8_E8M0.");
                     }
                     float scale2Value = 1.0f;
                     if (scale2 != nullptr) {
                         scale2->CreateBuffer(DataType::FLOAT32);
-                        AssertInFastLLM(scale2->len == 1,
+                        Q4Check(scale2->len == 1,
                                         "CreateBufferWithScale error: NVFP4 scale2 should be scalar.");
                         scale2Value = ((float*)scale2->buffer)[0];
                         if (StringEndWith(scale2->tensorName, ".weight_global_scale")) {
-                            AssertInFastLLM(scale2Value != 0.0f,
+                            Q4Check(scale2Value != 0.0f,
                                             "CreateBufferWithScale error: NVFP4 weight_global_scale should be non-zero.");
                             scale2Value = 1.0f / scale2Value;
                         }
@@ -875,7 +863,7 @@ namespace fastllm {
                             GetNVFP4ScaleBytes(n, m, blockN, blockM);
                         const size_t outputBytes =
                             GetDataBytes(dstType, n, m);
-                        AssertInFastLLM(this->bytes == weightBytes &&
+                        Q4Check(this->bytes == weightBytes &&
                                         scale.bytes == scaleBytesCount &&
                                         outputBytes == weightBytes + scaleBytesCount,
                                         "CreateBufferWithScale error: compact E4M3 NVFP4 byte count mismatch.");
@@ -888,7 +876,7 @@ namespace fastllm {
 #endif
                         size_t ret = fread(buffer, 1, weightBytes, fw);
                         fclose(fw);
-                        AssertInFastLLM(ret == weightBytes,
+                        Q4Check(ret == weightBytes,
                                         "CreateBufferWithScale error: read compact E4M3 NVFP4 weight failed.");
                         FILE *fs = fopen(scale.fileName.c_str(), "rb");
 #if defined(_WIN32) || defined(_WIN64)
@@ -899,7 +887,7 @@ namespace fastllm {
                         ret = fread(buffer + weightBytes, 1,
                                     scaleBytesCount, fs);
                         fclose(fs);
-                        AssertInFastLLM(ret == scaleBytesCount,
+                        Q4Check(ret == scaleBytesCount,
                                         "CreateBufferWithScale error: read compact E4M3 NVFP4 scale failed.");
                         return;
                     }
@@ -917,7 +905,7 @@ namespace fastllm {
 #endif
                     size_t ret = fread(packed.data(), 1, this->bytes, fw);
                     fclose(fw);
-                    AssertInFastLLM(ret == this->bytes,
+                    Q4Check(ret == this->bytes,
                                     "CreateBufferWithScale error: read NVFP4_BLOCK_16 weight failed.");
                     FILE *fs = fopen(scale.fileName.c_str(), "rb");
 #if defined(_WIN32) || defined(_WIN64)
@@ -927,7 +915,7 @@ namespace fastllm {
 #endif
                     ret = fread(scaleBytes.data(), 1, scale.bytes, fs);
                     fclose(fs);
-                    AssertInFastLLM(ret == scale.bytes,
+                    Q4Check(ret == scale.bytes,
                                     "CreateBufferWithScale error: read NVFP4_BLOCK_16 scale failed.");
 
                     buffer = new uint8_t[outputBytes];
@@ -968,11 +956,11 @@ namespace fastllm {
 #endif
                 size_t ret = fread(buffer, 1, this->bytes, fi);
                 fclose(fi);
-                AssertInFastLLM(ret == this->bytes && this->bytes == dataBytes,
+                Q4Check(ret == this->bytes && this->bytes == dataBytes,
                                 "CreateBufferWithScale error: scaled data bytes mismatch.");
 
                 if (dstType == DataType::NVFP4) {
-                    AssertInFastLLM(scale.bytes == GetNVFP4ScaleBytes(n, m, blockN, blockM),
+                    Q4Check(scale.bytes == GetNVFP4ScaleBytes(n, m, blockN, blockM),
                                     "CreateBufferWithScale error: NVFP4 scale bytes mismatch.");
                     FILE *fs = fopen(scale.fileName.c_str(), "rb");
 #if defined(_WIN32) || defined(_WIN64)
@@ -982,10 +970,10 @@ namespace fastllm {
 #endif
                     ret = fread(buffer + dataBytes, 1, scale.bytes, fs);
                     fclose(fs);
-                    AssertInFastLLM(ret == scale.bytes,
+                    Q4Check(ret == scale.bytes,
                                     "CreateBufferWithScale error: read NVFP4 scale failed.");
                 } else {
-                    AssertInFastLLM(scale.buffer != nullptr,
+                    Q4Check(scale.buffer != nullptr,
                                     "CreateBufferWithScale error: scale buffer is empty.");
                     scalesBuffer = new float[ns * ms];
                     if (isScalarScale) {
@@ -995,7 +983,7 @@ namespace fastllm {
                     }
                 }
             } else {
-                AssertInFastLLM(scale.buffer != nullptr,
+                Q4Check(scale.buffer != nullptr,
                                 "CreateBufferWithScale error: scale buffer is empty.");
                 buffer = new uint8_t[n * m * sizeof(float)];
                 float *floatBuffer = (float*)buffer;
@@ -1034,12 +1022,12 @@ namespace fastllm {
 
         void CreateBufferWithAWQ(DataType dstType, SafeTensorItem &scale, SafeTensorItem &qzero) {
             const int groupCnt = this->shape[0] / scale.shape[0];
-            AssertInFastLLM(this->shape.size() == 2 && scale.shape.size() == 2 && qzero.shape.size() == 2,
+            Q4Check(this->shape.size() == 2 && scale.shape.size() == 2 && qzero.shape.size() == 2,
                             "CreateBufferWithAWQ error: shape.size() should be 2.");
-            AssertInFastLLM(groupCnt * scale.shape[0] == this->shape[0] && groupCnt * qzero.shape[0] == this->shape[0] &&
+            Q4Check(groupCnt * scale.shape[0] == this->shape[0] && groupCnt * qzero.shape[0] == this->shape[0] &&
                             8 * this->shape[1] == scale.shape[1] && this->shape[1] == qzero.shape[1],
                             "CreateBufferWithAWQ error: shape error.");
-            AssertInFastLLM(this->dtype == "I32" && qzero.dtype == "I32",
+            Q4Check(this->dtype == "I32" && qzero.dtype == "I32",
                             "CreateBufferWithAWQ error: dtype shoud be I32.");
             int n = this->shape[0], m = this->shape[1];
 
@@ -1101,7 +1089,7 @@ namespace fastllm {
                     }
                 }
             } else {
-                ErrorInFastLLM("CreateBufferWithAWQ Error: dst type error.");
+                Q4Error("CreateBufferWithAWQ Error: dst type error.");
             }
             delete[] ori_weight;
             delete[] ori_qzero;
@@ -1111,10 +1099,10 @@ namespace fastllm {
 
         void CreateBufferWithPackedInt4Group(SafeTensorItem &scale, int groupCnt,
                                              DataType dstType) {
-            AssertInFastLLM(this->dtype == "I32" && this->shape.size() >= 2 &&
+            Q4Check(this->dtype == "I32" && this->shape.size() >= 2 &&
                             scale.shape.size() >= 2,
                             "CreateBufferWithPackedInt4Group error: invalid weight or scale tensor.");
-            AssertInFastLLM(scale.buffer != nullptr &&
+            Q4Check(scale.buffer != nullptr &&
                             (scale.dtype == "F32" || scale.dtype == "BF16"),
                             "CreateBufferWithPackedInt4Group error: scale should be F32 or BF16.");
 
@@ -1128,16 +1116,16 @@ namespace fastllm {
             long long packedCols = this->shape.back();
             long long logicalCols = packedCols * 8;
             long long groups = scale.shape.back();
-            AssertInFastLLM(rows > 0 && rows == scaleRows && groups > 0 &&
+            Q4Check(rows > 0 && rows == scaleRows && groups > 0 &&
                             logicalCols % groups == 0 && logicalCols / groups == groupCnt,
                             "CreateBufferWithPackedInt4Group error: weight and scale shapes do not match.");
-            AssertInFastLLM(this->bytes == (size_t)rows * packedCols * sizeof(int32_t) &&
+            Q4Check(this->bytes == (size_t)rows * packedCols * sizeof(int32_t) &&
                             scale.len == (uint64_t)rows * groups,
                             "CreateBufferWithPackedInt4Group error: tensor byte size does not match its shape.");
 
             ClearBuffer();
             FILE *file = fopen(this->fileName.c_str(), "rb");
-            AssertInFastLLM(file != nullptr,
+            Q4Check(file != nullptr,
                             "CreateBufferWithPackedInt4Group error: cannot open weight file.");
 #if defined(_WIN32) || defined(_WIN64)
             _fseeki64(file, this->data_offsets[0], 0);
@@ -1146,7 +1134,7 @@ namespace fastllm {
 #endif
             const size_t packedBytesPerRow = (size_t)logicalCols / 2;
             if (dstType == DataType::INT4_GROUP32) {
-                AssertInFastLLM(groupCnt == 32 && scale.dtype == "BF16",
+                Q4Check(groupCnt == 32 && scale.dtype == "BF16",
                                 "Compact INT4_GROUP32 requires group-32 BF16 scales.");
                 const size_t rowBytes = packedBytesPerRow +
                                         (size_t)groups * sizeof(uint16_t);
@@ -1156,10 +1144,10 @@ namespace fastllm {
                 for (size_t row = 0; row < (size_t)rows; row++) {
                     uint8_t *dstRow = buffer + row * rowBytes;
                     size_t ret = fread(packedRow.data(), 1, packedBytesPerRow, file);
-                    AssertInFastLLM(ret == packedBytesPerRow,
+                    Q4Check(ret == packedBytesPerRow,
                                     "CreateBufferWithPackedInt4Group error: read packed row failed.");
                     // compressed-tensors stores q0 in the low nibble. Keep the
-                    // normal FastLLM convention (q0 in the high nibble).
+                    // normal fastq4 convention (q0 in the high nibble).
                     for (size_t group = 0; group < (size_t)groups; group++) {
                         uint8_t *dstBlock = dstRow +
                             GetInt4Group32DataOffset(group, groups);
@@ -1174,11 +1162,11 @@ namespace fastllm {
                     }
                 }
             } else {
-                AssertInFastLLM(dstType == DataType::INT4_GROUP,
+                Q4Check(dstType == DataType::INT4_GROUP,
                                 "CreateBufferWithPackedInt4Group error: unsupported destination type.");
                 buffer = new uint8_t[this->bytes];
                 size_t ret = fread(buffer, 1, this->bytes, file);
-                AssertInFastLLM(ret == this->bytes,
+                Q4Check(ret == this->bytes,
                                 "CreateBufferWithPackedInt4Group error: read packed weight failed.");
                 for (size_t i = 0; i < this->bytes; i++) {
                     uint8_t value = buffer[i];
@@ -1208,7 +1196,7 @@ namespace fastllm {
         // weight and zero point in two differently packed I32 tensors:
         //   weight_packed:     [out, ceil(in / 8)], packed along input
         //   weight_zero_point: [ceil(out / 8), groups], packed along output
-        // Normalize it once while loading to FastLLM's portable INT4_GROUP
+        // Normalize it once while loading to fastq4's portable INT4_GROUP
         // layout. Device backends can then consume the affine metadata
         // directly or repack it to an optimized device-specific form without
         // making the checkpoint itself device-specific.
@@ -1217,13 +1205,13 @@ namespace fastllm {
                 const SafeTensorItem &qzero,
                 const SafeTensorItem &weightShape,
                 int groupCnt) {
-            AssertInFastLLM(
+            Q4Check(
                 this->dtype == "I32" && this->shape.size() == 2 &&
                     scale.shape.size() == 2 && qzero.dtype == "I32" &&
                     qzero.shape.size() == 2 && weightShape.dtype == "I64" &&
                     weightShape.len == 2,
                 "CreateBufferWithPackedAffineInt4Group error: invalid tensor dtypes or ranks.");
-            AssertInFastLLM(
+            Q4Check(
                 scale.buffer != nullptr &&
                     (scale.dtype == "F32" || scale.dtype == "BF16"),
                 "CreateBufferWithPackedAffineInt4Group error: scale should be loaded as float32.");
@@ -1233,7 +1221,7 @@ namespace fastllm {
             const size_t logicalColumns = packedColumns * 8;
             const size_t groups = (size_t)scale.shape[1];
             const size_t packedZeroRows = (rows + 7) / 8;
-            AssertInFastLLM(
+            Q4Check(
                 rows > 0 && packedColumns > 0 && groups > 0 &&
                     logicalColumns % groups == 0 &&
                     logicalColumns / groups == (size_t)groupCnt &&
@@ -1241,7 +1229,7 @@ namespace fastllm {
                     qzero.shape[0] == packedZeroRows &&
                     qzero.shape[1] == groups,
                 "CreateBufferWithPackedAffineInt4Group error: tensor shapes do not match.");
-            AssertInFastLLM(
+            Q4Check(
                 this->bytes == rows * packedColumns * sizeof(uint32_t) &&
                     scale.len == rows * groups &&
                     qzero.bytes == packedZeroRows * groups * sizeof(uint32_t) &&
@@ -1251,7 +1239,7 @@ namespace fastllm {
             int64_t originalShape[2] = {0, 0};
             weightShape.ReadRawData(
                 originalShape, sizeof(originalShape));
-            AssertInFastLLM(
+            Q4Check(
                 originalShape[0] == (int64_t)rows &&
                     originalShape[1] == (int64_t)logicalColumns,
                 "CreateBufferWithPackedAffineInt4Group error: weight_shape does not match packed weight. "
@@ -1261,7 +1249,7 @@ namespace fastllm {
             buffer = new uint8_t[this->bytes];
             ReadRawData(buffer, this->bytes);
 
-            // compressed-tensors places q0 in the low nibble; FastLLM's
+            // compressed-tensors places q0 in the low nibble; fastq4's
             // canonical INT4_GROUP layout places the even input in the high
             // nibble.  On little-endian hosts a nibble swap converts all eight
             // values in every source I32 without expanding the weights.
@@ -1319,14 +1307,14 @@ namespace fastllm {
             } else if (this->dtype == "F32") {
                 srcType = DataType::FLOAT32;
                 if (dstType != DataType::FLOAT32) {
-                    ErrorInFastLLM("SafeTensorItem.CreateBuffer: unsupport src dtype " + this->dtype + "\n");
+                    Q4Error("SafeTensorItem.CreateBuffer: unsupport src dtype " + this->dtype + "\n");
                 }
             } else if (this->dtype == "F8_E8M0" ||
                        (this->dtype == "U8" &&
                         (StringEndWith(this->tensorName, ".weight_scale") ||
                          StringEndWith(this->tensorName, ".weight_scale_inv")))) {
                 if (dstType != DataType::FLOAT32) {
-                    ErrorInFastLLM("SafeTensorItem.CreateBuffer: E8M0 tensor " + this->tensorName + " should be loaded as float32.\n");
+                    Q4Error("SafeTensorItem.CreateBuffer: E8M0 tensor " + this->tensorName + " should be loaded as float32.\n");
                 }
                 // MXFP4 and MXFP8 checkpoints can serialize E8M0 scales as
                 // plain U8. Restrict this interpretation to their weight-scale
@@ -1343,7 +1331,7 @@ namespace fastllm {
                 return;
             } else if (this->dtype == "I64") {
                 if (dstType != DataType::INT32 && dstType != DataType::INT32PARAM) {
-                    ErrorInFastLLM("SafeTensorItem.CreateBuffer: I64 tensor " + this->tensorName + " should be loaded as int32.\n");
+                    Q4Error("SafeTensorItem.CreateBuffer: I64 tensor " + this->tensorName + " should be loaded as int32.\n");
                 }
                 ClearBuffer();
                 buffer = new uint8_t[(size_t)len * sizeof(int32_t)];
@@ -1356,7 +1344,7 @@ namespace fastllm {
                 fclose(fi);
                 return;
             } else {
-                ErrorInFastLLM("SafeTensorItem.CreateBuffer: unsupported src dtype " + this->dtype +
+                Q4Error("SafeTensorItem.CreateBuffer: unsupported src dtype " + this->dtype +
                               " for " + this->tensorName + "\n");
             }
             
@@ -1370,7 +1358,7 @@ namespace fastllm {
             } else if (dstType == DataType::INT32 || dstType == DataType::INT32PARAM) {
                 unitSize = 4;
             } else {
-                ErrorInFastLLM("SafeTensorItem.CreateBuffer: unsupport dst dtype " + std::to_string(dstType) + "\n");
+                Q4Error("SafeTensorItem.CreateBuffer: unsupport dst dtype " + std::to_string(dstType) + "\n");
             }
             ClearBuffer();
             buffer = new uint8_t[(size_t)len * unitSize];
@@ -1390,7 +1378,7 @@ namespace fastllm {
             if (type == DataType::FLOAT32) {
                 float *temp = new float[len];
                 memcpy(temp, this->buffer, len * sizeof(float));
-                fastllm::Transpose((float*)this->buffer, temp, n, m, n, m);
+                q4core::Transpose((float*)this->buffer, temp, n, m, n, m);
                 delete[] temp;
             } else if (type == DataType::FLOAT16 || type == DataType::BFLOAT16) {
                 uint16_t *temp = new uint16_t[len];
@@ -1398,7 +1386,7 @@ namespace fastllm {
                 TransposeSimple((uint16_t*)this->buffer, temp, n, m, n, m);
                 delete[] temp;
             } else {
-                ErrorInFastLLM("SafeTensorItem.Transpose: unsupport dtype " + std::to_string(type) + "\n");
+                Q4Error("SafeTensorItem.Transpose: unsupport dtype " + std::to_string(type) + "\n");
             }
         }
 
@@ -1413,47 +1401,68 @@ namespace fastllm {
     };
 
     struct SafeTensors {
-        std::set <std::string> fileNames;
-        std::map <std::string, SafeTensorItem> itmeDict;
+        using Items = std::map<std::string, SafeTensorItem>;
+        Items items;
 
-        SafeTensors (const std::set <std::string> &fileNames, const std::set<std::string> &required = {}) {
-            std::string error;
-            this->fileNames = fileNames;
-            for (auto &fileName : fileNames) {
-                std::ifstream file(fileName, std::ios::binary | std::ios::ate);
+        // Parse shards independently. Merge in checkpoint order so a duplicate
+        // key has the same winner regardless of worker scheduling.
+        SafeTensors(const std::set<std::string> &files, const std::set<std::string> &required = {}) {
+            auto parse = [&](const std::string &path, Items &dest) {
+                std::ifstream file(path, std::ios::binary | std::ios::ate);
                 const auto size = file.tellg();
-                uint64_t configBytes = 0;
+                uint64_t bytes = 0;
                 file.seekg(0);
-                AssertInFastLLM(size >= 8 && file.read(reinterpret_cast<char*>(&configBytes), 8) &&
-                        configBytes <= static_cast<uint64_t>(size) - 8,
-                        "Invalid or missing safetensors shard: " + fileName);
-                std::string header(configBytes, '\0');
-                AssertInFastLLM(file.read(header.data(), configBytes).good(),
-                                "Cannot read safetensors header: " + fileName);
+                if (size < 8 || !file.read(reinterpret_cast<char*>(&bytes), 8) ||
+                    bytes > static_cast<uint64_t>(size) - 8)
+                    throw std::runtime_error("Invalid or missing safetensors shard: " + path);
+                std::string header(bytes, '\0'), error;
+                if (!file.read(header.data(), bytes))
+                    throw std::runtime_error("Cannot read safetensors header: " + path);
                 auto config = json11::Json::parse(header, error);
-                AssertInFastLLM(error.empty() && config.is_object(), "Invalid safetensors header: " + fileName);
-                for (const auto &it : config.object_items()) {
-                    if (it.first != "__metadata__" && (required.empty() || required.count(it.first))) {
-                        itmeDict[it.first] = SafeTensorItem(it.first, fileName, it.second, 8 + configBytes);
-                    }
+                if (!error.empty() || !config.is_object())
+                    throw std::runtime_error("Invalid safetensors header: " + path);
+                for (const auto &[key, value] : config.object_items()) {
+                    if (key == "__metadata__" || (!required.empty() && !required.count(key))) continue;
+                    dest.try_emplace(dest.end(), key, key, path, value, 8 + bytes);
                 }
-
+            };
+            if (files.size() == 1) {
+                parse(*files.begin(), items);
+                return;
             }
+            const std::vector<std::string> paths(files.begin(), files.end());
+            std::vector<Items> shards(paths.size());
+            std::atomic<size_t> next{0};
+            auto worker = [&] {
+                for (;;) {
+                    const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= paths.size()) return;
+                    parse(paths[i], shards[i]);
+                }
+            };
+            const size_t threads = std::min<size_t>(paths.size(), std::clamp(GetThreads(), 1, 8));
+            std::vector<std::future<void>> jobs;
+            for (size_t i = 1; i < threads; ++i)
+                jobs.emplace_back(std::async(std::launch::async, worker));
+            worker();
+            for (auto &job : jobs) job.get();
+            // Move nodes, keeping the last definition without copying strings.
+            for (auto it = shards.rbegin(); it != shards.rend(); ++it) items.merge(*it);
         }
 
-        std::vector <std::string> GetSortedItemNames() {
-            std::vector <std::pair <std::pair <std::string, uint64_t>, std::string> > v;
-            for (auto &it : itmeDict) {
-                if (it.second.intShape.size() > 0 && it.second.dtype != "BOOL") {
-                    v.push_back(std::make_pair(std::make_pair(it.second.fileName, it.second.data_offsets[0]), it.first));
-                }
-            }
-            std::sort(v.begin(), v.end());
-            std::vector <std::string> ret;
-            for (int i = 0; i < v.size(); i++) {
-                ret.push_back(v[i].second);
-            }
-            return ret;
+        std::vector<std::string> GetSortedItemNames() const {
+            std::vector<const SafeTensorItem *> sorted;
+            sorted.reserve(items.size());
+            for (const auto &[name, item] : items)
+                if (!item.intShape.empty() && item.dtype != "BOOL") sorted.push_back(&item);
+            std::sort(sorted.begin(), sorted.end(), [](const auto *a, const auto *b) {
+                return std::tie(a->fileName, a->data_offsets[0], a->tensorName) <
+                       std::tie(b->fileName, b->data_offsets[0], b->tensorName);
+            });
+            std::vector<std::string> names;
+            names.reserve(sorted.size());
+            for (const auto *item : sorted) names.emplace_back(item->tensorName);
+            return names;
         }
     };
 
@@ -1467,14 +1476,14 @@ namespace fastllm {
         if (manifest["format"].string_value() != "nvfp4-w4a16-g16") return;
         for (const auto &entry : manifest["quantized"].array_items()) {
             const std::string name = entry.string_value() + ".weight";
-            auto w = tensors.itmeDict.find(name);
-            auto scale = tensors.itmeDict.find(name + "_scale");
-            auto global = tensors.itmeDict.find(name + "_scale_2");
-            AssertInFastLLM(w != tensors.itmeDict.end() && scale != tensors.itmeDict.end() &&
-                            global != tensors.itmeDict.end(), "Missing NVFP4 tensors for " + name);
+            auto w = tensors.items.find(name);
+            auto scale = tensors.items.find(name + "_scale");
+            auto global = tensors.items.find(name + "_scale_2");
+            Q4Check(w != tensors.items.end() && scale != tensors.items.end() &&
+                            global != tensors.items.end(), "Missing NVFP4 tensors for " + name);
             const auto &packed = w->second;
             auto &block = scale->second;
-            AssertInFastLLM(packed.dtype == "U8" && packed.shape.size() == 2 &&
+            Q4Check(packed.dtype == "U8" && packed.shape.size() == 2 &&
                             (block.dtype == "U8" || block.dtype == "F8_E4M3") && block.shape.size() == 2 &&
                             block.shape[0] == packed.shape[0] && block.shape[1] * 8 == packed.shape[1] &&
                             global->second.dtype == "F32" && global->second.len == 1,
@@ -1489,13 +1498,13 @@ namespace fastllm {
 
     static bool TryGetPackedFP4DataType(const SafeTensors &safeTensors, const std::string &name,
                                         DataType &dataType) {
-        auto it = safeTensors.itmeDict.find(name);
-        if (it == safeTensors.itmeDict.end() || !IsPackedFP4StorageDType(it->second.dtype)) {
+        auto it = safeTensors.items.find(name);
+        if (it == safeTensors.items.end() || !IsPackedFP4StorageDType(it->second.dtype)) {
             return false;
         }
         std::string scaleName = FindSafeTensorScaleTensorName(safeTensors, name);
-        auto scaleIt = safeTensors.itmeDict.find(scaleName);
-        if (scaleIt == safeTensors.itmeDict.end()) {
+        auto scaleIt = safeTensors.items.find(scaleName);
+        if (scaleIt == safeTensors.items.end()) {
             return false;
         }
         if (scaleIt->second.dtype == "F8_E8M0") {
@@ -1529,20 +1538,20 @@ namespace fastllm {
 
     static bool TryGetPackedInt4GroupCnt(const SafeTensors &safeTensors,
                                          const std::string &name, int &groupCnt) {
-        auto it = safeTensors.itmeDict.find(name);
-        if (it == safeTensors.itmeDict.end() || it->second.dtype != "I32" ||
+        auto it = safeTensors.items.find(name);
+        if (it == safeTensors.items.end() || it->second.dtype != "I32" ||
             !StringEndWith(name, ".weight_packed") || it->second.shape.size() < 2) {
             return false;
         }
 
         std::string prefix = name.substr(0, name.size() - strlen(".weight_packed"));
-        if (safeTensors.itmeDict.find(prefix + ".weight_zero_point") != safeTensors.itmeDict.end() ||
-            safeTensors.itmeDict.find(prefix + ".weight_g_idx") != safeTensors.itmeDict.end()) {
+        if (safeTensors.items.find(prefix + ".weight_zero_point") != safeTensors.items.end() ||
+            safeTensors.items.find(prefix + ".weight_g_idx") != safeTensors.items.end()) {
             return false;
         }
         std::string scaleName = FindSafeTensorScaleTensorName(safeTensors, name);
-        auto scaleIt = safeTensors.itmeDict.find(scaleName);
-        if (scaleIt == safeTensors.itmeDict.end() ||
+        auto scaleIt = safeTensors.items.find(scaleName);
+        if (scaleIt == safeTensors.items.end() ||
             (scaleIt->second.dtype != "F32" && scaleIt->second.dtype != "BF16") ||
             scaleIt->second.shape.size() < 2) {
             return false;
@@ -1569,8 +1578,8 @@ namespace fastllm {
     static bool TryGetPackedAffineInt4GroupCnt(
             const SafeTensors &safeTensors, const std::string &name,
             int &groupCnt) {
-        auto weightIt = safeTensors.itmeDict.find(name);
-        if (weightIt == safeTensors.itmeDict.end() ||
+        auto weightIt = safeTensors.items.find(name);
+        if (weightIt == safeTensors.items.end() ||
             weightIt->second.dtype != "I32" ||
             !StringEndWith(name, ".weight_packed") ||
             weightIt->second.shape.size() != 2) {
@@ -1582,14 +1591,14 @@ namespace fastllm {
         const std::string scaleName = prefix + ".weight_scale";
         const std::string zeroName = prefix + ".weight_zero_point";
         const std::string shapeName = prefix + ".weight_shape";
-        auto scaleIt = safeTensors.itmeDict.find(scaleName);
-        auto zeroIt = safeTensors.itmeDict.find(zeroName);
-        auto shapeIt = safeTensors.itmeDict.find(shapeName);
-        if (scaleIt == safeTensors.itmeDict.end() ||
-            zeroIt == safeTensors.itmeDict.end() ||
-            shapeIt == safeTensors.itmeDict.end() ||
-            safeTensors.itmeDict.find(prefix + ".weight_g_idx") !=
-                safeTensors.itmeDict.end()) {
+        auto scaleIt = safeTensors.items.find(scaleName);
+        auto zeroIt = safeTensors.items.find(zeroName);
+        auto shapeIt = safeTensors.items.find(shapeName);
+        if (scaleIt == safeTensors.items.end() ||
+            zeroIt == safeTensors.items.end() ||
+            shapeIt == safeTensors.items.end() ||
+            safeTensors.items.find(prefix + ".weight_g_idx") !=
+                safeTensors.items.end()) {
             return false;
         }
 
@@ -1628,8 +1637,8 @@ namespace fastllm {
                                                const std::string &name,
                                                int groupCnt) {
         std::string scaleName = FindSafeTensorScaleTensorName(safeTensors, name);
-        auto scaleIt = safeTensors.itmeDict.find(scaleName);
-        if (groupCnt == 32 && scaleIt != safeTensors.itmeDict.end() &&
+        auto scaleIt = safeTensors.items.find(scaleName);
+        if (groupCnt == 32 && scaleIt != safeTensors.items.end() &&
             scaleIt->second.dtype == "BF16") {
             return DataType::INT4_GROUP32;
         }
@@ -1704,9 +1713,9 @@ namespace fastllm {
     static bool IsSafeTensorQuantAuxTensorName(const SafeTensors &safeTensors,
                                                const std::string &name) {
         auto isQuantTensor = [&](const std::string &candidate) {
-            auto it = safeTensors.itmeDict.find(candidate);
+            auto it = safeTensors.items.find(candidate);
             PackedInt4GroupInfo packedInt4Info;
-            return it != safeTensors.itmeDict.end() &&
+            return it != safeTensors.items.end() &&
                    (it->second.dtype == "F8_E4M3" || IsPackedFP4StorageDType(it->second.dtype) ||
                     TryGetPackedInt4GroupInfo(
                         safeTensors, candidate, packedInt4Info));
@@ -1775,7 +1784,7 @@ namespace fastllm {
             candidates.push_back(prefix + ".weight_scale");
         }
         for (auto &candidate : candidates) {
-            if (safeTensors.itmeDict.find(candidate) != safeTensors.itmeDict.end()) {
+            if (safeTensors.items.find(candidate) != safeTensors.items.end()) {
                 return candidate;
             }
         }
@@ -1795,7 +1804,7 @@ namespace fastllm {
             candidates.push_back(prefix + ".weight_global_scale");
         }
         for (auto &candidate : candidates) {
-            if (safeTensors.itmeDict.find(candidate) != safeTensors.itmeDict.end()) {
+            if (safeTensors.items.find(candidate) != safeTensors.items.end()) {
                 return candidate;
             }
         }
@@ -1813,8 +1822,8 @@ namespace fastllm {
             // the safetensors header rather than the FLOAT32 scratch default;
             // otherwise a BF16 vocabulary table is unnecessarily expanded to
             // FP32 during load and remains twice as large for inference.
-            auto tensorIt = safeTensors.itmeDict.find(tensorName);
-            if (tensorIt != safeTensors.itmeDict.end()) {
+            auto tensorIt = safeTensors.items.find(tensorName);
+            if (tensorIt != safeTensors.items.end()) {
                 if (tensorIt->second.dtype == "BF16") {
                     return DataType::BFLOAT16;
                 }
@@ -1830,8 +1839,8 @@ namespace fastllm {
                                  tensorDataType == DataType::DATA_AUTO_CONV;
         DataType requestedDataType = useLinearDataType ? linearDataType : tensorDataType;
         if (requestedDataType == DataType::DATA_AUTO_SOURCE) {
-            auto tensorIt = safeTensors.itmeDict.find(tensorName);
-            if (tensorIt != safeTensors.itmeDict.end() && tensorIt->second.dtype == "F8_E4M3" &&
+            auto tensorIt = safeTensors.items.find(tensorName);
+            if (tensorIt != safeTensors.items.end() && tensorIt->second.dtype == "F8_E4M3" &&
                 !FindSafeTensorScaleTensorName(safeTensors, tensorName).empty()) {
                 return DataType::FP8_E4M3;
             }
@@ -1852,8 +1861,7 @@ namespace fastllm {
                                          SafeTensorItem &tensor,
                                          DataType sourceDataType,
                                          bool hasUniqueMapping,
-                                         bool needsTranspose,
-                                         bool hasLora) {
+                                         bool needsTranspose) {
         const bool sameStorageType = weight.dataType == sourceDataType;
         const bool convertBfloat16InPlace =
             sourceDataType == DataType::BFLOAT16 &&
@@ -1862,7 +1870,7 @@ namespace fastllm {
             sourceDataType == DataType::FLOAT32 ||
             sourceDataType == DataType::FLOAT16 ||
             sourceDataType == DataType::BFLOAT16;
-        if (!hasUniqueMapping || needsTranspose || hasLora ||
+        if (!hasUniqueMapping || needsTranspose ||
             weight.dataDevice != DataDevice::CPU || weight.cpuData != nullptr ||
             (!sameStorageType && !convertBfloat16InPlace) ||
             !supportedStorageType || tensor.minsBuffer != nullptr ||
@@ -1924,7 +1932,7 @@ namespace fastllm {
         return true;
     }
 
-    static bool IsDiskMoeWeight(basellm *model, const std::string &weightName,
+    static bool IsDiskMoeWeight(ModelRuntime *model, const std::string &weightName,
                                 const WeightMergeIndex &mergeIndex) {
         return model != nullptr &&
                model->moeLinears.find(weightName) != model->moeLinears.end() &&
@@ -1949,14 +1957,14 @@ namespace fastllm {
 
     static uint64_t DiskEmbeddingMinBytes() {
         static uint64_t bytes = []() {
-            const char *env = std::getenv("FASTLLM_DISK_EMBEDDING_MIN_MB");
+            const char *env = ::q4core::Environment("FASTQ4_DISK_EMBEDDING_MIN_MB");
             unsigned long long mb = env == nullptr ? 64ULL : std::strtoull(env, nullptr, 10);
             return mb * 1024ULL * 1024ULL;
         }();
         return bytes;
     }
 
-    static WeightType GetDiskLazyWeightType(basellm *model,
+    static WeightType GetDiskLazyWeightType(ModelRuntime *model,
                                             const std::string &weightName,
                                             uint64_t sourceBytes,
                                             const WeightMergeIndex &mergeIndex) {
@@ -2048,18 +2056,18 @@ namespace fastllm {
                                     uint8_t *dst, uint64_t bytes) {
         std::ifstream fin(fileName, std::ios::binary);
         if (!fin.good()) {
-            ErrorInFastLLM("Disk MoE can't open weight file: " + fileName + "\n");
+            Q4Error("Disk MoE can't open weight file: " + fileName + "\n");
         }
         fin.seekg(offset, std::ios::beg);
         fin.read((char*)dst, bytes);
         if ((uint64_t)fin.gcount() != bytes) {
-            ErrorInFastLLM("Disk MoE read weight metadata failed: " + fileName + "\n");
+            Q4Error("Disk MoE read weight metadata failed: " + fileName + "\n");
         }
     }
 
     static int ReadDiskMetaInt(const std::vector<uint8_t> &buffer, size_t &offset) {
-        AssertInFastLLM(offset + sizeof(int) <= buffer.size(),
-                        "Disk MoE fastllm metadata is truncated.\n");
+        Q4Check(offset + sizeof(int) <= buffer.size(),
+                        "Disk MoE q4core metadata is truncated.\n");
         int value;
         memcpy(&value, buffer.data() + offset, sizeof(int));
         offset += sizeof(int);
@@ -2067,8 +2075,8 @@ namespace fastllm {
     }
 
     static float ReadDiskMetaFloat(const std::vector<uint8_t> &buffer, size_t &offset) {
-        AssertInFastLLM(offset + sizeof(float) <= buffer.size(),
-                        "Disk MoE fastllm metadata is truncated.\n");
+        Q4Check(offset + sizeof(float) <= buffer.size(),
+                        "Disk MoE q4core metadata is truncated.\n");
         float value;
         memcpy(&value, buffer.data() + offset, sizeof(float));
         offset += sizeof(float);
@@ -2086,15 +2094,15 @@ namespace fastllm {
             sourceDataType = targetDataType;
         } else if (!GetSafeTensorSourceDataType(
                        tensor.dtype, sourceDataType)) {
-            ErrorInFastLLM("Disk MoE only supports F32/F16/BF16/FP8/NVFP4 safetensors: " + weight.name + "\n");
+            Q4Error("Disk MoE only supports F32/F16/BF16/FP8/NVFP4 safetensors: " + weight.name + "\n");
         }
         if (!IsDiskTargetDataType(targetDataType)) {
-            ErrorInFastLLM("Disk MoE unsupported target dtype: " + weight.name + "\n");
+            Q4Error("Disk MoE unsupported target dtype: " + weight.name + "\n");
         }
         if (scaleTensor != nullptr &&
             !((sourceDataType == DataType::FP8_E4M3 && targetDataType == DataType::FP8_E4M3) ||
               (sourceDataType == DataType::NVFP4 && targetDataType == DataType::NVFP4) || compactE4M3)) {
-            ErrorInFastLLM("Disk MoE only supports scaled weights for FP8/NVFP4 expert tensors: " + weight.name + "\n");
+            Q4Error("Disk MoE only supports scaled weights for FP8/NVFP4 expert tensors: " + weight.name + "\n");
         }
         ResetDiskWeightMeta(weight, targetDataType, weightType);
 
@@ -2108,7 +2116,7 @@ namespace fastllm {
 
         if (scaleTensor != nullptr) {
             bool isScalarScale = scaleTensor->len == 1 && scaleTensor->shape.size() <= 1;
-            AssertInFastLLM(tensor.shape.size() >= 2 && (isScalarScale || scaleTensor->shape.size() >= 2),
+            Q4Check(tensor.shape.size() >= 2 && (isScalarScale || scaleTensor->shape.size() >= 2),
                             "Disk MoE scaled tensor shape should be >= 2 and scale should be scalar or >= 2: " + weight.name + "\n");
             long long n64 = 1, ns64 = 1;
             for (int i = 0; i + 1 < (int)tensor.shape.size(); i++) {
@@ -2119,7 +2127,7 @@ namespace fastllm {
                     ns64 *= scaleTensor->shape[i];
                 }
             }
-            AssertInFastLLM(n64 <= INT_MAX && ns64 <= INT_MAX &&
+            Q4Check(n64 <= INT_MAX && ns64 <= INT_MAX &&
                             tensor.shape.back() <= INT_MAX &&
                             (isScalarScale || scaleTensor->shape.back() <= INT_MAX),
                             "Disk MoE scaled tensor shape is too large: " + weight.name + "\n");
@@ -2153,11 +2161,11 @@ namespace fastllm {
                  (scaleTensor->dtype == "F8_E8M0" || scaleTensor->dtype == "U8")) ||
                 (compactE4M3 && scaleTensor->dtype == "F8_E4M3")) {
                 if (isScalarScale) {
-                    ErrorInFastLLM("Disk compact weights do not support scalar scale: " + weight.name + "\n");
+                    Q4Error("Disk compact weights do not support scalar scale: " + weight.name + "\n");
                 }
                 const uint64_t scaleRows = ((uint64_t)n + blockK - 1) / blockK;
                 const uint64_t scaleCols = ((uint64_t)m + blockM - 1) / blockM;
-                AssertInFastLLM(scaleTensor->bytes == scaleRows * scaleCols,
+                Q4Check(scaleTensor->bytes == scaleRows * scaleCols,
                                 "Disk weight scale tensor bytes mismatch: " + weight.name + "\n");
                 DiskWeightPart scalePart;
                 scalePart.fileName = scaleTensor->fileName;
@@ -2170,7 +2178,7 @@ namespace fastllm {
                 weight.scales.clear();
                 if (compactE4M3) weight.scales.push_back(globalScale);
             } else {
-                AssertInFastLLM(scaleTensor->buffer != nullptr,
+                Q4Check(scaleTensor->buffer != nullptr,
                                 "Disk MoE scaled tensor scale buffer is empty: " + weight.name + "\n");
                 weight.scales.resize(ns * ms);
                 if (isScalarScale) {
@@ -2182,7 +2190,7 @@ namespace fastllm {
         }
     }
 
-    static void SetDiskFastllmWeightMeta(Data &weight, const SafeTensorItem &tensor,
+    static void SetDiskQ4WeightMeta(Data &weight, const SafeTensorItem &tensor,
                                          WeightType weightType = WeightType::LINEAR) {
         std::vector<uint8_t> header(sizeof(int) * 5);
         ReadDiskTensorRange(tensor.fileName, (long long)tensor.data_offsets[0],
@@ -2190,27 +2198,27 @@ namespace fastllm {
         size_t headerOffset = 0;
         int version = ReadDiskMetaInt(header, headerOffset);
         if (version != 1 && version != 2) {
-            ErrorInFastLLM("Disk MoE only supports quantized fastllm expert weights: " + weight.name + "\n");
+            Q4Error("Disk MoE only supports quantized q4core expert weights: " + weight.name + "\n");
         }
         DataType dataType = (DataType)ReadDiskMetaInt(header, headerOffset);
         if (dataType == DataType::FLOAT32 || dataType == DataType::FLOAT16 ||
             dataType == DataType::BFLOAT16 || dataType == DataType::INT32 ||
             dataType == DataType::INT32PARAM) {
-            ErrorInFastLLM("Disk MoE unsupported fastllm expert dtype: " + weight.name + "\n");
+            Q4Error("Disk MoE unsupported q4core expert dtype: " + weight.name + "\n");
         }
 
-        int fastllmGgmlType = -1;
+        int q4GgmlType = -1;
         if (dataType == DataType::DATA_GGUF_FORMAT) {
             size_t offset = sizeof(int) * 2;
-            fastllmGgmlType = ReadDiskMetaInt(header, offset);
-            weight.ggmlType = fastllmGgmlType;
+            q4GgmlType = ReadDiskMetaInt(header, offset);
+            weight.ggmlType = q4GgmlType;
         }
         ResetDiskWeightMeta(weight, dataType, weightType);
         uint64_t payloadOffset = sizeof(int) * 2;
-        bool compactFastllmNVFP4 = false;
+        bool compactQ4NVFP4 = false;
 
         if (dataType == DataType::DATA_GGUF_FORMAT) {
-            weight.ggmlType = fastllmGgmlType;
+            weight.ggmlType = q4GgmlType;
             weight.isGGUFData = true;
             weight.Resize(weight.dims);
             payloadOffset += sizeof(int);
@@ -2220,13 +2228,13 @@ namespace fastllm {
             weight.blockK = ReadDiskMetaInt(header, offset);
             weight.blockM = ReadDiskMetaInt(header, offset);
             int scaleLen = ReadDiskMetaInt(header, offset);
-            AssertInFastLLM(scaleLen >= 0, "Disk MoE fastllm scale length is invalid: " + weight.name + "\n");
+            Q4Check(scaleLen >= 0, "Disk MoE q4core scale length is invalid: " + weight.name + "\n");
             if (version == 2 && dataType == DataType::NVFP4) {
-                AssertInFastLLM(scaleLen == (int)GetNVFP4ScaleBytes(weight.dims[0], weight.dims[1], weight.blockK, weight.blockM),
-                                "Disk MoE fastllm NVFP4 compact scale length is invalid: " + weight.name + "\n");
+                Q4Check(scaleLen == (int)GetNVFP4ScaleBytes(weight.dims[0], weight.dims[1], weight.blockK, weight.blockM),
+                                "Disk MoE q4core NVFP4 compact scale length is invalid: " + weight.name + "\n");
                 weight.scales.clear();
                 payloadOffset = sizeof(int) * 5;
-                compactFastllmNVFP4 = true;
+                compactQ4NVFP4 = true;
             } else {
                 std::vector<uint8_t> meta(sizeof(int) * 5 + (uint64_t)scaleLen * sizeof(float));
                 ReadDiskTensorRange(tensor.fileName, (long long)tensor.data_offsets[0],
@@ -2285,16 +2293,16 @@ namespace fastllm {
             }
             payloadOffset = meta.size();
         } else {
-            ErrorInFastLLM("Disk MoE unsupported fastllm expert dtype: " + weight.name + "\n");
+            Q4Error("Disk MoE unsupported q4core expert dtype: " + weight.name + "\n");
         }
 
-        AssertInFastLLM(payloadOffset <= tensor.bytes,
-                        "Disk MoE fastllm payload offset is invalid: " + weight.name + "\n");
-        if (compactFastllmNVFP4) {
+        Q4Check(payloadOffset <= tensor.bytes,
+                        "Disk MoE q4core payload offset is invalid: " + weight.name + "\n");
+        if (compactQ4NVFP4) {
             uint64_t weightBytes = GetNVFP4WeightBytes(weight.dims[0], weight.dims[1]);
             uint64_t scaleBytes = GetNVFP4ScaleBytes(weight.dims[0], weight.dims[1], weight.blockK, weight.blockM);
-            AssertInFastLLM(payloadOffset + weightBytes + scaleBytes == tensor.bytes,
-                            "Disk MoE fastllm compact NVFP4 payload size mismatch: " + weight.name + "\n");
+            Q4Check(payloadOffset + weightBytes + scaleBytes == tensor.bytes,
+                            "Disk MoE q4core compact NVFP4 payload size mismatch: " + weight.name + "\n");
             DiskWeightPart weightPart;
             weightPart.fileName = tensor.fileName;
             weightPart.fileOffset = (long long)tensor.data_offsets[0] + (long long)payloadOffset;
@@ -2399,11 +2407,11 @@ namespace fastllm {
                data.blockM > 0 && data.dims.size() == 2;
     }
 
-    static bool HostMoeServingImport(const basellm &model) {
+    static bool HostMoeServingImport(const ModelRuntime &model) {
         return model.SupportsDirectHostMoeImport(false) || model.SupportsDirectHostMoeImport(true);
     }
 
-    static std::string DirectHostMoeDevice(const basellm &model, const std::string &name) {
+    static std::string DirectHostMoeDevice(const ModelRuntime &model, const std::string &name) {
         if (name.find(".experts.") == std::string::npos) return {};
         const auto device = GetSpecialWeightSelectedDevice(&model, name);
         if (device == "cpu" && model.SupportsDirectHostMoeImport(true)) return device;
@@ -2458,17 +2466,17 @@ namespace fastllm {
 
     static void AppendCompactNVFP4Weight(Data &dst, const Data &src,
                                          uint64_t &weightOffset, uint64_t &scaleOffset) {
-        AssertInFastLLM(IsCompactNVFP4Weight(dst) && IsCompactNVFP4Weight(src) &&
+        Q4Check(IsCompactNVFP4Weight(dst) && IsCompactNVFP4Weight(src) &&
                         dst.dims[1] == src.dims[1] &&
                         dst.blockK == src.blockK && dst.blockM == src.blockM,
                         "Compact NVFP4 merge metadata mismatch.");
-        AssertInFastLLM(src.dims[0] % src.blockK == 0,
+        Q4Check(src.dims[0] % src.blockK == 0,
                         "Compact NVFP4 merge requires source rows aligned to blockK.");
         uint64_t srcWeightBytes = GetNVFP4WeightBytes(src.dims[0], src.dims[1]);
         uint64_t srcScaleBytes = GetNVFP4ScaleBytes(src.dims[0], src.dims[1], src.blockK, src.blockM);
         uint64_t dstWeightBytes = GetNVFP4WeightBytes(dst.dims[0], dst.dims[1]);
         uint64_t dstScaleBytes = GetNVFP4ScaleBytes(dst.dims[0], dst.dims[1], dst.blockK, dst.blockM);
-        AssertInFastLLM(weightOffset + srcWeightBytes <= dstWeightBytes &&
+        Q4Check(weightOffset + srcWeightBytes <= dstWeightBytes &&
                         scaleOffset + srcScaleBytes <= dstScaleBytes,
                         "Compact NVFP4 merge payload overflow.");
         memcpy(dst.cpuData + weightOffset, src.cpuData, srcWeightBytes);
@@ -2511,7 +2519,7 @@ namespace fastllm {
                                 it->second.blockK > 0 && it->second.blockM > 0 &&
                                 it->second.dims.size() == 2;
             if (compactNVFP4 && inputs.size() > 1) {
-                AssertInFastLLM(it->second.dims[0] % it->second.blockK == 0,
+                Q4Check(it->second.dims[0] % it->second.blockK == 0,
                                 "Compact NVFP4 disk merge requires source rows aligned to blockK.");
             }
             for (auto part : it->second.diskWeightParts) {
@@ -2557,7 +2565,7 @@ namespace fastllm {
 
     // Tokenization lives in the native frontend. Only generation metadata
     // and the stopping IDs belong in the weight importer.
-    static void ReadGeneration(const std::string &path, const json11::Json &config, basellm *model) {
+    static void ReadGeneration(const std::string &path, const json11::Json &config, ModelRuntime *model) {
         const auto add = [&](const json11::Json &eos) {
             if (eos.is_array()) {
                 for (const auto &id : eos.array_items()) model->eos_token_ids.insert(id.int_value());
@@ -2581,7 +2589,7 @@ namespace fastllm {
     }
 
     // 将config中的内容递归地加入model->dict中
-    void AddDictRecursion(basellm *model, const std::string &pre, const json11::Json &config) {
+    void AddDictRecursion(ModelRuntime *model, const std::string &pre, const json11::Json &config) {
         for (auto &it : config.object_items()) {
             if (it.second.is_object()) {
                 AddDictRecursion(model, pre + it.first + ".", it.second);
@@ -2589,68 +2597,6 @@ namespace fastllm {
                 model->weight.AddDict(pre + it.first, it.second.is_string() ? it.second.string_value() : it.second.dump());
             }
         }
-    }
-
-    static std::map <DataType, int> DefaultGroupCnts = {
-        {DataType::INT4_GROUP, 128},
-        {DataType::INT2_GROUP, 128}, 
-        {DataType::BASE3_GROUP, 128}
-    };
-
-    extern std::map <DataType, std::vector <std::string> > dataTypeNames;
-
-    static bool ParseDataType(const std::string &weightName,
-                              const std::vector<std::pair<std::string, std::string>> &dtypeRules,
-                              DataType &dataType, int &groupCnt, int &ggmlType) {
-        std::string matchedType = "";
-        for (int i = 0; i < dtypeRules.size(); i++) {
-            std::regex pattern(dtypeRules[i].first);
-            if (std::regex_search(weightName, pattern)) {
-                matchedType = dtypeRules[i].second;
-            }
-        }
-        transform(matchedType.begin(), matchedType.end(), matchedType.begin(), ::tolower);
-
-        ggmlType = -1;
-        if (matchedType.size() >= 5 && matchedType.substr(0, 5) == "ggml_") {            
-            static std::set <ggml_type> types = {
-                GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0
-            };
-            dataType = DATA_GGUF_FORMAT;
-            std::string type = matchedType.substr(5);
-            for (ggml_type t : types) {
-                std::string x = ggml_type_name(t);
-                transform(x.begin(), x.end(), x.begin(), ::tolower);
-                if (x == type) {
-                    ggmlType = t;
-                    break;
-                }
-            }
-
-            if (ggmlType == -1) {
-                ErrorInFastLLM("Failed: Unsupport type " + matchedType);
-            }
-        } else if (matchedType != "") {
-            for (auto &it : dataTypeNames) {
-                for (auto &dataTypeName : it.second) {
-                    if (DefaultGroupCnts.find(it.first) != DefaultGroupCnts.end()) {
-                        if (StringStartWith(matchedType, dataTypeName)) {
-                            dataType = it.first;
-                            if (matchedType != dataTypeName) {
-                                groupCnt = std::atoi(matchedType.substr(dataTypeName.size()).c_str());
-                            } else {
-                                groupCnt = DefaultGroupCnts[it.first];
-                            }
-                        }
-                    } else {
-                        if (matchedType == dataTypeName) {
-                            dataType = it.first;
-                        }
-                    }
-                }
-            }
-        }
-        return !matchedType.empty();
     }
 
     std::vector<std::string> GenerateGGUFFileList(const std::string& filename) {
@@ -2689,7 +2635,7 @@ namespace fastllm {
         return fileList;
     }
 
-    std::string ConvertGGUFTypeToFastllmType(const std::string &type) {
+    std::string ConvertGGUFTypeToQ4Type(const std::string &type) {
         if (type == "qwen4exp" || type == "qwen4_moe" || type == "qwen4_exp") return "qwen4_exp";
         throw std::invalid_argument("Unsupported GGUF architecture: " + type);
     }
@@ -2712,7 +2658,7 @@ namespace fastllm {
         return value.is_string() ? value.string_value() : value.dump();
     }
 
-    static void AddGGUFDictIfMissing(basellm *model, const std::string &key,
+    static void AddGGUFDictIfMissing(ModelRuntime *model, const std::string &key,
                                      const std::string &value) {
         if (model->weight.dicts.find(key) == model->weight.dicts.end()) {
             model->weight.AddDict(key, value);
@@ -2720,12 +2666,12 @@ namespace fastllm {
     }
 
     // Preserve architecture metadata under its standard suffix and translate
-    // common GGUF names to the configuration names consumed by FastLLM model
+    // common GGUF names to the configuration names consumed by fastq4 model
     // classes. This keeps architecture-specific fields available without
     // duplicating every metadata entry in the model dictionary.
     static void LoadGGUFModelConfig(const json11::Json &params,
                                     const std::string &arch,
-                                    basellm *model) {
+                                    ModelRuntime *model) {
         const std::string prefix = arch + ".";
         for (const auto &item : params.object_items()) {
             if (item.first.rfind(prefix, 0) == 0) {
@@ -2735,7 +2681,7 @@ namespace fastllm {
         }
 
         AddGGUFDictIfMissing(model, "model_type",
-                             ConvertGGUFTypeToFastllmType(arch));
+                             ConvertGGUFTypeToQ4Type(arch));
         AddGGUFDictIfMissing(model, "gguf_architecture",
                              params["general.architecture"].string_value());
 
@@ -2800,7 +2746,7 @@ namespace fastllm {
                 addAlias(alias.first, alias.second);
             }
             const auto pleLayers = GetGGUFArchParam(params, arch, "ple.layers").array_items();
-            AssertInFastLLM(pleLayers.size() == 1, "Qwen4 GGUF requires exactly one PLE layer.");
+            Q4Check(pleLayers.size() == 1, "Qwen4 GGUF requires exactly one PLE layer.");
             AddGGUFDictIfMissing(model, "ple_layer_ids", "[" + std::to_string(pleLayers[0].int_value() + 1) + "]");
             AddGGUFDictIfMissing(model, "split_ngram_parts", "1");
             const int heads = (GetGGUFArchParam(params, arch, "ple.ngram_size").int_value() - 1) *
@@ -2808,7 +2754,7 @@ namespace fastllm {
             AddGGUFDictIfMissing(model, "ple_embed_dim", std::to_string(heads *
                 GetGGUFArchParam(params, arch, "embedding_length_per_layer_input").int_value()));
             const auto ratios = GetGGUFArchParam(params, arch, "attention.compress_ratios").array_items();
-            AssertInFastLLM(mainLayerCount > 0 && (ratios.size() == size_t(blockCount) ||
+            Q4Check(mainLayerCount > 0 && (ratios.size() == size_t(blockCount) ||
                             ratios.size() == size_t(mainLayerCount)),
                             "Qwen4 GGUF attention layout is incomplete.");
             std::vector<json11::Json> types;
@@ -2816,7 +2762,7 @@ namespace fastllm {
             // The GGUF layout includes NextN, but layer_types describes only the target.
             for (int layer = 0; layer < mainLayerCount; ++layer) {
                 const int current = ratios[layer].int_value();
-                AssertInFastLLM(current >= 0 && (current == 0 || ratio == 0 || current == ratio),
+                Q4Check(current >= 0 && (current == 0 || ratio == 0 || current == ratio),
                                 "Qwen4 GGUF has incompatible QSA compression ratios.");
                 if (current > 0) ratio = current;
                 types.emplace_back(current == 0 ? "linear_attention" : "full_attention");
@@ -2889,9 +2835,9 @@ namespace fastllm {
         }
     }
 
-    static basellm *CreateLLMModelFromGGUFMetadata(
+    static ModelRuntime *CreateLLMModelFromGGUFMetadata(
         const json11::Json &params, const std::string &arch) {
-        basellm *model = CreateModelWithType(ConvertGGUFTypeToFastllmType(arch));
+        ModelRuntime *model = CreateModelWithType(ConvertGGUFTypeToQ4Type(arch));
         LoadGGUFModelConfig(params, arch, model);
         for (auto key : {"eos", "eot", "eom"}) {
             auto id = params[std::string("tokenizer.ggml.") + key + "_token_id"];
@@ -2918,7 +2864,7 @@ namespace fastllm {
 
     static int GetGGUFMainLayerCount(const json11::Json &params,
                                      const std::string &arch,
-                                     const basellm *model) {
+                                     const ModelRuntime *model) {
         if (model == nullptr) {
             return -1;
         }
@@ -2997,18 +2943,18 @@ namespace fastllm {
         const std::string index = path + "model.safetensors.index.json";
         if (!FileExists(index)) {
             const auto file = path + "model.safetensors";
-            AssertInFastLLM(FileExists(file), "DFlash checkpoint has no model.safetensors: " + path);
+            Q4Check(FileExists(file), "DFlash checkpoint has no model.safetensors: " + path);
             files.insert(file);
             return;
         }
         std::string error;
         const auto shards = json11::Json::parse(ReadAllFile(index), error)["weight_map"];
-        AssertInFastLLM(error.empty() && !shards.object_items().empty(),
+        Q4Check(error.empty() && !shards.object_items().empty(),
                         "Failed to parse DFlash safetensors index.");
         for (const auto &entry : shards.object_items()) files.insert(path + entry.second.string_value());
     }
 
-    static void ConfigureQwen4(basellm *model, const fastq4::Placement *placement) {
+    static void ConfigureQwen4(ModelRuntime *model, const fastq4::Placement *placement) {
         if (!placement) return;
         // CreateModelWithType accepts only Qwen4 target checkpoints.
         static_cast<Qwen4ExpModel *>(model)->engineOptions = placement->options;
@@ -3016,16 +2962,16 @@ namespace fastllm {
         if (path.empty()) return;
         std::string error;
         const auto config = json11::Json::parse(ReadAllFile(path + "config.json"), error);
-        AssertInFastLLM(error.empty(), "Failed to parse DFlash config.json.");
+        Q4Check(error.empty(), "Failed to parse DFlash config.json.");
         const auto &arch = config["architectures"].array_items();
-        AssertInFastLLM(std::any_of(arch.begin(), arch.end(), [](const auto &v) {
+        Q4Check(std::any_of(arch.begin(), arch.end(), [](const auto &v) {
             return v.string_value() == "DFlash2DraftModel";
         }), "The draft checkpoint is not DFlash2DraftModel.");
         AddDictRecursion(model, "dflash.", config);
         model->weight.AddDict("dflash.model_path", path);
     }
 
-    std::unique_ptr<basellm> CreateLLMModelFromGGUFFile(
+    std::unique_ptr<ModelRuntime> CreateLLMModelFromGGUFFile(
             const std::string &fileName, const std::string &originalPath,
             const std::string &externalMtpPath, const std::string &mmprojPath,
             const ContextOptions &contextOptions, fastq4::Placement *placement) {
@@ -3035,7 +2981,7 @@ namespace fastllm {
         std::map<std::string, std::pair<SafeTensorItem*, DataType> > dflashReadTaskDict;
         const bool isBasalt = IsBasaltFile(fileName);
         std::vector<std::string> ggufFileNames = isBasalt ? std::vector<std::string>{fileName} : GenerateGGUFFileList(fileName);
-        AssertInFastLLM(ggufFileNames.size() > 0, "0 gguf file found!");
+        Q4Check(ggufFileNames.size() > 0, "0 gguf file found!");
 
         BasaltModel basalt;
         json11::Json params;
@@ -3054,8 +3000,8 @@ namespace fastllm {
             printf("%s\n", s.c_str());
         }
 
-        std::unique_ptr<basellm> modelOwner;
-        basellm *model = nullptr;
+        std::unique_ptr<ModelRuntime> modelOwner;
+        ModelRuntime *model = nullptr;
         std::string path = originalPath;
         std::vector <std::string> tensors;
         if (path != "") {
@@ -3094,46 +3040,46 @@ namespace fastllm {
             StringEndWith(externalMtpPath, ".gguf");
         bool rawQwenMtpNorms = false;
         if (externalMtpGGUF) {
-            AssertInFastLLM(model->model_struct == "qwen4_exp",
+            Q4Check(model->model_struct == "qwen4_exp",
                 "External MTP GGUF requires a Qwen4-Exp target.");
             json11::Json mtpMetadata;
             ReadGGUFMetaData(externalMtpPath, mtpMetadata);
             const auto &draft = mtpMetadata["params"];
             const auto &draftArch = draft["general.architecture"].string_value();
             rawQwenMtpNorms = draftArch == "qwen4exp-mtp";
-            AssertInFastLLM(rawQwenMtpNorms || draftArch == "qwen4exp",
+            Q4Check(rawQwenMtpNorms || draftArch == "qwen4exp",
                             "External Qwen4 MTP GGUF has an incompatible architecture.");
             const int layer = GetGGUFMainLayerCount(params, model->model_struct, model);
             if (!rawQwenMtpNorms) {
-                AssertInFastLLM(layer > 0 && draft["qwen4exp.block_count"].int_value() == layer + 1 &&
+                Q4Check(layer > 0 && draft["qwen4exp.block_count"].int_value() == layer + 1 &&
                                 draft["qwen4exp.nextn_predict_layers"].int_value() == 1,
                                 "External Qwen4 MTP GGUF must contain one draft layer after the target.");
                 for (const char *key : {"embedding_length", "expert_count", "expert_feed_forward_length",
                          "hyper_connection.count", "attention.head_count", "attention.head_count_kv",
                          "attention.key_length", "attention.indexer.head_count", "attention.indexer.key_length"}) {
                     const std::string field = std::string("qwen4exp.") + key;
-                    AssertInFastLLM(draft[field] == params[field], "Qwen4 MTP GGUF mismatch: " + field);
+                    Q4Check(draft[field] == params[field], "Qwen4 MTP GGUF mismatch: " + field);
                 }
             }
             const std::string layerPrefix = "model.language_model.layers." + std::to_string(layer) + ".";
             std::vector<ReadGGUFTask> mtpTasks;
             AppendGGUFTasks(model->model_struct, externalMtpPath, mtpTasks);
-            AssertInFastLLM(!mtpTasks.empty(), "External MTP GGUF has no tensors.");
+            Q4Check(!mtpTasks.empty(), "External MTP GGUF has no tensors.");
             bool hasInput = false;
             for (auto &task : mtpTasks) {
                 if (rawQwenMtpNorms) {
-                    AssertInFastLLM(StartWith(task.tensor.name, "mtp."), "Unexpected Qwen4 MTP tensor: " + task.tensor.name);
+                    Q4Check(StartWith(task.tensor.name, "mtp."), "Unexpected Qwen4 MTP tensor: " + task.tensor.name);
                 } else {
                     // Upstream also exports a copy of the target embedding and vocabulary head.
                     if (task.tensor.name == "token_embd.weight" || task.tensor.name == "output.weight") continue;
                     const bool mapped = RemapQwen4GGUFMtpTask(task, layerPrefix);
-                    AssertInFastLLM(mapped, "Unexpected Qwen4 draft layer: " + task.tensor.name);
+                    Q4Check(mapped, "Unexpected Qwen4 draft layer: " + task.tensor.name);
                 }
                 hasInput |= task.name == "mtp.eh_proj.weight" || task.name == "mtp.fc_embedding.weight";
                 readGGUFTasks.push_back(std::move(task));
             }
-            AssertInFastLLM(hasInput, "External Qwen4 MTP GGUF is missing its input projection.");
-            printf("[Fastllm] GGUF target: loading Qwen4 MTP GGUF from %s\n", externalMtpPath.c_str());
+            Q4Check(hasInput, "External Qwen4 MTP GGUF is missing its input projection.");
+            printf("[fastq4] GGUF target: loading Qwen4 MTP GGUF from %s\n", externalMtpPath.c_str());
         } else if (!externalMtpPath.empty()) {
             throw std::invalid_argument("Qwen4 expects an external MTP GGUF file");
         }
@@ -3144,11 +3090,11 @@ namespace fastllm {
             std::set<std::string> dflashFiles;
             AddDFlashFiles(placement->draftPath, dflashFiles);
             dflashSafeTensors.reset(new SafeTensors(dflashFiles));
-            printf("[Fastllm] GGUF target: loading external DFlash2 from %s\n",
+            printf("[fastq4] GGUF target: loading external DFlash2 from %s\n",
                    placement->draftPath.c_str());
         }
 
-        arch = ConvertGGUFTypeToFastllmType(arch);
+        arch = ConvertGGUFTypeToQ4Type(arch);
         int ggufMainLayerCount = GetGGUFMainLayerCount(params, arch, model);
         int ggufMtpLayerCount = GetGGUFArchParam(
             params, arch, "nextn_predict_layers").int_value();
@@ -3193,19 +3139,18 @@ namespace fastllm {
         std::set <std::string> allWeightNames; // 所有创建了的weight name
         std::set <std::string> allFinishNames; // 转换好的weight name
 
-        ReportModelLoadProgress("weights_prepare", 0, 1);
         if (arch == "qwen4_exp") {
             // Remap before the main-layer filter. An explicit draft always takes precedence.
             if (!isBasalt && externalMtpPath.empty() && placement && placement->options.mtp > 0 &&
                 ggufMtpLayerCount > 0) {
-                AssertInFastLLM(ggufMainLayerCount > 0 && ggufMtpLayerCount == 1,
+                Q4Check(ggufMainLayerCount > 0 && ggufMtpLayerCount == 1,
                                 "Qwen4 GGUF requires one embedded MTP layer after the target.");
                 const std::string prefix = "model.language_model.layers." + std::to_string(ggufMainLayerCount) + ".";
                 bool hasInput = false;
                 for (auto &task : readGGUFTasks) {
                     if (RemapQwen4GGUFMtpTask(task, prefix)) hasInput |= task.name == "mtp.eh_proj.weight";
                 }
-                AssertInFastLLM(hasInput, "Embedded Qwen4 MTP GGUF is missing its input projection.");
+                Q4Check(hasInput, "Embedded Qwen4 MTP GGUF is missing its input projection.");
             }
             PrepareQwen4GGUFTasks(params, readGGUFTasks);
             if (!isBasalt && params["qwen4exp.hyper_connection.count"].int_value() == 4 &&
@@ -3215,7 +3160,7 @@ namespace fastllm {
         if (!mmprojPath.empty()) {
             std::vector<std::string> mmprojFileNames =
                 GenerateGGUFFileList(mmprojPath);
-            AssertInFastLLM(
+            Q4Check(
                 !mmprojFileNames.empty(),
                 "No mmproj GGUF file found: " + mmprojPath);
             printf("Load multimodal projector from files:\n");
@@ -3224,7 +3169,6 @@ namespace fastllm {
                 AppendGGUFTasks("qwen4_mmproj", s, readGGUFTasks);
             }
         }
-        uint64_t totalLoadBytes = 0;
         const auto nvfp4Scales = std::move(basalt.expertScales);
         const int loadedLayerCount = ggufMainLayerCount;
         for (int i = 0; i < readGGUFTasks.size(); i++) {
@@ -3246,7 +3190,6 @@ namespace fastllm {
             // External draft and vision tensors can share this loader with the target.
             readGGUFTasks[i].weight->isBasaltWeight = isBasalt && readGGUFTasks[i].fileName == fileName;
             readGGUFTaskDict[readGGUFTasks[i].name] = &readGGUFTasks[i];
-            totalLoadBytes += ggml_nbytes(&readGGUFTasks[i].tensor);
         }
         if (dflashSafeTensors != nullptr) {
             auto dflashTensorNames = dflashSafeTensors->GetSortedItemNames();
@@ -3256,18 +3199,18 @@ namespace fastllm {
                 if (mapIt == dflashTensorMap.end() || mapIt->second.empty()) {
                     continue;
                 }
-                auto tensorIt = dflashSafeTensors->itmeDict.find(tensorName);
-                AssertInFastLLM(tensorIt != dflashSafeTensors->itmeDict.end(),
+                auto tensorIt = dflashSafeTensors->items.find(tensorName);
+                Q4Check(tensorIt != dflashSafeTensors->items.end(),
                                 "DFlash tensor metadata is missing: " + tensorName);
                 for (const auto &mapped : mapIt->second) {
                     const std::string &weightName = mapped.first;
                     DataType dataType = mapped.second;
-                    AssertInFastLLM(
+                    Q4Check(
                         dataType == DataType::FLOAT32 ||
                             dataType == DataType::FLOAT16 ||
                             dataType == DataType::BFLOAT16,
                         "GGUF external DFlash only supports floating-point draft weights.");
-                    AssertInFastLLM(
+                    Q4Check(
                         allWeightNames.find(weightName) == allWeightNames.end(),
                         "Duplicate target/DFlash weight name: " + weightName);
                     tensors.push_back(weightName);
@@ -3276,15 +3219,13 @@ namespace fastllm {
                         weightName, tensorIt->second.intShape, dataType);
                     dflashReadTaskDict[weightName] =
                         std::make_pair(&tensorIt->second, dataType);
-                    totalLoadBytes += tensorIt->second.bytes;
                 }
             }
-            AssertInFastLLM(!dflashReadTaskDict.empty(),
+            Q4Check(!dflashReadTaskDict.empty(),
                             "No DFlash tensors were mapped for the GGUF target.");
         }
         model->OnWeightsCreated(allWeightNames);
         const WeightMergeIndex mergeIndex(model->weightMergeRules);
-        ReportModelLoadProgress("weights_prepare", 1, 1);
         std::stable_sort(tensors.begin(), tensors.end(),
                          [&](const std::string &a, const std::string &b) {
                              return model->GetWeightLoadPriority(a, {}) <
@@ -3293,14 +3234,6 @@ namespace fastllm {
 
         int threadNum = std::min(16, std::max(4, (int)GetAlivePool()->threads.size()));
         std::mutex locker;
-        int cnt = 0;
-        uint64_t completedLoadBytes = 0;
-        ReportModelLoadProgress("weights_load", 0, std::max<size_t>(1, tensors.size()),
-                                0, totalLoadBytes);
-        if (tensors.empty()) {
-            ReportModelLoadProgress("weights_load", 1, 1);
-        }
-
         // A serial group is one model-defined unit (for example, a decoder
         // layer). Read its tensors in parallel, then let the model upload and
         // release that group before any tensors from the next group are read.
@@ -3316,7 +3249,7 @@ namespace fastllm {
                 }
                 model->MoveSpecialWeightToCudaIfNeeded(rule.output, mergeData);
             }
-#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+#ifdef FASTQ4_ENABLE_BASALT_I8_SM120
             // The GGUF loader concatenates gate and up rows before their original Data objects
             // are published. Carry both archive planes in the same order as the merged weight.
             if (mergeData.isBasaltWeight && !basalt.denseI8.empty() && rule.type == "linearSwiglu" && rule.inputs.size() == 2 &&
@@ -3467,7 +3400,7 @@ namespace fastllm {
                                 const auto scale = nvfp4Scales.find(task->tensor.name);
                                 WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName, task->offset,
                                                        task->replaceType, scale == nvfp4Scales.end() ? 1.f : scale->second);
-#ifdef FASTLLM_ENABLE_BASALT_I8_SM120
+#ifdef FASTQ4_ENABLE_BASALT_I8_SM120
                                 const bool denseQ6 = task->tensor.type == GGML_TYPE_Q6_K &&
                                     task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect;
                                 const bool archiveHc = task->tensor.type == GGML_TYPE_Q8_0 &&
@@ -3485,7 +3418,6 @@ namespace fastllm {
                             auto &task = dflashReadTaskDict[weightName];
                             SafeTensorItem *tensor = task.first;
                             DataType dataType = task.second;
-                            tensorBytes = tensor->bytes;
                             tensor->CreateBuffer(dataType);
                             loadWeights[i]->CreateFromOriData(
                                 WeightType::AUTO, dataType, tensor->buffer,
@@ -3512,7 +3444,7 @@ namespace fastllm {
                             if (job.registerHost) prepareGgufHostWeight(merged, job.merge->type);
                             std::lock_guard<std::mutex> weightGuard(locker);
                             auto inserted = model->weight.weight.insert(ready.extract(job.merge->output));
-                            AssertInFastLLM(inserted.inserted, "Duplicate exclusive GGUF merge output.");
+                            Q4Check(inserted.inserted, "Duplicate exclusive GGUF merge output.");
                             for (const auto *input : job.inputs) {
                                 allFinishNames.insert(input->name);
                                 inserted.position->second.isBasaltWeight &= input->weight->isBasaltWeight;
@@ -3666,24 +3598,6 @@ namespace fastllm {
                                 }
                             }
                         }
-
-                        if (tensors.size() != 0) {
-                            locker.lock();
-                            const int previous = cnt;
-                            cnt += job.merge == nullptr ? 1 : (int)job.inputs.size();
-                            int current = cnt;
-                            completedLoadBytes += tensorBytes;
-                            uint64_t currentBytes = completedLoadBytes;
-                            const bool reportProgress = current == (int)tensors.size() ||
-                                current * 100 / (int)tensors.size() != previous * 100 / (int)tensors.size();
-                            if (reportProgress) {
-                            }
-                            locker.unlock();
-                            if (reportProgress) {
-                                ReportModelLoadProgress("weights_load", current, tensors.size(),
-                                                        currentBytes, totalLoadBytes);
-                            }
-                        }
                     };
                     try {
                         while (!cancelled.load(std::memory_order_relaxed)) {
@@ -3748,41 +3662,10 @@ namespace fastllm {
         return modelOwner;
     }
 
-    std::unique_ptr<basellm> CreateLLMModelFromHF(const std::string &modelPath, DataType linearDataType,
-            int groupCnt, bool skipTokenizer, const std::string &modelConfig, const std::string &loraPath,
-            bool weightOnly, bool useMoeDataType, DataType moeDataType, int moeGroupCnt,
-            const std::string &dtypeConfigString, const ContextOptions &contextOptions, bool pdPrefillOnly,
+    std::unique_ptr<ModelRuntime> LoadSafeTensors(
+            const std::string &modelPath, const ContextOptions &contextOptions,
             DataType projectionType, fastq4::Placement *placement) {
-        if (moeGroupCnt == -1) {
-            moeGroupCnt = groupCnt;
-        }
-        std::map <std::string, std::pair <std::string, std::string> > loraDicts;
-        std::unique_ptr<SafeTensors> loraTensors;
-        float loraScaling;
-        if (loraPath != "") {
-            std::string path = loraPath;
-            if (path.back() != '/' && path.back() != '\\') {
-                path += "/";
-            }
-            loraTensors.reset(new SafeTensors({path + "adapter_model.safetensors"}));
-            for (auto &it : loraTensors->GetSortedItemNames()) {
-                if (it.size() >= 31 &&
-                    it.substr(0, 17) == "base_model.model." &&
-                    (it.substr(it.size() - 14) == ".lora_A.weight" || it.substr(it.size() - 14) == ".lora_B.weight")) {
-                    std::string originalName = it.substr(17, it.size() - 31) + ".weight";
-                    if (it.substr(it.size() - 14) == ".lora_A.weight") {
-                        loraDicts[originalName].first = it;
-                    } else {
-                        loraDicts[originalName].second = it;
-                    }
-                }
-            }
-            std::string loraConfigError;
-            auto loraConfig = json11::Json::parse(ReadAllFile(path + "adapter_config.json"), loraConfigError);
-            loraScaling = loraConfig["lora_alpha"].number_value() / loraConfig["r"].number_value();
-        }
-
-        bool isJsonModel = (modelConfig.size() > 0);
+        constexpr DataType linearDataType = DATA_AUTO_SOURCE;
         std::string path = modelPath;
         if (path.back() != '/' && path.back() != '\\') {
             path += "/";
@@ -3806,18 +3689,19 @@ namespace fastllm {
                     if (!fs::is_regular_file(entry) || !std::regex_match(name, match, shardPattern)) continue;
                     int count = std::stoi(match[2]);
                     int index = std::stoi(match[1]);
-                    AssertInFastLLM(count > 0 && index > 0 && index <= count &&
+                    Q4Check(count > 0 && index > 0 && index <= count &&
                                     (shardCount == 0 || shardCount == count),
                                     "Inconsistent safetensors shard set in " + modelPath);
                     shardCount = count;
                     stFiles.insert(entry.path().string());
                 }
-                AssertInFastLLM(shardCount > 0 && (int)stFiles.size() == shardCount,
+                Q4Check(shardCount > 0 && (int)stFiles.size() == shardCount,
                                 "Missing safetensors weights or incomplete shard set in " + modelPath);
             }
         } else {
             auto stIndex = json11::Json::parse(ReadAllFile(stIndexFile), error)["weight_map"];
-            for (auto it : stIndex.object_items()) {
+            if (!error.empty() || !stIndex.is_object()) throw std::runtime_error("Invalid index: " + stIndexFile);
+            for (const auto &it : stIndex.object_items()) {
                 stFiles.insert(path + it.second.string_value());
             }
         }
@@ -3825,53 +3709,39 @@ namespace fastllm {
         SafeTensors safeTensors(stFiles);
         NormalizeRawNVFP4Scales(path, safeTensors);
         if (placement) {
-            for (const auto &entry : safeTensors.itmeDict) {
+            for (const auto &entry : safeTensors.items) {
                 const auto &item = entry.second;
                 const bool packed = (item.dtype == "U8" || item.dtype == "I8") &&
-                    safeTensors.itmeDict.count(entry.first + "_scale_2");
+                    safeTensors.items.count(entry.first + "_scale_2");
                 placement->observe(entry.first, item.bytes, packed);
             }
             placement->apply();
-            if (placement->nvfp4 && projectionType == DATA_AUTO_NONE && FastllmCudaRuntimeArch() == 120)
+            if (placement->nvfp4 && projectionType == DATA_AUTO_NONE && Q4CudaRuntimeArch() == 120)
                 projectionType = FP8_E4M3;
         }
 
         // 2. 创建网络基本信息
         std::string configFile = path + "config.json";
-        auto config = weightOnly ? json11::Json() : json11::Json::parse(ReadAllFile(configFile), error);
+        auto config = json11::Json::parse(ReadAllFile(configFile), error);
+        if (!error.empty()) throw std::runtime_error("Cannot parse " + configFile + ": " + error);
         bool isAwqModel = false;
         int awqGroupCnt = 128;
-        std::string modelType = "";
-        if (weightOnly) {
-            modelType = "qwen";
-        } else if (isJsonModel) {
-            modelType = "fastllmJson";
-        } else {
-            if (!config["model_type"].is_null()) {
-                modelType = config["model_type"].string_value();
-            } else {
-                modelType = config["architectures"].array_items()[0].string_value();
-            }
-
-            if (!config["quantization_config"].is_null() && config["quantization_config"]["quant_method"] == "awq") {
-                auto qconfig = config["quantization_config"];
-                AssertInFastLLM(qconfig["quant_method"] == "awq" &&
-                                qconfig["bits"] == 4 &&
-                                qconfig["version"] == "gemm" &&
-                                qconfig["zero_point"].bool_value(), 
-                                "Config error: only 4bits AWQ with zero point and gemm version is supported.");
-                isAwqModel = true;
-                awqGroupCnt = qconfig["group_size"].int_value();
-                if (linearDataType != DataType::INT4_GROUP || groupCnt != awqGroupCnt) {
-                    printf("WARNING: It is recommended to use \"--dtype int4g%d\" for this AWQ models.\n", awqGroupCnt);
-                }
-                printf("[Fastllm] AWQ: keep unquantized floating-point tensors in source dtype.\n");
-            }
-
+        auto modelType = config["model_type"].string_value();
+        if (modelType.empty() && !config["architectures"].array_items().empty())
+            modelType = config["architectures"][0].string_value();
+        if (config["quantization_config"]["quant_method"] == "awq") {
+            auto qconfig = config["quantization_config"];
+            Q4Check(qconfig["quant_method"] == "awq" &&
+                            qconfig["bits"] == 4 &&
+                            qconfig["version"] == "gemm" &&
+                            qconfig["zero_point"].bool_value(),
+                            "Config error: only 4bits AWQ with zero point and gemm version is supported.");
+            isAwqModel = true;
+            awqGroupCnt = qconfig["group_size"].int_value();
+            printf("[fastq4] AWQ: keep unquantized floating-point tensors in source dtype.\n");
         }
-        std::unique_ptr<basellm> modelOwner(CreateModelWithType(modelType));
-        basellm *model = modelOwner.get();
-        model->pdPrefillOnly = pdPrefillOnly;
+        std::unique_ptr<ModelRuntime> modelOwner(CreateModelWithType(modelType));
+        ModelRuntime *model = modelOwner.get();
         if (projectionType != DATA_AUTO_NONE &&
             (model->model_struct != "qwen4_exp" || (projectionType != FP8_E4M3 && projectionType != NVFP4_BLOCK_16))) {
             throw std::invalid_argument("--projection_type requires a Qwen4-Exp family safetensors model and fp8 or fp4.");
@@ -3887,7 +3757,7 @@ namespace fastllm {
         if (model->contextPlan.configured) model->max_positions = model->contextPlan.effectiveLength;
 
         // 4.1 读取权重
-        NormalizeSafeTensorSources(config["quantization_config"]["quant_method"].string_value(), safeTensors.itmeDict);
+        NormalizeSafeTensorSources(config["quantization_config"]["quant_method"].string_value(), safeTensors.items);
         auto tensors = safeTensors.GetSortedItemNames();
         
         // tensorMap[name]代表本名为name的tensor，创建后的名字以及类型
@@ -3904,75 +3774,26 @@ namespace fastllm {
         // 如果有需要，为moe设置特定的量化参数。AWQ 的专家权重使用
         // .qweight 保存，即使名称模式未把它识别成普通 LINEAR，也必须走
         // 全局线性量化类型；否则会按普通 I32 参数加载。
-        if (model->moeLinears.size() > 0 && (useMoeDataType || isAwqModel)) {
+        if (model->moeLinears.size() > 0 && isAwqModel) {
             for (auto &it : tensorMap) {
                 for (auto &weight : it.second) {
                     if (model->moeLinears.find(weight.first) != model->moeLinears.end()) {
-                        if (useMoeDataType) {
-                            weight.second = moeDataType;
-                        } else if (dtypeConfigString.empty()) {
-                            weight.second = linearDataType;
-                        } else {
-                            weight.second = DataType::DATA_AUTO_LINEAR;
-                        }
+                        weight.second = linearDataType;
                     }
                 }
             }
         }
-        auto canApplyDtypeRule = [&](const std::string &weightName,
-                                     DataType dataType) {
-            if (dataType == DATA_AUTO_LINEAR || dataType == DATA_AUTO_CONV) {
-                return true;
-            }
-            // Qwen3.5 maps external DFlash matrices to BF16 explicitly so
-            // the target model's FP8 --dtype does not silently change the
-            // draft.  Still let an explicit dtype_config override registered
-            // DFlash linear weights, which is useful when both models must fit
-            // on a single GPU.
-            // Explicit projection rules may quantize Naive's otherwise BF16
-            // matrices. Keep defaults, router, embeddings and draft unchanged.
-            if (dataType == DataType::BFLOAT16 && model->model_struct == "naive_n05_flash" &&
-                weightName.rfind("model.layers.", 0) == 0 &&
-                weightName.find(".mlp.experts.") == std::string::npos &&
-                StringEndWith(weightName, "_proj.weight")) return true;
-            return dataType == DataType::BFLOAT16 &&
-                   weightName.rfind("dflash.", 0) == 0 &&
-                   model->weight.linearNames.find(weightName) !=
-                       model->weight.linearNames.end();
-        };
 
-        std::vector <std::pair <std::string, std::string> > dtypeRules;
-        if (dtypeConfigString.size() > 0) {
-            auto dtypeConfig = json11::Json::parse(dtypeConfigString, error);
-            if (error != "") {
-                printf("Parse dtype config faild.\n");
-                printf("config = %s\n", dtypeConfigString.c_str());
-                printf("error = %s\n", error.c_str());
-            } else {
-                for (auto &it : dtypeConfig.array_items()) {
-                    dtypeRules.push_back(std::make_pair(it["key"].string_value(), it["dtype"].string_value()));
-                }
-            }
-        }
-
-        int cur = 0;
-        long long totalBytes = 0;
         std::set <std::string> allWeightNames; // 所有创建了的weight name
         std::set <std::string> allFinishNames; // 转换好的weight name
 
         std::map<std::pair<std::string, std::string>, DataType> projectionFormats;
         Data *draftSourceHead = nullptr;
         const auto halfProjection = model->GetHalfProjectionFilter(projectionType);
-        int prepareTotal = std::max(1, (int)tensors.size());
-        ReportModelLoadProgress("weights_prepare", 0, prepareTotal);
+        model->weight.weight.reserve(tensorMap.size());
         for (auto &tensorName : tensors) {
-            auto &tensor = safeTensors.itmeDict[tensorName];
+            auto &tensor = safeTensors.items.at(tensorName);
             if (IsSafeTensorQuantAuxTensorName(safeTensors, tensorName)) {
-                int current = ++cur;
-                if (current == prepareTotal ||
-                    current * 100 / prepareTotal != (current - 1) * 100 / prepareTotal) {
-                    ReportModelLoadProgress("weights_prepare", current, prepareTotal);
-                }
                 continue;
             }
             PackedInt4GroupInfo packedInt4Info;
@@ -3983,23 +3804,6 @@ namespace fastllm {
                 std::string weightName = it.first;
                 allWeightNames.insert(weightName);
                 auto dataType = it.second;
-                int ggmlType = -1;
-                bool explicitRule = false;
-                if (canApplyDtypeRule(weightName, it.second) &&
-                    dtypeRules.size() > 0) {
-                    int groupCnt = -1;
-                    explicitRule = ParseDataType(weightName, dtypeRules, dataType, groupCnt, ggmlType);
-
-                    // 如果原始权重不是FP8_E4M3格式，目前不做转换
-                    if (tensor.dtype != "F8_E4M3" && dataType == DataType::FP8_E4M3) {
-                        dataType = DataType::FLOAT16;
-                    }
-                    ResolvePackedFP4DataType(safeTensors, tensorName, dataType);
-                    if (isPackedInt4Group) {
-                        dataType = packedInt4Info.dataType;
-                    }
-                }
-
                 if (isAwqModel) {
                     ResolveAwqUnquantizedDataType(tensor.dtype, dataType);
                 }
@@ -4030,7 +3834,7 @@ namespace fastllm {
                 if (tensor.dtype == "I64") {
                     dataType = DataType::INT32PARAM;
                 }
-                if (projectionType != DATA_AUTO_NONE && !explicitRule) {
+                if (projectionType != DATA_AUTO_NONE) {
                     const auto format = SelectDenseProjectionFormat(tensor, weightName, it.second, projectionType);
                     if (format != DATA_AUTO_NONE) {
                         if (tensor.bytes != (uint64_t)tensor.intShape[0] * tensor.intShape[1] * sizeof(uint16_t))
@@ -4039,7 +3843,7 @@ namespace fastllm {
                         // In strict single-slot hybrid mode the draft may use the
                         // resident block-FP8 head. Keep any explicit draft format.
                         const bool shared = placement && placement->routeCache && format == FP8_E4M3 &&
-                            !std::getenv("FASTLLM_DRAFT_QUANT");
+                            !::q4core::Environment("FASTQ4_DRAFT_QUANT");
                         if (weightName == "lm_head.weight" && placement && !placement->draftPath.empty() && !shared) {
                             // Keep the checkpoint head until the draft prepares its own native or quantized shards.
                             model->weight.AddEmptyWeight(QwenDFlashCheckpointHead, tensor.intShape,
@@ -4066,54 +3870,17 @@ namespace fastllm {
                 } else if (isAwqModel && StringEndWith(tensorName, ".qweight")) {
                     model->weight.AddEmptyWeight(weightName, {tensor.intShape[1] * 8, tensor.intShape[0]}, dataType);
                 } else {
-                    if (ggmlType != -1) {
-                        model->weight.AddEmptyGGMLWeight(weightName, tensor.intShape, dataType, ggmlType);    
-                    } else {
-                        model->weight.AddEmptyWeight(weightName, tensor.intShape, dataType);
-                    }
+                    model->weight.AddEmptyWeight(weightName, tensor.intShape, dataType);
                 }
             }
 
             if (tensor.source) for (const auto &target : tensorMap[tensorName])
                 tensor.source->Configure(model->weight[target.first]);
-            totalBytes += tensor.bytes;
-            int current = ++cur;
-            if (current == prepareTotal ||
-                current * 100 / prepareTotal != (current - 1) * 100 / prepareTotal) {
-                ReportModelLoadProgress("weights_prepare", current, prepareTotal);
-            }
-        }
-        if (tensors.empty()) {
-            ReportModelLoadProgress("weights_prepare", 1, 1);
         }
         model->OnWeightsCreated(allWeightNames);
         const WeightMergeIndex mergeIndex(model->weightMergeRules);
-        std::stable_sort(tensors.begin(), tensors.end(),
-                         [&](const std::string &a, const std::string &b) {
-                             return model->GetWeightLoadPriority(a, tensorMap[a]) <
-                                    model->GetWeightLoadPriority(b, tensorMap[b]);
-                         });
-
-        // 4.2 读取
         int threadNum = std::min(16, std::max(4, (int)GetAlivePool()->threads.size()));
         std::mutex locker;
-        int cnt = 0;
-        int loadProgressTotal = std::max(1, (int)tensorMap.size());
-        uint64_t completedLoadBytes = 0;
-        uint64_t totalLoadBytes = 0;
-        auto printLoadingProgress = [&](uint64_t tensorBytes) {
-            locker.lock();
-            int current = ++cnt;
-            completedLoadBytes += tensorBytes;
-            uint64_t currentBytes = completedLoadBytes;
-            int progress = std::min(100, current * 100 / loadProgressTotal);
-            locker.unlock();
-            if (current == loadProgressTotal ||
-                current * 100 / loadProgressTotal != (current - 1) * 100 / loadProgressTotal) {
-                ReportModelLoadProgress("weights_load", current, loadProgressTotal,
-                                        currentBytes, totalLoadBytes);
-            }
-        };
 
         std::vector <std::string> serialTensors, parallelTensors;
         serialTensors.reserve(tensors.size());
@@ -4121,7 +3888,7 @@ namespace fastllm {
         std::map<DataType, int> projectionCounts;
         for (auto &tensorName : tensors) {
             if (projectionType != DATA_AUTO_NONE) {
-                const auto &tensor = safeTensors.itmeDict.at(tensorName);
+                const auto &tensor = safeTensors.items.at(tensorName);
                 for (const auto &mapping : tensorMap[tensorName]) {
                     const auto format = projectionFormats.find({tensorName, mapping.first});
                     if (format == projectionFormats.end()) continue;
@@ -4137,27 +3904,18 @@ namespace fastllm {
             }
         }
         if (projectionType != DATA_AUTO_NONE) {
-            printf("[FastLLM] Projection loading plan: %d block FP8, %d NVFP4, %d FP16 routers.\n",
+            printf("[fastq4] Projection loading plan: %d block FP8, %d NVFP4, %d FP16 routers.\n",
                    projectionCounts[FP8_E4M3], projectionCounts[NVFP4_BLOCK_16], projectionCounts[FLOAT16]);
         }
+        // Only streaming layers have a priority. Keep file order elsewhere.
+        std::stable_sort(serialTensors.begin(), serialTensors.end(), [&](const auto &a, const auto &b) {
+            return model->GetWeightLoadPriority(a, tensorMap.at(a)) <
+                   model->GetWeightLoadPriority(b, tensorMap.at(b));
+        });
         tensors.swap(parallelTensors);
-        if (serialTensors.empty() && !isAwqModel && !useMoeDataType && loraDicts.empty() &&
-            dtypeConfigString.empty())
-            LoadResidentWeights(*model, safeTensors, tensorMap, tensors, threadNum, placement);
-        loadProgressTotal = std::max(1, (int)serialTensors.size() + (int)tensors.size());
-        totalBytes = 0;
-        for (auto &tensorName : serialTensors) {
-            totalLoadBytes += safeTensors.itmeDict[tensorName].bytes;
-        }
-        for (auto &tensorName : tensors) {
-            totalBytes += safeTensors.itmeDict[tensorName].bytes;
-            totalLoadBytes += safeTensors.itmeDict[tensorName].bytes;
-        }
-        ReportModelLoadProgress("weights_load", 0, loadProgressTotal, 0, totalLoadBytes);
-        if (serialTensors.empty() && tensors.empty()) {
-            ReportModelLoadProgress("weights_load", 1, 1);
-        }
-
+        std::future<void> resident;
+        if (serialTensors.empty() && !isAwqModel)
+            resident = LoadResidentWeights(*model, safeTensors, tensorMap, tensors, threadNum, placement);
         std::vector <std::string> *activeTensors = &tensors;
         auto buildSafeTensorParts = [&](const std::vector<std::string> &names,
                                         int rangeStart, int rangeEnd, int partNum) {
@@ -4165,7 +3923,7 @@ namespace fastllm {
             partNum = std::max(1, partNum);
             long long rangeBytes = 0;
             for (int i = rangeStart; i < rangeEnd; i++) {
-                rangeBytes += safeTensors.itmeDict[names[i]].bytes;
+                rangeBytes += safeTensors.items[names[i]].bytes;
             }
             int curStart = rangeStart;
             for (int i = 0; i < partNum; i++) {
@@ -4175,7 +3933,7 @@ namespace fastllm {
                     if (now * partNum >= rangeBytes || curStart >= rangeEnd) {
                         break;
                     }
-                    now += safeTensors.itmeDict[names[curStart]].bytes;
+                    now += safeTensors.items[names[curStart]].bytes;
                     curStart++;
                 }
                 ret.push_back(std::make_pair(cur, curStart));
@@ -4225,10 +3983,9 @@ namespace fastllm {
         auto loadSafeTensorRange = [&](int st, int end) {
                     for (int i = st; i < end; i++) {
                         auto &tensorName = (*activeTensors)[i];
-                        auto &tensor = safeTensors.itmeDict[tensorName];
+                        auto &tensor = safeTensors.items[tensorName];
                         if (IsSafeTensorQuantAuxTensorName(safeTensors, tensorName) ||
                             (isAwqModel && (StringEndWith(tensorName, ".scales") || StringEndWith(tensorName, ".qzeros")))) {
-                            printLoadingProgress(tensor.bytes);
                             continue;
                         }
                         std::string scaleTensorName = "";
@@ -4252,21 +4009,9 @@ namespace fastllm {
                                 destinationWeight = &model->weight.weight.at(weightName);
                             }
                             auto dataType = it.second;
-                            int ggmlType = -1;
-
-                            bool isMoeLinear = model->moeLinears.find(weightName) != model->moeLinears.end();
-                            // With no explicit --moe_dtype, AWQ experts inherit the global
-                            // INT4_GROUP type and must also inherit the source AWQ group size.
-                            // The Python API's unused moeGroupCnt default is 128, which would
-                            // otherwise reinterpret group-32 expert weights as group-128.
-                            int curGroupCnt = isMoeLinear
-                                    ? ((isAwqModel && !useMoeDataType) ? awqGroupCnt : moeGroupCnt)
-                                    : groupCnt;
-
-                            if (canApplyDtypeRule(weightName, it.second) &&
-                                dtypeRules.size() > 0) {
-                                ParseDataType(weightName, dtypeRules, dataType, curGroupCnt, ggmlType);
-                            }
+                            // Quantized AWQ experts use the checkpoint group size.
+                            int curGroupCnt = isAwqModel && model->moeLinears.count(weightName)
+                                    ? awqGroupCnt : 128;
                             if (isAwqModel) {
                                 ResolveAwqUnquantizedDataType(tensor.dtype, dataType);
                             }
@@ -4331,8 +4076,8 @@ namespace fastllm {
                                 oriDataType = DataType::FLOAT32;
                                 scaleTensorName = name + "scales";
                                 qzeroTensorName = name + "qzeros";
-                                AssertInFastLLM(safeTensors.itmeDict.find(scaleTensorName) != safeTensors.itmeDict.end() &&
-                                                safeTensors.itmeDict.find(qzeroTensorName) != safeTensors.itmeDict.end(),
+                                Q4Check(safeTensors.items.find(scaleTensorName) != safeTensors.items.end() &&
+                                                safeTensors.items.find(qzeroTensorName) != safeTensors.items.end(),
                                                 "Tensor error: can't find AWQ scalse / qzeros.");
                                 if (dataType == INT4_GROUP && curGroupCnt == awqGroupCnt) {
                                     oriDataType = INT4_GROUP;
@@ -4351,11 +4096,11 @@ namespace fastllm {
                             WeightType diskLazyWeightType = GetDiskLazyWeightType(
                                 model, weightName, tensor.bytes, mergeIndex);
                             bool diskLazyWeight = diskLazyWeightType != WeightType::NONE;
-                            AssertInFastLLM(!diskLazyWeight || !tensor.source,
+                            Q4Check(!diskLazyWeight || !tensor.source,
                                 "Compound source disk execution is not supported; choose CPU, NUMA or CUDA expert storage.");
                             DataType stored;
                             if (model->DeferDenseWeight(weightName) && !diskLazyWeight && !tensor.source &&
-                                scaleTensorName.empty() && loraDicts.count(weightName) == 0 &&
+                                scaleTensorName.empty() &&
                                 !isPackedInt4Group && it.second != DATA_AUTO_CONV &&
                                 GetSafeTensorSourceDataType(tensor.dtype, stored) &&
                                 (stored == FLOAT32 || stored == FLOAT16 || stored == BFLOAT16) &&
@@ -4367,19 +4112,19 @@ namespace fastllm {
                                 part.sourceDataType = stored;
                                 std::lock_guard<std::mutex> lock(model->deferredDenseWeightsMutex);
                                 model->deferredDenseWeights.emplace(weightName,
-                                    basellm::DeferredDenseWeight{std::move(part),
+                                    ModelRuntime::DeferredDenseWeight{std::move(part),
                                         format != DATA_AUTO_NONE ? format : oriDataType});
                             } else if (diskLazyWeight) {
                                 if (packedInt4Info.isAffine) {
-                                    ErrorInFastLLM(
+                                    Q4Error(
                                         "Disk device does not support compressed-tensors asymmetric INT4 lazy weights yet: " +
                                         weightName + "\n");
                                 }
-                                if (isAwqModel || loraDicts.find(weightName) != loraDicts.end()) {
-                                    ErrorInFastLLM("Disk device does not support AWQ/lora lazy weight yet: " + weightName + "\n");
+                                if (isAwqModel) {
+                                    Q4Error("Disk device does not support AWQ lazy weight yet: " + weightName + "\n");
                                 }
                                 if (tensor.dtype == "fastllm") {
-                                    SetDiskFastllmWeightMeta(*destinationWeight, tensor,
+                                    SetDiskQ4WeightMeta(*destinationWeight, tensor,
                                                             diskLazyWeightType);
                                 } else {
                                     SafeTensorItem *scaleTensor = nullptr;
@@ -4391,10 +4136,10 @@ namespace fastllm {
                                             diskDataType = packedFp4DataType == DataType::NVFP4_BLOCK_16 ?
                                                 DataType::NVFP4_BLOCK_16_E4M3 : packedFp4DataType;
                                         } else {
-                                            ErrorInFastLLM("Disk MoE only supports scaled safetensors for FP8/NVFP4 expert weight: " + weightName + "\n");
+                                            Q4Error("Disk MoE only supports scaled safetensors for FP8/NVFP4 expert weight: " + weightName + "\n");
                                         }
-                                        scaleTensor = &safeTensors.itmeDict[scaleTensorName];
-                                        AssertInFastLLM(scaleTensor->dtype == "F32" || scaleTensor->dtype == "BF16" ||
+                                        scaleTensor = &safeTensors.items[scaleTensorName];
+                                        Q4Check(scaleTensor->dtype == "F32" || scaleTensor->dtype == "BF16" ||
                                                         scaleTensor->dtype == "F8_E8M0" || scaleTensor->dtype == "F8_E4M3" ||
                                                         scaleTensor->dtype == "U8",
                                                         "Tensor scale error: scale's dtype should be F32, BF16, F8_E8M0, F8_E4M3 or U8.");
@@ -4412,12 +4157,12 @@ namespace fastllm {
                                     if (diskDataType == DataType::NVFP4_BLOCK_16_E4M3) {
                                         const std::string name = FindSafeTensorScale2TensorName(safeTensors, tensorName);
                                         if (!name.empty()) {
-                                            auto &scale2 = safeTensors.itmeDict.at(name);
+                                            auto &scale2 = safeTensors.items.at(name);
                                             scale2.CreateBuffer(DataType::FLOAT32);
-                                            AssertInFastLLM(scale2.len == 1, "Disk NVFP4 global scale must be scalar.");
+                                            Q4Check(scale2.len == 1, "Disk NVFP4 global scale must be scalar.");
                                             globalScale = ((float*)scale2.buffer)[0];
                                             if (StringEndWith(scale2.tensorName, ".weight_global_scale")) {
-                                                AssertInFastLLM(globalScale != 0, "Disk NVFP4 inverse scale is zero.");
+                                                Q4Check(globalScale != 0, "Disk NVFP4 inverse scale is zero.");
                                                 globalScale = 1.0f / globalScale;
                                             }
                                             scale2.ClearBuffer();
@@ -4431,12 +4176,12 @@ namespace fastllm {
                                 }
                             } else {
                                 if (packedInt4Info.isAffine) {
-                                    auto &scaleTensor = safeTensors.itmeDict[
+                                    auto &scaleTensor = safeTensors.items[
                                         packedInt4Info.scaleTensorName];
-                                    auto &qzeroTensor = safeTensors.itmeDict[
+                                    auto &qzeroTensor = safeTensors.items[
                                         packedInt4Info.zeroTensorName];
                                     auto &weightShapeTensor =
-                                        safeTensors.itmeDict[
+                                        safeTensors.items[
                                             packedInt4Info.shapeTensorName];
                                     scaleTensor.CreateBuffer(
                                         DataType::FLOAT32);
@@ -4452,8 +4197,8 @@ namespace fastllm {
                                 } else if (scaleTensorName == "") {
                                     tensor.CreateBuffer(oriDataType);
                                 } else if(!isAwqModel) {
-                                    auto &scaleTensor = safeTensors.itmeDict[scaleTensorName];
-                                    AssertInFastLLM(scaleTensor.dtype == "F32" || scaleTensor.dtype == "BF16" ||
+                                    auto &scaleTensor = safeTensors.items[scaleTensorName];
+                                    Q4Check(scaleTensor.dtype == "F32" || scaleTensor.dtype == "BF16" ||
                                                     scaleTensor.dtype == "F8_E8M0" || scaleTensor.dtype == "F8_E4M3" ||
                                                     scaleTensor.dtype == "U8"
                                         , "Tensor scale error: scale's dtype should be F32, BF16, F8_E8M0, F8_E4M3 or U8.");
@@ -4474,7 +4219,7 @@ namespace fastllm {
                                     if ((oriDataType == DataType::NVFP4_BLOCK_16 ||
                                          oriDataType == DataType::NVFP4_BLOCK_16_E4M3 ||
                                          oriDataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED) && scale2TensorName != "") {
-                                        scale2Tensor = &safeTensors.itmeDict[scale2TensorName];
+                                        scale2Tensor = &safeTensors.items[scale2TensorName];
                                     }
                                     if (isPackedInt4Group) {
                                         tensor.CreateBufferWithPackedInt4Group(scaleTensor,
@@ -4488,72 +4233,14 @@ namespace fastllm {
                                         scale2Tensor->ClearBuffer();
                                     }
                                 } else {
-                                    auto &scaleTensor = safeTensors.itmeDict[scaleTensorName];
-                                    auto &qzeroTensor = safeTensors.itmeDict[qzeroTensorName];
+                                    auto &scaleTensor = safeTensors.items[scaleTensorName];
+                                    auto &qzeroTensor = safeTensors.items[qzeroTensorName];
                                     scaleTensor.CreateBuffer(DataType::FLOAT32);
                                     tensor.CreateBufferWithAWQ(oriDataType, scaleTensor, qzeroTensor);
                                 }
 
-                                if (loraDicts.find(weightName) != loraDicts.end()) {
-                                std::string loraA = loraDicts[weightName].first;
-                                std::string loraB = loraDicts[weightName].second;
-
-                                int inDim = loraTensors->itmeDict[loraA].intShape[1];
-                                int outDim = loraTensors->itmeDict[loraB].intShape[0];
-                                int lora = loraTensors->itmeDict[loraA].intShape[0];
-
-                                AssertInFastLLM((loraTensors->itmeDict[loraA].dtype == "F32" || 
-                                                loraTensors->itmeDict[loraA].dtype == "F16" ||
-                                                loraTensors->itmeDict[loraA].dtype == "BF16") && 
-                                                (loraTensors->itmeDict[loraB].dtype == "F32" || 
-                                                loraTensors->itmeDict[loraB].dtype == "F16" ||
-                                                loraTensors->itmeDict[loraB].dtype == "BF16"), 
-                                                "Lora error: lora's dtype should be F32 or F16 or BF16.");
-                                loraTensors->itmeDict[loraA].CreateBuffer(DataType::FLOAT32);
-                                loraTensors->itmeDict[loraB].CreateBuffer(DataType::FLOAT32);
-                                float *weightA = (float*)loraTensors->itmeDict[loraA].buffer;
-                                float *weightB = (float*)loraTensors->itmeDict[loraB].buffer;
-
-                                std::vector <float> loraFactor;
-                                loraFactor.resize(inDim * outDim, 0.0f);
-                                for (int i = 0; i < outDim; i++) {
-                                    for (int j = 0; j < lora; j++) {
-                                        for (int k = 0; k < inDim; k++) {
-                                            loraFactor[i * inDim + k] += weightB[i * lora + j] * weightA[j * inDim + k];
-                                        }
-                                    }
-                                }
-                                for (int i = 0; i < loraFactor.size(); i++) {
-                                    loraFactor[i] *= loraScaling;
-                                }
-
-                                loraTensors->itmeDict[loraA].ClearBuffer();
-                                loraTensors->itmeDict[loraB].ClearBuffer();
-
-                                if (oriDataType == DataType::BFLOAT16) {
-                                    uint16_t *fp16Weight = (uint16_t*)tensor.buffer;
-                                    for (int i = 0; i < loraFactor.size(); i++) {
-                                        uint32_t now = fp16Weight[i] << 16;
-                                        float newV = ((float*)&now)[0] + loraFactor[i];
-                                        fp16Weight[i] = ((uint32_t*)&newV)[0] >> 16;
-                                    }
-                                } else if (oriDataType == DataType::FLOAT16) {
-                                    uint16_t *fp16Weight = (uint16_t*)tensor.buffer;
-                                    for (int i = 0; i < loraFactor.size(); i++) {
-                                        fp16Weight[i] = float_to_half(half_to_float(fp16Weight[i]) + loraFactor[i]);
-                                    }
-                                } else if (oriDataType == DataType::FLOAT32) {
-                                    float *fp32Weight = (float*)tensor.buffer;
-                                    for (int i = 0; i < loraFactor.size(); i++) {
-                                        fp32Weight[i] = fp32Weight[i] + loraFactor[i];
-                                    }
-                                } else {
-                                    ErrorInFastLLM("Lora error, dtype should be float32, float16 or bfloat16.");
-                                }
-                                }
-
                                 if (tensor.dtype == "fastllm") {
-                                    destinationWeight->CreateFromFastllmFormat(tensor.buffer, tensor.bytes);
+                                    destinationWeight->CreateFromQ4Format(tensor.buffer, tensor.bytes);
                                 } else {
                                     if (it.second == DATA_AUTO_CONV) {
                                         tensor.Transpose(oriDataType);
@@ -4568,9 +4255,7 @@ namespace fastllm {
                                     } else if (!TryAdoptSafeTensorBuffer(
                                             loadedWeight, tensor, oriDataType,
                                             tensorMap[tensorName].size() == 1,
-                                            it.second == DATA_AUTO_CONV,
-                                            loraDicts.find(weightName) !=
-                                                loraDicts.end())) {
+                                            it.second == DATA_AUTO_CONV)) {
                                         loadedWeight.CreateFromOriData(
                                             WeightType::AUTO, oriDataType,
                                             tensor.buffer, tensor.minsBuffer,
@@ -4738,8 +4423,6 @@ namespace fastllm {
                                 }
                             }
                         }
-
-                        printLoadingProgress(tensor.bytes);
                     }
         };
 
@@ -4784,7 +4467,9 @@ namespace fastllm {
         // Schedule by work availability, not checkpoint byte ranges.
         std::atomic<int> nextTensor{0};
         std::vector<std::future<void>> readers;
-        for (int i = 0; i < threadNum; ++i) {
+        const int readerCount = resident.valid()
+            ? std::min(32, GetThreads() - std::min(threadNum, GetThreads() / 2)) : threadNum;
+        for (int i = 0; i < std::min<int>(readerCount, tensors.size()); ++i) {
             readers.emplace_back(std::async(std::launch::async, [&] {
                 for (;;) {
                     int index = nextTensor.fetch_add(1, std::memory_order_relaxed);
@@ -4794,6 +4479,7 @@ namespace fastllm {
             }));
         }
         for (auto &reader : readers) reader.get();
+        if (resident.valid()) resident.get();
         model->OnWeightLoadGroupFinished();
         model->OnModelWeightsLoaded();
 

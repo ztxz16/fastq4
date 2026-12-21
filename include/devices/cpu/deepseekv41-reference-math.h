@@ -1,5 +1,6 @@
 #pragma once
-#include "fastllm.h"
+#include "core/environment.h"
+#include "core/operators.h"
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
@@ -8,7 +9,7 @@
 #include <stdexcept>
 #include <dlfcn.h>
 
-namespace fastllm {
+namespace q4core {
     // Fixed eight-lane, four-way cascade reduction, following PyTorch's CPU
     // SumKernel.cpp (BSD; see third_party/pytorch/LICENSE). Keeping the FP32
     // grouping explicit avoids a long serial sum changing BF16 rounding in
@@ -84,7 +85,7 @@ namespace fastllm {
 #endif
         void (*sqrt)(int, const float *, float *, int64_t) = nullptr;
         V41ReferenceCPUMath() {
-            const char *path = std::getenv("FASTLLM_DEEPSEEK_V41_BLAS_LIBRARY");
+            const char *path = ::q4core::Environment("FASTQ4_DEEPSEEK_V41_BLAS_LIBRARY");
             if (!path || !*path)
                 return;
             void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -132,7 +133,7 @@ namespace fastllm {
     };
     inline bool V41ReferenceMathEnabled() {
         static const bool enabled = [] {
-            const char *v = std::getenv("FASTLLM_DSV41_REFERENCE_MATH");
+            const char *v = ::q4core::Environment("FASTQ4_DSV41_REFERENCE_MATH");
             return v && *v && std::strcmp(v, "0") != 0;
         }();
         return enabled;
@@ -141,4 +142,4 @@ namespace fastllm {
         static const V41ReferenceCPUMath math;
         return math;
     }
-} // namespace fastllm
+} // namespace q4core

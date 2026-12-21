@@ -2,16 +2,17 @@
 // Created by huangyuyang on 6/13/23.
 //
 
-#ifndef FASTLLM_EXECUTOR_H
-#define FASTLLM_EXECUTOR_H
+#ifndef FASTQ4_EXECUTOR_H
+#define FASTQ4_EXECUTOR_H
 
+#include "core/runtime.h"
 #include "device.h"
 
-namespace fastllm {
+namespace q4core {
     class Executor {
     private:
         std::vector <BaseDevice*> devices;
-        std::map <std::string, float> profiler;
+        std::array<float, OpCount> profiler{};
 
     public:
         Executor (); // 创建默认的Executor
@@ -34,26 +35,22 @@ namespace fastllm {
 
         bool HasDevice(const std::string &deviceType); // 判断devices中是否包含指定类型的device
 
-        bool CanRunOnFirstDevice(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
-                       const fastllm::IntDict &intParams);
+        bool CanRunOnFirstDevice(Op opType, const q4core::DataDict &datas, const q4core::FloatDict &floatParams,
+                       const q4core::IntDict &intParams);
                        
         // 运行一个op
-        void Run(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
-                 const fastllm::IntDict &intParams);
+        void Run(Op opType, const q4core::DataDict &datas, const q4core::FloatDict &floatParams,
+                 const q4core::IntDict &intParams);
 
         // 强制在指定 deviceType 的设备上运行一个 op (例如 "cpu")。
         // 如果存在多个匹配的设备，按 devices 列表中的注册顺序选择第一个能跑该 op 的设备。
         void RunOnDevice(const std::string &deviceType,
-                         const std::string &opType,
-                         const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams,
-                         const fastllm::IntDict &intParams);
+                         Op opType,
+                         const q4core::DataDict &datas,
+                         const q4core::FloatDict &floatParams,
+                         const q4core::IntDict &intParams);
 
         void ClearProfiler();
-
-        void AddProfiler(const std::string &opType, float spend);
-
-        float GetProfilerTotal() const;
 
         void PrintProfiler();
 
@@ -61,4 +58,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_EXECUTOR_H
+#endif //FASTQ4_EXECUTOR_H

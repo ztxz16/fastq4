@@ -152,7 +152,7 @@ __global__ void Qwen4SparseBatchReduce(const float *partials,half *output,
 
 
 // Fused SM70 WMMA Flash-Sparse QSA Prefill (D=256, GQA<=16, Bc=32).
-// Eliminates scores HBM traffic and FastllmCudaSoftmax while reaching 3 blocks/SM
+// Eliminates scores HBM traffic and Q4CudaSoftmax while reaching 3 blocks/SM
 // (24 warps/SM, 27.3 KB static SMEM) and L2 KV reuse across adjacent query rows.
 template <bool FP8 = false>
 __global__ __launch_bounds__(256) void Qwen4SparseFlashSm70(

@@ -7,7 +7,7 @@
 
 #define restrict GGML_RESTRICT
 
-fastllm::FP16ToFP32Manager fp16tofp32;
+q4core::FP16ToFP32Manager fp16tofp32;
 
 //
 // ===================== Helper functions
@@ -27,7 +27,7 @@ float GGML_FP16_TO_FP32(ggml_half f) {
 }
 
 ggml_half GGML_FP32_TO_FP16(float x) {
-    const uint32_t b = fastllm::as_uint(x) + 0x00001000; // round-to-nearest-even: add last bit after truncated mantissa
+    const uint32_t b = q4core::as_uint(x) + 0x00001000; // round-to-nearest-even: add last bit after truncated mantissa
     const uint32_t e = (b & 0x7F800000) >> 23; // exponent
     const uint32_t m = b &
                        0x007FFFFF; // mantissa; in line below: 0x007FF000 = 0x00800000-0x00001000 = decimal indicator flag - initial rounding
@@ -997,7 +997,7 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * restrict s, size_t bs, const void * r
 
 #define restrict GGML_RESTRICT
 
-fastllm::FP16ToFP32Manager fp16tofp32;
+q4core::FP16ToFP32Manager fp16tofp32;
 
 //
 // ===================== Helper functions
@@ -1017,7 +1017,7 @@ float GGML_FP16_TO_FP32(ggml_half f) {
 }
 
 ggml_half GGML_FP32_TO_FP16(float x) {
-    const uint32_t b = fastllm::as_uint(x) + 0x00001000; // round-to-nearest-even: add last bit after truncated mantissa
+    const uint32_t b = q4core::as_uint(x) + 0x00001000; // round-to-nearest-even: add last bit after truncated mantissa
     const uint32_t e = (b & 0x7F800000) >> 23; // exponent
     const uint32_t m = b &
                        0x007FFFFF; // mantissa; in line below: 0x007FF000 = 0x00800000-0x00001000 = decimal indicator flag - initial rounding

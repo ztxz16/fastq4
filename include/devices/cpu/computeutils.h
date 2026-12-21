@@ -2,16 +2,17 @@
 // Created by huangyuyang on 8/14/24.
 //
 
-#ifndef FASTLLM_COMPUTE_LINEAR_H
-#define FASTLLM_COMPUTE_LINEAR_H
+#ifndef FASTQ4_COMPUTE_LINEAR_H
+#define FASTQ4_COMPUTE_LINEAR_H
 
+#include "devices/cpu/alivethreadpool.h"
 #include <cstdint>
 #include <atomic>
 
-#include "fastllm.h"
+#include "core/operators.h"
 
-namespace fastllm {
-    void FastllmGemm (int n, int m, int k, 
+namespace q4core {
+    void Q4Gemm (int n, int m, int k,
         const void *A, long lda, // A [n * m], lda = bytes for 1 row in A
         const void *B, long ldb, // B [k * m], ldb = bytes for 1 row in B
         void *C, long ldc, // C[n * k], ldc = bytes for 1 row in C
@@ -21,14 +22,14 @@ namespace fastllm {
     // Dynamic amax/448 quantization with FP16 RTZ followed by E4M3 RNE.
     bool QuantizeEagerFP8_AVX512BF16(const float *values, uint8_t *output, int rows, int columns);
     // Both operands contain 128 E4M3 bytes followed by one FP32 scale.
-    bool FastllmGemmFP8Block128_AVX512BF16(
+    bool Q4GemmFP8Block128_AVX512BF16(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int st, int end);
-    bool FastllmGemmFP8Block128_AVX2(
+    bool Q4GemmFP8Block128_AVX2(
         const void *A, long lda, const void *B, long ldb, void *C, long ldc,
         int n, int m, int st, int end);
 
-    bool FastllmGemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
+    bool Q4GemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
         const void *A, long lda, const void *B, long ldb,
         void *C, long ldc, int n, int m, int k, int st, int end,
         bool useScaleLookup, bool allScalesFuseMagic);
@@ -36,7 +37,7 @@ namespace fastllm {
     // AVX2+FMA fused NVFP4_BLOCK_32_E8M0 GEMM: decodes the packed FP4 weights
     // into FP32 inside the registers instead of materialising a temporary
     // BF16 tile.  Returns false when the build has no AVX2 support.
-    bool FastllmGemmBFloat16NVFP4Block32E8M0_AVX2(
+    bool Q4GemmBFloat16NVFP4Block32E8M0_AVX2(
         const void *A, long lda, const void *B, long ldb,
         void *C, long ldc, int n, int m, int k, int st, int end);
 
@@ -399,26 +400,26 @@ namespace fastllm {
 
     void LaunchLinearQ8KGGUF(uint8_t *a, uint8_t *b, float *c, float *bias, Data *weight, 
                             int n, int m, int k,
-                            std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
+                            std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
     void LaunchLinearInt8Int8(uint8_t *a, uint8_t *b, float *c, int n, int m, int k, 
         int *weightSums, int *weightZeros, float *scales, float *bias,
         float *inputSums, float *iscales, float *izeros,
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
+        std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
     void LaunchLinearBFloat16FP8E4M3(uint16_t *inputData, Data &weight, float *outputData, float *biasData, 
                                 int n, int m, int k, 
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
+                                std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
     void LaunchLinearBFloat16NVFP4(uint16_t *inputData, Data &weight, float *outputData, float *biasData,
                                 int n, int m, int k,
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
+                                std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
     void LaunchLinearFloat32NVFP4(float *inputData, Data &weight, float *outputData, float *biasData,
                                 int n, int m, int k,
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum, bool compactDecode = false);
+                                std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum, bool compactDecode = false);
     void LaunchLinearBFloat16BFloat16(uint16_t *inputData, Data &weight, float *outputData, float *biasData, 
                                 int n, int m, int k, 
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
+                                std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
     void LaunchLinearFloat32Float16(float *inputData, Data &weight, float *outputData, float *biasData, 
                                 int n, int m, int k, 
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
+                                std::vector<q4core::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum);
 
     void RunLinearFloat32Float32(float *inputData, float *weightData, float *outputData, float *biasData, 
                                 int n, int m, int k, 
@@ -512,4 +513,4 @@ namespace fastllm {
                         int n, int m, int k, int st, int end, DataType AType, DataType BType);
 }
 
-#endif // FASTLLM_COMPUTE_LINEAR_H
+#endif // FASTQ4_COMPUTE_LINEAR_H

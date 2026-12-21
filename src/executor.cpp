@@ -2,6 +2,7 @@
 // Created by huangyuyang on 6/13/23.
 //
 
+#include "core/environment.h"
 #include "utils.h"
 
 #include "executor.h"
@@ -12,15 +13,16 @@
 
 
 #include "devices/cuda/cudadevice.h"
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/moe_api.cuh"
 #include "devices/multicuda/multicudadevice.h"
-#include "devices/multicuda/fastllm-multicuda.cuh"
+#include "devices/multicuda/multicuda.cuh"
 
 
 
 #include "devices/numas/numasdevice.h"
 
-namespace fastllm {
+namespace q4core {
     static bool UsesSharedHostMoe(BaseDevice *device, const DataDict &datas, const IntDict &params) {
         if (device->deviceType == "numa") return true;
         if (device->deviceType == "cpu") return CanRunHostMoe(datas, params);
@@ -28,18 +30,18 @@ namespace fastllm {
     }
 
     static bool TensorNeedsDeviceCopy(
-            const std::string &opType, const std::string &name,
+            Op opType, const std::string &name,
             BaseDevice *device, const DataDict &datas, bool sharedHostMoe) {
         // All router variants overwrite both outputs. A previous host MoE
         // may have read them on CPU. Uploading those stale values would also
         // invalidate stream capture when the dense segment is recorded.
         if (name == "output" ||
             ((name == "index" || name == "score") &&
-             (opType == "SelectExpert" || opType == "FusedSoftmaxSelectExpert" ||
-              opType == "FusedSigmoidSelectExpert"))) {
+             (opType == Op::SelectExpert || opType == Op::FusedSoftmaxSelectExpert ||
+              opType == Op::FusedSigmoidSelectExpert))) {
             return false;
         }
-        if (opType == "MergeMOE" &&
+        if (opType == Op::MergeMOE &&
             (device->deviceType == "cuda" || sharedHostMoe) &&
             (name == "w1" || name == "w2" || name == "w3")) {
             // CUDA/shared host MoE overwrites these workspaces before reading them (or
@@ -56,21 +58,6 @@ namespace fastllm {
             return false;
         }
         return true;
-    }
-
-    static bool KeepKimiK3NumaTensorOnSource(
-            const std::string &opType, const std::string &name,
-            BaseDevice *device, const Data *data) {
-        if (opType != "KimiK3RoutedExperts" || device == nullptr ||
-            device->deviceType != "numa" || data == nullptr ||
-            data->dataDevice != DataDevice::CUDA ||
-            data->cudaData == nullptr || data->multiDeviceData) {
-            return false;
-        }
-        // NumasKimiK3RoutedExperts batches these three D2H copies into one
-        // pinned staging area and performs a single stream synchronization.
-        // Moving them here would issue three independent synchronous copies.
-        return name == "input" || name == "index" || name == "score";
     }
 
     static bool KeepHostMoeTensorOnSource(
@@ -90,11 +77,11 @@ namespace fastllm {
     }
 
     static bool KeepCudaMoeCacheWeightsOnHost(
-            const std::string &opType, const std::string &name,
+            Op opType, const std::string &name,
             BaseDevice *device, const DataDict &datas,
             const IntDict &intParams) {
-        if (!FastllmCudaMoeCacheRequested() ||
-            opType != "MergeMOE" || name != "weights" ||
+        if (!Q4CudaMoeCacheRequested() ||
+            opType != Op::MergeMOE || name != "weights" ||
             device == nullptr || device->deviceType != "cuda") {
             return false;
         }
@@ -113,13 +100,13 @@ namespace fastllm {
         const auto gateTypeIt = intParams.find("gateType");
         const MoeGateType gateType = gateTypeIt == intParams.end()
             ? MoeGateSwiglu : static_cast<MoeGateType>(gateTypeIt->second);
-        return FastllmCudaCanRunMoeCacheSmallBatch(
+        return Q4CudaCanRunMoeCacheSmallBatch(
             *inputIt->second, *indexIt->second, *scoreIt->second,
             reinterpret_cast<Data **>(weightsIt->second),
             weightsBatchIt->second, gateType);
     }
 
-    static bool KeepMultiCudaMergeMoeTensorOnSource(const std::string &opType,
+    static bool KeepMultiCudaMergeMoeTensorOnSource(Op opType,
                                                      const std::string &name,
                                                      BaseDevice *device,
                                                      const Data *data,
@@ -127,7 +114,7 @@ namespace fastllm {
         auto expertParallelIt = intParams.find("expertParallel");
         bool expertParallel =
             expertParallelIt != intParams.end() && expertParallelIt->second != 0;
-        if (opType != "MergeMOE" || device == nullptr || device->deviceType != "multicuda" ||
+        if (opType != Op::MergeMOE || device == nullptr || device->deviceType != "multicuda" ||
             data == nullptr || !expertParallel) {
             return false;
         }
@@ -169,20 +156,20 @@ namespace fastllm {
             return;
         }
         if (device->deviceType == "cuda" && !device->deviceIds.empty()) {
-            FastllmCudaSetDevice(device->deviceIds[0]);
+            Q4CudaSetDevice(device->deviceIds[0]);
         } else if (device->deviceType == "multicuda" &&
                    !device->deviceIds.empty()) {
             // Several MultiCuda CanRun implementations use the active rank set
             // to decide whether their true TP path is available.  Publish it
             // before capability probing so the first invocation cannot fall
             // through to a single-GPU CUDA implementation.
-            FastllmMultiCudaSetDevice(device->deviceIds);
-            FastllmMultiCudaSetDeviceRatio(device->deviceIdsRatio);
+            Q4MultiCudaSetDevice(device->deviceIds);
+            Q4MultiCudaSetDeviceRatio(device->deviceIdsRatio);
         }
     }
 
     static void SyncCudaDeviceForProfiler(BaseDevice *device) {
-        if (!GetFastllmEnv().cudaSync || device == nullptr) {
+        if (!GetBackendOptions().cudaSync || device == nullptr) {
             return;
         }
         if (device->deviceType == "cuda") {
@@ -194,7 +181,7 @@ namespace fastllm {
             }
             for (int deviceId : device->deviceIds) {
                 if (deviceId >= 0) {
-                    FastllmCudaSyncDevice(deviceId);
+                    Q4CudaSyncDevice(deviceId);
                 }
             }
         }
@@ -206,7 +193,7 @@ namespace fastllm {
     Executor::Executor(Scope scope) {
         const bool localOnly = scope != Scope::All;
         this->devices.clear();
-        if (FastllmCudaGetDeviceCount() > 0) {
+        if (Q4CudaGetDeviceCount() > 0) {
             this->devices.push_back((BaseDevice*) new CudaDevice());
             if (!localOnly)
                 this->devices.push_back((BaseDevice*) new MultiCudaDevice((CudaDevice*)this->devices.back()));
@@ -228,7 +215,7 @@ namespace fastllm {
         this->firstDevice.clear();
     }
 
-    void Executor::AddDevice(fastllm::BaseDevice *device) {
+    void Executor::AddDevice(q4core::BaseDevice *device) {
         this->devices.push_back(device);
         this->firstDevice.clear();
     }
@@ -276,21 +263,77 @@ namespace fastllm {
         return {0};
     }
 
-    bool Executor::CanRunOnFirstDevice(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
-                       const fastllm::IntDict &intParams) {
+    bool Executor::CanRunOnFirstDevice(Op opType, const q4core::DataDict &datas, const q4core::FloatDict &floatParams,
+                       const q4core::IntDict &intParams) {
         SelectCudaDeviceForCandidate(this->devices[0]);
         return this->devices[0]->CanRun(opType, datas, floatParams, intParams);
     }
 
-    void Executor::Run(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
-                       const fastllm::IntDict &intParams) {
+    static void Execute(BaseDevice *device, Op opType, const DataDict &datas,
+                        const FloatDict &floatParams, const IntDict &intParams) {
+        const bool sharedHostMoe = opType == Op::MergeMOE && UsesSharedHostMoe(device, datas, intParams);
+        const bool hasParams = !intParams.empty();
+        for (auto &it: datas) {
+            const auto count = hasParams ? intParams.find(it.first + "___batch") : intParams.end();
+            if (count != intParams.end()) {
+                const int batch = count->second;
+                if (KeepCudaMoeCacheWeightsOnHost(
+                        opType, it.first, device, datas, intParams)) {
+                    continue;
+                }
+                if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
+                    if ((device->deviceType == "cpu" || device->deviceType == "numa" || device->deviceType == "disk") &&
+                        ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
+                        continue;
+                    }
+                    if ((device->deviceType == "cuda" || device->deviceType == "multicuda") && ((Data**)it.second)[2]->dataDevice == DataDevice::CUDA) {
+                        continue;
+                    }
+                }
+                if ((it.first == "biass") && !((Data**)it.second)[2]) {
+                    continue;
+                }
+                for (int i = 0; i < batch; i++) {
+                    if (((Data**)it.second)[i]) {
+                        ((Data**)it.second)[i]->ToDevice((void *) device);
+                    }
+                }
+            } else {
+                if (it.second) {
+                    const bool copyData = TensorNeedsDeviceCopy(opType, it.first, device, datas, sharedHostMoe);
+                    if (!KeepHostMoeTensorOnSource(it.first, it.second, sharedHostMoe) &&
+                        !KeepMultiCudaMergeMoeTensorOnSource(
+                            opType, it.first, device, it.second,
+                            intParams)) {
+                        it.second->ToDevice((void *) device, copyData);
+                    }
+                }
+            }
+        }
+        static const bool traceOps = ::q4core::Environment("FASTQ4_TRACE_OPS") != nullptr;
+        if (traceOps) {
+            auto wIt = datas.find("weight");
+            const char *wName = (wIt != datas.end() && wIt->second != nullptr &&
+                                 !wIt->second->name.empty()) ? wIt->second->name.c_str() : "";
+            fprintf(stderr, "[op] %s on %s %s\n", OpName(opType),
+                    device->deviceType.c_str(), wName);
+            fflush(stderr);
+        }
+        device->Reshape(opType, datas, floatParams, intParams);
+        AutotuneOpScope tuning(opType, sharedHostMoe ? "numa" : device->deviceType, datas, intParams);
+        device->Run(opType, datas, floatParams, intParams);
+        SyncCudaDeviceForProfiler(device);
+    }
+
+    void Executor::Run(Op opType, const q4core::DataDict &datas, const q4core::FloatDict &floatParams,
+                       const q4core::IntDict &intParams) {
         auto st = std::chrono::system_clock::now();
         {
             auto positionIt = datas.find("positionIds");
             if (positionIt != datas.end() && positionIt->second != nullptr &&
                 positionIt->second->dataType != DataType::FLOAT32 &&
                 intParams.find("positionIds___batch") == intParams.end()) {
-                this->Run("ToFloat32", {{"input", positionIt->second}}, {}, {});
+                this->Run(Op::ToFloat32, {{"input", positionIt->second}}, {}, {});
             }
         }
         bool lockInCPU = false;
@@ -315,101 +358,23 @@ namespace fastllm {
             }
             SelectCudaDeviceForCandidate(device);
             if (device->CanRun(opType, datas, floatParams, intParams)) {
-                const bool sharedHostMoe = opType == "MergeMOE" && UsesSharedHostMoe(device, datas, intParams);
-                bool intParamsSize = intParams.size();
-                for (auto &it: datas) {
-                    if (intParamsSize > 0 && intParams.find(it.first + "___batch") != intParams.end()) {
-                        int batch = intParams.find(it.first + "___batch")->second;
-                        if (KeepCudaMoeCacheWeightsOnHost(
-                                opType, it.first, device, datas, intParams)) {
-                            continue;
-                        }
-                        // The disk Kimi operator materializes only the routed
-                        // experts selected by this invocation. Moving all 896
-                        // lazy entries here would defeat that bounded loading
-                        // policy and leaves no source buffer to copy anyway.
-                        if (opType == "KimiK3RoutedExperts" &&
-                            device->deviceType == "disk" && batch > 0 &&
-                            (it.first == "w1s" || it.first == "w2s" ||
-                             it.first == "w3s") &&
-                            ((Data**)it.second)[0] != nullptr &&
-                            ((Data**)it.second)[0]->isDiskWeight) {
-                            continue;
-                        }
-                        // Kimi-K3 registers all three routed-expert tables in
-                        // NUMA arenas during model warmup.  Revalidating and
-                        // calling ToDevice() for 3 * 896 weights on every
-                        // decoded token only repeats an already established
-                        // placement decision.
-                        if (opType == "KimiK3RoutedExperts" &&
-                            device->deviceType == "numa" && batch > 0 &&
-                            (it.first == "w1s" || it.first == "w2s" ||
-                             it.first == "w3s") &&
-                            ((Data**)it.second)[0] != nullptr &&
-                            IsNumasLinearWeightRegistered(
-                                ((Data**)it.second)[0])) {
-                            continue;
-                        }
-                        if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
-                            if ((device->deviceType == "cpu" || device->deviceType == "numa" || device->deviceType == "tfacc" || device->deviceType == "disk") && 
-                                ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
-                                continue;
-                            }
-                            if ((device->deviceType == "cuda" || device->deviceType == "multicuda") && ((Data**)it.second)[2]->dataDevice == DataDevice::CUDA) {
-                                continue;
-                            }
-                        }
-                        if ((it.first == "biass") && !((Data**)it.second)[2]) {
-                            continue;
-                        }
-                        for (int i = 0; i < batch; i++) {
-                            if (((Data**)it.second)[i]) {
-                                ((Data**)it.second)[i]->ToDevice((void *) device);
-                            }
-                        }
-                    } else {
-                        if (it.second) {
-                            const bool copyData = TensorNeedsDeviceCopy(opType, it.first, device, datas, sharedHostMoe);
-                            if (!KeepKimiK3NumaTensorOnSource(
-                                    opType, it.first, device, it.second) &&
-                                !KeepHostMoeTensorOnSource(it.first, it.second, sharedHostMoe) &&
-                                !KeepMultiCudaMergeMoeTensorOnSource(
-                                    opType, it.first, device, it.second,
-                                    intParams)) {
-                                it.second->ToDevice((void *) device, copyData);
-                            }
-                        }
-                    }
-                }
-                static const bool traceOps = std::getenv("FASTLLM_TRACE_OPS") != nullptr;
-                if (traceOps) {
-                    auto wIt = datas.find("weight");
-                    const char *wName = (wIt != datas.end() && wIt->second != nullptr &&
-                                         !wIt->second->name.empty()) ? wIt->second->name.c_str() : "";
-                    fprintf(stderr, "[op] %s on %s %s\n", opType.c_str(),
-                            device->deviceType.c_str(), wName);
-                    fflush(stderr);
-                }
-                device->Reshape(opType, datas, floatParams, intParams);
-                AutotuneOpScope tuning(opType, sharedHostMoe ? "numa" : device->deviceType, datas, intParams);
-                device->Run(opType, datas, floatParams, intParams);
-                SyncCudaDeviceForProfiler(device);
+                Execute(device, opType, datas, floatParams, intParams);
                 run = true;
                 break;
             }
         }
         if (!run) {
-            ErrorInFastLLM("Can't run " + opType + " in any device.");
+            Q4Error("Can't run " + std::string(OpName(opType)) + " in any device.");
         }
         float spend = GetSpan(st, std::chrono::system_clock::now());
-        profiler[opType] += spend;
+        profiler[static_cast<size_t>(opType)] += spend;
     }
 
     void Executor::RunOnDevice(const std::string &deviceType,
-                               const std::string &opType,
-                               const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams,
-                               const fastllm::IntDict &intParams) {
+                               Op opType,
+                               const q4core::DataDict &datas,
+                               const q4core::FloatDict &floatParams,
+                               const q4core::IntDict &intParams) {
         auto st = std::chrono::system_clock::now();
         bool run = false;
         for (auto device: devices) {
@@ -420,81 +385,27 @@ namespace fastllm {
             if (!device->CanRun(opType, datas, floatParams, intParams)) {
                 continue;
             }
-            const bool sharedHostMoe = opType == "MergeMOE" && UsesSharedHostMoe(device, datas, intParams);
-            bool intParamsSize = intParams.size();
-            for (auto &it: datas) {
-                if (intParamsSize > 0 && intParams.find(it.first + "___batch") != intParams.end()) {
-                    int batch = intParams.find(it.first + "___batch")->second;
-                    if (KeepCudaMoeCacheWeightsOnHost(
-                            opType, it.first, device, datas, intParams)) {
-                        continue;
-                    }
-                    if ((it.first == "weights" || it.first == "biass") && ((Data**)it.second)[2]) {
-                        if ((device->deviceType == "cpu" || device->deviceType == "numa" || device->deviceType == "tfacc" || device->deviceType == "disk") &&
-                            ((Data**)it.second)[2]->dataDevice == DataDevice::CPU) {
-                            continue;
-                        }
-                        if ((device->deviceType == "cuda" || device->deviceType == "multicuda") && ((Data**)it.second)[2]->dataDevice == DataDevice::CUDA) {
-                            continue;
-                        }
-                    }
-                    if ((it.first == "biass") && !((Data**)it.second)[2]) {
-                        continue;
-                    }
-                    for (int i = 0; i < batch; i++) {
-                        if (((Data**)it.second)[i]) {
-                            ((Data**)it.second)[i]->ToDevice((void *) device);
-                        }
-                    }
-                } else {
-                    if (it.second) {
-                        const bool copyData = TensorNeedsDeviceCopy(opType, it.first, device, datas, sharedHostMoe);
-                        if (!KeepKimiK3NumaTensorOnSource(
-                                opType, it.first, device, it.second) &&
-                            !KeepHostMoeTensorOnSource(it.first, it.second, sharedHostMoe) &&
-                            !KeepMultiCudaMergeMoeTensorOnSource(
-                                opType, it.first, device, it.second,
-                                intParams)) {
-                            it.second->ToDevice((void *) device, copyData);
-                        }
-                    }
-                }
-            }
-            device->Reshape(opType, datas, floatParams, intParams);
-            AutotuneOpScope tuning(opType, sharedHostMoe ? "numa" : device->deviceType, datas, intParams);
-            device->Run(opType, datas, floatParams, intParams);
-            SyncCudaDeviceForProfiler(device);
+            Execute(device, opType, datas, floatParams, intParams);
             run = true;
             break;
         }
         if (!run) {
-            ErrorInFastLLM("Can't run " + opType + " on device " + deviceType + ".");
+            Q4Error("Can't run " + std::string(OpName(opType)) + " on device " + deviceType + ".");
         }
         float spend = GetSpan(st, std::chrono::system_clock::now());
-        profiler[opType] += spend;
+        profiler[static_cast<size_t>(opType)] += spend;
     }
 
     void Executor::ClearProfiler() {
-        profiler.clear();
-    }
-
-    void Executor::AddProfiler(const std::string &opType, float spend) {
-        profiler[opType] += spend;
-    }
-
-    float Executor::GetProfilerTotal() const {
-        float sum = 0.0f;
-        for (auto &it : profiler) {
-            sum += it.second;
-        }
-        return sum;
+        profiler.fill(0);
     }
 
     void Executor::PrintProfiler() {
-        float sum = 0.0;
-        for (auto &it : profiler) {
-            printf("%s spend %f\n", it.first.c_str(), it.second);
-            sum += it.second;
+        float sum = 0.0f;
+        for (size_t i = 0; i < profiler.size(); ++i) {
+            if (profiler[i] == 0) continue;
+            printf("%s spend %f\n", OpName(static_cast<Op>(i)), profiler[i]);
+            sum += profiler[i];
         }
         printf("total spend %f\n", sum);
     }

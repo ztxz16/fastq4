@@ -14,7 +14,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 
-namespace fastllm::basalt_i8 {
+namespace q4core::basalt_i8 {
 
 __device__ __forceinline__ float round_f16(float v) { return __half2float(__float2half_rn(v)); }
 
@@ -65,4 +65,4 @@ __device__ __forceinline__ void emit_row(const float (&v)[V], int col, bool live
     if (threadIdx.x == 0) *scale = row_scale(amax);
 }
 
-}  // namespace fastllm::basalt_i8
+}  // namespace q4core::basalt_i8

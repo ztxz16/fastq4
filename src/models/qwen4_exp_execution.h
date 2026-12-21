@@ -1,7 +1,8 @@
 #pragma once
+#include "core/generation.h"
 #include "qwen4_exp.h"
-#include "devices/cuda/fastllm-cuda-moe-prefill.h"
-namespace fastllm {
+#include "devices/cuda/cuda-moe-prefill.h"
+namespace q4core {
     inline constexpr int kQwen4DenseCacheMaxGrowth = 8192;
     inline const std::string kQwen4MtpExpertPrefix = "mtp.layers.0.mlp.experts.";
     inline bool Qwen4HasNvfp4Experts(const std::vector<Data *> &weights) {
@@ -10,7 +11,7 @@ namespace fastllm {
     }
     // A forward may borrow a full elastic cache without changing the model's
     // configured placement or any concurrent worker's execution plan.
-    struct Qwen4ResidentExperts : FastllmCudaResidentExperts {
+    struct Qwen4ResidentExperts : Q4CudaResidentExperts {
         Qwen4ResidentExperts() = default;
         Qwen4ResidentExperts(const Qwen4ResidentExperts &) = delete;
         Qwen4ResidentExperts &operator=(const Qwen4ResidentExperts &) = delete;
@@ -85,4 +86,4 @@ namespace fastllm {
         void PrefetchExperts(int layer);
         std::vector<int> Finish();
     };
-} // namespace fastllm
+} // namespace q4core

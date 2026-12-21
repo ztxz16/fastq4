@@ -1,5 +1,5 @@
 #pragma once
-namespace fastllm_causal_conv {
+namespace q4_causal_conv {
 __device__ __forceinline__ float ShiftDot4(float x, const float4 &old, const float4 &w, float4 &next) {
     const float4 h = make_float4(old.y, old.z, old.w, x);
     float sum = fmaf(h.x, w.x, 0.f);
@@ -68,7 +68,7 @@ __global__ void CausalDepthwiseConv1DDecodeRowsKernel(const T *input, const floa
     } else {
         for (int tap = 1; tap < taps; ++tap) state[tap - 1] = state[tap];
         state[taps - 1] = x;
-        sum = fastllm::cuda_conv::Dot<float, float, false>(state, w, taps);
+        sum = q4core::cuda_conv::Dot<float, float, false>(state, w, taps);
     }
     output[item] = silu ? sum / (1.0 + expf(-sum)) : sum;
 }

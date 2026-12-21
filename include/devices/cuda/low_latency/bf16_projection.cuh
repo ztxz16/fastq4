@@ -3,7 +3,7 @@
 #include <cuda_bf16.h>
 // Adapted from NaiveRT 79d5704a checkpoint_bf16_bindings.cu / rows_gemv_mma.cuh.
 // Apache-2.0; see third_party/naivert_projection/NOTICE and UPSTREAM.json.
-namespace fastllm::cuda::low_latency::projection {
+namespace q4core::cuda::low_latency::projection {
 __device__ __forceinline__ void mma_bf16_16816(float (&c)[4], unsigned a0, unsigned a1, unsigned a2,
                                                unsigned a3, unsigned b0, unsigned b1) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
@@ -112,4 +112,4 @@ __device__ static void project_rows_mma(int first_row, int tiles, RowPtr row_ptr
   }
 }
 
-} // namespace fastllm::cuda::low_latency::projection
+} // namespace q4core::cuda::low_latency::projection

@@ -1,7 +1,7 @@
 #include "utils/autotune.h"
 #include "devices/disk/diskdevice.h"
 #include "json11.hpp"
-#include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/cuda_common.cuh"
 #include <chrono>
 #include <cstdio>
 #include <mutex>
@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace fastllm {
+namespace q4core {
 std::atomic<bool> autotuneRecording{false};
 namespace {
 using Json = json11::Json;
@@ -106,7 +106,7 @@ struct AutotuneOpScope::Impl {
     DiskMoeCacheStats before;
     int cuda = -1;
 };
-AutotuneOpScope::AutotuneOpScope(const std::string &op, const std::string &backend,
+AutotuneOpScope::AutotuneOpScope(Op op, const std::string &backend,
                                 const DataDict &datas, const IntDict &params) {
     if (!AutotuneRecording()) return;
     entered = true;
@@ -115,19 +115,19 @@ AutotuneOpScope::AutotuneOpScope(const std::string &op, const std::string &backe
     try {
         impl.reset(new Impl);
         auto &r = impl->record;
-        r = {{"kind", "op"}, {"op", op}, {"backend", backend}};
+        r = {{"kind", "op"}, {"op", OpName(op)}, {"backend", backend}};
         auto input = datas.find("input");
         if (input != datas.end() && input->second) r["shape"] = Ints(input->second->dims);
-        impl->cuda = FastllmCudaGetDevice();
-        FastllmCudaSyncCurrentThreadStream();
-        if (op == "MergeMOE" && datas.count("index") && datas.count("weights")) {
+        impl->cuda = Q4CudaGetDevice();
+        Q4CudaSyncCurrentThreadStream();
+        if (op == Op::MergeMOE && datas.count("index") && datas.count("weights")) {
             const auto &ids = *datas.at("index");
             const size_t count = ids.Count(0);
             // Prevent a malformed or unexpected operator from allocating an unbounded trace.
             if (ids.dataType == INT32 && ids.dims.size() == 2 && count <= 1024 * 1024) {
                 std::vector<int> values(count);
                 if (ids.dataDevice == CUDA && ids.cudaData)
-                    FastllmCudaCopyFromDeviceToHost(values.data(), ids.cudaData, count * sizeof(int));
+                    Q4CudaCopyFromDeviceToHost(values.data(), ids.cudaData, count * sizeof(int));
                 else
                 if (ids.cpuData) memcpy(values.data(), ids.cpuData, count * sizeof(int));
                 else values.clear();
@@ -163,8 +163,8 @@ AutotuneOpScope::~AutotuneOpScope() {
     if (!impl) { if (entered) --depth; return; }
     try {
         if (impl->cuda >= 0) {
-            FastllmCudaSetDevice(impl->cuda);
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSetDevice(impl->cuda);
+            Q4CudaSyncCurrentThreadStream();
         }
         impl->record["ms"] = (Now() - impl->start) * 1000;
         if (impl->disk) {

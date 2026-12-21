@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 
 // Prefill retains already-uploaded records in bulk. Decode observes every layer
 // before spending a global admission budget, so early layers cannot monopolize it.
@@ -453,4 +453,4 @@ private:
     std::vector<int> deferredCandidates, deferredResidents;
     int layers;
 };
-} // namespace fastllm
+} // namespace q4core

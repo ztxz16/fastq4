@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MIT
 //
 
-#include "fastllm-gguf-mmq-common.cuh"
+#include "gguf-mmq-common.cuh"
 #include <cstdint>
 
 static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
@@ -1055,7 +1055,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     return d * sumi;
 }
 
-#include "../fastllm-gguf-iq1-dot.cuh"
+#include "../gguf-iq1-dot.cuh"
 
 #define VDR_IQ1_S_Q8_1_MMVQ 1
 #define VDR_IQ1_S_Q8_1_MMQ  1

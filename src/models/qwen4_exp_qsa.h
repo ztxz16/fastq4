@@ -1,6 +1,6 @@
 #pragma once
 #include "qwen4_exp.h"
-namespace fastllm {
+namespace q4core {
     // One outstanding layer per forward. The copy never touches shared
     // FlashInfer scratch while the preceding layers are still computing.
     struct Qwen4KvPrefetch {
@@ -80,4 +80,4 @@ namespace fastllm {
         bool pending = false;
         std::shared_ptr<Qwen4QsaMirrorCompletion> completion;
     };
-} // namespace fastllm
+} // namespace q4core

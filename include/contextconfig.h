@@ -1,12 +1,12 @@
-#ifndef FASTLLM_CONTEXTCONFIG_H
-#define FASTLLM_CONTEXTCONFIG_H
+#ifndef FASTQ4_CONTEXTCONFIG_H
+#define FASTQ4_CONTEXTCONFIG_H
 
-#include "fastllm.h"
+#include "core/operators.h"
 #include "device.h"
 #include <string>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
     struct ContextOptions {
         int maxLength = -1;
         std::string ropeScaling;
@@ -28,9 +28,6 @@ namespace fastllm {
         std::vector<int> mropeSections;
 
         bool IsYarn() const { return type == "yarn"; }
-        FloatDict Params() const;
-        IntDict PositionParams(bool multimodal) const;
-        void AddFusedParams(FloatDict &floats, IntDict &ints) const;
     };
 
     struct ContextPlan {
@@ -42,6 +39,5 @@ namespace fastllm {
 
     ContextPlan ResolveContextOptions(const std::map<std::string, std::string> &dict, const ModelContextSpec &spec,
                                       const ContextOptions &options);
-    void ApplyYarnRope(Data &input, const Data &positions, const RopeConfig &rope);
-} // namespace fastllm
+} // namespace q4core
 #endif

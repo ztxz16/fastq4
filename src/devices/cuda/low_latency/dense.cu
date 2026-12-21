@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <limits>
 
-namespace fastllm::cuda::low_latency {
+namespace q4core::cuda::low_latency {
 namespace {
 template<int H, int I> void Kernels(int tile, const void *&gate, const void *&down) {
 #define TILE(R) case R: gate = (const void *)DenseGateUp<H,I,false,R>; down = (const void *)DenseDown<I,H,false,R>; break;
@@ -108,4 +108,4 @@ cudaError_t RunDense(const DensePlan &p, const DenseBindings &b, cudaStream_t st
     if (error != cudaSuccess) return error;
     return cudaLaunchKernel(p.down_,dim3(p.shape_.hidden/64,tiles),dim3(256),downArgs,p.downShared_,stream);
 }
-} // namespace fastllm::cuda::low_latency
+} // namespace q4core::cuda::low_latency

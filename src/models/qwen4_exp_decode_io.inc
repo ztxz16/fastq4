@@ -3,7 +3,7 @@
 static thread_local void *qwen4DeferredAsyncProposalEvent = nullptr;
 static inline void Qwen4WaitDeferredAsyncProposalEvent() {
     if (qwen4DeferredAsyncProposalEvent) {
-        FastllmCudaCurrentThreadStreamWaitEvent(qwen4DeferredAsyncProposalEvent);
+        Q4CudaCurrentThreadStreamWaitEvent(qwen4DeferredAsyncProposalEvent);
         qwen4DeferredAsyncProposalEvent = nullptr;
     }
 }
@@ -21,12 +21,12 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
 
     bool Prepare(Qwen4ExpModel &model, const std::vector<ForwardState*> &frames) {
         const bool staged = frames.size() == 1 && !frames.front()->work->verificationCapture &&
-            BatchGraph::StagedDecode(model);
+            GraphPolicy::StagedDecode(model);
         const bool localHybrid = staged || Qwen4ResidentExperts::Get(&model) || (BatchGraph::LocalHybridTarget(model) &&
             std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; }));
         if (frames.empty() || (!localHybrid && model.executionMode != ExecutionMode::Gpu) ||
             model.threadTpState || GetKVCacheInCPU() ||
-            !GetFastllmEnv().cudaGraph || !model.HasDeviceEmbedding() ||
+            !GetBackendOptions().cudaGraph || !model.HasDeviceEmbedding() ||
             Qwen4TensorDumpDirectory()) return false;
         const bool nativeMtp = model.UsesNativeMtpServingGraphs();
         const bool verify = model.dflash || (model.threadTpOwner && model.threadTpOwner->hasDFlash) || nativeMtp;
@@ -43,7 +43,7 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
             } else if (f.inputIds.dims[1] != 1) return false;
         }
         ApplyDeviceMap(model.deviceMap, 1, model.block_cnt);
-        const int device = FastllmCudaGetDevice();
+        const int device = Q4CudaGetDevice();
         auto &table = model.weight[model.languagePrefix + "embed_tokens.weight"];
         if (!qwen4::DenseOn(table, {device}) || table.lockInCPU ||
             (table.dataType != BFLOAT16 && table.dataType != FLOAT32 && table.dataType != FLOAT16) ||
@@ -109,7 +109,7 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
                     }
                     graph->tokenUpload.Upload(graph->tokenUpload.storage, &row.anchor, sizeof(int32_t));
                     Qwen4WaitDeferredAsyncProposalEvent();
-                    AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                    Q4Check(Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
                         static_cast<int32_t *>(graph->tokenUpload.storage.cudaData) + 1,
                         row.tokensCuda, size_t(row.slots) * sizeof(int32_t)),
                         "Qwen async proposal token upload failed");
@@ -128,7 +128,7 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
                         srcs.push_back(row.tokensCuda);
                         bytes.push_back(size_t(row.slots) * sizeof(int32_t));
                     }
-                    AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                    Q4Check(Q4CudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
                         dsts.data(), srcs.data(), bytes.data(), int(dsts.size())),
                         "Qwen batched async proposal token upload failed");
                 }
@@ -139,11 +139,11 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
         }
         if (!deviceProposalRows.empty()) {
             Qwen4WaitDeferredAsyncProposalEvent();
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSyncCurrentThreadStream();
             for (const auto &row : deviceProposalRows) {
                 if (row.startRow + row.slots + 1 <= int(tokens.size())) {
                     tokens[row.startRow] = row.anchor;
-                    FastllmCudaCopyFromDeviceToHost(tokens.data() + row.startRow + 1,
+                    Q4CudaCopyFromDeviceToHost(tokens.data() + row.startRow + 1,
                         const_cast<void *>(row.tokensCuda), size_t(row.slots) * sizeof(int32_t));
                 }
             }
@@ -163,14 +163,14 @@ bool Qwen4ExpModel::BatchGraph::CanUseCandidates(const ForwardWorkspace &f) {
     const auto &cfg = f.generationConfig;
     const float inv = 1.f / cfg.temperature;
     return !f.allVerificationTokens && !cfg.IsSimpleGreedy() &&
-        !cfg.output_logits && cfg.top_k > 0 && cfg.top_k <= FastllmCudaLogitsTopKCapacity &&
+        !cfg.output_logits && cfg.top_k > 0 && cfg.top_k <= Q4CudaLogitsTopKCapacity &&
         std::isfinite(inv) && inv > 0.f && cfg.repeat_penalty == 1.f &&
         !cfg.tool_call_token_mask && cfg.tool_call_allowed_token_ids.empty();
 }
 
 void Qwen4ExpModel::BatchGraph::PrepareCandidates(const std::vector<ForwardState*> &frames, int vocab) {
     candidateInvTemperatures.clear();
-    if (frames.empty() || frames.size() > 64 || vocab < FastllmCudaLogitsTopKCapacity) return;
+    if (frames.empty() || frames.size() > 64 || vocab < Q4CudaLogitsTopKCapacity) return;
     std::vector<float> invTemps;
     invTemps.reserve(frames.size());
     for (const auto *frame : frames) {
@@ -179,8 +179,8 @@ void Qwen4ExpModel::BatchGraph::PrepareCandidates(const std::vector<ForwardState
         invTemps.push_back(1.f / f.generationConfig.temperature);
     }
     const int batch = int(frames.size());
-    const size_t bytes = FastllmCudaLogitsTopKWorkspaceBytes(batch, vocab);
-    const size_t candWords = size_t(batch) * 2 * FastllmCudaLogitsTopKCapacity;
+    const size_t bytes = Q4CudaLogitsTopKWorkspaceBytes(batch, vocab);
+    const size_t candWords = size_t(batch) * 2 * Q4CudaLogitsTopKCapacity;
     if (bytes && bytes <= size_t(INT_MAX) * 4 && candWords <= size_t(INT_MAX) &&
         Qwen4PrepareDecodeGraphWorkspace(sampler.scratch, INT32, {int((bytes + 3) / 4)}, device) &&
         Qwen4PrepareDecodeGraphWorkspace(sampler.candidates, INT32, {int(candWords)}, device)) {
@@ -192,13 +192,13 @@ void Qwen4ExpModel::BatchGraph::CollectCandidates() {
     if (candidateInvTemperatures.empty()) return;
     const int batch = int(candidateInvTemperatures.size());
     const int vocab = logits.dims.back();
-    std::vector<FastllmCudaTopKRow> rows(batch);
+    std::vector<Q4CudaTopKRow> rows(batch);
     const float *base = static_cast<const float*>(logits.cudaData);
     for (int i = 0; i < batch; ++i) {
-        rows[i] = FastllmCudaTopKRow{base + size_t(i) * vocab, candidateInvTemperatures[i]};
+        rows[i] = Q4CudaTopKRow{base + size_t(i) * vocab, candidateInvTemperatures[i]};
     }
-    AssertInFastLLM(FastllmCudaLogitsTopK(rows.data(), batch, vocab,
-        static_cast<FastllmCudaTopKCandidate*>(sampler.candidates.cudaData), sampler.scratch.cudaData,
+    Q4Check(Q4CudaLogitsTopK(rows.data(), batch, vocab,
+        static_cast<Q4CudaTopKCandidate*>(sampler.candidates.cudaData), sampler.scratch.cudaData,
         sampler.scratch.GetBytes()), "Qwen graph candidate selection failed");
 }
 
@@ -214,16 +214,16 @@ void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*
     bool anyEligible = false;
     for (size_t b = 0; b < batch && !anyEligible; ++b) anyEligible = eligible(b);
     if (!anyEligible) return;
-    const size_t totalCands = batch * FastllmCudaLogitsTopKCapacity;
+    const size_t totalCands = batch * Q4CudaLogitsTopKCapacity;
     static thread_local PinnedBuffer pinnedHost;
-    std::vector<FastllmCudaTopKCandidate> fallbackHost;
-    const size_t copyBytes = totalCands * sizeof(FastllmCudaTopKCandidate);
-    auto *hostPtr = static_cast<FastllmCudaTopKCandidate *>(pinnedHost.EnsurePinnedHost(copyBytes));
-    if (hostPtr && FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(hostPtr, sampler.candidates.cudaData, copyBytes)) {
-        FastllmCudaSyncCurrentThreadStream();
+    std::vector<Q4CudaTopKCandidate> fallbackHost;
+    const size_t copyBytes = totalCands * sizeof(Q4CudaTopKCandidate);
+    auto *hostPtr = static_cast<Q4CudaTopKCandidate *>(pinnedHost.EnsurePinnedHost(copyBytes));
+    if (hostPtr && Q4CudaCopyFromDeviceToHostAsyncCurrentThread(hostPtr, sampler.candidates.cudaData, copyBytes)) {
+        Q4CudaSyncCurrentThreadStream();
     } else {
         fallbackHost.resize(totalCands);
-        FastllmCudaCopyFromDeviceToHost(fallbackHost.data(), sampler.candidates.cudaData, copyBytes);
+        Q4CudaCopyFromDeviceToHost(fallbackHost.data(), sampler.candidates.cudaData, copyBytes);
         hostPtr = fallbackHost.data();
     }
     std::vector<std::pair<float,int>> scores;
@@ -231,7 +231,7 @@ void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*
         auto &f = *frames[b]->work;
         const float invTemp = candidateInvTemperatures[b];
         if (!eligible(b)) continue;
-        const auto *candidates = hostPtr + b * FastllmCudaLogitsTopKCapacity;
+        const auto *candidates = hostPtr + b * Q4CudaLogitsTopKCapacity;
         // Positive scaling preserves a strict maximum. Leave ties and masked
         // winners to the ordinary logits path, including its tie-breaking rule.
         const bool greedy = f.generationConfig.IsSimpleGreedy();

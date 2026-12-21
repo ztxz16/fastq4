@@ -1,14 +1,14 @@
 #pragma once
 
-#include "devices/cuda/fastllm-cuda-device-scope.h"
+#include "devices/cuda/cuda-device-scope.h"
 #include "linear/packed-half-weights.h"
 #include "models/qwen4-hc-repack-sm75.cuh"
-#include "moe/fastllm-moe-gguf-soa-layout.cuh"
+#include "moe/moe-gguf-soa-layout.cuh"
 #include "linear/qwen4-projection-sm70.cuh"
 
 // Inverse of the in-place CUDA weight layouts. Restore the original quantized bits,
 // including scale metadata, without dequantizing or rounding through FP16.
-namespace fastllm_gguf_soa_sm75 {
+namespace q4_gguf_soa_sm75 {
 
 template<int T>
 __global__ void RestoreDense(const uint8_t *src, uint8_t *dst, int blocks) {
@@ -55,9 +55,9 @@ __global__ void RestoreDense(const uint8_t *src, uint8_t *dst, int blocks) {
     }
 }
 
-} // namespace fastllm_gguf_soa_sm75
+} // namespace q4_gguf_soa_sm75
 
-namespace fastllm_moe_soa_sm75 {
+namespace q4_moe_soa_sm75 {
 
 template<int T, bool GateUp>
 __global__ void RestoreExpert(const uint8_t *src, uint8_t *dst) {
@@ -131,13 +131,13 @@ inline void LaunchRestoreExpert(bool gateUp, const uint8_t *src, uint8_t *dst, c
         RestoreExpert<T, false><<<kDModel * kNbDown / 128, 128, 0, stream>>>(src, dst);
 }
 
-} // namespace fastllm_moe_soa_sm75
+} // namespace q4_moe_soa_sm75
 
-bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
-    using namespace fastllm::sm75;
-    namespace dense = fastllm_gguf_soa_sm75;
-    namespace moe = fastllm_moe_soa_sm75;
-    namespace hc = fastllm::qwen4;
+bool Q4CudaUnpackWeight(const q4core::Data &weight, void *destination) {
+    using namespace q4core::sm75;
+    namespace dense = q4_gguf_soa_sm75;
+    namespace moe = q4_moe_soa_sm75;
+    namespace hc = q4core::qwen4;
     const Layout layout = StoredLayout(weight.cudaData);
     if (layout == Layout::Plain) return false;
     const int type = weight.ggmlType;
@@ -157,16 +157,16 @@ bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
         if (!bytes || bytes != count * moe::SoaMoeBlockBytes(type) || (!gate && type == moe::kTypeIQ1M))
             throw std::runtime_error("Invalid SM75 expert weight");
     } else if (layout == Layout::Fp8Projection) {
-        if (weight.dataType != fastllm::FP8_E4M3 || weight.dims.size() != 2 ||
+        if (weight.dataType != q4core::FP8_E4M3 || weight.dims.size() != 2 ||
             (weight.dims[1] != 1024 && weight.dims[1] != 2048 && weight.dims[1] != 4096) ||
             weight.dims[0] % 128 ||
             bytes != size_t(weight.dims[0]) * weight.dims[1])
             throw std::runtime_error("Invalid SM70 FP8 projection shape");
         tileBytes = 128u * weight.dims[1];
-    } else if (weight.dataType == fastllm::DATA_GGUF_FORMAT) {
+    } else if (weight.dataType == q4core::DATA_GGUF_FORMAT) {
         if (type != GGML_TYPE_Q8_0 || bytes != hc::HcQ8Bytes)
             throw std::runtime_error("Invalid SM75 Q8 HC weight");
-    } else if (weight.dataType != fastllm::FLOAT16 || bytes != hc::HcElements * sizeof(half)) {
+    } else if (weight.dataType != q4core::FLOAT16 || bytes != hc::HcElements * sizeof(half)) {
         throw std::runtime_error("Invalid SM75 HC weight");
     }
 
@@ -176,7 +176,7 @@ bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
     };
     const int device = GetPointerDeviceId(weight.cudaData);
     if (device < 0) throw std::runtime_error("Cannot determine CUDA weight device");
-    fastllm::CudaDeviceScope scope({device});
+    q4core::CudaDeviceScope scope({device});
     cudaStream_t stream = cudaStreamPerThread;
     cudaStreamCaptureStatus capture;
     check(cudaStreamIsCapturing(stream, &capture));
@@ -215,7 +215,7 @@ bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
             }
         } else if (layout == Layout::Fp8Projection) {
             hc::ReorderProjection<false>(src, dst, len, weight.dims[1], stream);
-        } else if (weight.dataType == fastllm::DATA_GGUF_FORMAT) {
+        } else if (weight.dataType == q4core::DATA_GGUF_FORMAT) {
             hc::LaunchSm75HcQ8Unpack(layout == Layout::HcUp, src, dst, false, stream);
         } else {
             hc::LaunchSm75HcUnpack(layout == Layout::HcDown ? hc::Sm75HcKind::Down256x8192

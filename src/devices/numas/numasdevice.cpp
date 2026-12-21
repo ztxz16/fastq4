@@ -1,3 +1,5 @@
+#include "core/runtime.h"
+#include "core/environment.h"
 #include <linux/mempolicy.h>
 #include "exl3.h"
 #include "utils/bfloat16_silu.h"
@@ -54,17 +56,19 @@
 #include "gguf.h"
 #include "ggml-iq-batch.h"
 
-#include "devices/cuda/fastllm-cuda.cuh"
-#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/cuda_common.cuh"
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/moe_api.cuh"
+#include "devices/cuda/prefill-workspace.h"
 #include "devices/cuda/cudadevice.h"
-#include "devices/cuda/naive-n05-cuda.cuh"
-#include "devices/multicuda/fastllm-multicuda.cuh"
-#include "../cuda/gguf_mmq/fastllm-gguf-moe-glm5.h"
-#include "devices/cuda/fastllm-cuda-v41-gguf.h"
-#include "devices/cuda/fastllm-cuda-moe-policy.h"
-#include "devices/cuda/fastllm-moe-prefetch.h"
+#include "devices/multicuda/multicuda.cuh"
+#include "../cuda/gguf_mmq/gguf-moe-glm5.h"
+#include "devices/cuda/cuda-v41-gguf.h"
+#include "devices/cuda/cuda-moe-policy.h"
+#include "devices/cuda/moe-prefetch.h"
 
-namespace fastllm {
+namespace q4core {
     static thread_local bool hostMoeUnbound = false;
     HostMoePlacementScope::HostMoePlacementScope(bool unbound)
         : previous(hostMoeUnbound) { hostMoeUnbound = unbound; }
@@ -128,7 +132,7 @@ namespace fastllm {
         }
 
         const Data *cudaSrc = &src;
-        int deviceId = src.dataDeviceIds.empty() ? FastllmCudaGetDevice() : src.dataDeviceIds[0];
+        int deviceId = src.dataDeviceIds.empty() ? Q4CudaGetDevice() : src.dataDeviceIds[0];
         if (src.multiDeviceData && !src.multiDeviceDatas.empty()) {
             auto it = src.multiDeviceDatas.begin();
             if (it->second != nullptr) {
@@ -137,12 +141,12 @@ namespace fastllm {
             }
         }
         if (cudaSrc != nullptr && cudaSrc->cudaData != nullptr) {
-            FastllmCudaSetDevice(deviceId);
-            FastllmCudaCopyFromDeviceToHost(dst.cpuData, cudaSrc->cudaData, dst.GetBytes());
+            Q4CudaSetDevice(deviceId);
+            Q4CudaCopyFromDeviceToHost(dst.cpuData, cudaSrc->cudaData, dst.GetBytes());
             return;
         }
 
-        ErrorInFastLLM(std::string("NumasMergeMOE: tensor ") + name + " has no readable CPU/CUDA data.\n");
+        Q4Error(std::string("NumasMergeMOE: tensor ") + name + " has no readable CPU/CUDA data.\n");
     }
 
     static Data *GetCpuTensor(Data &src, Data &scratch, const char *name) {
@@ -232,7 +236,7 @@ namespace fastllm {
         // Preserve the established tensor-parallel path.
         std::vector<int> tpDevices;
         std::map<int, int> tpRatios;
-        FastllmGetMulticudaDeviceAndRatio(tpDevices, tpRatios, true);
+        Q4GetMulticudaDeviceAndRatio(tpDevices, tpRatios, true);
         for (int device : tpDevices) {
             appendDevice(device);
         }
@@ -272,7 +276,7 @@ namespace fastllm {
         // actual limit for a chunk that has to pull every expert once.
         static const std::vector<int> extraDevices = []() {
             std::vector<int> parsed;
-            const char *env = std::getenv("FT_MOE_ASSIST_DEVICES");
+            const char *env = ::q4core::Environment("FT_MOE_ASSIST_DEVICES");
             if (env == nullptr) {
                 return parsed;
             }
@@ -346,13 +350,13 @@ namespace fastllm {
             gpuPrefill = true;
             pinnedWeight = true;
 
-            const char *expertLimitEnv = std::getenv("FT_EXPERT_LIMIT");
+            const char *expertLimitEnv = ::q4core::Environment("FT_EXPERT_LIMIT");
             if (expertLimitEnv != nullptr) {
                 expertLimit = std::atoi(expertLimitEnv);
                 hasExpertLimitOverride = true;
             }
 
-            const char *gpuPrefillEnv = std::getenv("FT_GPU_PREFILL");
+            const char *gpuPrefillEnv = ::q4core::Environment("FT_GPU_PREFILL");
             if (gpuPrefillEnv != nullptr) {
                 std::string val(gpuPrefillEnv);
                 std::transform(val.begin(), val.end(), val.begin(), ::tolower);
@@ -361,7 +365,7 @@ namespace fastllm {
                 }
             }
 
-            const char *pinnedWeightEnv = std::getenv("FT_PINNED_WEIGHT");
+            const char *pinnedWeightEnv = ::q4core::Environment("FT_PINNED_WEIGHT");
             if (pinnedWeightEnv != nullptr) {
                 std::string val(pinnedWeightEnv);
                 std::transform(val.begin(), val.end(), val.begin(), ::tolower);
@@ -403,7 +407,7 @@ namespace fastllm {
     static const NumasMoeAssistConfig &GetNumasMoeAssistConfig() {
         static const NumasMoeAssistConfig config = []() {
             auto readBool = [](const char *name) {
-                const char *value = std::getenv(name);
+                const char *value = ::q4core::Environment(name);
                 if (value == nullptr || value[0] == '\0') {
                     return false;
                 }
@@ -630,7 +634,7 @@ namespace fastllm {
     };
 
     static MachineNumaInfo machineNumaInfo;
-    NumaConfig *fastllmNumaConfig = nullptr;
+    NumaConfig *q4NumaConfig = nullptr;
     std::mutex numaConfigLocker;
 
     NumaConfig *GetNumaConfig() {
@@ -650,7 +654,7 @@ namespace fastllm {
         static int configuredPoolThreads = -1;
         auto *pool = GetAlivePool();
         int activeThreads = pool->curActivateThreadInterval.second;
-        if (fastllmNumaConfig == nullptr || configuredPoolThreads != activeThreads) {
+        if (q4NumaConfig == nullptr || configuredPoolThreads != activeThreads) {
             // NumaConfig uses worker ids from zero up to the configured
             // pool size. SetThreads() keeps allocated and active counts equal.
 #ifdef __linux__
@@ -661,14 +665,14 @@ namespace fastllm {
                     sizeof(hostMoeWorkerAffinity), &hostMoeWorkerAffinity) == 0;
 #endif
             numaPoolConfigured.store(true, std::memory_order_release);
-            if (fastllmNumaConfig == nullptr) fastllmNumaConfig = new NumaConfig();
+            if (q4NumaConfig == nullptr) q4NumaConfig = new NumaConfig();
             // Keep the config object's address stable, but refresh worker
             // assignments after a pool resize (including newly grown workers).
-            *fastllmNumaConfig = NumaConfig(activeThreads, pool, &machineNumaInfo);
+            *q4NumaConfig = NumaConfig(activeThreads, pool, &machineNumaInfo);
             configuredPoolThreads = activeThreads;
         }
         
-        return fastllmNumaConfig;
+        return q4NumaConfig;
     }
 
     std::vector<std::vector<int>> GetNumasCudaWorkerCpuSets(
@@ -719,7 +723,7 @@ namespace fastllm {
         std::vector<int> nodes;
         std::map<int, int> ranksPerNode;
         for (int device : devices) {
-            int node = FastllmCudaGetHostNumaNode(device);
+            int node = Q4CudaGetHostNumaNode(device);
             nodes.push_back(node);
             ++ranksPerNode[node];
         }
@@ -758,35 +762,12 @@ namespace fastllm {
 
     NumasDevice::NumasDevice() {
         this->deviceType = "numa";
-        this->ops["Linear"] = (BaseOperator *) (new NumasLinearOp());
-        this->ops["MergeMOE"] = (BaseOperator*)(new NumasMergeMOE());
-        this->ops["FusedMOE"] = (BaseOperator*)(new NumasFusedMOE());
+        Bind<NumasLinearOp>(Op::Linear);
+        Bind<NumasMergeMOE>(Op::MergeMOE);
 
-        /*this->ops["CatDirect"] = (BaseOperator *) (new NumaCatDirectOp());
-        this->ops["Attention"] = (BaseOperator *) (new NumaAttention());
-
-        this->ops["AttentionBatch"] = (BaseOperator *) (new NumaAttentionBatchOp());
-        this->ops["CatDirectBatch"] = (BaseOperator *) (new NumaCatDirectBatchOp());*/
     }
 
-    bool NumasDevice::Malloc(void **ret, size_t size) {
-        *ret = (void*)new uint8_t [size];
-        return true;
-    }
-
-    bool NumasDevice::Free(void *ret) {
-        delete[] (uint8_t *)ret;
-        return true;
-    }
-
-    bool NumasDevice::CopyDataToCPU(void *dst, void *src, size_t size) {
-        return true;
-    }
     
-    bool NumasDevice::CopyDataFromCPU(void *dst, void *src, size_t size) {
-        return true;
-    }
-
     extern void Float16ToFloat32(uint16_t *float16, float *float32, int len);
     extern void Float32ToFloat16(float *float32, uint16_t *float16, int len);
     extern void Float32ToBFloat16(float *float32, uint16_t *bfloat16, int len);
@@ -860,8 +841,8 @@ namespace fastllm {
         if (type >= DataType::DATA_GGUF_FORMAT && type < DataType::DATA_GGUF_FORMAT_END) {
             // Q2/Q4 experts consume GGML's encoded activations. Apply the
             // original block-32 FP8 boundary before encoding those activations.
-            AssertInFastLLM(source != nullptr, "V4.1 GGML activation requires its floating point source.\n");
-            AssertInFastLLM(sourceType == DataType::BFLOAT16 || sourceType == DataType::FLOAT16 ||
+            Q4Check(source != nullptr, "V4.1 GGML activation requires its floating point source.\n");
+            Q4Check(sourceType == DataType::BFLOAT16 || sourceType == DataType::FLOAT16 ||
                             sourceType == DataType::FLOAT32, "V4.1 GGML activation requires a floating point source type.\n");
             // Fuse source conversion, FP8 and GGML encoding per row on the
             // existing workers. Retain row scratch instead of allocating and
@@ -906,7 +887,7 @@ namespace fastllm {
             if (threads > 1) for (int t = 0; t < threads; ++t) pool->Wait(t);
             return;
         }
-        AssertInFastLLM(type == DataType::BFLOAT16 || type == DataType::FLOAT32 || type == DataType::FLOAT16,
+        Q4Check(type == DataType::BFLOAT16 || type == DataType::FLOAT32 || type == DataType::FLOAT16,
                         "V4.1 NUMA activation quantization requires floating point input.\n");
         if (type == DataType::BFLOAT16 && rows > 1 && columns >= 1024 &&
             (int64_t)rows * columns >= 8192 && columns % 32 == 0) {
@@ -990,7 +971,7 @@ namespace fastllm {
                    downInputType < DataType::DATA_GGUF_FORMAT_END) {
             RunMultiThreadConvertFromFloat32(downInput, downInputType, swiglu, 1, interDim, GetHostMoePool());
         } else {
-            ErrorInFastLLM("DeepSeek-V4 NUMA MoE requires a floating-point down activation type.\n");
+            Q4Error("DeepSeek-V4 NUMA MoE requires a floating-point down activation type.\n");
         }
     }
 
@@ -1036,7 +1017,7 @@ namespace fastllm {
             // Keep the model's BF16 boundary in bounded worker-local scratch.
             std::array<uint16_t, QK_K> q8Input;
             if (prepareQ8K) {
-                AssertInFastLLM(st % QK_K == 0 && end - st == QK_K,
+                Q4Check(st % QK_K == 0 && end - st == QK_K,
                                "DeepSeek-V4 Q8_K preparation requires complete blocks.");
             }
             uint16_t *directBFloat16Output = nullptr;
@@ -1108,7 +1089,7 @@ namespace fastllm {
                 ConvertFromFloat32(downInputData + GetDataBytes(downInputType, 1, st),
                     downInputType, swigluData + st, 1, end - st);
             } else {
-                ErrorInFastLLM(
+                Q4Error(
                     "Unsupported DeepSeek-V4 NUMA MoE down activation type.\n");
             }
         }
@@ -1284,7 +1265,7 @@ namespace fastllm {
         static const bool value =
             GetCPUInstructInfo()->hasAVX512BF16 ||
             (GetCPUInstructInfo()->hasAVX2 &&
-             std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_NVFP4_AVX2") ==
+             ::q4core::Environment("FASTQ4_DSV4_DISABLE_NUMAS_MOE_NVFP4_AVX2") ==
                  nullptr);
         return value;
     }
@@ -1298,14 +1279,14 @@ namespace fastllm {
         static const bool value =
             GetCPUInstructInfo()->hasAVX512BF16 ||
             (NumasNvfp4Block32Available() &&
-             std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_AVX2_FAST") ==
+             ::q4core::Environment("FASTQ4_DSV4_DISABLE_NUMAS_MOE_AVX2_FAST") ==
                  nullptr);
         return value;
     }
 
     // Optional routed-expert histogram for capacity planning (how skewed is
     // the routing, and would pinning the hottest experts in VRAM pay off).
-    // Point FASTLLM_MOE_ROUTE_HISTOGRAM at a file to enable it; the counts are
+    // Point FASTQ4_MOE_ROUTE_HISTOGRAM at a file to enable it; the counts are
     // written there at process exit as "layer expert count" lines.  Disabled
     // by default, in which case it costs one bool test per decode step.
     struct NumasMoeRouteHistogram {
@@ -1315,7 +1296,7 @@ namespace fastllm {
         std::map<int, std::vector<uint64_t>> counts;
 
         NumasMoeRouteHistogram() {
-            const char *env = std::getenv("FASTLLM_MOE_ROUTE_HISTOGRAM");
+            const char *env = ::q4core::Environment("FASTQ4_MOE_ROUTE_HISTOGRAM");
             if (env != nullptr && env[0] != '\0') {
                 path = env;
                 enabled = true;
@@ -1480,12 +1461,12 @@ namespace fastllm {
             // AVX512-BF16 and for every other dtype or shape.
             useNvfp4FullBlocks(
                 GetCPUInstructInfo()->hasAVX512BF16 &&
-                std::getenv(
-                    "FASTLLM_DSV4_DISABLE_NUMAS_MOE_NVFP4_FULL_BLOCKS") ==
+                ::q4core::Environment(
+                    "FASTQ4_DSV4_DISABLE_NUMAS_MOE_NVFP4_FULL_BLOCKS") ==
                 nullptr),
             useNvfp4ScaleLookup(
-                std::getenv(
-                    "FASTLLM_DSV4_DISABLE_NUMAS_MOE_NVFP4_SCALE_LUT") ==
+                ::q4core::Environment(
+                    "FASTQ4_DSV4_DISABLE_NUMAS_MOE_NVFP4_SCALE_LUT") ==
                 nullptr),
             // Machines without AVX512-BF16 (Zen 2/3, older Xeon) fall back to
             // the AVX2 fused kernel, which still avoids the temporary BF16
@@ -1493,8 +1474,8 @@ namespace fastllm {
             useNvfp4Avx2(
                 !GetCPUInstructInfo()->hasAVX512BF16 &&
                 GetCPUInstructInfo()->hasAVX2 &&
-                std::getenv(
-                    "FASTLLM_DSV4_DISABLE_NUMAS_MOE_NVFP4_AVX2") == nullptr) {}
+                ::q4core::Environment(
+                    "FASTQ4_DSV4_DISABLE_NUMAS_MOE_NVFP4_AVX2") == nullptr) {}
 
         NumasMoeGemmQueueContext(
             const std::vector<NumasMoeGroupedGemmExpert>
@@ -1588,7 +1569,7 @@ namespace fastllm {
                     DataType::NVFP4_BLOCK_32_E8M0 &&
                 (context->m & 31) == 0) {
                 fullBlocks =
-                    FastllmGemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
+                    Q4GemmBFloat16NVFP4Block32E8M0FullBlocks_AVX512BF16(
                         input, inputStride,
                         weight->numasData[context->nid], weightStride,
                         output, outputStride,
@@ -1601,14 +1582,14 @@ namespace fastllm {
                 weight->GetDataType() ==
                     DataType::NVFP4_BLOCK_32_E8M0) {
                 fullBlocks =
-                    FastllmGemmBFloat16NVFP4Block32E8M0_AVX2(
+                    Q4GemmBFloat16NVFP4Block32E8M0_AVX2(
                         input, inputStride,
                         weight->numasData[context->nid], weightStride,
                         output, outputStride,
                         rows, context->m, context->k, st, end);
             }
             if (!fullBlocks) {
-                FastllmGemm(
+                Q4Gemm(
                     rows, context->m, context->k,
                     input, inputStride,
                     weight->numasData[context->nid], weightStride,
@@ -1708,7 +1689,7 @@ namespace fastllm {
                            weight.scales.data() + (row / weight.blockK) * scaleCols, packed.data() + row * rowBytes);
     }
 
-    void Nvfp4ToFastllmNVFP4_BLOCK16(int experts, int k, int m, uint8_t *nvfp4, float *scales, uint8_t *scaleBytes,
+    void Nvfp4ToQ4NVFP4_BLOCK16(int experts, int k, int m, uint8_t *nvfp4, float *scales, uint8_t *scaleBytes,
                                      int blockK, int blockM, std::vector<uint8_t> &nvfp4Packed) {
         const int packBlockM = 16;
         const int fp4BytesPerBlock = packBlockM / 2;
@@ -1745,7 +1726,7 @@ namespace fastllm {
         return (dstRow & 1) ? (half + dstRow / 2) : (dstRow / 2);
     }
 
-    void Nvfp4ToFastllmNVFP4_BLOCK16_E8M0_Rows(
+    void Nvfp4ToQ4NVFP4_BLOCK16_E8M0_Rows(
         int k, int m, uint8_t *nvfp4, uint8_t *scaleBytes,
         int blockK, int blockM, uint8_t *dst, int dstRowStart, int dstRows, bool isCrossSwiglu
     ) {
@@ -1795,10 +1776,10 @@ namespace fastllm {
         return maxScale;
     }
 
-    void Nvfp4ToFastllmNVFP4_BLOCK32_E8M0_Rows(int k, int m, uint8_t *nvfp4, uint8_t *scaleBytes,
+    void Nvfp4ToQ4NVFP4_BLOCK32_E8M0_Rows(int k, int m, uint8_t *nvfp4, uint8_t *scaleBytes,
         int blockK, int blockM, uint8_t *dst, int dstRowStart, int dstRows, bool isCrossSwiglu,
         bool *allScalesFuseMagic = nullptr) {
-        AssertInFastLLM(blockM == 32, "NVFP4 block32 packing requires blockM = 32.\n");
+        Q4Check(blockM == 32, "NVFP4 block32 packing requires blockM = 32.\n");
         const size_t rawRowBytes = GetDataBytes(NVFP4, 1, m);
         const size_t scaleCols = (m - 1) / 32 + 1;
         uint8_t maxScale = 0;
@@ -1830,7 +1811,7 @@ namespace fastllm {
         return true;
     }
 
-    void Int4ToFastllmInt4PerchannelRow(uint8_t *newWeight, uint8_t *oldWeight, int m) {
+    void Int4ToQ4Int4PerchannelRow(uint8_t *newWeight, uint8_t *oldWeight, int m) {
         if (GetCPUInstructInfo()->hasAVX512VNNI) {
             uint8_t *temp = new uint8_t[64];
             uint8_t *repack = new uint8_t[64];
@@ -1886,7 +1867,7 @@ namespace fastllm {
         }
     }
 
-    void Int4ToFastllmInt4PerchannelPacked(int experts, int n, int m, uint8_t *qweight, float *mins, float *scales, std::vector <uint8_t> &int4Packed) {
+    void Int4ToQ4Int4PerchannelPacked(int experts, int n, int m, uint8_t *qweight, float *mins, float *scales, std::vector <uint8_t> &int4Packed) {
         // 每行需要的字节数：m个uint4需要m/2个uint8，加上一个min和一个scale
         int int4BytesPerRow = m / 2;  // m是偶数，所以直接除以2
         int rowSize = int4BytesPerRow + sizeof(float) * 2;  // m/2个uint8 + 1个min + 1个scale
@@ -1903,7 +1884,7 @@ namespace fastllm {
                 
                 // 直接使用当前行的int4数据
                 size_t srcOffset = i * n * int4BytesPerRow + j * int4BytesPerRow;
-                Int4ToFastllmInt4PerchannelRow(&int4Packed[currentPos], &qweight[srcOffset], m);
+                Int4ToQ4Int4PerchannelRow(&int4Packed[currentPos], &qweight[srcOffset], m);
                 currentPos += int4BytesPerRow;
                 
                 // 添加当前行的min值
@@ -1919,18 +1900,18 @@ namespace fastllm {
         }
     }
 
-    void Int4ToFastllmInt4Group32Compact(int rows, int columns,
+    void Int4ToQ4Int4Group32Compact(int rows, int columns,
                                          const uint8_t *qweight,
                                          const float *mins,
                                          const float *scales,
                                          std::vector<uint8_t> &packed) {
-        AssertInFastLLM(rows > 0 && columns > 0 && columns % 32 == 0,
+        Q4Check(rows > 0 && columns > 0 && columns % 32 == 0,
                         "INT4_GROUP32 compact pack requires columns divisible by 32.");
         const int groups = columns / 32;
         for (size_t i = 0; i < (size_t)rows * groups; i++) {
             const float expectedMin = -8.0f * scales[i];
             const float tolerance = std::max(1e-6f, std::fabs(expectedMin) * 1e-6f);
-            AssertInFastLLM(std::fabs(mins[i] - expectedMin) <= tolerance,
+            Q4Check(std::fabs(mins[i] - expectedMin) <= tolerance,
                             "INT4_GROUP32 compact pack only supports symmetric weights with zero point 8.");
         }
         const size_t quantBytes = (size_t)columns / 2;
@@ -1952,7 +1933,7 @@ namespace fastllm {
         }
     }
 
-    void Int8ToFastllmInt8PerchannelPacked(int experts, int n, int m, uint8_t *qweight, int *zeros, float *scales, std::vector <uint8_t> &int8Packed) {
+    void Int8ToQ4Int8PerchannelPacked(int experts, int n, int m, uint8_t *qweight, int *zeros, float *scales, std::vector <uint8_t> &int8Packed) {
         int int8BytesPerRow = m;
         int rowSize = int8BytesPerRow + sizeof(float) * 2;  // m个uint8 + 1个min + 1个scale
         
@@ -1984,54 +1965,54 @@ namespace fastllm {
         }
     }
 
-    struct FastllmCudaHostFreeDeleter {
+    struct Q4CudaHostFreeDeleter {
         void operator()(void *ptr) const {
             if (ptr != nullptr) {
-                FastllmCudaHostFree(ptr);
+                Q4CudaHostFree(ptr);
             }
         }
     };
 
-    struct FastllmCudaFreeDeleter {
+    struct Q4CudaFreeDeleter {
         void operator()(void *ptr) const {
             if (ptr != nullptr) {
-                FastllmCudaFree(ptr);
+                Q4CudaFree(ptr);
             }
         }
     };
 
-    struct FastllmCudaStreamDestroyDeleter {
+    struct Q4CudaStreamDestroyDeleter {
         int device = -1;
 
         void operator()(void *stream) const {
             if (stream == nullptr) {
                 return;
             }
-            int oriDevice = FastllmCudaGetDevice();
+            int oriDevice = Q4CudaGetDevice();
             if (device >= 0 && oriDevice != device) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
             }
-            FastllmCudaStreamDestroy(stream);
+            Q4CudaStreamDestroy(stream);
             if (device >= 0 && oriDevice != device) {
-                FastllmCudaSetDevice(oriDevice);
+                Q4CudaSetDevice(oriDevice);
             }
         }
     };
 
-    struct FastllmCudaEventDestroyDeleter {
+    struct Q4CudaEventDestroyDeleter {
         int device = -1;
 
         void operator()(void *event) const {
             if (event == nullptr) {
                 return;
             }
-            int oriDevice = FastllmCudaGetDevice();
+            int oriDevice = Q4CudaGetDevice();
             if (device >= 0 && oriDevice != device) {
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
             }
-            FastllmCudaEventDestroy(event);
+            Q4CudaEventDestroy(event);
             if (device >= 0 && oriDevice != device) {
-                FastllmCudaSetDevice(oriDevice);
+                Q4CudaSetDevice(oriDevice);
             }
         }
     };
@@ -2513,7 +2494,7 @@ namespace fastllm {
         }
     };
 
-    struct FastllmMoeDataManagerNumas {
+    struct Q4MoeDataManagerNumas {
             NumasMoeNativeScoredContext nativeScoredContext;
             std::vector<NumasMoeNativeScoredWorker> nativeScoredWorkers;
             NumasMoeDecodeContext decodeContext;
@@ -2551,70 +2532,70 @@ namespace fastllm {
             std::vector<MultiThreadDeepSeekV4NumasRoundOutputOp> roundOps;
             std::vector<MultiThreadDeepSeekV4NumasStoreOutputOp> storeOps;
             std::vector<MultiThreadDeepSeekV4NumasReduceOp> reduceOps;
-            std::unique_ptr<void, FastllmCudaHostFreeDeleter> pinnedInput {nullptr};
+            std::unique_ptr<void, Q4CudaHostFreeDeleter> pinnedInput {nullptr};
             size_t pinnedInputBytes = 0;
-            std::unique_ptr<void, FastllmCudaHostFreeDeleter> pinnedOutput {nullptr};
+            std::unique_ptr<void, Q4CudaHostFreeDeleter> pinnedOutput {nullptr};
             size_t pinnedOutputBytes = 0;
-            std::unique_ptr<void, FastllmCudaFreeDeleter> gpuOutputStaging {nullptr};
+            std::unique_ptr<void, Q4CudaFreeDeleter> gpuOutputStaging {nullptr};
             size_t gpuOutputStagingBytes = 0;
             int gpuOutputStagingDevice = -1;
             std::map<int, std::unique_ptr<Data>> gpuInputReplicas;
-            std::unique_ptr<void, FastllmCudaStreamDestroyDeleter> gpuOutputCopyStream {
-                nullptr, FastllmCudaStreamDestroyDeleter {}
+            std::unique_ptr<void, Q4CudaStreamDestroyDeleter> gpuOutputCopyStream {
+                nullptr, Q4CudaStreamDestroyDeleter {}
             };
-            std::unique_ptr<void, FastllmCudaStreamDestroyDeleter> inputCopyStream {
-                nullptr, FastllmCudaStreamDestroyDeleter {}
+            std::unique_ptr<void, Q4CudaStreamDestroyDeleter> inputCopyStream {
+                nullptr, Q4CudaStreamDestroyDeleter {}
             };
-            std::unique_ptr<void, FastllmCudaStreamDestroyDeleter> routeCopyStream {
-                nullptr, FastllmCudaStreamDestroyDeleter {}
+            std::unique_ptr<void, Q4CudaStreamDestroyDeleter> routeCopyStream {
+                nullptr, Q4CudaStreamDestroyDeleter {}
             };
-            std::unique_ptr<void, FastllmCudaEventDestroyDeleter>
+            std::unique_ptr<void, Q4CudaEventDestroyDeleter>
                 decodeOutputCopyEvent {
-                    nullptr, FastllmCudaEventDestroyDeleter {}
+                    nullptr, Q4CudaEventDestroyDeleter {}
                 };
             bool decodeOutputCopyPending = false;
-            std::unique_ptr<void, FastllmCudaEventDestroyDeleter>
+            std::unique_ptr<void, Q4CudaEventDestroyDeleter>
                 prefillOutputCopyEvent {
-                    nullptr, FastllmCudaEventDestroyDeleter {}
+                    nullptr, Q4CudaEventDestroyDeleter {}
                 };
 
             void WaitPrefillOutputCopy(void *stream, int device) {
                 void *event = EnsureEvent(prefillOutputCopyEvent, device);
-                FastllmCudaEventRecord(event, stream);
-                FastllmCudaCurrentThreadStreamWaitEvent(event);
+                Q4CudaEventRecord(event, stream);
+                Q4CudaCurrentThreadStreamWaitEvent(event);
             }
 
             // assist 卡的重叠资源。事件与 staging 缓冲都按设备缓存，跨层复用，
             // 避免每层 create/destroy。
             struct AssistDeviceResources {
-                std::unique_ptr<void, FastllmCudaEventDestroyDeleter>
+                std::unique_ptr<void, Q4CudaEventDestroyDeleter>
                     partialReadyEvent {
-                        nullptr, FastllmCudaEventDestroyDeleter {}
+                        nullptr, Q4CudaEventDestroyDeleter {}
                     };
                 // 归约用的落地缓冲，位于 root 卡上。
-                std::unique_ptr<void, FastllmCudaFreeDeleter>
+                std::unique_ptr<void, Q4CudaFreeDeleter>
                     reduceStaging {nullptr};
                 size_t reduceStagingBytes = 0;
                 int reduceStagingDevice = -1;
                 // 无法 peer 直传时的 pinned 中转缓冲。
-                std::unique_ptr<void, FastllmCudaHostFreeDeleter>
+                std::unique_ptr<void, Q4CudaHostFreeDeleter>
                     bounceHost {nullptr};
                 size_t bounceHostBytes = 0;
             };
             std::map<int, AssistDeviceResources> assistResources;
             // 主线程录在生产者 stream 上的事件：MoE 输入已经算完。
-            std::unique_ptr<void, FastllmCudaEventDestroyDeleter>
+            std::unique_ptr<void, Q4CudaEventDestroyDeleter>
                 inputSourceEvent {
-                    nullptr, FastllmCudaEventDestroyDeleter {}
+                    nullptr, Q4CudaEventDestroyDeleter {}
                 };
             // inputCopyStream 上的 D2H 完成事件，peer 直传不可用时用它。
-            std::unique_ptr<void, FastllmCudaEventDestroyDeleter>
+            std::unique_ptr<void, Q4CudaEventDestroyDeleter>
                 inputHostReadyEvent {
-                    nullptr, FastllmCudaEventDestroyDeleter {}
+                    nullptr, Q4CudaEventDestroyDeleter {}
                 };
 
             static void *EnsureEvent(
-                    std::unique_ptr<void, FastllmCudaEventDestroyDeleter>
+                    std::unique_ptr<void, Q4CudaEventDestroyDeleter>
                         &slot,
                     int deviceId) {
                 if (slot.get() != nullptr &&
@@ -2622,15 +2603,15 @@ namespace fastllm {
                     return slot.get();
                 }
                 slot.reset(nullptr);
-                const int oriDevice = FastllmCudaGetDevice();
+                const int oriDevice = Q4CudaGetDevice();
                 if (oriDevice != deviceId) {
-                    FastllmCudaSetDevice(deviceId);
+                    Q4CudaSetDevice(deviceId);
                 }
-                slot = std::unique_ptr<void, FastllmCudaEventDestroyDeleter>(
-                    FastllmCudaEventCreate(),
-                    FastllmCudaEventDestroyDeleter {deviceId});
+                slot = std::unique_ptr<void, Q4CudaEventDestroyDeleter>(
+                    Q4CudaEventCreate(),
+                    Q4CudaEventDestroyDeleter {deviceId});
                 if (oriDevice != deviceId) {
-                    FastllmCudaSetDevice(oriDevice);
+                    Q4CudaSetDevice(oriDevice);
                 }
                 return slot.get();
             }
@@ -2659,13 +2640,13 @@ namespace fastllm {
                 }
                 if (res.reduceStagingBytes < bytes ||
                     res.reduceStaging.get() == nullptr) {
-                    const int oriDevice = FastllmCudaGetDevice();
+                    const int oriDevice = Q4CudaGetDevice();
                     if (oriDevice != rootDevice) {
-                        FastllmCudaSetDevice(rootDevice);
+                        Q4CudaSetDevice(rootDevice);
                     }
-                    res.reduceStaging.reset(FastllmCudaMalloc(bytes));
+                    res.reduceStaging.reset(Q4CudaMalloc(bytes));
                     if (oriDevice != rootDevice) {
-                        FastllmCudaSetDevice(oriDevice);
+                        Q4CudaSetDevice(oriDevice);
                     }
                     res.reduceStagingBytes = bytes;
                 }
@@ -2676,7 +2657,7 @@ namespace fastllm {
                 AssistDeviceResources &res = assistResources[assistDevice];
                 if (res.bounceHostBytes < bytes ||
                     res.bounceHost.get() == nullptr) {
-                    res.bounceHost.reset(FastllmCudaHostMalloc(bytes));
+                    res.bounceHost.reset(Q4CudaHostMalloc(bytes));
                     res.bounceHostBytes = bytes;
                 }
                 return (uint8_t*)res.bounceHost.get();
@@ -2700,17 +2681,17 @@ namespace fastllm {
                     return;
                 }
                 const int pendingDevice = decodeInputPrefetch.device;
-                const int originalDevice = FastllmCudaGetDevice();
+                const int originalDevice = Q4CudaGetDevice();
                 if (originalDevice != pendingDevice) {
-                    FastllmCudaSetDevice(pendingDevice);
+                    Q4CudaSetDevice(pendingDevice);
                 }
-                FastllmCudaStreamSynchronize(
+                Q4CudaStreamSynchronize(
                     EnsureRouteCopyStream(pendingDevice));
-                FastllmCudaStreamSynchronize(
+                Q4CudaStreamSynchronize(
                     EnsureInputCopyStream(pendingDevice));
                 decodeInputPrefetch.active = false;
                 if (originalDevice != pendingDevice) {
-                    FastllmCudaSetDevice(originalDevice);
+                    Q4CudaSetDevice(originalDevice);
                 }
             }
 
@@ -2720,15 +2701,15 @@ namespace fastllm {
                 }
                 const int eventDevice =
                     decodeOutputCopyEvent.get_deleter().device;
-                const int originalDevice = FastllmCudaGetDevice();
+                const int originalDevice = Q4CudaGetDevice();
                 if (originalDevice != eventDevice) {
-                    FastllmCudaSetDevice(eventDevice);
+                    Q4CudaSetDevice(eventDevice);
                 }
-                FastllmCudaEventSynchronize(
+                Q4CudaEventSynchronize(
                     decodeOutputCopyEvent.get());
                 decodeOutputCopyPending = false;
                 if (originalDevice != eventDevice) {
-                    FastllmCudaSetDevice(originalDevice);
+                    Q4CudaSetDevice(originalDevice);
                 }
             }
 
@@ -2737,33 +2718,33 @@ namespace fastllm {
                 if (decodeOutputCopyEvent.get() == nullptr ||
                     decodeOutputCopyEvent.get_deleter().device != gpuId) {
                     decodeOutputCopyEvent.reset(nullptr);
-                    const int originalDevice = FastllmCudaGetDevice();
+                    const int originalDevice = Q4CudaGetDevice();
                     if (originalDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
+                        Q4CudaSetDevice(gpuId);
                     }
                     decodeOutputCopyEvent = std::unique_ptr<
-                        void, FastllmCudaEventDestroyDeleter>(
-                            FastllmCudaEventCreate(),
-                            FastllmCudaEventDestroyDeleter {gpuId});
+                        void, Q4CudaEventDestroyDeleter>(
+                            Q4CudaEventCreate(),
+                            Q4CudaEventDestroyDeleter {gpuId});
                     if (originalDevice != gpuId) {
-                        FastllmCudaSetDevice(originalDevice);
+                        Q4CudaSetDevice(originalDevice);
                     }
                 }
-                const int originalDevice = FastllmCudaGetDevice();
+                const int originalDevice = Q4CudaGetDevice();
                 if (originalDevice != gpuId) {
-                    FastllmCudaSetDevice(gpuId);
+                    Q4CudaSetDevice(gpuId);
                 }
-                FastllmCudaEventRecordCurrentThread(
+                Q4CudaEventRecordCurrentThread(
                     decodeOutputCopyEvent.get());
                 decodeOutputCopyPending = true;
                 if (originalDevice != gpuId) {
-                    FastllmCudaSetDevice(originalDevice);
+                    Q4CudaSetDevice(originalDevice);
                 }
             }
 
             uint8_t *EnsurePinnedInput(size_t bytes) {
                 if (pinnedInputBytes < bytes || pinnedInput.get() == nullptr) {
-                    pinnedInput.reset(FastllmCudaHostMalloc(bytes));
+                    pinnedInput.reset(Q4CudaHostMalloc(bytes));
                     pinnedInputBytes = bytes;
                 }
                 return (uint8_t*)pinnedInput.get();
@@ -2775,7 +2756,7 @@ namespace fastllm {
                 // its pinned output or the associated GPU staging buffer.
                 SynchronizeDecodeOutputCopy();
                 if (pinnedOutputBytes < bytes || pinnedOutput.get() == nullptr) {
-                    pinnedOutput.reset(FastllmCudaHostMalloc(bytes));
+                    pinnedOutput.reset(Q4CudaHostMalloc(bytes));
                     pinnedOutputBytes = bytes;
                 }
                 return (uint8_t*)pinnedOutput.get();
@@ -2788,13 +2769,13 @@ namespace fastllm {
                     gpuOutputStagingDevice = gpuId;
                 }
                 if (gpuOutputStagingBytes < bytes || gpuOutputStaging.get() == nullptr) {
-                    int oriDevice = FastllmCudaGetDevice();
+                    int oriDevice = Q4CudaGetDevice();
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
+                        Q4CudaSetDevice(gpuId);
                     }
-                    gpuOutputStaging.reset(FastllmCudaMalloc(bytes));
+                    gpuOutputStaging.reset(Q4CudaMalloc(bytes));
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(oriDevice);
+                        Q4CudaSetDevice(oriDevice);
                     }
                     gpuOutputStagingBytes = bytes;
                 }
@@ -2814,13 +2795,13 @@ namespace fastllm {
                     replica.reset(new Data(input.dataType, input.dims));
                     replica->dataDevice = DataDevice::CUDA;
                     replica->dataDeviceIds = {gpuId};
-                    int oriDevice = FastllmCudaGetDevice();
+                    int oriDevice = Q4CudaGetDevice();
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
+                        Q4CudaSetDevice(gpuId);
                     }
                     replica->Allocate(false);
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(oriDevice);
+                        Q4CudaSetDevice(oriDevice);
                     }
                 }
                 return replica.get();
@@ -2837,26 +2818,26 @@ namespace fastllm {
                     replica.reset(new Data(input.dataType, input.dims));
                     replica->dataDevice = DataDevice::CUDA;
                     replica->dataDeviceIds = {gpuId};
-                    int oriDevice = FastllmCudaGetDevice();
+                    int oriDevice = Q4CudaGetDevice();
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
+                        Q4CudaSetDevice(gpuId);
                     }
                     replica->Allocate(false);
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(oriDevice);
+                        Q4CudaSetDevice(oriDevice);
                     }
                 }
-                AssertInFastLLM(
+                Q4Check(
                     input.cpuData != nullptr,
                     "NUMA MoE cannot stage a CUDA input replica without CPU data.");
-                int oriDevice = FastllmCudaGetDevice();
+                int oriDevice = Q4CudaGetDevice();
                 if (oriDevice != gpuId) {
-                    FastllmCudaSetDevice(gpuId);
+                    Q4CudaSetDevice(gpuId);
                 }
-                FastllmCudaCopyFromHostToDevice(
+                Q4CudaCopyFromHostToDevice(
                     replica->cudaData, input.cpuData, input.GetBytes());
                 if (oriDevice != gpuId) {
-                    FastllmCudaSetDevice(oriDevice);
+                    Q4CudaSetDevice(oriDevice);
                 }
                 return replica.get();
             }
@@ -2865,15 +2846,15 @@ namespace fastllm {
                 if (gpuOutputCopyStream.get() == nullptr ||
                     gpuOutputCopyStream.get_deleter().device != gpuId) {
                     gpuOutputCopyStream.reset(nullptr);
-                    int oriDevice = FastllmCudaGetDevice();
+                    int oriDevice = Q4CudaGetDevice();
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
+                        Q4CudaSetDevice(gpuId);
                     }
-                    gpuOutputCopyStream = std::unique_ptr<void, FastllmCudaStreamDestroyDeleter>(
-                        FastllmCudaStreamCreate(true), FastllmCudaStreamDestroyDeleter {gpuId}
+                    gpuOutputCopyStream = std::unique_ptr<void, Q4CudaStreamDestroyDeleter>(
+                        Q4CudaStreamCreate(true), Q4CudaStreamDestroyDeleter {gpuId}
                     );
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(oriDevice);
+                        Q4CudaSetDevice(oriDevice);
                     }
                 }
                 return gpuOutputCopyStream.get();
@@ -2883,16 +2864,16 @@ namespace fastllm {
                 if (inputCopyStream.get() == nullptr ||
                     inputCopyStream.get_deleter().device != gpuId) {
                     inputCopyStream.reset(nullptr);
-                    int oriDevice = FastllmCudaGetDevice();
+                    int oriDevice = Q4CudaGetDevice();
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
+                        Q4CudaSetDevice(gpuId);
                     }
                     inputCopyStream = std::unique_ptr<
-                        void, FastllmCudaStreamDestroyDeleter>(
-                            FastllmCudaStreamCreate(true),
-                            FastllmCudaStreamDestroyDeleter {gpuId});
+                        void, Q4CudaStreamDestroyDeleter>(
+                            Q4CudaStreamCreate(true),
+                            Q4CudaStreamDestroyDeleter {gpuId});
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(oriDevice);
+                        Q4CudaSetDevice(oriDevice);
                     }
                 }
                 return inputCopyStream.get();
@@ -2902,16 +2883,16 @@ namespace fastllm {
                 if (routeCopyStream.get() == nullptr ||
                     routeCopyStream.get_deleter().device != gpuId) {
                     routeCopyStream.reset(nullptr);
-                    int oriDevice = FastllmCudaGetDevice();
+                    int oriDevice = Q4CudaGetDevice();
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
+                        Q4CudaSetDevice(gpuId);
                     }
                     routeCopyStream = std::unique_ptr<
-                        void, FastllmCudaStreamDestroyDeleter>(
-                            FastllmCudaStreamCreate(true),
-                            FastllmCudaStreamDestroyDeleter {gpuId});
+                        void, Q4CudaStreamDestroyDeleter>(
+                            Q4CudaStreamCreate(true),
+                            Q4CudaStreamDestroyDeleter {gpuId});
                     if (oriDevice != gpuId) {
-                        FastllmCudaSetDevice(oriDevice);
+                        Q4CudaSetDevice(oriDevice);
                     }
                 }
                 return routeCopyStream.get();
@@ -2920,14 +2901,14 @@ namespace fastllm {
     // 每层一个 MoE 缓存，避免层间共享导致的数据竞争。缓存中包含 CUDA
     // staging buffers，因此不能依赖跨翻译单元的静态析构顺序：CUDA 内存池可能
     // 先被析构。使用进程生命周期的容器，并由 release_memory 在 CUDA 仍可用时显式清理。
-    static std::map<std::pair<bool, int>, FastllmMoeDataManagerNumas> &
+    static std::map<std::pair<bool, int>, Q4MoeDataManagerNumas> &
     GetNumasMoeRuntimeCache() {
         static auto *cache =
-            new std::map<std::pair<bool, int>, FastllmMoeDataManagerNumas>();
+            new std::map<std::pair<bool, int>, Q4MoeDataManagerNumas>();
         return *cache;
     }
 
-    static FastllmMoeDataManagerNumas &GetNumasMoeRuntimeWorkspace(int workspace) {
+    static Q4MoeDataManagerNumas &GetNumasMoeRuntimeWorkspace(int workspace) {
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
         // References remain valid when another stage inserts its own slot.
@@ -2986,7 +2967,7 @@ namespace fastllm {
         auto pointerDevice = [](const Data &data) {
             int device = GetPointerDeviceId(data.cudaData);
             return device >= 0 ? device :
-                (data.dataDeviceIds.empty() ? FastllmCudaGetDevice() :
+                (data.dataDeviceIds.empty() ? Q4CudaGetDevice() :
                  data.dataDeviceIds[0]);
         };
         const int device = pointerDevice(input);
@@ -2994,7 +2975,7 @@ namespace fastllm {
             return false;
         }
 
-        FastllmMoeDataManagerNumas &workspace =
+        Q4MoeDataManagerNumas &workspace =
             GetNumasMoeRuntimeWorkspace(layer % 2);
         auto &pending = workspace.decodeInputPrefetch;
         if (pending.active) {
@@ -3004,7 +2985,7 @@ namespace fastllm {
             workspace.SynchronizeDecodeInputPrefetch();
         }
 
-        FastllmCudaSetDevice(device);
+        Q4CudaSetDevice(device);
         const size_t inputBytes = input.GetBytes();
         const size_t indexBytes = index.GetBytes();
         const size_t scoreBytes = score.GetBytes();
@@ -3013,23 +2994,23 @@ namespace fastllm {
         void *inputCopyStream = workspace.EnsureInputCopyStream(device);
         void *routeCopyStream = workspace.EnsureRouteCopyStream(device);
         void *sourceReadyEvent = workspace.EnsureInputSourceEvent(device);
-        FastllmCudaEventRecordCurrentThread(sourceReadyEvent);
-        FastllmCudaStreamWaitEvent(inputCopyStream, sourceReadyEvent);
-        FastllmCudaStreamWaitEvent(routeCopyStream, sourceReadyEvent);
+        Q4CudaEventRecordCurrentThread(sourceReadyEvent);
+        Q4CudaStreamWaitEvent(inputCopyStream, sourceReadyEvent);
+        Q4CudaStreamWaitEvent(routeCopyStream, sourceReadyEvent);
 
         uint8_t *inputHost = staging;
         uint8_t *indexHost = inputHost + inputBytes;
         uint8_t *scoreHost = indexHost + indexBytes;
         bool copied =
-            FastllmCudaCopyFromDeviceToPinnedHostAsync(
+            Q4CudaCopyFromDeviceToPinnedHostAsync(
                 inputHost, input.cudaData, inputBytes, inputCopyStream) &&
-            FastllmCudaCopyFromDeviceToPinnedHostAsync(
+            Q4CudaCopyFromDeviceToPinnedHostAsync(
                 indexHost, index.cudaData, indexBytes, routeCopyStream) &&
-            FastllmCudaCopyFromDeviceToPinnedHostAsync(
+            Q4CudaCopyFromDeviceToPinnedHostAsync(
                 scoreHost, score.cudaData, scoreBytes, routeCopyStream);
         if (!copied) {
-            FastllmCudaStreamSynchronize(routeCopyStream);
-            FastllmCudaStreamSynchronize(inputCopyStream);
+            Q4CudaStreamSynchronize(routeCopyStream);
+            Q4CudaStreamSynchronize(inputCopyStream);
             return false;
         }
 
@@ -3087,7 +3068,7 @@ namespace fastllm {
             ~NumasMoeWeightArena() {
                 for (size_t node = 0; node < nodes.size(); ++node) {
                     if (nodes[node] == nullptr) continue;
-                    if (pinned[node]) FastllmCudaHostUnregister(nodes[node]);
+                    if (pinned[node]) Q4CudaHostUnregister(nodes[node]);
                     // allocate_aligned_numa reserves 63 extra bytes for alignment.
                     if (!mappingBytes) free_aligned_numa(nodes[node], bytes + 63);
                 }
@@ -3185,7 +3166,7 @@ namespace fastllm {
                 return true;
             }
             ~ScopedMoeThreadPolicy() {
-                if (!restore()) perror("FastLLM: cannot restore MoE loader thread memory policy");
+                if (!restore()) perror("fastq4: cannot restore MoE loader thread memory policy");
             }
         };
 
@@ -3236,7 +3217,7 @@ namespace fastllm {
                     return false;
             }
             if (pin) {
-                arena->pinned[0] = FastllmCudaHostRegister(arena->nodes[0], bytes);
+                arena->pinned[0] = Q4CudaHostRegister(arena->nodes[0], bytes);
                 if (!arena->pinned[0] && count > 1) {
                     // Retry in place. A registration limit must not multiply mappings
                     // or force another copy of an already placed expert matrix.
@@ -3244,12 +3225,12 @@ namespace fastllm {
                     arena->nodes = shards;
                     arena->mappingBytes = bytes;
                     for (int i = 0; i < count; ++i) {
-                        if (FastllmCudaHostRegister(shards[i], shardBytes)) {
+                        if (Q4CudaHostRegister(shards[i], shardBytes)) {
                             arena->pinned[i] = true;
                             continue;
                         }
                         for (int j = 0; j < i; ++j) {
-                            FastllmCudaHostUnregister(shards[j]);
+                            Q4CudaHostUnregister(shards[j]);
                             arena->pinned[j] = false;
                         }
                         break;
@@ -3258,7 +3239,7 @@ namespace fastllm {
             }
             auto &owners = GetNumasMoeWeightArenaOwners();
             std::lock_guard<std::mutex> lock(owners.mutex);
-            AssertInFastLLM(owners.weights.emplace(&weight, arena).second,
+            Q4Check(owners.weights.emplace(&weight, arena).second,
                             "Host MoE matrix already owns registered storage.");
             weight.numasData.swap(shards);
             weight.isPinned = arena->pinned.back();
@@ -3266,7 +3247,7 @@ namespace fastllm {
         }
     }
 
-    static void RegisterNumasImpl(fastllm::Data *data,
+    static void RegisterNumasImpl(q4core::Data *data,
                                   const std::string &weightType,
                                   bool allowPinned) {
         auto *numaConfig = GetNumaConfig();
@@ -3279,7 +3260,7 @@ namespace fastllm {
 
             int k = data->dims[0], m = data->dims[1];
             if (k % numaConfig->numaCnt != 0) {
-                ErrorInFastLLM("Linear weight's size %% numaCnt != 0.");
+                Q4Error("Linear weight's size %% numaCnt != 0.");
             }
             int kPerNuma = k / numaConfig->numaCnt;
 
@@ -3291,9 +3272,9 @@ namespace fastllm {
             std::vector<void *> registrations;
             auto allocFunc = [&](size_t size, int node) -> void* {
                 void *ptr = allocate_aligned_numa(size, node);
-                AssertInFastLLM(ptr != nullptr, "NUMA weight allocation failed.\n");
+                Q4Check(ptr != nullptr, "NUMA weight allocation failed.\n");
                 if (usePinned) {
-                    if (FastllmCudaHostRegister(ptr, size)) registrations.push_back(ptr);
+                    if (Q4CudaHostRegister(ptr, size)) registrations.push_back(ptr);
                     else allPinned = false;
                 }
                 return ptr;
@@ -3367,7 +3348,7 @@ namespace fastllm {
                     } else if (data->blockM == m) {
                         data->dataType = DataType::FP8_E4M3_PERCHANNEL;
                     } else {
-                        ErrorInFastLLM("RegisterNumas can't support fp8 with blockM = " + std::to_string(data->blockM));    
+                        Q4Error("RegisterNumas can't support fp8 with blockM = " + std::to_string(data->blockM));
                     }
 
                     PackHostFp8Matrix(*data, fp8Packed);
@@ -3385,7 +3366,7 @@ namespace fastllm {
                     uint8_t *scaleBytes = GetNVFP4ScaleData(*data);
                     const int sourceBlockK = data->blockK;
                     const int sourceBlockM = data->blockM;
-                    AssertInFastLLM(
+                    Q4Check(
                         sourceBlockK > 0 && sourceBlockM == 16 &&
                         scaleBytes != nullptr && !data->scales.empty(),
                         "RegisterNumas received invalid compact E4M3 NVFP4 metadata.\n");
@@ -3403,11 +3384,11 @@ namespace fastllm {
                     data->blockM = 16;
                 } else if (data->dataType == DataType::NVFP4) {
                     if (data->blockM < 16 || (data->blockM % 16 != 0 && data->blockM != m)) {
-                        ErrorInFastLLM("RegisterNumas can't support nvfp4 with blockM = " + std::to_string(data->blockM));
+                        Q4Error("RegisterNumas can't support nvfp4 with blockM = " + std::to_string(data->blockM));
                     }
                     float *scaleFloats = data->scales.empty() ? nullptr : data->scales.data();
                     uint8_t *scaleBytes = GetNVFP4ScaleData(*data);
-                    AssertInFastLLM(scaleFloats != nullptr || scaleBytes != nullptr,
+                    Q4Check(scaleFloats != nullptr || scaleBytes != nullptr,
                                     "RegisterNumas can't find nvfp4 scale data.");
                     if (scaleBytes != nullptr) {
                         const bool useBlock32 = data->blockM == 32 &&
@@ -3420,14 +3401,14 @@ namespace fastllm {
                             GetDataBytes(data->dataType, 1, m);
                         writeShards(kPerNuma * packedBytesPerRow, [&](int i, uint8_t *dst) {
                             if (useBlock32) {
-                                Nvfp4ToFastllmNVFP4_BLOCK32_E8M0_Rows(
+                                Nvfp4ToQ4NVFP4_BLOCK32_E8M0_Rows(
                                     k, m, (uint8_t*)data->cpuData,
                                     scaleBytes, data->blockK, data->blockM,
                                     dst, i * kPerNuma,
                                     kPerNuma, isCrossSwiglu,
                                     &data->numasNVFP4AllScalesFuseMagic);
                             } else {
-                                Nvfp4ToFastllmNVFP4_BLOCK16_E8M0_Rows(
+                                Nvfp4ToQ4NVFP4_BLOCK16_E8M0_Rows(
                                     k, m, (uint8_t*)data->cpuData,
                                     scaleBytes, data->blockK, data->blockM,
                                     dst, i * kPerNuma,
@@ -3436,7 +3417,7 @@ namespace fastllm {
                         });
                     } else {
                         std::vector<uint8_t> nvfp4Packed;
-                        Nvfp4ToFastllmNVFP4_BLOCK16(1, k, m, (uint8_t*)data->cpuData, scaleFloats, scaleBytes, data->blockK, data->blockM, nvfp4Packed);
+                        Nvfp4ToQ4NVFP4_BLOCK16(1, k, m, (uint8_t*)data->cpuData, scaleFloats, scaleBytes, data->blockK, data->blockM, nvfp4Packed);
                         data->dataType = DataType::NVFP4_BLOCK_16;
                         size_t packedBytesPerRow = GetDataBytes(DataType::NVFP4_BLOCK_16, 1, m);
                         if (isCrossSwiglu) {
@@ -3450,7 +3431,7 @@ namespace fastllm {
                     }
                 } else if (data->dataType == DataType::INT8) {
                     std::vector <uint8_t> int8Packed;
-                    Int8ToFastllmInt8PerchannelPacked(1, k, m, (uint8_t*)data->cpuData, data->zeros.data(), data->scales.data(), int8Packed);
+                    Int8ToQ4Int8PerchannelPacked(1, k, m, (uint8_t*)data->cpuData, data->zeros.data(), data->scales.data(), int8Packed);
                     data->dataType = DataType::INT8_PERCHANNEL;
 
                     size_t bytesPerRow = GetDataBytes(data->dataType, 1, m);
@@ -3464,7 +3445,7 @@ namespace fastllm {
                     });
                 } else if (data->dataType == DataType::INT4_NOZERO) {
                     std::vector <uint8_t> int4Packed;
-                    Int4ToFastllmInt4PerchannelPacked(1, k, m, (uint8_t*)data->cpuData, data->mins.data(), data->scales.data(), int4Packed);
+                    Int4ToQ4Int4PerchannelPacked(1, k, m, (uint8_t*)data->cpuData, data->mins.data(), data->scales.data(), int4Packed);
                     data->dataType = DataType::INT4_PERCHANNEL;
 
                     size_t bytesPerRow = GetDataBytes(data->dataType, 1, m);
@@ -3478,24 +3459,24 @@ namespace fastllm {
                     });
                 } else if (data->dataType == DataType::INT4_GROUP) {
                     if (m % data->groupCnt > 0) {
-                        ErrorInFastLLM("RegisterNumas can't support data type int4g when m % groupCnt > 0.");
+                        Q4Error("RegisterNumas can't support data type int4g when m % groupCnt > 0.");
                     }
 
                     std::vector <uint8_t> int4Packed;
                     if (data->groupCnt == 128) {
                         int groups = m / data->groupCnt;
-                        Int4ToFastllmInt4PerchannelPacked(
+                        Int4ToQ4Int4PerchannelPacked(
                             1, k * groups, data->groupCnt, (uint8_t*)data->cpuData,
                             data->mins.data(), data->scales.data(), int4Packed);
                         data->dataType = DataType::INT4_GROUP128;
                     } else if (data->groupCnt == 32) {
-                        Int4ToFastllmInt4Group32Compact(
+                        Int4ToQ4Int4Group32Compact(
                             k, m, (const uint8_t*)data->cpuData,
                             data->mins.data(),
                             data->scales.data(), int4Packed);
                         data->dataType = DataType::INT4_GROUP32;
                     } else {
-                        ErrorInFastLLM("RegisterNumas can't support data type " + GetDataTypeName(data->dataType));
+                        Q4Error("RegisterNumas can't support data type " + GetDataTypeName(data->dataType));
                     }
 
                     size_t bytesPerRow = GetDataBytes(data->dataType, 1, m);
@@ -3508,13 +3489,13 @@ namespace fastllm {
                         memcpy(dst, int4Packed.data() + (size_t)i * kPerNuma * bytesPerRow, kPerNuma * bytesPerRow);
                     });
                 } else {
-                    ErrorInFastLLM("RegisterNumas can't support data type " + GetDataTypeName(data->dataType));
+                    Q4Error("RegisterNumas can't support data type " + GetDataTypeName(data->dataType));
                 }
             }
             data->expansionBytes = data->GetBytes();
             // A failed registration is ordinary RAM, not a mapped source.
             // Release partial pins so small graph/transfer buffers keep room.
-            if (!allPinned) for (void *ptr : registrations) FastllmCudaHostUnregister(ptr);
+            if (!allPinned) for (void *ptr : registrations) Q4CudaHostUnregister(ptr);
             data->isPinned = allPinned;
         }
 
@@ -3529,9 +3510,9 @@ namespace fastllm {
         data->cpuData = nullptr;
     }
 
-    void RegisterNumas(fastllm::Data *data, std::string weightType) {
+    void RegisterNumas(q4core::Data *data, std::string weightType) {
         if (data->dataType == EXL3) {
-            AssertInFastLLM(weightType == "linear" || weightType == "linearColumn" || weightType == "linearSwiglu",
+            Q4Check(weightType == "linear" || weightType == "linearColumn" || weightType == "linearSwiglu",
                 "EXL3 NUMA registration requires a linear projection.");
             RegisterNumasMoeWeightBatch({{data, weightType}});
             return;
@@ -3634,7 +3615,7 @@ namespace fastllm {
             void Run() override {
                 const Data &w = *entry.weight;
                 bool safe = true;
-                Nvfp4ToFastllmNVFP4_BLOCK32_E8M0_Rows(w.dims[0], w.dims[1], w.cpuData,
+                Nvfp4ToQ4NVFP4_BLOCK32_E8M0_Rows(w.dims[0], w.dims[1], w.cpuData,
                     entry.block32Scales, w.blockK, w.blockM, dst, firstRow, rows, entry.interleave, &safe);
                 scalesSafe = safe;
             }
@@ -3735,7 +3716,7 @@ namespace fastllm {
                 }
             }
             auto arena = AllocateMoeBatchArena(arenaBytes, config->numaCnt);
-            AssertInFastLLM(arena != nullptr, "NUMA MoE weight arena allocation failed.\n");
+            Q4Check(arena != nullptr, "NUMA MoE weight arena allocation failed.\n");
             // Copy and retire sources in smaller waves. An entire arena still
             // gets one CUDA registration, but no longer needs to coexist with
             // all of its source pages. This leaves headroom for unreleased edge
@@ -3811,7 +3792,7 @@ namespace fastllm {
             // Populate pages before pinning the complete arena, as before.
             if (usePinned) {
                 for (int node = 0; node < config->numaCnt; ++node) {
-                    arena->pinned[node] = FastllmCudaHostRegister(arena->nodes[node], arenaBytes);
+                    arena->pinned[node] = Q4CudaHostRegister(arena->nodes[node], arenaBytes);
                 }
             }
             auto allPinned = [](const std::shared_ptr<NumasMoeWeightArena> &owner) {
@@ -3839,7 +3820,7 @@ namespace fastllm {
                             memcpy(smaller->nodes[node], arena->nodes[node] + offset, bytes);
                         smaller->FinishPlacement();
                         for (int node = 0; node < config->numaCnt; ++node)
-                            smaller->pinned[node] = FastllmCudaHostRegister(smaller->nodes[node], bytes);
+                            smaller->pinned[node] = Q4CudaHostRegister(smaller->nodes[node], bytes);
                     }
                     if (smaller && allPinned(smaller)) {
                         for (size_t i = begin; i < end; ++i) {
@@ -3921,12 +3902,12 @@ namespace fastllm {
                 if (onProgress) onProgress(i + 1);
                 continue;
             }
-            AssertInFastLLM(!weight->isDiskWeight && weight->cpuData != nullptr &&
+            Q4Check(!weight->isDiskWeight && weight->cpuData != nullptr &&
                            weight->dims.size() == 2 && weight->dims[0] % config->numaCnt == 0,
                            "NUMA MoE batch requires resident, evenly shardable weights.\n");
             if (weight->dataType == EXL3) {
                 Exl3StorageBytes(*weight);
-                AssertInFastLLM(weight->dims[0] / weight->blockM % (16 * config->numaCnt) == 0 &&
+                Q4Check(weight->dims[0] / weight->blockM % (16 * config->numaCnt) == 0 &&
                     weight->dims[1] % (16 * config->numaCnt) == 0,
                     "EXL3 NUMA requires complete trellis tiles in each row shard.");
             }
@@ -3950,439 +3931,6 @@ namespace fastllm {
         return MoeEnvConfig::GetInstance().GetPinnedWeight();
     }
 
-    namespace {
-        struct NumasDeepSeekV4WoAPackOp : MultiThreadBaseOp {
-            const uint8_t *input;
-            float *packed;
-            DataType inputType;
-            int tokens, inputStride, groupDim, group;
-            int tokenBegin, tokenEnd;
-
-            NumasDeepSeekV4WoAPackOp(
-                    const uint8_t *input, float *packed,
-                    DataType inputType, int tokens, int inputStride,
-                    int groupDim, int group,
-                    int tokenBegin, int tokenEnd)
-                : input(input), packed(packed), inputType(inputType),
-                  tokens(tokens), inputStride(inputStride),
-                  groupDim(groupDim), group(group),
-                  tokenBegin(tokenBegin), tokenEnd(tokenEnd) {}
-
-            void Run() override {
-                for (int token = tokenBegin; token < tokenEnd; token++) {
-                    size_t sourceOffset =
-                        (size_t)token * inputStride +
-                        (size_t)group * groupDim;
-                    float *destination = packed +
-                        ((size_t)group * tokens + token) * groupDim;
-                    if (inputType == DataType::FLOAT32) {
-                        memcpy(
-                            destination,
-                            (const float*)input + sourceOffset,
-                            (size_t)groupDim * sizeof(float));
-                    } else if (inputType == DataType::BFLOAT16) {
-                        const uint16_t *source =
-                            (const uint16_t*)input + sourceOffset;
-                        for (int d = 0; d < groupDim; d++) {
-                            destination[d] =
-                                BFloat16BitsToFloat32(source[d]);
-                        }
-                    } else {
-                        const uint16_t *source =
-                            (const uint16_t*)input + sourceOffset;
-                        for (int d = 0; d < groupDim; d++) {
-                            destination[d] = half_to_float(source[d]);
-                        }
-                    }
-                }
-            }
-        };
-
-        struct NumasDeepSeekV4WoAGemmOp : MultiThreadBaseOp {
-            uint8_t *input;
-            DataType inputType;
-            uint16_t *weight;
-            float *output;
-            int tokens, groupDim, oRank, rowBegin, rowEnd;
-
-            NumasDeepSeekV4WoAGemmOp(
-                    uint8_t *input, DataType inputType,
-                    uint16_t *weight, float *output,
-                    int tokens, int groupDim, int oRank,
-                    int rowBegin, int rowEnd)
-                : input(input), inputType(inputType), weight(weight),
-                  output(output), tokens(tokens), groupDim(groupDim),
-                  oRank(oRank), rowBegin(rowBegin), rowEnd(rowEnd) {}
-
-            void Run() override {
-                if (inputType == DataType::BFLOAT16) {
-                    AssertInFastLLM(
-                        LinearBFloat16Float16Decode_AVX512F_Kernel(
-                            (uint16_t*)input, weight, nullptr, output,
-                            tokens, groupDim, oRank, rowBegin, rowEnd),
-                        "NUMA DeepSeekV4WoA BF16 decode kernel is unavailable.\n");
-                } else {
-                    MultiThreadLinearFloat32Float16Op(
-                        (float*)input, weight, nullptr, output,
-                        tokens, groupDim, oRank,
-                        rowBegin, rowEnd).Run();
-                }
-            }
-        };
-
-        struct NumasDeepSeekV4WoAOutputOp : MultiThreadBaseOp {
-            const float *groupOutput;
-            uint16_t *output;
-            int tokens, groups, oRank, group;
-            int tokenBegin, tokenEnd;
-
-            NumasDeepSeekV4WoAOutputOp(
-                    const float *groupOutput, uint16_t *output,
-                    int tokens, int groups, int oRank, int group,
-                    int tokenBegin, int tokenEnd)
-                : groupOutput(groupOutput), output(output),
-                  tokens(tokens), groups(groups), oRank(oRank),
-                  group(group), tokenBegin(tokenBegin),
-                  tokenEnd(tokenEnd) {}
-
-            void Run() override {
-                for (int token = tokenBegin; token < tokenEnd; token++) {
-                    const float *source = groupOutput +
-                        ((size_t)group * tokens + token) * oRank;
-                    uint16_t *destination = output +
-                        ((size_t)token * groups + group) * oRank;
-                    for (int row = 0; row < oRank; row++) {
-                        destination[row] =
-                            Float32ToBFloat16RNEBits(source[row]);
-                    }
-                }
-            }
-        };
-
-        struct NumasDeepSeekV4WoAWorkspace {
-            std::unique_ptr<float[]> groupInput;
-            size_t groupInputCapacity = 0;
-            std::unique_ptr<float[]> groupOutput;
-            size_t groupOutputCapacity = 0;
-            std::vector<std::vector<NumasDeepSeekV4WoAPackOp>> pack;
-            std::vector<std::vector<NumasDeepSeekV4WoAGemmOp>> gemm;
-            std::vector<std::vector<NumasDeepSeekV4WoAOutputOp>> finalize;
-            std::vector<std::vector<MultiThreadBaseOp*>> taskPointers;
-
-            float *EnsureGroupInput(size_t count) {
-                if (groupInputCapacity < count) {
-                    groupInput.reset(new float[count]);
-                    groupInputCapacity = count;
-                }
-                return groupInput.get();
-            }
-
-            float *EnsureGroupOutput(size_t count) {
-                if (groupOutputCapacity < count) {
-                    groupOutput.reset(new float[count]);
-                    groupOutputCapacity = count;
-                }
-                return groupOutput.get();
-            }
-        };
-
-        template <typename Task>
-        void BuildNumasDeepSeekV4WoATaskPointers(
-                std::vector<std::vector<Task>> &storage,
-                std::vector<std::vector<MultiThreadBaseOp*>> &pointers) {
-            pointers.resize(storage.size());
-            for (size_t node = 0; node < storage.size(); node++) {
-                pointers[node].clear();
-                pointers[node].reserve(storage[node].size());
-                for (Task &task : storage[node]) {
-                    pointers[node].push_back(&task);
-                }
-            }
-        }
-
-        bool IsNumasDeepSeekV4WoAWeightRegistered(
-                const Data &weight, const NumaConfig *numaConfig) {
-            if ((int)weight.numasData.size() != numaConfig->numaCnt) {
-                return false;
-            }
-            for (const uint8_t *shard : weight.numasData) {
-                if (shard == nullptr) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        void EnsureNumasDeepSeekV4WoAWeightRegistered(
-                Data &weight, int groups, int oRank, int groupDim,
-                NumaConfig *numaConfig) {
-            if (IsNumasDeepSeekV4WoAWeightRegistered(
-                    weight, numaConfig)) {
-                return;
-            }
-            static std::mutex registrationMutex;
-            std::lock_guard<std::mutex> guard(registrationMutex);
-            if (IsNumasDeepSeekV4WoAWeightRegistered(
-                    weight, numaConfig)) {
-                return;
-            }
-            AssertInFastLLM(
-                weight.cpuData != nullptr && !weight.isDiskWeight &&
-                    weight.dataType == DataType::FLOAT16,
-                "NUMA DeepSeekV4WoA requires a resident FP16 weight before "
-                "its first invocation.\n");
-            const int groupsPerNode = groups / numaConfig->numaCnt;
-            const size_t elementsPerGroup =
-                (size_t)oRank * groupDim;
-            const size_t shardBytes =
-                (size_t)groupsPerNode * elementsPerGroup *
-                sizeof(uint16_t);
-            weight.numasData.resize(numaConfig->numaCnt);
-            for (int node = 0; node < numaConfig->numaCnt; node++) {
-                weight.numasData[node] = (uint8_t*)allocate_aligned_numa(
-                    shardBytes, node);
-                memcpy(
-                    weight.numasData[node],
-                    (const uint16_t*)weight.cpuData +
-                        (size_t)node * groupsPerNode * elementsPerGroup,
-                    shardBytes);
-            }
-            delete[] weight.cpuData;
-            weight.cpuData = nullptr;
-            weight.isPinned = false;
-        }
-
-        bool CanUseNumasDeepSeekV4WoA(
-                const Data &input, const Data &weight,
-                int groups, int oRank, const NumaConfig *numaConfig) {
-            if (input.dataDevice != DataDevice::CPU ||
-                input.cpuData == nullptr || input.dims.size() != 4 ||
-                (input.dataType != DataType::FLOAT32 &&
-                 input.dataType != DataType::FLOAT16 &&
-                 input.dataType != DataType::BFLOAT16) ||
-                weight.dataType != DataType::FLOAT16 ||
-                groups <= 0 || oRank <= 0 ||
-                groups % numaConfig->numaCnt != 0) {
-                return false;
-            }
-            const int heads = input.dims[2];
-            if (heads <= 0 || heads % groups != 0 ||
-                input.dims[0] <= 0 || input.dims[1] <= 0 ||
-                input.dims[3] <= 0) {
-                return false;
-            }
-            const int groupDim = heads / groups * input.dims[3];
-            return weight.Count(0) ==
-                (uint64_t)groups * oRank * groupDim;
-        }
-    }
-
-    void NumasDeepSeekV4WoAOp::Run(
-            const std::string &opType,
-            const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &weight = *(datas.find("weight")->second);
-        Data &output = *(datas.find("output")->second);
-        const int groups = intParams.find("groups") != intParams.end() ?
-            intParams.find("groups")->second : 1;
-        const int oRank = intParams.find("oRank") != intParams.end() ?
-            intParams.find("oRank")->second : 1;
-        NumaConfig *numaConfig = GetNumaConfig();
-
-        if (!CanUseNumasDeepSeekV4WoA(
-                input, weight, groups, oRank, numaConfig)) {
-            CpuDeepSeekV4WoAOp::Run(
-                opType, datas, floatParams, intParams);
-            return;
-        }
-
-        const bool profile = GetFastllmEnv().printProfile;
-        const auto begin = profile ? std::chrono::steady_clock::now() :
-            std::chrono::steady_clock::time_point();
-        const int bsz = input.dims[0];
-        const int seqlen = input.dims[1];
-        const int heads = input.dims[2];
-        const int headDim = input.dims[3];
-        const int tokens = bsz * seqlen;
-        const int inputStride = heads * headDim;
-        const int groupDim = heads / groups * headDim;
-        const int groupsPerNode = groups / numaConfig->numaCnt;
-        const bool directBFloat16Decode =
-            tokens == 1 && input.dataType == DataType::BFLOAT16 &&
-            GetCPUInstructInfo()->hasAVX512F;
-
-        EnsureNumasDeepSeekV4WoAWeightRegistered(
-            weight, groups, oRank, groupDim, numaConfig);
-        const auto registrationEnd = profile ?
-            std::chrono::steady_clock::now() :
-            std::chrono::steady_clock::time_point();
-
-        static thread_local NumasDeepSeekV4WoAWorkspace workspace;
-        float *groupInput = directBFloat16Decode ? nullptr :
-            workspace.EnsureGroupInput(
-                (size_t)groups * tokens * groupDim);
-        float *groupOutput = workspace.EnsureGroupOutput(
-            (size_t)groups * tokens * oRank);
-        if (!directBFloat16Decode) {
-            workspace.pack.clear();
-            workspace.pack.resize(numaConfig->numaCnt);
-
-            if (tokens == 1) {
-                for (int group = 0; group < groups; group++) {
-                    NumasDeepSeekV4WoAPackOp(
-                        input.cpuData, groupInput, input.dataType,
-                        tokens, inputStride, groupDim, group, 0, 1).Run();
-                }
-            } else {
-                for (int node = 0; node < numaConfig->numaCnt; node++) {
-                    int workers = std::max(
-                        1, (int)numaConfig->numaToCpuDict[node].size());
-                    int chunksPerGroup = std::max(
-                        1, (workers + groupsPerNode - 1) / groupsPerNode);
-                    auto &tasks = workspace.pack[node];
-                    tasks.reserve((size_t)groupsPerNode * chunksPerGroup);
-                    for (int localGroup = 0;
-                         localGroup < groupsPerNode; localGroup++) {
-                        int group = node * groupsPerNode + localGroup;
-                        for (int chunk = 0; chunk < chunksPerGroup; chunk++) {
-                            int tokenBegin = (int)(
-                                (int64_t)tokens * chunk / chunksPerGroup);
-                            int tokenEnd = (int)(
-                                (int64_t)tokens * (chunk + 1) /
-                                chunksPerGroup);
-                            if (tokenBegin < tokenEnd) {
-                                tasks.emplace_back(
-                                    input.cpuData, groupInput,
-                                    input.dataType, tokens, inputStride,
-                                    groupDim, group, tokenBegin, tokenEnd);
-                            }
-                        }
-                    }
-                }
-                BuildNumasDeepSeekV4WoATaskPointers(
-                    workspace.pack, workspace.taskPointers);
-                ScheduleDeepSeekV4NumasMoeTasks(
-                    workspace.taskPointers, false);
-            }
-        }
-        const auto prepareEnd = profile ?
-            std::chrono::steady_clock::now() :
-            std::chrono::steady_clock::time_point();
-
-        workspace.gemm.clear();
-        workspace.gemm.resize(numaConfig->numaCnt);
-        constexpr int rowsPerTask = 64;
-        const size_t elementsPerGroup = (size_t)oRank * groupDim;
-        for (int node = 0; node < numaConfig->numaCnt; node++) {
-            auto &tasks = workspace.gemm[node];
-            tasks.reserve(
-                (size_t)groupsPerNode *
-                ((oRank + rowsPerTask - 1) / rowsPerTask));
-            uint16_t *nodeWeight =
-                (uint16_t*)weight.numasData[node];
-            for (int localGroup = 0;
-                 localGroup < groupsPerNode; localGroup++) {
-                int group = node * groupsPerNode + localGroup;
-                uint8_t *gemmInput = directBFloat16Decode ?
-                    input.cpuData +
-                        (size_t)group * groupDim * sizeof(uint16_t) :
-                    (uint8_t*)(groupInput +
-                        (size_t)group * tokens * groupDim);
-                DataType gemmInputType = directBFloat16Decode ?
-                    DataType::BFLOAT16 : DataType::FLOAT32;
-                for (int row = 0; row < oRank; row += rowsPerTask) {
-                    tasks.emplace_back(
-                        gemmInput, gemmInputType,
-                        nodeWeight +
-                            (size_t)localGroup * elementsPerGroup,
-                        groupOutput + (size_t)group * tokens * oRank,
-                        tokens, groupDim, oRank, row,
-                        std::min(row + rowsPerTask, oRank));
-                }
-            }
-        }
-        BuildNumasDeepSeekV4WoATaskPointers(
-            workspace.gemm, workspace.taskPointers);
-        ScheduleDeepSeekV4NumasMoeTasks(
-            workspace.taskPointers, false);
-        const auto gemmEnd = profile ?
-            std::chrono::steady_clock::now() :
-            std::chrono::steady_clock::time_point();
-
-        output.dataType = DataType::BFLOAT16;
-        output.Resize({bsz, seqlen, groups * oRank});
-        output.Allocate(false);
-        workspace.finalize.clear();
-        workspace.finalize.resize(numaConfig->numaCnt);
-        if (tokens == 1) {
-            for (int group = 0; group < groups; group++) {
-                NumasDeepSeekV4WoAOutputOp(
-                    groupOutput, (uint16_t*)output.cpuData,
-                    tokens, groups, oRank, group, 0, 1).Run();
-            }
-        } else {
-            for (int node = 0; node < numaConfig->numaCnt; node++) {
-                int workers = std::max(
-                    1, (int)numaConfig->numaToCpuDict[node].size());
-                int chunksPerGroup = std::max(
-                    1, (workers + groupsPerNode - 1) / groupsPerNode);
-                auto &tasks = workspace.finalize[node];
-                tasks.reserve((size_t)groupsPerNode * chunksPerGroup);
-                for (int localGroup = 0;
-                     localGroup < groupsPerNode; localGroup++) {
-                    int group = node * groupsPerNode + localGroup;
-                    for (int chunk = 0; chunk < chunksPerGroup; chunk++) {
-                        int tokenBegin = (int)(
-                            (int64_t)tokens * chunk / chunksPerGroup);
-                        int tokenEnd = (int)(
-                            (int64_t)tokens * (chunk + 1) /
-                            chunksPerGroup);
-                        if (tokenBegin < tokenEnd) {
-                            tasks.emplace_back(
-                                groupOutput, (uint16_t*)output.cpuData,
-                                tokens, groups, oRank, group,
-                                tokenBegin, tokenEnd);
-                        }
-                    }
-                }
-            }
-            BuildNumasDeepSeekV4WoATaskPointers(
-                workspace.finalize, workspace.taskPointers);
-            ScheduleDeepSeekV4NumasMoeTasks(
-                workspace.taskPointers, false);
-        }
-
-        if (profile) {
-            const auto end = std::chrono::steady_clock::now();
-            const double registrationSeconds =
-                std::chrono::duration<double>(
-                    registrationEnd - begin).count();
-            const double prepareSeconds =
-                std::chrono::duration<double>(
-                    prepareEnd - registrationEnd).count();
-            const double gemmSeconds =
-                std::chrono::duration<double>(
-                    gemmEnd - prepareEnd).count();
-            const double outputSeconds =
-                std::chrono::duration<double>(end - gemmEnd).count();
-            const double flops = 2.0 * (double)tokens * groups *
-                                 oRank * groupDim;
-            printf(
-                "[fastllm-profile-dsv4-woa-numas] tokens=%d groups=%d "
-                "m=%d k=%d register=%.6f prepare=%.6f gemm=%.6f "
-                "output=%.6f compute=%.6f total=%.6f gflops=%.3f\n",
-                tokens, groups, groupDim, oRank,
-                registrationSeconds, prepareSeconds, gemmSeconds,
-                outputSeconds,
-                prepareSeconds + gemmSeconds + outputSeconds,
-                registrationSeconds + prepareSeconds + gemmSeconds +
-                    outputSeconds,
-                flops / gemmSeconds / 1.0e9);
-        }
-    }
-
     static DataType GetNumasLinearActDataType(Data *weight, int batchSize) {
         if (weight && weight->dataType == EXL3) return FLOAT32;
         // Mixed-quant MoE grouping queries the activation type before the
@@ -4403,7 +3951,7 @@ namespace fastllm {
             // mixed UD-IQ2 checkpoints) use the existing tiled BF16 GEMM
             // fallback. GGUF_FORMAT + F32 is not a Q8 activation format and
             // must never be passed to iqk_quantize_row_q8_K.
-            AssertInFastLLM(ggml_type_to_float((ggml_type)weight->ggmlType) != nullptr,
+            Q4Check(ggml_type_to_float((ggml_type)weight->ggmlType) != nullptr,
                 "NUMA GGUF weight has neither a dot kernel nor a dequantizer.");
             return DataType::BFLOAT16;
         }
@@ -4449,7 +3997,7 @@ namespace fastllm {
         if (!weights[2]) return false;
         // The unbound NUMA path repacks and frees CPU payloads on first use.
         // Keep ordinary CPU fallback for tables mounted by the compact cache.
-        if (FastllmCudaMoeCacheBorrowsCompactWeights(weights, count)) return false;
+        if (Q4CudaMoeCacheBorrowsCompactWeights(weights, count)) return false;
         auto bias = datas.find("biass");
         if (bias != datas.end() && bias->second &&
             (!params.count("biass___batch") || params.at("biass___batch") != count)) return false;
@@ -4602,7 +4150,7 @@ namespace fastllm {
         HostMoePlacementScope placement(unbound);
         for (const auto &entry : weights) {
             if (!entry.first) continue;
-            AssertInFastLLM(entry.first->numasData.empty() || entry.first->hostMoeUnbound == unbound,
+            Q4Check(entry.first->numasData.empty() || entry.first->hostMoeUnbound == unbound,
                            "Cannot change registered host expert placement.\n");
             entry.first->hostMoeUnbound = unbound;
         }
@@ -4702,7 +4250,7 @@ namespace fastllm {
         const int count = routes.size();
         // GGUF prepares complete activations after gathering the row shards.
         // Only the fused native-weight writer needs shard-local FP8 blocks.
-        AssertInFastLLM(!scoredBfloat ||
+        Q4Check(!scoredBfloat ||
                         ((activationQuantBlock == 32 || activationQuantBlock == 128) &&
                          (scoredGguf || rotatedFormat || inter % (config->numaCnt * activationQuantBlock) == 0)),
                         "Scored MoE decode requires complete activation blocks in each NUMA shard.\n");
@@ -5261,7 +4809,7 @@ namespace fastllm {
                         n, m, k, localStart, localEnd).Run();
                 } else if (inputType == DataType::BFLOAT16 &&
                            weightType == DataType::FLOAT16) {
-                    AssertInFastLLM(
+                    Q4Check(
                         LinearBFloat16Float16Decode_AVX512F_Kernel(
                             (uint16_t*)inputData,
                             (uint16_t*)weightData, nullptr,
@@ -5269,7 +4817,7 @@ namespace fastllm {
                             n, m, k, localStart, localEnd),
                         "NUMA BF16 x FP16 decode kernel is unavailable.\n");
                 } else {
-                    FastllmGemm(
+                    Q4Gemm(
                         n, m, k,
                         inputData, GetDataBytes(inputType, 1, m),
                         weightData, GetDataBytes(weightType, 1, m),
@@ -5355,7 +4903,7 @@ namespace fastllm {
             if (IsNumasLinearWeightRegistered(&weight)) {
                 return;
             }
-            AssertInFastLLM(
+            Q4Check(
                 weight.cpuData != nullptr && !weight.isDiskWeight,
                 "NUMA Linear requires a resident CPU weight before its first "
                 "invocation.\n");
@@ -5381,9 +4929,9 @@ namespace fastllm {
     }
 
     void NumasLinearOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            Op opType, const q4core::DataDict &datas,
+            const q4core::FloatDict &floatParams,
+            const q4core::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5394,11 +4942,11 @@ namespace fastllm {
             CpuLinearOp::Run(opType, datas, floatParams, intParams);
             return;
         }
-        AssertInFastLLM(
+        Q4Check(
             bias.dataType == DataType::FLOAT32,
             "Linear's bias' type should be float32.\n");
 
-        const bool profile = GetFastllmEnv().printProfile;
+        const bool profile = GetBackendOptions().printProfile;
         const auto begin = profile ? std::chrono::steady_clock::now() :
             std::chrono::steady_clock::time_point();
         EnsureNumasLinearWeightRegistered(weight);
@@ -5501,7 +5049,7 @@ namespace fastllm {
                 std::chrono::duration<double>(end - gemmEnd).count();
             double flops = 2.0 * (double)n * m * k;
             printf(
-                "[fastllm-profile-numas-linear] n=%d m=%d k=%d "
+                "[fastq4-profile-numas-linear] n=%d m=%d k=%d "
                 "input=%s weight=%s register=%.6f prepare=%.6f "
                 "gemm=%.6f finalize=%.6f compute=%.6f total=%.6f "
                 "gflops=%.3f\n",
@@ -5535,7 +5083,7 @@ namespace fastllm {
                 GetCPUInstructInfo()->hasAVX512VNNI) {
                 static std::once_flag compactWarningOnce;
                 std::call_once(compactWarningOnce, []() {
-                    printf("[Fastllm] NUMA GPU prefill keeps compact int4_group32 experts on NUMA: AVX512-VNNI is faster than sparse PCIe weight streaming.\n");
+                    printf("[fastq4] NUMA GPU prefill keeps compact int4_group32 experts on NUMA: AVX512-VNNI is faster than sparse PCIe weight streaming.\n");
                 });
                 return false;
             }
@@ -5548,12 +5096,12 @@ namespace fastllm {
                     !(GetEnableAMX() && GetCPUInstructInfo()->hasAMX)) {
                     if (auto repack = get_repack_info(type)) type = repack->new_type;
                 }
-                if (!FastllmCudaGGUFPrefillSupported(inputType, type)) return false;
+                if (!Q4CudaGGUFPrefillSupported(inputType, type)) return false;
             }
             if (!IsCudaLinearDataTypeSupported(inputType, weightType, DataType::FLOAT32)) {
                 static std::once_flag warningOnce;
                 std::call_once(warningOnce, [inputType, weightType]() {
-                    printf("[Fastllm] NUMA GPU prefill disabled: CUDA Linear does not support %s activations with %s MoE weights.\n",
+                    printf("[fastq4] NUMA GPU prefill disabled: CUDA Linear does not support %s activations with %s MoE weights.\n",
                            GetDataTypeName(inputType).c_str(), GetDataTypeName(weightType).c_str());
                 });
                 return false;
@@ -5797,21 +5345,21 @@ namespace fastllm {
                 // MergeMOE.  The short-lived shards are deliberately
                 // unpinned: they are copied into the layer arena immediately.
                 RegisterNumasImpl(weight, "linearColumn", false);
-                AssertInFastLLM(
+                Q4Check(
                     (int)weight->numasData.size() == numaCount,
                     "RegisterNumasLinearWeightBatch produced an incomplete "
                     "temporary shard table.");
                 int rowsPerNode = weight->dims[0] / numaCount;
                 size_t actualShardBytes = (size_t)rowsPerNode *
                     GetDataBytes(weight->GetDataType(), 1, weight->dims[1]);
-                AssertInFastLLM(
+                Q4Check(
                     actualShardBytes == shardBytes,
                     "RegisterNumasLinearWeightBatch predicted an invalid "
                     "packed row size.");
                 for (int node = 0; node < numaCount; node++) {
                     uint8_t *temporary = weight->numasData[node];
                     uint8_t *destination = (*arenas)[node] + offset;
-                    AssertInFastLLM(
+                    Q4Check(
                         temporary != nullptr,
                         "RegisterNumasLinearWeightBatch produced a missing "
                         "temporary NUMA shard.");
@@ -5836,12 +5384,12 @@ namespace fastllm {
                 !seen.insert(weight).second) {
                 continue;
             }
-            AssertInFastLLM(
+            Q4Check(
                 !weight->isDiskWeight && weight->cpuData != nullptr &&
                 IsNumasLinearWeightSupported(weight),
                 "RegisterNumasLinearWeightBatch received an unsupported "
                 "or non-resident linear weight.");
-            AssertInFastLLM(
+            Q4Check(
                 weight->dims[0] % numaConfig->numaCnt == 0,
                 "RegisterNumasLinearWeightBatch requires rows divisible by "
                 "the NUMA node count.");
@@ -5897,7 +5445,7 @@ namespace fastllm {
             for (int node = 0; node < numaConfig->numaCnt; node++) {
                 arenas[node] = (uint8_t*)allocate_aligned_numa(
                     arenaBytes, node);
-                AssertInFastLLM(
+                Q4Check(
                     arenas[node] != nullptr,
                     "RegisterNumasLinearWeightBatch failed to allocate a "
                     "GGUF NUMA weight arena.");
@@ -5953,7 +5501,7 @@ namespace fastllm {
             for (int node = 0; node < numaConfig->numaCnt; node++) {
                 arenas[node] = (uint8_t*)allocate_aligned_numa(
                     arenaBytes, node);
-                AssertInFastLLM(
+                Q4Check(
                     arenas[node] != nullptr,
                     "RegisterNumasLinearWeightBatch failed to allocate a "
                     "generic NUMA weight arena.");
@@ -5979,1363 +5527,6 @@ namespace fastllm {
 #endif
     }
 
-    namespace {
-        bool IsKimiK3NumaWeight(const Data *weight) {
-            return IsNumasLinearWeightRegistered(weight);
-        }
-
-        struct KimiK3NumaFormatGroup {
-            DataType inputType = DataType::FLOAT32;
-            std::vector<int> experts;
-            int lines = 0;
-        };
-
-        bool IsDirectBFloat16Q8KType(DataType dataType) {
-#ifdef __AVX2__
-            return IsQ8KActivationType(dataType);
-#else
-            return false;
-#endif
-        }
-
-        inline float KimiK3MulAddPreserveOrder(
-                float left, float right, float sum) {
-            float product = left * right;
-#if (defined(__GNUC__) || defined(__clang__)) && \
-    (defined(__x86_64__) || defined(__i386__))
-            __asm__ __volatile__("" : "+x"(product));
-#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
-            __asm__ __volatile__("" : "+w"(product));
-#elif defined(__GNUC__) || defined(__clang__)
-            __asm__ __volatile__("" : "+m"(product));
-#endif
-            return sum + product;
-        }
-
-        struct MultiThreadKimiK3NumaActivationOp : MultiThreadBaseOp {
-            const float *gate;
-            const float *up;
-            uint16_t *activated;
-            size_t start;
-            size_t end;
-            float beta;
-            float linearBeta;
-
-            MultiThreadKimiK3NumaActivationOp(
-                    const float *gate, const float *up,
-                    uint16_t *activated,
-                    size_t start, size_t end, float beta, float linearBeta)
-                : gate(gate), up(up), activated(activated),
-                  start(start), end(end), beta(beta),
-                  linearBeta(linearBeta) {}
-
-            void Run() override {
-                for (size_t i = start; i < end; i++) {
-                    float gateValue = RoundFloat32ToBFloat16RNE(gate[i]);
-                    float upValue = RoundFloat32ToBFloat16RNE(up[i]);
-                    float sigmoid =
-                        1.0f / (1.0f + std::exp(-gateValue));
-                    float situ = beta * std::tanh(gateValue / beta) *
-                                 sigmoid;
-                    float boundedUp = linearBeta > 0.0f ?
-                        linearBeta * std::tanh(upValue / linearBeta) :
-                        upValue;
-                    uint16_t bits = Float32ToBFloat16RNEBits(
-                        situ * boundedUp);
-                    activated[i] = bits;
-                }
-            }
-        };
-
-#ifdef __AVX2__
-        inline __m256 RoundKimiK3Float32ToBFloat16Avx2(__m256 value) {
-            __m256i bits = _mm256_castps_si256(value);
-            const __m256i one = _mm256_set1_epi32(1);
-            const __m256i bias = _mm256_add_epi32(
-                _mm256_set1_epi32(0x7fff),
-                _mm256_and_si256(_mm256_srli_epi32(bits, 16), one));
-            bits = _mm256_add_epi32(bits, bias);
-            bits = _mm256_slli_epi32(
-                _mm256_srli_epi32(bits, 16), 16);
-            return _mm256_castsi256_ps(bits);
-        }
-
-        inline void StoreKimiK3Float32AsBFloat16Avx2(
-                uint16_t *destination, __m256 value) {
-            __m256i bits = _mm256_castps_si256(value);
-            const __m256i one = _mm256_set1_epi32(1);
-            const __m256i bias = _mm256_add_epi32(
-                _mm256_set1_epi32(0x7fff),
-                _mm256_and_si256(_mm256_srli_epi32(bits, 16), one));
-            bits = _mm256_srli_epi32(
-                _mm256_add_epi32(bits, bias), 16);
-            const __m128i packed = _mm_packus_epi32(
-                _mm256_castsi256_si128(bits),
-                _mm256_extracti128_si256(bits, 1));
-            _mm_storeu_si128((__m128i*)destination, packed);
-        }
-
-        inline __m256 KimiK3MulAddPreserveOrderAvx2(
-                __m256 left, __m256 right, __m256 sum) {
-            __m256 product = _mm256_mul_ps(left, right);
-#if defined(__GNUC__) || defined(__clang__)
-            // The reference path rounds the multiplication to FLOAT32
-            // before the addition.  A compiler is otherwise allowed to
-            // contract these intrinsics into FMA and change the final BF16
-            // bit by one ULP in cancellation-heavy rows.
-            __asm__ __volatile__("" : "+x"(product));
-#endif
-            return _mm256_add_ps(sum, product);
-        }
-#endif
-
-        struct MultiThreadKimiK3NumaFusedReduceOp : MultiThreadBaseOp {
-            const float *downOutput;
-            const int *routedLineOffsets;
-            const float *score;
-            uint16_t *output;
-            int token;
-            int topk;
-            int outputDimension;
-            int startChannel;
-            int endChannel;
-
-            MultiThreadKimiK3NumaFusedReduceOp(
-                    const float *downOutput,
-                    const int *routedLineOffsets,
-                    const float *score, uint16_t *output,
-                    int token, int topk, int outputDimension,
-                    int startChannel, int endChannel)
-                : downOutput(downOutput),
-                  routedLineOffsets(routedLineOffsets), score(score),
-                  output(output), token(token), topk(topk),
-                  outputDimension(outputDimension),
-                  startChannel(startChannel), endChannel(endChannel) {}
-
-            void Run() override {
-                const int routeBase = token * topk;
-                uint16_t *destination =
-                    output + (size_t)token * outputDimension;
-                int channel = startChannel;
-#ifdef __AVX2__
-                for (; channel + 7 < endChannel; channel += 8) {
-                    __m256 sum = _mm256_setzero_ps();
-                    for (int slot = 0; slot < topk; slot++) {
-                        const int line =
-                            routedLineOffsets[routeBase + slot];
-                        if (line < 0) {
-                            continue;
-                        }
-                        const float *source = downOutput +
-                            (size_t)line * outputDimension + channel;
-                        const __m256 rounded =
-                            RoundKimiK3Float32ToBFloat16Avx2(
-                                _mm256_loadu_ps(source));
-                        sum = KimiK3MulAddPreserveOrderAvx2(
-                            rounded,
-                            _mm256_set1_ps(score[routeBase + slot]), sum);
-                    }
-                    StoreKimiK3Float32AsBFloat16Avx2(
-                        destination + channel, sum);
-                }
-#endif
-                for (; channel < endChannel; channel++) {
-                    float sum = 0.0f;
-                    for (int slot = 0; slot < topk; slot++) {
-                        const int line =
-                            routedLineOffsets[routeBase + slot];
-                        if (line < 0) {
-                            continue;
-                        }
-                        sum = KimiK3MulAddPreserveOrder(
-                            RoundFloat32ToBFloat16RNE(
-                                downOutput[(size_t)line *
-                                           outputDimension + channel]),
-                            score[routeBase + slot], sum);
-                    }
-                    destination[channel] =
-                        Float32ToBFloat16RNEBits(sum);
-                }
-            }
-        };
-
-        struct KimiK3NumaGemmInvocation {
-            const std::vector<uint8_t*> *convertedInputs = nullptr;
-            const std::vector<int> *routeCounts = nullptr;
-            const std::vector<int> *expertLineOffsets = nullptr;
-            const std::vector<int> *convertedLineOffsets = nullptr;
-            float *firstOutput = nullptr;
-            float *secondOutput = nullptr;
-            size_t inputRowBytes = 0;
-        };
-
-        // Weight pointers, dimensions and output-column ranges never change
-        // after NUMA warmup.  Keep them in a per-expert plan and read the
-        // small invocation context below at execution time.  This avoids
-        // rewriting every GEMM descriptor for every decoded token while
-        // retaining the same FastllmGemm call and scheduling granularity.
-        struct MultiThreadKimiK3NumaCachedGemmOp : MultiThreadBaseOp {
-            KimiK3NumaGemmInvocation *invocation;
-            uint8_t *weightData;
-            DataType inputDataType;
-            DataType weightDataType;
-            int node;
-            int expert;
-            int outputSlot;
-            int m;
-            int k;
-            int st;
-            int end;
-            int globalOutputOffset;
-
-            MultiThreadKimiK3NumaCachedGemmOp(
-                    KimiK3NumaGemmInvocation *invocation,
-                    uint8_t *weightData, DataType inputDataType,
-                    DataType weightDataType, int node, int expert,
-                    int outputSlot, int m, int k, int st, int end,
-                    int globalOutputOffset)
-                : invocation(invocation), weightData(weightData),
-                  inputDataType(inputDataType),
-                  weightDataType(weightDataType), node(node), expert(expert),
-                  outputSlot(outputSlot), m(m), k(k), st(st), end(end),
-                  globalOutputOffset(globalOutputOffset) {}
-
-            void Run() override {
-                AssertInFastLLM(
-                    invocation != nullptr &&
-                    invocation->convertedInputs != nullptr &&
-                    node < (int)invocation->convertedInputs->size(),
-                    "KimiK3 NUMA cached GEMM has no invocation input.");
-                const int rows = (*invocation->routeCounts)[expert];
-                const int inputLine =
-                    (*invocation->convertedLineOffsets)[expert];
-                const int outputLine =
-                    (*invocation->expertLineOffsets)[expert];
-                uint8_t *input =
-                    (*invocation->convertedInputs)[node] +
-                    (size_t)inputLine * invocation->inputRowBytes;
-                float *outputBase = outputSlot == 0 ?
-                    invocation->firstOutput : invocation->secondOutput;
-                AssertInFastLLM(
-                    rows > 0 && inputLine >= 0 && outputLine >= 0 &&
-                    outputBase != nullptr,
-                    "KimiK3 NUMA cached GEMM has an invalid invocation.");
-                uint8_t *output = (uint8_t*)(
-                    outputBase + (size_t)outputLine * k +
-                    globalOutputOffset);
-                FastllmGemm(
-                    rows, m, k,
-                    input, invocation->inputRowBytes,
-                    weightData, GetDataBytes(weightDataType, 1, m),
-                    output, GetDataBytes(DataType::FLOAT32, 1, k),
-                    st, end, inputDataType, weightDataType,
-                    DataType::FLOAT32);
-            }
-        };
-
-        struct KimiK3NumaExpertGemmTaskPlan {
-            Data *firstWeight = nullptr;
-            Data *secondWeight = nullptr;
-            DataType firstWeightType = DataType::FLOAT32;
-            DataType secondWeightType = DataType::FLOAT32;
-            std::vector<uint8_t*> firstWeightData;
-            std::vector<uint8_t*> secondWeightData;
-            std::vector<std::vector<MultiThreadKimiK3NumaCachedGemmOp>>
-                storage;
-        };
-
-        struct KimiK3NumaGemmTaskCache {
-            KimiK3NumaGemmInvocation invocation;
-            std::vector<std::unique_ptr<KimiK3NumaExpertGemmTaskPlan>>
-                expertPlans;
-            std::vector<std::vector<MultiThreadBaseOp*>> pointers;
-        };
-
-        struct MultiThreadKimiK3NumaGatherConvertOp : MultiThreadBaseOp {
-            uint8_t *destination;
-            DataType destinationType;
-            const uint16_t *source;
-            const int *sourceRows;
-            size_t columns;
-            size_t startRow;
-            size_t endRow;
-
-            MultiThreadKimiK3NumaGatherConvertOp(
-                    uint8_t *destination, DataType destinationType,
-                    const uint16_t *source, const int *sourceRows,
-                    size_t columns, size_t startRow, size_t endRow)
-                : destination(destination),
-                  destinationType(destinationType), source(source),
-                  sourceRows(sourceRows), columns(columns),
-                  startRow(startRow), endRow(endRow) {}
-
-            void Run() override {
-                const size_t rowBytes =
-                    GetDataBytes(destinationType, 1, columns);
-                for (size_t row = startRow; row < endRow; row++) {
-                    ConvertFromBFloat16(
-                        destination + row * rowBytes, destinationType,
-                        source + (size_t)sourceRows[row] * columns,
-                        1, columns);
-                }
-            }
-        };
-
-        class KimiK3NumaLocalBufferSet {
-        public:
-            KimiK3NumaLocalBufferSet() = default;
-            KimiK3NumaLocalBufferSet(
-                const KimiK3NumaLocalBufferSet &) = delete;
-            KimiK3NumaLocalBufferSet &operator=(
-                const KimiK3NumaLocalBufferSet &) = delete;
-
-            ~KimiK3NumaLocalBufferSet() {
-                Release();
-            }
-
-            void Ensure(int numaCount, size_t bytes) {
-                if ((int)pointers.size() != numaCount) {
-                    Release();
-                    pointers.assign(numaCount, nullptr);
-                    capacities.assign(numaCount, 0);
-                }
-                for (int node = 0; node < numaCount; node++) {
-                    if (capacities[node] >= bytes) {
-                        continue;
-                    }
-                    if (pointers[node] != nullptr) {
-                        free_aligned_numa(pointers[node], capacities[node]);
-                    }
-                    pointers[node] = (uint8_t*)allocate_aligned_numa(
-                        bytes, node);
-                    AssertInFastLLM(
-                        pointers[node] != nullptr,
-                        "KimiK3 failed to allocate a node-local activation "
-                        "buffer.");
-                    capacities[node] = bytes;
-                }
-            }
-
-            const std::vector<uint8_t*> &Pointers() const {
-                return pointers;
-            }
-
-        private:
-            void Release() {
-                for (size_t node = 0; node < pointers.size(); node++) {
-                    if (pointers[node] != nullptr) {
-                        free_aligned_numa(pointers[node], capacities[node]);
-                    }
-                }
-                pointers.clear();
-                capacities.clear();
-            }
-
-            std::vector<uint8_t*> pointers;
-            std::vector<size_t> capacities;
-        };
-
-        struct KimiK3NumaWorkspace {
-            std::vector<float, alignedAllocator<float, 64>> gateOutput;
-            std::vector<float, alignedAllocator<float, 64>> upOutput;
-            std::vector<float, alignedAllocator<float, 64>> downOutput;
-            std::vector<uint16_t, alignedAllocator<uint16_t, 64>>
-                gatheredInput;
-            std::vector<uint16_t, alignedAllocator<uint16_t, 64>>
-                conversionBfloat16;
-            std::vector<uint16_t, alignedAllocator<uint16_t, 64>> activated;
-            std::vector<uint8_t, alignedAllocator<uint8_t, 64>>
-                convertedInput;
-            KimiK3NumaLocalBufferSet numaConvertedInput;
-            std::vector<uint8_t*> activeConvertedInputs;
-            std::vector<std::vector<std::pair<int, int>>> routes;
-            std::vector<int> activeExperts;
-            std::vector<int> routeCounts;
-            std::vector<int> expertLineOffsets;
-            std::vector<int> convertedLineOffsets;
-            std::vector<int> conversionSourceRows;
-            std::vector<int> expertLineTokens;
-            std::vector<int> routedLineOffsets;
-            std::map<std::array<uintptr_t, 8>, KimiK3NumaGemmTaskCache>
-                gemmTaskCaches;
-            std::vector<
-                std::vector<MultiThreadKimiK3NumaGatherConvertOp>>
-                convertTaskStorage;
-            std::vector<std::vector<MultiThreadKimiK3NumaActivationOp>>
-                activationTaskStorage;
-            std::vector<std::vector<MultiThreadKimiK3NumaFusedReduceOp>>
-                reduceTaskStorage;
-            std::vector<std::vector<MultiThreadBaseOp*>> taskPointers;
-            std::unique_ptr<void, FastllmCudaHostFreeDeleter>
-                pinnedInput {nullptr};
-            size_t pinnedInputBytes = 0;
-            std::unique_ptr<void, FastllmCudaHostFreeDeleter>
-                pinnedOutput {nullptr};
-            size_t pinnedOutputBytes = 0;
-            std::unique_ptr<void, FastllmCudaFreeDeleter>
-                gpuOutputStaging {nullptr};
-            size_t gpuOutputStagingBytes = 0;
-            int gpuOutputStagingDevice = -1;
-            std::unique_ptr<void, FastllmCudaStreamDestroyDeleter>
-                inputCopyStream {
-                    nullptr, FastllmCudaStreamDestroyDeleter {}
-                };
-            std::unique_ptr<void, FastllmCudaStreamDestroyDeleter>
-                routeCopyStream {
-                    nullptr, FastllmCudaStreamDestroyDeleter {}
-                };
-            std::unique_ptr<void, FastllmCudaStreamDestroyDeleter>
-                outputCopyStream {
-                    nullptr, FastllmCudaStreamDestroyDeleter {}
-                };
-
-            uint8_t *EnsurePinnedInput(size_t bytes) {
-                if (pinnedInput.get() == nullptr ||
-                    pinnedInputBytes < bytes) {
-                    pinnedInput.reset(FastllmCudaHostMalloc(bytes));
-                    pinnedInputBytes = bytes;
-                }
-                return (uint8_t*)pinnedInput.get();
-            }
-
-            uint8_t *EnsurePinnedOutput(size_t bytes) {
-                if (pinnedOutput.get() == nullptr ||
-                    pinnedOutputBytes < bytes) {
-                    pinnedOutput.reset(FastllmCudaHostMalloc(bytes));
-                    pinnedOutputBytes = bytes;
-                }
-                return (uint8_t*)pinnedOutput.get();
-            }
-
-            void *EnsureGpuOutputStaging(size_t bytes, int gpuId) {
-                if (gpuOutputStagingDevice != gpuId) {
-                    gpuOutputStaging.reset(nullptr);
-                    gpuOutputStagingBytes = 0;
-                    gpuOutputStagingDevice = gpuId;
-                }
-                if (gpuOutputStaging.get() == nullptr ||
-                    gpuOutputStagingBytes < bytes) {
-                    int originalDevice = FastllmCudaGetDevice();
-                    if (originalDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
-                    }
-                    gpuOutputStaging.reset(FastllmCudaMalloc(bytes));
-                    if (originalDevice != gpuId) {
-                        FastllmCudaSetDevice(originalDevice);
-                    }
-                    gpuOutputStagingBytes = bytes;
-                }
-                return gpuOutputStaging.get();
-            }
-
-            void *EnsureStream(
-                    std::unique_ptr<void,
-                        FastllmCudaStreamDestroyDeleter> &stream,
-                    int gpuId) {
-                if (stream.get() == nullptr ||
-                    stream.get_deleter().device != gpuId) {
-                    stream.reset(nullptr);
-                    int originalDevice = FastllmCudaGetDevice();
-                    if (originalDevice != gpuId) {
-                        FastllmCudaSetDevice(gpuId);
-                    }
-                    stream = std::unique_ptr<
-                        void, FastllmCudaStreamDestroyDeleter>(
-                            FastllmCudaStreamCreate(true),
-                            FastllmCudaStreamDestroyDeleter {gpuId});
-                    if (originalDevice != gpuId) {
-                        FastllmCudaSetDevice(originalDevice);
-                    }
-                }
-                return stream.get();
-            }
-
-            void *EnsureInputCopyStream(int gpuId) {
-                return EnsureStream(inputCopyStream, gpuId);
-            }
-
-            void *EnsureRouteCopyStream(int gpuId) {
-                return EnsureStream(routeCopyStream, gpuId);
-            }
-
-            void *EnsureOutputCopyStream(int gpuId) {
-                return EnsureStream(outputCopyStream, gpuId);
-            }
-        };
-
-        KimiK3NumaWorkspace &GetKimiK3NumaWorkspace() {
-            static thread_local KimiK3NumaWorkspace workspace;
-            return workspace;
-        }
-
-        std::vector<KimiK3NumaFormatGroup> BuildKimiK3NumaFormatGroups(
-                const std::vector<int> &activeExperts,
-                const std::vector<int> &routeCounts,
-                Data **firstWeights, Data **secondWeights) {
-            std::vector<KimiK3NumaFormatGroup> groups;
-            std::map<int, size_t> typeToGroup;
-            for (int expert : activeExperts) {
-                int rows = routeCounts[expert];
-                DataType inputType = GetNumasLinearActDataType(
-                    firstWeights[expert], rows);
-                if (secondWeights != nullptr) {
-                    AssertInFastLLM(
-                        inputType == GetNumasLinearActDataType(
-                            secondWeights[expert], rows),
-                        "KimiK3 NUMA paired expert weights require the same "
-                        "activation type.");
-                }
-                int typeKey = (int)inputType;
-                auto it = typeToGroup.find(typeKey);
-                if (it == typeToGroup.end()) {
-                    size_t groupIndex = groups.size();
-                    typeToGroup[typeKey] = groupIndex;
-                    groups.push_back({inputType, {}, 0});
-                    it = typeToGroup.find(typeKey);
-                }
-                KimiK3NumaFormatGroup &group = groups[it->second];
-                group.experts.push_back(expert);
-                group.lines += rows;
-            }
-            return groups;
-        }
-
-        void ConvertKimiK3NumaGroupInput(
-                const KimiK3NumaFormatGroup &group,
-                const std::vector<int> &routeCounts,
-                const std::vector<int> &expertLineOffsets,
-                const uint16_t *source, int columns,
-                const std::vector<int> *sourceRowMap,
-                std::vector<int> &convertedLineOffsets,
-                KimiK3NumaWorkspace &workspace) {
-            size_t elementCount = (size_t)group.lines * columns;
-            int convertedLine = 0;
-            workspace.conversionSourceRows.resize(group.lines);
-            for (int expert : group.experts) {
-                int rows = routeCounts[expert];
-                convertedLineOffsets[expert] = convertedLine;
-                for (int row = 0; row < rows; row++) {
-                    int sourceRow = expertLineOffsets[expert] + row;
-                    if (sourceRowMap != nullptr) {
-                        AssertInFastLLM(
-                            sourceRow >= 0 &&
-                            sourceRow < (int)sourceRowMap->size(),
-                            "KimiK3 NUMA gather source row is out of range.");
-                        sourceRow = (*sourceRowMap)[sourceRow];
-                    }
-                    workspace.conversionSourceRows[convertedLine++] =
-                        sourceRow;
-                }
-            }
-            AssertInFastLLM(
-                convertedLine == group.lines,
-                "KimiK3 NUMA activation format group has an invalid row "
-                "count.");
-
-            const size_t convertedBytes = GetDataBytes(
-                group.inputType, group.lines, columns);
-            const bool directQ8K =
-                IsDirectBFloat16Q8KType(group.inputType);
-            NumaConfig *numaConfig = GetNumaConfig();
-            if (directQ8K) {
-                workspace.numaConvertedInput.Ensure(
-                    numaConfig->numaCnt, convertedBytes);
-                workspace.activeConvertedInputs.assign(
-                    workspace.numaConvertedInput.Pointers().begin(),
-                    workspace.numaConvertedInput.Pointers().end());
-                workspace.convertTaskStorage.resize(numaConfig->numaCnt);
-                workspace.taskPointers.resize(numaConfig->numaCnt);
-                for (int node = 0; node < numaConfig->numaCnt; node++) {
-                    auto &storage = workspace.convertTaskStorage[node];
-                    auto &pointers = workspace.taskPointers[node];
-                    storage.clear();
-                    pointers.clear();
-                    const int workers = std::max(
-                        1, (int)numaConfig->numaToCpuDict[node].size());
-                    const int desiredTasks = std::max(
-                        1, std::min(group.lines, workers * 2));
-                    const int rowsPerTask =
-                        (group.lines + desiredTasks - 1) / desiredTasks;
-                    const int taskCount =
-                        (group.lines + rowsPerTask - 1) / rowsPerTask;
-                    storage.reserve(taskCount);
-                    pointers.reserve(taskCount);
-                    for (int row = 0; row < group.lines;
-                         row += rowsPerTask) {
-                        storage.emplace_back(
-                            workspace.activeConvertedInputs[node],
-                            group.inputType, source,
-                            workspace.conversionSourceRows.data(), columns,
-                            row, std::min(row + rowsPerTask, group.lines));
-                    }
-                    for (MultiThreadKimiK3NumaGatherConvertOp &task :
-                         storage) {
-                        pointers.push_back(&task);
-                    }
-                }
-                ScheduleDeepSeekV4NumasMoeTasks(
-                    workspace.taskPointers, false);
-            } else {
-                int firstSourceRow = workspace.conversionSourceRows[0];
-                bool sourceIsContiguous = true;
-                for (int row = 1; row < group.lines; row++) {
-                    sourceIsContiguous = sourceIsContiguous &&
-                        workspace.conversionSourceRows[row] ==
-                            firstSourceRow + row;
-                }
-                const uint16_t *conversionSource = nullptr;
-                if (sourceIsContiguous) {
-                    conversionSource = source +
-                        (size_t)firstSourceRow * columns;
-                } else {
-                    workspace.conversionBfloat16.resize(elementCount);
-                    for (int row = 0; row < group.lines; row++) {
-                        memcpy(
-                            workspace.conversionBfloat16.data() +
-                                (size_t)row * columns,
-                            source +
-                                (size_t)workspace.conversionSourceRows[row] *
-                                    columns,
-                            (size_t)columns * sizeof(uint16_t));
-                    }
-                    conversionSource = workspace.conversionBfloat16.data();
-                }
-                workspace.convertedInput.resize(convertedBytes);
-                RunMultiThreadConvertFromBFloat16(
-                    workspace.convertedInput.data(), group.inputType,
-                    conversionSource, group.lines, columns, GetHostMoePool());
-                workspace.activeConvertedInputs.assign(
-                    numaConfig->numaCnt, workspace.convertedInput.data());
-            }
-        }
-
-        void RunKimiK3NumaGemmGroup(
-                const KimiK3NumaFormatGroup &group,
-                const std::vector<int> &routeCounts,
-                const std::vector<int> &expertLineOffsets,
-                const std::vector<int> &convertedLineOffsets,
-                int inputDimension, int outputDimension,
-                Data **firstWeights, float *firstOutput,
-                Data **secondWeights, float *secondOutput,
-                KimiK3NumaWorkspace &workspace) {
-            NumaConfig *numaConfig = GetNumaConfig();
-            AssertInFastLLM(
-                outputDimension % numaConfig->numaCnt == 0,
-                "KimiK3 NUMA output rows must be divisible by the NUMA "
-                "node count.");
-            int outputPerNode = outputDimension / numaConfig->numaCnt;
-            int weightsPerExpert = secondWeights == nullptr ? 1 : 2;
-
-            // Keep two waves of equally sized work per node.  Four-row
-            // alignment is required by repacked GGUF R4 kernels and is
-            // harmless for the other supported formats.
-            int workersPerNode = 1;
-            for (int node = 0; node < numaConfig->numaCnt; node++) {
-                workersPerNode = std::max(
-                    workersPerNode,
-                    (int)numaConfig->numaToCpuDict[node].size());
-            }
-            int weightsPerNode = std::max(
-                1, (int)group.experts.size() * weightsPerExpert);
-            constexpr int taskWaves = 2;
-            int desiredChunks = std::max(
-                1, (workersPerNode * taskWaves + weightsPerNode - 1) /
-                       weightsPerNode);
-            int desiredRows =
-                (outputPerNode + desiredChunks - 1) / desiredChunks;
-            int rowsPerTask =
-                std::max(4, (desiredRows + 3) / 4 * 4);
-            int chunksPerWeight =
-                (outputPerNode + rowsPerTask - 1) / rowsPerTask;
-            size_t tasksPerNode = (size_t)group.experts.size() *
-                                  weightsPerExpert * chunksPerWeight;
-            std::array<uintptr_t, 8> cacheKey = {
-                reinterpret_cast<uintptr_t>(firstWeights),
-                reinterpret_cast<uintptr_t>(secondWeights),
-                (uintptr_t)numaConfig->numaCnt,
-                (uintptr_t)(int)group.inputType,
-                (uintptr_t)inputDimension, (uintptr_t)outputDimension,
-                (uintptr_t)weightsPerExpert, (uintptr_t)rowsPerTask
-            };
-            auto cacheIt = workspace.gemmTaskCaches.find(cacheKey);
-            if (cacheIt == workspace.gemmTaskCaches.end()) {
-                cacheIt = workspace.gemmTaskCaches.emplace(
-                    cacheKey, KimiK3NumaGemmTaskCache()).first;
-            }
-            KimiK3NumaGemmTaskCache *taskCache = &cacheIt->second;
-            AssertInFastLLM(
-                (int)workspace.activeConvertedInputs.size() ==
-                    numaConfig->numaCnt,
-                "KimiK3 NUMA GEMM has no node-local activation table.");
-            taskCache->invocation.convertedInputs =
-                &workspace.activeConvertedInputs;
-            taskCache->invocation.routeCounts = &routeCounts;
-            taskCache->invocation.expertLineOffsets = &expertLineOffsets;
-            taskCache->invocation.convertedLineOffsets =
-                &convertedLineOffsets;
-            taskCache->invocation.firstOutput = firstOutput;
-            taskCache->invocation.secondOutput = secondOutput;
-            taskCache->invocation.inputRowBytes = GetDataBytes(
-                group.inputType, 1, inputDimension);
-
-            int maximumExpert = *std::max_element(
-                group.experts.begin(), group.experts.end());
-            if ((int)taskCache->expertPlans.size() <= maximumExpert) {
-                taskCache->expertPlans.resize(maximumExpert + 1);
-            }
-            taskCache->pointers.resize(numaConfig->numaCnt);
-            for (int node = 0; node < numaConfig->numaCnt; node++) {
-                auto &pointers = taskCache->pointers[node];
-                pointers.clear();
-                pointers.reserve(tasksPerNode);
-            }
-            for (int expert : group.experts) {
-                Data *firstWeight = firstWeights[expert];
-                Data *secondWeight = secondWeights == nullptr ? nullptr :
-                    secondWeights[expert];
-                AssertInFastLLM(
-                    IsKimiK3NumaWeight(firstWeight) &&
-                    firstWeight->dims[0] == outputDimension &&
-                    firstWeight->dims[1] == inputDimension &&
-                    (secondWeight == nullptr ||
-                     (IsKimiK3NumaWeight(secondWeight) &&
-                      secondWeight->dims[0] == outputDimension &&
-                      secondWeight->dims[1] == inputDimension)),
-                    "KimiK3 NUMA expert weight is not registered or has an "
-                    "incompatible shape.");
-                auto &plan = taskCache->expertPlans[expert];
-                bool planHit =
-                    plan != nullptr && plan->firstWeight == firstWeight &&
-                    plan->secondWeight == secondWeight &&
-                    plan->firstWeightType == firstWeight->GetDataType() &&
-                    (secondWeight == nullptr ||
-                     plan->secondWeightType == secondWeight->GetDataType()) &&
-                    (int)plan->storage.size() == numaConfig->numaCnt;
-                if (planHit) {
-                    for (int node = 0; node < numaConfig->numaCnt; node++) {
-                        planHit = planHit &&
-                            plan->firstWeightData[node] ==
-                                firstWeight->numasData[node] &&
-                            (secondWeight == nullptr ||
-                             plan->secondWeightData[node] ==
-                                secondWeight->numasData[node]);
-                    }
-                }
-                if (!planHit) {
-                    plan = std::make_unique<KimiK3NumaExpertGemmTaskPlan>();
-                    plan->firstWeight = firstWeight;
-                    plan->secondWeight = secondWeight;
-                    plan->firstWeightType = firstWeight->GetDataType();
-                    plan->secondWeightType = secondWeight == nullptr ?
-                        DataType::FLOAT32 : secondWeight->GetDataType();
-                    plan->firstWeightData = firstWeight->numasData;
-                    if (secondWeight != nullptr) {
-                        plan->secondWeightData = secondWeight->numasData;
-                    }
-                    plan->storage.resize(numaConfig->numaCnt);
-                    for (int node = 0; node < numaConfig->numaCnt; node++) {
-                        auto &storage = plan->storage[node];
-                        storage.reserve(
-                            (size_t)weightsPerExpert * chunksPerWeight);
-                        const int globalOutputOffset =
-                            node * outputPerNode;
-                        auto appendWeight = [&](Data *weight,
-                                                int outputSlot) {
-                            for (int row = 0; row < outputPerNode;
-                                 row += rowsPerTask) {
-                                storage.emplace_back(
-                                    &taskCache->invocation,
-                                    weight->numasData[node], group.inputType,
-                                    weight->GetDataType(), node, expert,
-                                    outputSlot, inputDimension,
-                                    outputDimension, row,
-                                    std::min(row + rowsPerTask,
-                                             outputPerNode),
-                                    globalOutputOffset);
-                            }
-                        };
-                        appendWeight(firstWeight, 0);
-                        if (secondWeight != nullptr) {
-                            appendWeight(secondWeight, 1);
-                        }
-                    }
-                }
-                for (int node = 0; node < numaConfig->numaCnt; node++) {
-                    for (MultiThreadKimiK3NumaCachedGemmOp &task :
-                         plan->storage[node]) {
-                        taskCache->pointers[node].push_back(&task);
-                    }
-                }
-            }
-            for (const auto &pointers : taskCache->pointers) {
-                AssertInFastLLM(
-                    pointers.size() == tasksPerNode,
-                    "KimiK3 NUMA GEMM task plan shape mismatch.");
-            }
-            ScheduleDeepSeekV4NumasMoeTasks(
-                taskCache->pointers, false);
-        }
-
-        void RunKimiK3NumaActivation(
-                int totalLines, int intermediateDimension,
-                float beta, float linearBeta,
-                KimiK3NumaWorkspace &workspace) {
-            NumaConfig *numaConfig = GetNumaConfig();
-            workspace.activationTaskStorage.resize(numaConfig->numaCnt);
-            workspace.taskPointers.resize(numaConfig->numaCnt);
-            int columnsPerNode =
-                (intermediateDimension + numaConfig->numaCnt - 1) /
-                numaConfig->numaCnt;
-            const int columnsPerTask = 512;
-            for (int node = 0; node < numaConfig->numaCnt; node++) {
-                auto &storage = workspace.activationTaskStorage[node];
-                auto &pointers = workspace.taskPointers[node];
-                storage.clear();
-                pointers.clear();
-                int nodeStart = std::min(
-                    node * columnsPerNode, intermediateDimension);
-                int nodeEnd = std::min(
-                    nodeStart + columnsPerNode, intermediateDimension);
-                int chunks =
-                    (nodeEnd - nodeStart + columnsPerTask - 1) /
-                    columnsPerTask;
-                storage.reserve((size_t)totalLines * chunks);
-                pointers.reserve((size_t)totalLines * chunks);
-                for (int line = 0; line < totalLines; line++) {
-                    for (int column = nodeStart; column < nodeEnd;
-                         column += columnsPerTask) {
-                        size_t start =
-                            (size_t)line * intermediateDimension + column;
-                        size_t end =
-                            (size_t)line * intermediateDimension +
-                            std::min(column + columnsPerTask, nodeEnd);
-                        storage.emplace_back(
-                            workspace.gateOutput.data(),
-                            workspace.upOutput.data(),
-                            workspace.activated.data(),
-                            start, end, beta, linearBeta);
-                    }
-                }
-                for (MultiThreadKimiK3NumaActivationOp &task : storage) {
-                    pointers.push_back(&task);
-                }
-            }
-            ScheduleDeepSeekV4NumasMoeTasks(
-                workspace.taskPointers, false);
-        }
-
-        void RunKimiK3NumaFusedReduce(
-                const float *downOutput,
-                const std::vector<int> &routedLineOffsets,
-                const float *scoreData, int tokens, int topk,
-                int outputDimension, uint16_t *outputData,
-                KimiK3NumaWorkspace &workspace) {
-            NumaConfig *numaConfig = GetNumaConfig();
-            AssertInFastLLM(
-                outputDimension % numaConfig->numaCnt == 0 &&
-                routedLineOffsets.size() == (size_t)tokens * topk,
-                "KimiK3 fused reduce has an incompatible NUMA layout.");
-            const int columnsPerNode =
-                outputDimension / numaConfig->numaCnt;
-            constexpr int columnsPerTask = 256;
-            workspace.reduceTaskStorage.resize(numaConfig->numaCnt);
-            workspace.taskPointers.resize(numaConfig->numaCnt);
-            for (int node = 0; node < numaConfig->numaCnt; node++) {
-                auto &storage = workspace.reduceTaskStorage[node];
-                auto &pointers = workspace.taskPointers[node];
-                storage.clear();
-                pointers.clear();
-                const int nodeStart = node * columnsPerNode;
-                const int nodeEnd = nodeStart + columnsPerNode;
-                const int chunks =
-                    (columnsPerNode + columnsPerTask - 1) /
-                    columnsPerTask;
-                storage.reserve((size_t)tokens * chunks);
-                pointers.reserve((size_t)tokens * chunks);
-                for (int token = 0; token < tokens; token++) {
-                    for (int start = nodeStart; start < nodeEnd;
-                         start += columnsPerTask) {
-                        storage.emplace_back(
-                            downOutput, routedLineOffsets.data(), scoreData,
-                            outputData, token, topk, outputDimension, start,
-                            std::min(start + columnsPerTask, nodeEnd));
-                    }
-                }
-                for (MultiThreadKimiK3NumaFusedReduceOp &task : storage) {
-                    pointers.push_back(&task);
-                }
-            }
-            ScheduleDeepSeekV4NumasMoeTasks(
-                workspace.taskPointers, false);
-        }
-
-    }
-
-    extern void DoCudaKimiK3RoutedExpertsFromCPU(
-        Data &input, Data &output,
-        const int32_t *indexData, const float *scoreData, int topk,
-        Data **w1s, Data **w2s, Data **w3s, int expertCount,
-        float beta, float linearBeta, bool setZero,
-        const std::unordered_set<int> &experts);
-
-    static bool CanUseCudaKimiK3Prefill(
-            DataType inputType, const std::vector<int> &activeExperts,
-            Data **w1s, Data **w2s, Data **w3s) {
-        for (int expert : activeExperts) {
-            Data *weights[] = {w1s[expert], w2s[expert], w3s[expert]};
-            for (Data *weight : weights) {
-                if (weight == nullptr ||
-                    !IsCudaLinearDataTypeSupported(
-                        inputType, weight->dataType, DataType::FLOAT32)) {
-                    static std::once_flag warningOnce;
-                    std::call_once(warningOnce, [inputType, weight]() {
-                        const std::string weightType = weight == nullptr ?
-                            "null" : GetDataTypeName(weight->dataType);
-                        printf("[Fastllm] KimiK3 NUMA GPU prefill disabled: "
-                               "CUDA Linear does not support %s activations "
-                               "with %s expert weights.\n",
-                               GetDataTypeName(inputType).c_str(),
-                               weightType.c_str());
-                    });
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    bool NumasKimiK3RoutedExpertsOp::CanRun(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &intParams) {
-        auto inputIt = datas.find("input");
-        auto weightsIt = datas.find("w1s");
-        auto countIt = intParams.find("experts___batch");
-        if (inputIt == datas.end() || weightsIt == datas.end() ||
-            countIt == intParams.end() || countIt->second <= 0 ||
-            inputIt->second == nullptr ||
-            inputIt->second->dataType != DataType::BFLOAT16) {
-            return false;
-        }
-        Data **weights = (Data**)weightsIt->second;
-        return IsKimiK3NumaWeight(weights[0]);
-    }
-
-    void NumasKimiK3RoutedExpertsOp::Reshape(
-            const std::string &, const DataDict &datas,
-            const FloatDict &, const IntDict &) {
-        Data &input = *datas.find("input")->second;
-        Data &output = *datas.find("output")->second;
-        output.dataType = DataType::BFLOAT16;
-        output.Resize(input.dims);
-    }
-
-    void NumasKimiK3RoutedExpertsOp::Run(
-            const std::string &, const DataDict &datas,
-            const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *datas.find("input")->second;
-        Data &index = *datas.find("index")->second;
-        Data &score = *datas.find("score")->second;
-        Data &output = *datas.find("output")->second;
-        Data **w1s = (Data**)datas.find("w1s")->second;
-        Data **w2s = (Data**)datas.find("w2s")->second;
-        Data **w3s = (Data**)datas.find("w3s")->second;
-        int expertCount = intParams.find("experts___batch")->second;
-        float beta = floatParams.find("beta") == floatParams.end() ?
-                     1.0f : floatParams.find("beta")->second;
-        float linearBeta =
-            floatParams.find("linearBeta") == floatParams.end() ?
-            0.0f : floatParams.find("linearBeta")->second;
-
-        AssertInFastLLM(
-            input.dataType == DataType::BFLOAT16 &&
-            input.dims.size() == 2 && index.dims.size() == 2 &&
-            score.dims == index.dims &&
-            index.dataType == DataType::INT32 &&
-            score.dataType == DataType::FLOAT32 &&
-            index.dims[0] == input.dims[0] && expertCount > 0 &&
-            beta > 0.0f,
-            "KimiK3 NUMA routed-expert input/index/score mismatch.");
-        int tokens = input.dims[0];
-        int inputDimension = input.dims[1];
-        int topk = index.dims[1];
-        AssertInFastLLM(
-            IsKimiK3NumaWeight(w1s[0]) &&
-            IsKimiK3NumaWeight(w2s[0]) &&
-            IsKimiK3NumaWeight(w3s[0]),
-            "KimiK3 NUMA routed experts require warmup-registered Linear "
-            "weights.");
-        int intermediateDimension = w1s[0]->dims[0];
-        int outputDimension = w2s[0]->dims[0];
-        AssertInFastLLM(
-            w1s[0]->dims[1] == inputDimension &&
-            w3s[0]->dims == w1s[0]->dims &&
-            w2s[0]->dims[1] == intermediateDimension &&
-            outputDimension == inputDimension,
-            "KimiK3 NUMA routed-expert weight shape mismatch.");
-
-        KimiK3NumaWorkspace &workspace = GetKimiK3NumaWorkspace();
-        const int32_t *indexData = nullptr;
-        const float *scoreData = nullptr;
-        const uint16_t *inputData = nullptr;
-        bool returnOutputToCuda = false;
-        int cudaDeviceId = -1;
-        void *inputCopyStream = nullptr;
-        bool inputCopyPending = false;
-        const bool inputOnCuda =
-            input.dataDevice == DataDevice::CUDA && input.cudaData != nullptr;
-        const bool indexOnCuda =
-            index.dataDevice == DataDevice::CUDA && index.cudaData != nullptr;
-        const bool scoreOnCuda =
-            score.dataDevice == DataDevice::CUDA && score.cudaData != nullptr;
-        if (inputOnCuda || indexOnCuda || scoreOnCuda) {
-            auto cudaId = [](const Data &data) {
-                return data.dataDeviceIds.empty() ? FastllmCudaGetDevice() :
-                       data.dataDeviceIds[0];
-            };
-            cudaDeviceId = inputOnCuda ? cudaId(input) :
-                           (indexOnCuda ? cudaId(index) : cudaId(score));
-            AssertInFastLLM(
-                (!inputOnCuda || cudaId(input) == cudaDeviceId) &&
-                (!indexOnCuda || cudaId(index) == cudaDeviceId) &&
-                (!scoreOnCuda || cudaId(score) == cudaDeviceId) &&
-                !input.multiDeviceData && !index.multiDeviceData &&
-                !score.multiDeviceData,
-                "KimiK3 NUMA CUDA staging requires single-device inputs.");
-            FastllmCudaSetDevice(cudaDeviceId);
-
-            const size_t inputBytes = input.GetBytes();
-            const size_t indexBytes = index.GetBytes();
-            const size_t scoreBytes = score.GetBytes();
-            uint8_t *staging = workspace.EnsurePinnedInput(
-                inputBytes + indexBytes + scoreBytes);
-            uint8_t *inputHost = staging;
-            uint8_t *indexHost = inputHost + inputBytes;
-            uint8_t *scoreHost = indexHost + indexBytes;
-            inputCopyStream = workspace.EnsureInputCopyStream(cudaDeviceId);
-            void *routeCopyStream =
-                workspace.EnsureRouteCopyStream(cudaDeviceId);
-            void *sourceReadyEvent = FastllmCudaEventCreate();
-            FastllmCudaEventRecordCurrentThread(sourceReadyEvent);
-            FastllmCudaStreamWaitEvent(
-                inputCopyStream, sourceReadyEvent);
-            FastllmCudaStreamWaitEvent(
-                routeCopyStream, sourceReadyEvent);
-            auto stage = [](const Data &data, bool onCuda,
-                            uint8_t *destination, size_t bytes,
-                            void *stream) {
-                if (onCuda) {
-                    AssertInFastLLM(
-                        FastllmCudaCopyFromDeviceToPinnedHostAsync(
-                            destination, data.cudaData, bytes, stream),
-                        "KimiK3 NUMA failed to enqueue a CUDA D2H copy.");
-                } else {
-                    AssertInFastLLM(
-                        data.cpuData != nullptr,
-                        "KimiK3 NUMA input has no readable host data.");
-                    memcpy(destination, data.cpuData, bytes);
-                }
-            };
-            stage(input, inputOnCuda, inputHost, inputBytes,
-                  inputCopyStream);
-            stage(index, indexOnCuda, indexHost, indexBytes,
-                  routeCopyStream);
-            stage(score, scoreOnCuda, scoreHost, scoreBytes,
-                  routeCopyStream);
-            FastllmCudaEventDestroy(sourceReadyEvent);
-            if (indexOnCuda || scoreOnCuda) {
-                FastllmCudaStreamSynchronize(routeCopyStream);
-            }
-            inputCopyPending = inputOnCuda;
-            inputData = (const uint16_t*)inputHost;
-            indexData = (const int32_t*)indexHost;
-            scoreData = (const float*)scoreHost;
-            returnOutputToCuda = inputOnCuda;
-        }
-        if (inputData == nullptr) {
-            inputData = (const uint16_t*)input.cpuData;
-        }
-        if (indexData == nullptr) {
-            indexData = (const int32_t*)index.cpuData;
-        }
-        if (scoreData == nullptr) {
-            scoreData = (const float*)score.cpuData;
-        }
-        AssertInFastLLM(
-            inputData != nullptr && indexData != nullptr &&
-            scoreData != nullptr,
-            "KimiK3 NUMA routed experts require readable activations and "
-            "routing tensors.");
-        workspace.routes.resize(expertCount);
-        for (auto &expertRoutes : workspace.routes) {
-            expertRoutes.clear();
-        }
-        for (int token = 0; token < tokens; token++) {
-            for (int slot = 0; slot < topk; slot++) {
-                int expert = indexData[(size_t)token * topk + slot];
-                AssertInFastLLM(
-                    expert >= 0 && expert < expertCount,
-                    "KimiK3 NUMA routed-expert index is out of range.");
-                workspace.routes[expert].emplace_back(token, slot);
-            }
-        }
-        std::vector<int> routedExperts;
-        workspace.routeCounts.assign(expertCount, 0);
-        for (int expert = 0; expert < expertCount; expert++) {
-            int routeCount = (int)workspace.routes[expert].size();
-            workspace.routeCounts[expert] = routeCount;
-            if (routeCount == 0) {
-                continue;
-            }
-            routedExperts.push_back(expert);
-        }
-        AssertInFastLLM(
-            std::accumulate(
-                workspace.routeCounts.begin(),
-                workspace.routeCounts.end(), 0) == tokens * topk,
-            "KimiK3 NUMA routed-expert route table is incomplete.");
-
-        for (int expert : routedExperts) {
-            Data &w1 = *w1s[expert];
-            Data &w2 = *w2s[expert];
-            Data &w3 = *w3s[expert];
-            AssertInFastLLM(
-                IsKimiK3NumaWeight(&w1) &&
-                IsKimiK3NumaWeight(&w2) &&
-                IsKimiK3NumaWeight(&w3) &&
-                w1.dims == w1s[0]->dims &&
-                w2.dims == w2s[0]->dims &&
-                w3.dims == w3s[0]->dims,
-                "KimiK3 NUMA routed experts require registered weights with "
-                "uniform shapes.");
-        }
-
-        workspace.activeExperts = routedExperts;
-        std::unordered_set<int> gpuExperts;
-        std::thread gpuThread;
-        bool hybridGpuPrefill = false;
-        bool gpuPrefill = inputOnCuda &&
-            MoeEnvConfig::GetInstance().GetGpuPrefill() &&
-            CanUseCudaKimiK3Prefill(
-                input.dataType, routedExperts, w1s, w2s, w3s);
-        if (gpuPrefill) {
-            const int expertLimit =
-                MoeEnvConfig::GetInstance().GetExpertLimit();
-            workspace.activeExperts.clear();
-            for (int expert : routedExperts) {
-                if (workspace.routeCounts[expert] < expertLimit) {
-                    workspace.activeExperts.push_back(expert);
-                } else {
-                    gpuExperts.insert(expert);
-                }
-            }
-        }
-        if (!gpuExperts.empty() && workspace.activeExperts.empty()) {
-            DoCudaKimiK3RoutedExpertsFromCPU(
-                input, output, indexData, scoreData, topk,
-                w1s, w2s, w3s, expertCount, beta, linearBeta, true,
-                gpuExperts);
-            if (inputCopyPending) {
-                FastllmCudaStreamSynchronize(inputCopyStream);
-            }
-            output.dataDevice = DataDevice::CUDA;
-            output.dataDeviceIds = {cudaDeviceId};
-            return;
-        }
-        if (!gpuExperts.empty()) {
-            hybridGpuPrefill = true;
-            gpuThread = std::thread([
-                    &, cudaDeviceId, gpuExperts]() {
-                FastllmCudaSetDevice(cudaDeviceId);
-                DoCudaKimiK3RoutedExpertsFromCPU(
-                    input, output, indexData, scoreData, topk,
-                    w1s, w2s, w3s, expertCount, beta, linearBeta, true,
-                    gpuExperts);
-            });
-        }
-        if (inputCopyPending) {
-            FastllmCudaStreamSynchronize(inputCopyStream);
-        }
-
-        workspace.expertLineOffsets.assign(expertCount, -1);
-        int totalLines = 0;
-        for (int expert : workspace.activeExperts) {
-            workspace.expertLineOffsets[expert] = totalLines;
-            totalLines += workspace.routeCounts[expert];
-        }
-        workspace.routedLineOffsets.assign((size_t)tokens * topk, -1);
-        workspace.expertLineTokens.assign(totalLines, -1);
-        for (int expert : workspace.activeExperts) {
-            const int lineOffset = workspace.expertLineOffsets[expert];
-            const int routeCount = workspace.routeCounts[expert];
-            for (int row = 0; row < routeCount; row++) {
-                const int token = workspace.routes[expert][row].first;
-                const int slot = workspace.routes[expert][row].second;
-                workspace.routedLineOffsets[(size_t)token * topk + slot] =
-                    lineOffset + row;
-                workspace.expertLineTokens[lineOffset + row] = token;
-            }
-        }
-        AssertInFastLLM(
-            std::find(workspace.expertLineTokens.begin(),
-                      workspace.expertLineTokens.end(), -1) ==
-                workspace.expertLineTokens.end(),
-            "KimiK3 NUMA routed-expert line map is incomplete.");
-        const size_t intermediateCount =
-            (size_t)totalLines * intermediateDimension;
-        const size_t downCount = (size_t)totalLines * outputDimension;
-        // Group before allocating the gate staging table: direct Q8_K groups
-        // gather from token-major BF16 while quantizing into each NUMA node,
-        // so they do not need the intermediate expert-major BF16 copy.
-        std::vector<KimiK3NumaFormatGroup> gateGroups =
-            BuildKimiK3NumaFormatGroups(
-                workspace.activeExperts, workspace.routeCounts, w1s, w3s);
-        std::vector<KimiK3NumaFormatGroup> downGroups =
-            BuildKimiK3NumaFormatGroups(
-                workspace.activeExperts, workspace.routeCounts, w2s,
-                nullptr);
-        bool gateNeedsBfloat16Gather = false;
-        for (const KimiK3NumaFormatGroup &group : gateGroups) {
-            gateNeedsBfloat16Gather = gateNeedsBfloat16Gather ||
-                !IsDirectBFloat16Q8KType(group.inputType);
-        }
-        if (gateNeedsBfloat16Gather) {
-            workspace.gatheredInput.resize(
-                (size_t)totalLines * inputDimension);
-        }
-        workspace.gateOutput.resize(intermediateCount);
-        workspace.upOutput.resize(intermediateCount);
-        workspace.activated.resize(intermediateCount);
-        workspace.downOutput.resize(downCount);
-        workspace.convertedLineOffsets.assign(expertCount, -1);
-
-        // Validate every active expert even when the fused gather/convert path
-        // bypasses the shared expert-major table.
-        for (int expert : workspace.activeExperts) {
-            Data &w1 = *w1s[expert];
-            Data &w2 = *w2s[expert];
-            Data &w3 = *w3s[expert];
-            AssertInFastLLM(
-                IsKimiK3NumaWeight(&w1) &&
-                IsKimiK3NumaWeight(&w2) &&
-                IsKimiK3NumaWeight(&w3) &&
-                w1.dims == w1s[0]->dims &&
-                w2.dims == w2s[0]->dims &&
-                w3.dims == w3s[0]->dims,
-                "KimiK3 NUMA routed experts require registered weights with "
-                "uniform shapes.");
-        }
-
-        // Generic formats retain a shared expert-major staging table.  The
-        // direct Q8_K path gathers inside node-bound conversion tasks below.
-        if (gateNeedsBfloat16Gather) {
-            for (int expert : workspace.activeExperts) {
-                int routeCount = workspace.routeCounts[expert];
-                int lineOffset = workspace.expertLineOffsets[expert];
-                for (int row = 0; row < routeCount; row++) {
-                    int token = workspace.routes[expert][row].first;
-                    const uint16_t *source = inputData +
-                        (size_t)token * inputDimension;
-                    uint16_t *destination =
-                        workspace.gatheredInput.data() +
-                        (size_t)(lineOffset + row) * inputDimension;
-                    memcpy(destination, source,
-                           (size_t)inputDimension * sizeof(uint16_t));
-                }
-            }
-        }
-
-        // MergeMOE-style format grouping: a model may use GGUF Q2/Q4,
-        // NVFP4, FP8, INT8/INT4, or floating-point experts.  Each activation
-        // representation is converted once for all matching active experts.
-        for (const KimiK3NumaFormatGroup &group : gateGroups) {
-            std::fill(workspace.convertedLineOffsets.begin(),
-                      workspace.convertedLineOffsets.end(), -1);
-            const bool useDirectTokenSource =
-                IsDirectBFloat16Q8KType(group.inputType);
-            ConvertKimiK3NumaGroupInput(
-                group, workspace.routeCounts,
-                workspace.expertLineOffsets,
-                useDirectTokenSource ? inputData :
-                    workspace.gatheredInput.data(),
-                inputDimension,
-                useDirectTokenSource ? &workspace.expertLineTokens :
-                    nullptr,
-                workspace.convertedLineOffsets, workspace);
-            RunKimiK3NumaGemmGroup(
-                group, workspace.routeCounts, workspace.expertLineOffsets,
-                workspace.convertedLineOffsets, inputDimension,
-                intermediateDimension, w1s,
-                workspace.gateOutput.data(), w3s,
-                workspace.upOutput.data(), workspace);
-        }
-
-        RunKimiK3NumaActivation(
-            totalLines, intermediateDimension, beta, linearBeta, workspace);
-
-        for (const KimiK3NumaFormatGroup &group : downGroups) {
-            std::fill(workspace.convertedLineOffsets.begin(),
-                      workspace.convertedLineOffsets.end(), -1);
-            ConvertKimiK3NumaGroupInput(
-                group, workspace.routeCounts,
-                workspace.expertLineOffsets,
-                workspace.activated.data(), intermediateDimension,
-                nullptr, workspace.convertedLineOffsets, workspace);
-            RunKimiK3NumaGemmGroup(
-                group, workspace.routeCounts, workspace.expertLineOffsets,
-                workspace.convertedLineOffsets, intermediateDimension,
-                outputDimension, w2s, workspace.downOutput.data(),
-                nullptr, nullptr, workspace);
-        }
-
-        uint16_t *outputData = nullptr;
-        if (returnOutputToCuda) {
-            outputData = (uint16_t*)workspace.EnsurePinnedOutput(
-                output.GetBytes());
-        } else
-        {
-            output.Allocate(false);
-            outputData = (uint16_t*)output.cpuData;
-        }
-
-        RunKimiK3NumaFusedReduce(
-            workspace.downOutput.data(), workspace.routedLineOffsets,
-            scoreData, tokens, topk, outputDimension, outputData,
-            workspace);
-        if (returnOutputToCuda) {
-            if (hybridGpuPrefill) {
-                FastllmCudaSetDevice(cudaDeviceId);
-                void *cpuOutputStaging =
-                    workspace.EnsureGpuOutputStaging(
-                        output.GetBytes(), cudaDeviceId);
-                void *outputCopyStream =
-                    workspace.EnsureOutputCopyStream(cudaDeviceId);
-                FastllmCudaCopyFromPinnedHostToDeviceAsync(
-                    cpuOutputStaging, outputData, output.GetBytes(),
-                    outputCopyStream);
-                gpuThread.join();
-                FastllmCudaStreamSynchronize(outputCopyStream);
-                Data gpuOutputAlias(
-                    output.dataType, output.dims, DataDevice::CUDA,
-                    output.cudaData);
-                Data cpuOutputAlias(
-                    output.dataType, output.dims, DataDevice::CUDA,
-                    cpuOutputStaging);
-                FastllmCudaAddTo(gpuOutputAlias, cpuOutputAlias, 1.0f);
-                output.dataDevice = DataDevice::CUDA;
-                output.dataDeviceIds = {cudaDeviceId};
-            } else {
-                output.ToDevice(
-                    DataDevice::CUDA, std::vector<int>{cudaDeviceId}, false);
-                output.Allocate(false);
-                AssertInFastLLM(
-                    output.cudaData != nullptr &&
-                    FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
-                        output.cudaData, outputData, output.GetBytes()),
-                    "KimiK3 NUMA failed to enqueue a CUDA H2D copy.");
-            }
-        }
-    }
-
     extern void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
         Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts,
         bool isCrossSwiglu, MoeGateType gateType = MoeGateSwiglu,
@@ -7350,7 +5541,7 @@ namespace fastllm {
         float sharedScale,
         int weightsBatch, int topk,
         const std::unordered_set<int> &cpuExperts,
-        FastllmMoeDataManagerNumas &fastllmMoeDataManagerNumas,
+        Q4MoeDataManagerNumas &q4MoeDataManagerNumas,
         uint8_t *cpuOutputBuffer,
         float swigluLimit = 0.0f,
         bool deepSeekV4Mode = false, int activationQuantBlock = 128, bool quantizeSharedExpert = false,
@@ -7441,7 +5632,7 @@ namespace fastllm {
             key.topk = topk;
             key.inputType = (int)input.dataType;
             key.outputType = (int)output.dataType;
-            key.gpuId = FastllmCudaGetDevice();
+            key.gpuId = Q4CudaGetDevice();
             key.gateType = weights[2]->dataType; key.downType = weights[3]->dataType;
             key.gateGgml = weights[2]->ggmlType; key.downGgml = weights[3]->ggmlType;
 
@@ -7575,7 +5766,7 @@ namespace fastllm {
             int outputDim = output.dims[1];
             std::unordered_set<int> cpuExperts = {benchExpert};
             std::unordered_set<int> gpuExperts = {benchExpert};
-            FastllmMoeDataManagerNumas cpuBenchDataManager;
+            Q4MoeDataManagerNumas cpuBenchDataManager;
 
             Data benchIndex(DataType::INT32, {adaptiveN, 1});
             benchIndex.Allocate();
@@ -7644,7 +5835,7 @@ namespace fastllm {
                             benchInput, gpuOutput, benchIndexK, benchScoreK, w1, w2, w3, weights, biass,
                             sharedScale, true, gpuExperts, true
                         );
-                        FastllmCudaStreamSynchronize(nullptr);
+                        Q4CudaStreamSynchronize(nullptr);
                     }
                     double gpuElapsed = 0.0;
                     for (int i = 0; i < measureRounds; i++) {
@@ -7653,7 +5844,7 @@ namespace fastllm {
                             benchInput, gpuOutput, benchIndexK, benchScoreK, w1, w2, w3, weights, biass,
                             sharedScale, true, gpuExperts, true
                         );
-                        FastllmCudaStreamSynchronize(nullptr);
+                        Q4CudaStreamSynchronize(nullptr);
                         auto ed = std::chrono::steady_clock::now();
                         gpuElapsed += std::chrono::duration<double, std::micro>(ed - st).count();
                     }
@@ -7764,7 +5955,7 @@ namespace fastllm {
         float sharedScale,
         int weightsBatch, int topk,
         const std::unordered_set<int> &cpuExperts,
-        FastllmMoeDataManagerNumas &fastllmMoeDataManagerNumas,
+        Q4MoeDataManagerNumas &q4MoeDataManagerNumas,
         uint8_t *cpuOutputBuffer,
         float swigluLimit,
         bool deepSeekV4Mode, int activationQuantBlock, bool quantizeSharedExpert,
@@ -7805,7 +5996,7 @@ namespace fastllm {
         constexpr int decodeRowsPerGroup = 31;
         std::vector<std::vector<std::pair<int, float>>> localExpertTasks;
         auto &expertTasks = useGroupedScratch ?
-            fastllmMoeDataManagerNumas.expertTasks : localExpertTasks;
+            q4MoeDataManagerNumas.expertTasks : localExpertTasks;
         expertTasks.resize(m + 1);
         for (auto &tasks : expertTasks) {
             tasks.clear();
@@ -7839,7 +6030,7 @@ namespace fastllm {
         if (expertTypeGroups.empty()) {
             if (submitGpu) (*submitGpu)();
             uint8_t *emptyOutput = cpuOutputBuffer != nullptr ? cpuOutputBuffer : output.cpuData;
-            AssertInFastLLM(emptyOutput != nullptr,
+            Q4Check(emptyOutput != nullptr,
                             "NumasMergeMOE has no writable CPU output.\n");
             memset(emptyOutput, 0, output.GetBytes());
             return;
@@ -7852,7 +6043,7 @@ namespace fastllm {
                     DoNumasMergeMOEOnCPU(
                         input, output, index, score, weights, biass,
                         sharedScale, weightsBatch, topk, group.second,
-                        fastllmMoeDataManagerNumas, nullptr,
+                        q4MoeDataManagerNumas, nullptr,
                         swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert
                     );
                     firstGroup = false;
@@ -7862,7 +6053,7 @@ namespace fastllm {
                     DoNumasMergeMOEOnCPU(
                         input, partialOutput, index, score, weights, biass,
                         sharedScale, weightsBatch, topk, group.second,
-                        fastllmMoeDataManagerNumas, nullptr,
+                        q4MoeDataManagerNumas, nullptr,
                         swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert
                     );
                     AddTo(output, partialOutput);
@@ -7889,26 +6080,26 @@ namespace fastllm {
                 break;
             }
         }
-        AssertInFastLLM(representativeExpert >= 0,
+        Q4Check(representativeExpert >= 0,
                         "NumasMergeMOE has no active CPU expert.\n");
         DataType startDataType = GetNumasLinearActDataType(weights[representativeExpert * 2], activationRows);
         DataType downInputDataType = GetNumasLinearActDataType(weights[representativeExpert * 2 + 1], activationRows);
 
         if (fp8EagerMode) {
-            AssertInFastLLM(input.dataType == DataType::BFLOAT16 && !weights[0],
+            Q4Check(input.dataType == DataType::BFLOAT16 && !weights[0],
                             "FP8 eager NUMA MoE requires BF16 activations and routed experts only.");
             startDataType = downInputDataType = DataType::FP8_E4M3_BLOCK_128;
         }
 
-        // 从 fastllmMoeDataManagerNumas 获取缓存的 vector，并根据需要调整大小
-        auto& realInput = fastllmMoeDataManagerNumas.realInput;
-        auto& inputFloat32 = fastllmMoeDataManagerNumas.inputFloat32;
-        auto& expandInput = fastllmMoeDataManagerNumas.expandInput;
-        auto& gateUpOutput = fastllmMoeDataManagerNumas.gateUpOutput;
-        auto& swigluOutput = fastllmMoeDataManagerNumas.swigluOutput;
-        auto& downInput = fastllmMoeDataManagerNumas.downInput;
-        auto& downOutput = fastllmMoeDataManagerNumas.downOutput;
-        auto& reduceOutput = fastllmMoeDataManagerNumas.reduceOutput;
+        // 从 q4MoeDataManagerNumas 获取缓存的 vector，并根据需要调整大小
+        auto& realInput = q4MoeDataManagerNumas.realInput;
+        auto& inputFloat32 = q4MoeDataManagerNumas.inputFloat32;
+        auto& expandInput = q4MoeDataManagerNumas.expandInput;
+        auto& gateUpOutput = q4MoeDataManagerNumas.gateUpOutput;
+        auto& swigluOutput = q4MoeDataManagerNumas.swigluOutput;
+        auto& downInput = q4MoeDataManagerNumas.downInput;
+        auto& downOutput = q4MoeDataManagerNumas.downOutput;
+        auto& reduceOutput = q4MoeDataManagerNumas.reduceOutput;
 
         int alignTotalLines = ((totalLines - 1) / 64 + 1) * 64;
         // 计算所需大小
@@ -7973,7 +6164,7 @@ namespace fastllm {
                 } else if (input.dataType == DataType::BFLOAT16) {
                     BFloat16ToFloat32((uint16_t*)input.cpuData, inputFloat32.data(), inputCount);
                 } else {
-                    ErrorInFastLLM("NumasMergeMOE: unsupported input dataType.\n");
+                    Q4Error("NumasMergeMOE: unsupported input dataType.\n");
                 }
                 inputF32Ptr = inputFloat32.data();
             }
@@ -7990,7 +6181,7 @@ namespace fastllm {
         // 1. realInput -> expandInput
         std::vector<MultiThreadMemcpyMultiLinesTask> localMemcpyTasks;
         auto &memcpyTasks = useGroupedScratch ?
-            fastllmMoeDataManagerNumas.memcpyTasks : localMemcpyTasks;
+            q4MoeDataManagerNumas.memcpyTasks : localMemcpyTasks;
         memcpyTasks.resize(totalLines);
         {
             uint8_t* realInputPtr = realInput.data();
@@ -8000,7 +6191,7 @@ namespace fastllm {
             // 预计算每个 expert 在 expandInput 中的起始偏移（跳过不在 cpuExperts 中的专家）
             std::vector<int> localCurPos;
             auto &curPos = useGroupedScratch ?
-                fastllmMoeDataManagerNumas.expertTaskOffsets : localCurPos;
+                q4MoeDataManagerNumas.expertTaskOffsets : localCurPos;
             curPos.assign(expertTasks.size(), -1);
             {
                 int base = 0;
@@ -8063,7 +6254,7 @@ namespace fastllm {
             canFuseGroup32);
         const bool enableDeepSeekV4LargeFast =
             deepSeekV4Mode &&
-            std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_LARGE_FAST") == nullptr;
+            ::q4core::Environment("FASTQ4_DSV4_DISABLE_NUMAS_MOE_LARGE_FAST") == nullptr;
         const bool useDeepSeekV4LargeFast =
             enableDeepSeekV4LargeFast &&
             downInputDataType < DataType::DATA_GGUF_FORMAT &&
@@ -8077,7 +6268,7 @@ namespace fastllm {
         // model identity nor SIMD support determines queue eligibility.
         const bool useGroupedGemmQueue =
             (bs > 1 || bf16ExpertMode) &&
-            std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") == nullptr;
+            ::q4core::Environment("FASTQ4_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") == nullptr;
         const bool block32Queue = useGroupedGemmQueue &&
             startDataType == BFLOAT16 && downInputDataType == BFLOAT16 &&
             std::all_of(cpuExperts.begin(), cpuExperts.end(), [&](int expert) {
@@ -8104,8 +6295,8 @@ namespace fastllm {
             useDeepSeekV4PostOps || (fp8EagerMode && bs >= 8);
 
         auto &gateTaskStorage =
-            fastllmMoeDataManagerNumas.gateSwigluTaskStorage;
-        auto &gateTasks = fastllmMoeDataManagerNumas.taskPointers;
+            q4MoeDataManagerNumas.gateSwigluTaskStorage;
+        auto &gateTasks = q4MoeDataManagerNumas.taskPointers;
         if (useGroupedScratch && !useGroupedGemmQueue) {
             gateTaskStorage.resize(numaConfig->numaCnt);
             gateTasks.resize(numaConfig->numaCnt);
@@ -8119,10 +6310,10 @@ namespace fastllm {
             }
         }
 
-        std::vector<std::vector <fastllm::MultiThreadBaseOp*> > ops;
+        std::vector<std::vector <q4core::MultiThreadBaseOp*> > ops;
         ops.resize(numaConfig->numaCnt);
         auto &groupedGemmExperts =
-            fastllmMoeDataManagerNumas.groupedGemmExperts;
+            q4MoeDataManagerNumas.groupedGemmExperts;
         if (useGroupedGemmQueue) {
             groupedGemmExperts.clear();
             groupedGemmExperts.reserve(totalLines);
@@ -8157,7 +6348,7 @@ namespace fastllm {
                     
                 for (int nid = 0; nid < numaConfig->numaCnt; nid++) {
                     if ((int)weights[e * 2]->numasData.size() <= nid || weights[e * 2]->numasData[nid] == nullptr) {
-                        ErrorInFastLLM("NumasMergeMOE gate weight missing NUMA shard: " + weights[e * 2]->name + "\n");
+                        Q4Error("NumasMergeMOE gate weight missing NUMA shard: " + weights[e * 2]->name + "\n");
                     }
                     // Get weight data (assuming weights are stored as `startDataType`)
                     int base = kPer * nid;
@@ -8283,9 +6474,9 @@ namespace fastllm {
                 GetDataBytes(downInputDataType, 1, interDim);
             const int prepareColumns = quantizedPrepareBlock ? quantizedPrepareBlock : interDim / numaConfig->numaCnt;
             auto &prepareTaskStorage =
-                fastllmMoeDataManagerNumas.prepareTaskStorage;
+                q4MoeDataManagerNumas.prepareTaskStorage;
             auto &prepareTasks =
-                fastllmMoeDataManagerNumas.taskPointers;
+                q4MoeDataManagerNumas.taskPointers;
             prepareTaskStorage.resize(numaConfig->numaCnt);
             prepareTasks.resize(numaConfig->numaCnt);
             const size_t tasksPerNode =
@@ -8384,8 +6575,8 @@ namespace fastllm {
             stride = std::max(64, std::min(512, balancedStride));
         }
         auto &downTaskStorage =
-            fastllmMoeDataManagerNumas.gemmTaskStorage;
-        auto &downTasks = fastllmMoeDataManagerNumas.taskPointers;
+            q4MoeDataManagerNumas.gemmTaskStorage;
+        auto &downTasks = q4MoeDataManagerNumas.taskPointers;
         if (useGroupedScratch && !useGroupedGemmQueue) {
             downTaskStorage.resize(numaConfig->numaCnt);
             downTasks.resize(numaConfig->numaCnt);
@@ -8420,7 +6611,7 @@ namespace fastllm {
                 int kPer = k / numaConfig->numaCnt;
                     
                 for (int nid = 0; nid < numaConfig->numaCnt; nid++) {
-                    AssertInFastLLM((int)weights[e * 2 + 1]->numasData.size() > nid &&
+                    Q4Check((int)weights[e * 2 + 1]->numasData.size() > nid &&
                                     weights[e * 2 + 1]->numasData[nid] != nullptr,
                                     "NumasMergeMOE down weight missing NUMA shard: " + weights[e * 2 + 1]->name + "\n");
                     // Get weight data (assuming weights are stored as `downInputDataType`)
@@ -8487,7 +6678,7 @@ namespace fastllm {
         }
 
         if (fp8EagerMode) {
-            auto &routes = fastllmMoeDataManagerNumas.reduceTaskWeights;
+            auto &routes = q4MoeDataManagerNumas.reduceTaskWeights;
             routes.resize(totalLines);
             int row = 0;
             for (int e = 0; e < (int)expertTasks.size(); e++) {
@@ -8505,7 +6696,7 @@ namespace fastllm {
             }
             if (threads > 1) for (int i = 0; i < threads; ++i) pool->Wait(i);
         } else if (useDeepSeekV4PostOps) {
-            auto &roundOps = fastllmMoeDataManagerNumas.roundOps;
+            auto &roundOps = q4MoeDataManagerNumas.roundOps;
             roundOps.clear();
             size_t count = (size_t)totalLines * dim;
             int threads = std::min(
@@ -8548,7 +6739,7 @@ namespace fastllm {
             // rows in that same order, including duplicate ids with different
             // route scores. Skip the aggregate BF16 cast until CPU and CUDA
             // expert results have been merged in ascending expert-id order.
-            auto &positions = fastllmMoeDataManagerNumas.expertTaskOffsets;
+            auto &positions = q4MoeDataManagerNumas.expertTaskOffsets;
             positions.assign(expertTasks.size(), -1);
             int offset = 0;
             for (int e = 0; e < (int)expertTasks.size(); ++e) {
@@ -8583,21 +6774,21 @@ namespace fastllm {
             std::vector<int> localExpertOffsets;
             std::vector<int> localReduceExpertOrder;
             auto &samplesExpertCount = useGroupedScratch ?
-                fastllmMoeDataManagerNumas.reduceSampleExpertCounts :
+                q4MoeDataManagerNumas.reduceSampleExpertCounts :
                 localSampleExpertCounts;
             auto &pos = useGroupedScratch ?
-                fastllmMoeDataManagerNumas.reducePositions : localPositions;
+                q4MoeDataManagerNumas.reducePositions : localPositions;
             auto &taskWeights = useGroupedScratch ?
-                fastllmMoeDataManagerNumas.reduceTaskWeights :
+                q4MoeDataManagerNumas.reduceTaskWeights :
                 localTaskWeights;
             auto &sampleExpertIdx = useGroupedScratch ?
-                fastllmMoeDataManagerNumas.reduceSampleExpertIndices :
+                q4MoeDataManagerNumas.reduceSampleExpertIndices :
                 localSampleExpertIndices;
             auto &expertOffsets = useGroupedScratch ?
-                fastllmMoeDataManagerNumas.reduceExpertOffsets :
+                q4MoeDataManagerNumas.reduceExpertOffsets :
                 localExpertOffsets;
             auto &reduceExpertOrder = useGroupedScratch ?
-                fastllmMoeDataManagerNumas.reduceExpertOrder :
+                q4MoeDataManagerNumas.reduceExpertOrder :
                 localReduceExpertOrder;
 
             // 计算每个样本选择的专家数 k
@@ -8701,7 +6892,7 @@ namespace fastllm {
                     uint16_t *dst = (uint16_t*)finalCpuOutput;
                     if (useParallelDeepSeekV4Store) {
                         auto &storeOps =
-                            fastllmMoeDataManagerNumas.storeOps;
+                            q4MoeDataManagerNumas.storeOps;
                         storeOps.clear();
                         size_t count = (size_t)bs * dim;
                         int threads = std::min(
@@ -9152,7 +7343,7 @@ namespace fastllm {
         const std::function<void()> &submitGpu, double *cpuElapsedUs,
         bool decodeCompatible) {
         HostMoePlacementScope placement(weights[2]);
-        AssertInFastLLM(activationQuantBlock == 32 || activationQuantBlock == 128,
+        Q4Check(activationQuantBlock == 32 || activationQuantBlock == 128,
                         "Scored NUMA MoE requires activation block 32 or 128.\n");
         if (cpuElapsedUs) *cpuElapsedUs = 0;
         const int hidden = weights[2]->dims[1];
@@ -9255,12 +7446,12 @@ namespace fastllm {
         Data result(FLOAT32, {rows, hidden}, DataDevice::CPU, output);
         std::unordered_set<int> cpuExperts;
         for (int r = 0; r < rows * topk; ++r) {
-            AssertInFastLLM(indices[r] >= 0 && indices[r] < weightsBatch / 2 - 1,
+            Q4Check(indices[r] >= 0 && indices[r] < weightsBatch / 2 - 1,
                            "invalid BF16 MoE expert id");
             if (gpuIndices[r] < 0) cpuExperts.insert(indices[r] + 1);
         }
         for (int e : cpuExperts)
-            AssertInFastLLM(weights[e * 2]->dataType == BFLOAT16 &&
+            Q4Check(weights[e * 2]->dataType == BFLOAT16 &&
                            weights[e * 2 + 1]->dataType == BFLOAT16,
                            "BF16 MoE requires native BF16 expert weights");
         if (cpuExperts.empty()) { if (submitGpu) submitGpu(); return; }
@@ -9295,7 +7486,7 @@ namespace fastllm {
         }
     };
 
-    static std::unordered_map<int, NumasFusedMoeLayerWeights> fastllmNumasFusedMoeWeightsPerLayer;
+    static std::unordered_map<int, NumasFusedMoeLayerWeights> q4NumasFusedMoeWeightsPerLayer;
 
     static void CopyNumasFusedLinearMeta(Data &dst, const Data &src, const std::string &name) {
         dst.name = name;
@@ -9320,7 +7511,7 @@ namespace fastllm {
                 return;
             }
         }
-        ErrorInFastLLM(std::string("NumasFusedMOE: fused weight ") + name + " has no CPU data.\n");
+        Q4Error(std::string("NumasFusedMOE: fused weight ") + name + " has no CPU data.\n");
     }
 
     static void AppendNumasFusedFp8Scales(Data &dst, const Data &src,
@@ -9328,7 +7519,7 @@ namespace fastllm {
         if (src.dataType != DataType::FP8_E4M3) {
             return;
         }
-        AssertInFastLLM(src.dims.size() == 3 && src.blockK > 0 && src.blockM > 0 &&
+        Q4Check(src.dims.size() == 3 && src.blockK > 0 && src.blockM > 0 &&
                         !src.scales.empty(),
                         "NumasFusedMOE FP8 source scales are missing.\n");
         int rowsPerExpert = src.dims[1];
@@ -9339,7 +7530,7 @@ namespace fastllm {
         int scaleRows = (rows - 1) / src.blockK + 1;
         size_t srcOffset = ((size_t)expert * scaleRowsPerExpert + scaleRowStart) * scaleCols;
         size_t count = (size_t)scaleRows * scaleCols;
-        AssertInFastLLM(expert >= 0 && expert < src.dims[0] &&
+        Q4Check(expert >= 0 && expert < src.dims[0] &&
                         srcRowStart >= 0 && rows > 0 && srcRowStart + rows <= rowsPerExpert &&
                         srcRowStart % src.blockK == 0 &&
                         srcOffset + count <= src.scales.size(),
@@ -9351,11 +7542,11 @@ namespace fastllm {
 
     static void CopyNumasFusedRows(Data &dst, int dstRowStart,
                                    Data &src, int expert, int srcRowStart, int rows) {
-        AssertInFastLLM(src.dims.size() == 3 && dst.dims.size() == 2,
+        Q4Check(src.dims.size() == 3 && dst.dims.size() == 2,
                         "NumasFusedMOE row copy expects 3D source and 2D destination.\n");
         int rowsPerExpert = src.dims[1];
         int cols = src.dims[2];
-        AssertInFastLLM(dst.dims[1] == cols &&
+        Q4Check(dst.dims[1] == cols &&
                         expert >= 0 && expert < src.dims[0] &&
                         srcRowStart >= 0 && rows > 0 && srcRowStart + rows <= rowsPerExpert &&
                         dstRowStart >= 0 && dstRowStart + rows <= dst.dims[0],
@@ -9370,18 +7561,18 @@ namespace fastllm {
     static NumasFusedMoeLayerWeights &GetNumasFusedMoeLayerWeights(
         int layer, Data &gate, Data &up, Data &down
     ) {
-        AssertInFastLLM(gate.dims.size() == 3 && up.dims.size() == 3 && down.dims.size() == 3,
+        Q4Check(gate.dims.size() == 3 && up.dims.size() == 3 && down.dims.size() == 3,
                         "NumasFusedMOE expects 3D fused weights.\n");
         int experts = gate.dims[0];
         int inter = gate.dims[1];
         int hidden = gate.dims[2];
-        AssertInFastLLM(experts > 0 && inter > 0 && hidden > 0 &&
+        Q4Check(experts > 0 && inter > 0 && hidden > 0 &&
                         up.dims[0] == experts && up.dims[1] == inter && up.dims[2] == hidden &&
                         down.dims[0] == experts && down.dims[1] == hidden && down.dims[2] == inter &&
                         gate.dataType == up.dataType,
                         "NumasFusedMOE fused weight shapes mismatch.\n");
 
-        auto &cache = fastllmNumasFusedMoeWeightsPerLayer[layer];
+        auto &cache = q4NumasFusedMoeWeightsPerLayer[layer];
         if (cache.IsReadyFor(gate, up, down)) {
             return cache;
         }
@@ -9428,99 +7619,6 @@ namespace fastllm {
         }
 
         return cache;
-    }
-
-    bool NumasFusedMOE::CanRun(const std::string &opType, const DataDict &datas,
-                               const FloatDict &floatParams, const IntDict &intParams) {
-        auto gateIt = datas.find("gate");
-        auto upIt = datas.find("up");
-        auto downIt = datas.find("down");
-        if (gateIt == datas.end() || upIt == datas.end() || downIt == datas.end()) {
-            return false;
-        }
-        Data *gate = gateIt->second;
-        Data *up = upIt->second;
-        Data *down = downIt->second;
-        return gate != nullptr && up != nullptr && down != nullptr &&
-               gate->dims.size() == 3 && up->dims.size() == 3 && down->dims.size() == 3 &&
-               gate->dataType == up->dataType &&
-               (gate->dataType == DataType::FP8_E4M3 ||
-                gate->dataType == DataType::FP8_E4M3_BLOCK_128 ||
-                gate->dataType == DataType::FP8_E4M3_PERCHANNEL ||
-                gate->dataType == DataType::FLOAT32 ||
-                gate->dataType == DataType::FLOAT16 ||
-                gate->dataType == DataType::BFLOAT16) &&
-               (down->dataType == gate->dataType ||
-                down->dataType == DataType::FP8_E4M3 ||
-                down->dataType == DataType::FP8_E4M3_BLOCK_128 ||
-                down->dataType == DataType::FP8_E4M3_PERCHANNEL ||
-                down->dataType == DataType::FLOAT32 ||
-                down->dataType == DataType::FLOAT16 ||
-                down->dataType == DataType::BFLOAT16);
-    }
-
-    void NumasFusedMOE::Reshape(const std::string &opType, const DataDict &datas,
-                                const FloatDict &floatParams, const IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &index = *(datas.find("index")->second);
-        Data &gate = *(datas.find("gate")->second);
-        Data &w1 = *(datas.find("w1")->second);
-        Data &output = *(datas.find("output")->second);
-        output.dataType = input.dataType;
-        output.Resize(input.dims);
-        if (index.dims.size() >= 2 && gate.dims.size() == 3) {
-            w1.dataType = input.dataType;
-            w1.Resize({(int)index.Count(0), gate.dims[1]});
-        }
-    }
-
-    void NumasFusedMOE::Run(const std::string &opType, const DataDict &datas,
-                            const FloatDict &floatParams, const IntDict &intParams) {
-        MoeGateType gateType = intParams.find("gateType") != intParams.end() ?
-            (MoeGateType)intParams.find("gateType")->second : MoeGateSwiglu;
-        if (gateType != MoeGateSwiglu) {
-            ErrorInFastLLM("NumasFusedMOE only supports swiglu gate type.\n");
-        }
-        float swigluLimit = floatParams.find("swigluLimit") != floatParams.end() ?
-            floatParams.find("swigluLimit")->second : 0.0f;
-        if (swigluLimit != 0.0f) {
-            ErrorInFastLLM("NumasFusedMOE does not support non-zero swigluLimit.\n");
-        }
-
-        Data &rawInput = *(datas.find("input")->second);
-        Data cpuInput;
-        Data &input = *GetCpuTensor(rawInput, cpuInput, "input");
-        Data &rawIndex = *(datas.find("index")->second);
-        Data &rawScore = *(datas.find("score")->second);
-        Data cpuIndex, cpuScore;
-        Data &index = *GetCpuTensor(rawIndex, cpuIndex, "index");
-        Data &score = *GetCpuTensor(rawScore, cpuScore, "score");
-        Data &gate = *(datas.find("gate")->second);
-        Data &up = *(datas.find("up")->second);
-        Data &down = *(datas.find("down")->second);
-        Data &output = *(datas.find("output")->second);
-
-        int layer = intParams.find("layer") != intParams.end() ? intParams.find("layer")->second : 0;
-        auto &layerWeights = GetNumasFusedMoeLayerWeights(layer, gate, up, down);
-        FastllmMoeDataManagerNumas &manager =
-            GetNumasMoeRuntimeWorkspace(layer % 2);
-
-        output.dataType = input.dataType;
-        output.expansionDims.clear();
-        output.Resize(input.dims);
-        output.Allocate();
-
-        int topk = index.dims.size() >= 2 ? index.dims[1] : 1;
-        std::unordered_set<int> cpuExperts;
-        for (int expert = 1; expert <= layerWeights.experts; expert++) {
-            cpuExperts.insert(expert);
-        }
-        DoNumasMergeMOEOnCPU(
-            input, output, index, score,
-            layerWeights.weights.data(), layerWeights.biass.data(),
-            1.0f, (int)layerWeights.weights.size(), topk,
-            cpuExperts, manager, nullptr
-        );
     }
 
     // Keep gate and down projections in the model's block-32 E4M3 arithmetic.
@@ -9665,13 +7763,13 @@ namespace fastllm {
         return true;
     }
 
-    void NumasMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void NumasMergeMOE::Run(Op opType, const q4core::DataDict &datas,
+                    const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         HostMoePlacementScope placement(datas.at("weights") ? ((Data **)datas.at("weights"))[2] : nullptr);
         auto **exl3Weights = reinterpret_cast<Data **>(datas.at("weights"));
         const int exl3Count = intParams.at("weights___batch");
         if (exl3Count > 2 && exl3Weights[2] && exl3Weights[2]->dataType == EXL3) {
-            AssertInFastLLM(!intParams.count("gateType") || intParams.at("gateType") == int(MoeGateSwiglu),
+            Q4Check(!intParams.count("gateType") || intParams.at("gateType") == int(MoeGateSwiglu),
                 "EXL3 MoE currently requires SwiGLU.");
             std::vector<std::pair<Data *, std::string>> pending;
             for (int i = 2; i < exl3Count; ++i)
@@ -9719,7 +7817,7 @@ namespace fastllm {
         // Private per-stage storage must outlive the CPU lock: a preceding
         // stage can still be uploading its pinned buffers or reducing on CUDA.
         if (numasMoePipelineWorkspace >= 0) workspace = 2 + numasMoePipelineWorkspace;
-        FastllmMoeDataManagerNumas &fastllmMoeDataManagerNumas =
+        Q4MoeDataManagerNumas &q4MoeDataManagerNumas =
             GetNumasMoeRuntimeWorkspace(workspace);
         const NumasMoeAssistConfig &assistConfig = GetNumasMoeAssistConfig();
 
@@ -9748,13 +7846,13 @@ namespace fastllm {
         std::once_flag inputTransfer;
         auto enqueueHostInput = [&] {
             std::call_once(inputTransfer, [&] {
-                const int device = FastllmCudaGetDevice();
-                if (device != cudaDeviceId) FastllmCudaSetDevice(cudaDeviceId);
-                AssertInFastLLM(FastllmCudaCopyFromDeviceToPinnedHostAsync(
+                const int device = Q4CudaGetDevice();
+                if (device != cudaDeviceId) Q4CudaSetDevice(cudaDeviceId);
+                Q4Check(Q4CudaCopyFromDeviceToPinnedHostAsync(
                     assistPinnedInputHost, rawInput.cudaData, rawInput.GetBytes(), inputCopyStream),
                     "NUMA MergeMOE failed to enqueue the input D2H copy.");
-                FastllmCudaEventRecord(assistHostReadyEvent, inputCopyStream);
-                if (device != cudaDeviceId) FastllmCudaSetDevice(device);
+                Q4CudaEventRecord(assistHostReadyEvent, inputCopyStream);
+                if (device != cudaDeviceId) Q4CudaSetDevice(device);
             });
         };
         const bool inputOnCuda = rawInput.dataDevice == DataDevice::CUDA &&
@@ -9767,23 +7865,23 @@ namespace fastllm {
             auto cudaId = [](const Data &data) {
                 int pointerDevice = GetPointerDeviceId(data.cudaData);
                 return pointerDevice >= 0 ? pointerDevice :
-                    (data.dataDeviceIds.empty() ? FastllmCudaGetDevice() :
+                    (data.dataDeviceIds.empty() ? Q4CudaGetDevice() :
                      data.dataDeviceIds[0]);
             };
             cudaDeviceId = inputOnCuda ? cudaId(rawInput) :
                 (indexOnCuda ? cudaId(rawIndex) : cudaId(rawScore));
-            AssertInFastLLM(
+            Q4Check(
                 (!inputOnCuda || cudaId(rawInput) == cudaDeviceId) &&
                 (!indexOnCuda || cudaId(rawIndex) == cudaDeviceId) &&
                 (!scoreOnCuda || cudaId(rawScore) == cudaDeviceId),
                 "NUMA MergeMOE CUDA staging requires inputs on one device.");
-            FastllmCudaSetDevice(cudaDeviceId);
+            Q4CudaSetDevice(cudaDeviceId);
 
             const size_t inputBytes = rawInput.GetBytes();
             const size_t indexBytes = rawIndex.GetBytes();
             const size_t scoreBytes = rawScore.GetBytes();
             auto &pending =
-                fastllmMoeDataManagerNumas.decodeInputPrefetch;
+                q4MoeDataManagerNumas.decodeInputPrefetch;
             const bool usePending =
                 pending.active && inputOnCuda && indexOnCuda && scoreOnCuda &&
                 pending.device == cudaDeviceId &&
@@ -9798,13 +7896,13 @@ namespace fastllm {
                 // before Ensure*CopyStream is allowed to replace them for a
                 // different device.  cudaStreamDestroy does not wait for
                 // queued work, so replacing first could race pinned reuse.
-                fastllmMoeDataManagerNumas.
+                q4MoeDataManagerNumas.
                     SynchronizeDecodeInputPrefetch();
-                FastllmCudaSetDevice(cudaDeviceId);
+                Q4CudaSetDevice(cudaDeviceId);
             }
-            inputCopyStream = fastllmMoeDataManagerNumas.
+            inputCopyStream = q4MoeDataManagerNumas.
                 EnsureInputCopyStream(cudaDeviceId);
-            routeCopyStream = fastllmMoeDataManagerNumas.
+            routeCopyStream = q4MoeDataManagerNumas.
                 EnsureRouteCopyStream(cudaDeviceId);
 
             uint8_t *inputHost = nullptr;
@@ -9816,7 +7914,7 @@ namespace fastllm {
                 scoreHost = pending.scoreHost;
                 pending.active = false;
             } else {
-                uint8_t *staging = fastllmMoeDataManagerNumas.
+                uint8_t *staging = q4MoeDataManagerNumas.
                     EnsurePinnedInput(inputBytes + indexBytes + scoreBytes);
                 inputHost = staging;
                 indexHost = inputHost + inputBytes;
@@ -9824,19 +7922,19 @@ namespace fastllm {
                 // 事件按设备缓存复用：assist worker 线程要在主线程离开这段
                 // 之后才等待它，不能就地销毁。
                 void *sourceReadyEvent =
-                    fastllmMoeDataManagerNumas.EnsureInputSourceEvent(
+                    q4MoeDataManagerNumas.EnsureInputSourceEvent(
                         cudaDeviceId);
-                FastllmCudaEventRecordCurrentThread(sourceReadyEvent);
-                FastllmCudaStreamWaitEvent(inputCopyStream, sourceReadyEvent);
-                FastllmCudaStreamWaitEvent(routeCopyStream, sourceReadyEvent);
+                Q4CudaEventRecordCurrentThread(sourceReadyEvent);
+                Q4CudaStreamWaitEvent(inputCopyStream, sourceReadyEvent);
+                Q4CudaStreamWaitEvent(routeCopyStream, sourceReadyEvent);
                 // Concurrent bulk expert H2D and activation D2H can contend
                 // on the host link. Keep routing/GPU submission independent;
                 // only the large CPU input waits on the prefetch stream.
                 if (independentGpuPrep && inputOnCuda)
-                    FastllmCudaWaitMoeGGUFHostPrefetch(inputCopyStream);
+                    Q4CudaWaitMoeGGUFHostPrefetch(inputCopyStream);
                 if (inputOnCuda) {
                     assistSourceEvent = sourceReadyEvent;
-                    assistHostReadyEvent = fastllmMoeDataManagerNumas.
+                    assistHostReadyEvent = q4MoeDataManagerNumas.
                         EnsureInputHostReadyEvent(cudaDeviceId);
                     assistPinnedInputHost = inputHost;
                     deferHostInput = !independentGpuPrep && rawInput.dims.size() == 2 &&
@@ -9847,15 +7945,15 @@ namespace fastllm {
                     if (!deferHostInput) enqueueHostInput();
                 }
                 if (indexOnCuda) {
-                    AssertInFastLLM(
-                        FastllmCudaCopyFromDeviceToPinnedHostAsync(
+                    Q4Check(
+                        Q4CudaCopyFromDeviceToPinnedHostAsync(
                             indexHost, rawIndex.cudaData, indexBytes,
                             routeCopyStream),
                         "NUMA MergeMOE failed to enqueue the index D2H copy.");
                 }
                 if (scoreOnCuda) {
-                    AssertInFastLLM(
-                        FastllmCudaCopyFromDeviceToPinnedHostAsync(
+                    Q4Check(
+                        Q4CudaCopyFromDeviceToPinnedHostAsync(
                             scoreHost, rawScore.cudaData, scoreBytes,
                             routeCopyStream),
                         "NUMA MergeMOE failed to enqueue the score D2H copy.");
@@ -9886,13 +7984,13 @@ namespace fastllm {
             // Routing is needed to partition experts.  Waiting on its small
             // transfer also establishes producer completion before GPU expert
             // workers consume the source activation on their own streams.
-            FastllmCudaStreamSynchronize(routeCopyStream);
+            Q4CudaStreamSynchronize(routeCopyStream);
             returnDecodeOutputToCuda =
                 usePending && inputOnCuda &&
                 rawInput.dims.size() == 2 &&
                 rawInput.dims[0] < 32 &&
-                std::getenv(
-                    "FASTLLM_NUMAS_MOE_DISABLE_ASYNC_DECODE_OUTPUT") ==
+                ::q4core::Environment(
+                    "FASTQ4_NUMAS_MOE_DISABLE_ASYNC_DECODE_OUTPUT") ==
                     nullptr;
         }
         if (inputPtr == nullptr) {
@@ -9910,7 +8008,7 @@ namespace fastllm {
         auto waitForCpuInput = [&]() {
             if (inputCopyPending) {
                 if (deferHostInput) enqueueHostInput();
-                FastllmCudaStreamSynchronize(inputCopyStream);
+                Q4CudaStreamSynchronize(inputCopyStream);
                 inputCopyPending = false;
             }
         };
@@ -9935,7 +8033,7 @@ namespace fastllm {
         const bool quantizeSharedExpert = intParams.count("quantizeSharedExpert") && intParams.at("quantizeSharedExpert");
         const auto quantBlockIt = intParams.find("activationQuantBlock");
         const int activationQuantBlock = quantBlockIt == intParams.end() ? 128 : quantBlockIt->second;
-        AssertInFastLLM(!deepSeekV4Mode || activationQuantBlock == 32 || activationQuantBlock == 128,
+        Q4Check(!deepSeekV4Mode || activationQuantBlock == 32 || activationQuantBlock == 128,
                         "NUMA DeepSeek MoE requires a 32- or 128-element activation block.\n");
         
         // index: [n, topk], score: [n, topk]
@@ -9951,10 +8049,10 @@ namespace fastllm {
         int32_t *indexData = (int32_t*)index.cpuData;
         float *scoreData = (float*)score.cpuData;
 
-        bool profileDetail = std::getenv("FASTLLM_PROFILE_DETAIL") != nullptr &&
-                             (std::getenv("FASTLLM_PROFILE") != nullptr ||
-                              std::getenv("FASTLLM_PROFILE_DEEPSEEKV4") != nullptr ||
-                              std::getenv("FASTLLM_PROFILE_NUMAS_MOE") != nullptr);
+        bool profileDetail = ::q4core::Environment("FASTQ4_PROFILE_DETAIL") != nullptr &&
+                             (::q4core::Environment("FASTQ4_PROFILE") != nullptr ||
+                              ::q4core::Environment("FASTQ4_PROFILE_DEEPSEEKV4") != nullptr ||
+                              ::q4core::Environment("FASTQ4_PROFILE_NUMAS_MOE") != nullptr);
         double profileLast = NumasProfileNowMs();
         double profileAvx2Ms = 0.0;
         double profileRegisterMs = 0.0, profileResizeMs = 0.0, profileInputMs = 0.0;
@@ -9975,10 +8073,10 @@ namespace fastllm {
         // layer needs more than one format (for example Q8_0 shared + Q4_K/Q5_K
         // routed experts).  Homogeneous layers keep the existing fast path.
         auto &activeExpertList =
-            fastllmMoeDataManagerNumas.activeExperts;
+            q4MoeDataManagerNumas.activeExperts;
         activeExpertList.clear();
         activeExpertList.reserve((size_t)n * topk + 1);
-        AssertInFastLLM(weights[0] == nullptr || weights[1] != nullptr,
+        Q4Check(weights[0] == nullptr || weights[1] != nullptr,
                         "NumasMergeMOE: missing shared down weight.");
         if (weights[0] != nullptr && weights[1] != nullptr) {
             activeExpertList.push_back(0);
@@ -9986,7 +8084,7 @@ namespace fastllm {
         for (int row = 0; row < n; row++) {
             for (int j = 0; j < topk; j++) {
                 int expert = indexData[row * topk + j] + 1;
-                AssertInFastLLM(expert > 0 && expert < weightsBatch / 2 &&
+                Q4Check(expert > 0 && expert < weightsBatch / 2 &&
                     weights[expert * 2] != nullptr && weights[expert * 2 + 1] != nullptr,
                     "NumasMergeMOE: invalid routed expert or missing weight.");
                 activeExpertList.push_back(expert);
@@ -10017,7 +8115,7 @@ namespace fastllm {
             std::vector<NumasMoeCudaInputReplica> traceReplicas =
                 GetNumasMoeCudaInputReplicas(rawInput);
             printf(
-                "[Fastllm] NUMA MoE input layer=%d tokens=%d type=%s "
+                "[fastq4] NUMA MoE input layer=%d tokens=%d type=%s "
                 "cpu=%d cuda=%d multi=%d replicated=%d replicas=%zu "
                 "mixed_types=%d\n",
                 layer, n, GetDataTypeName(input.dataType).c_str(),
@@ -10036,7 +8134,7 @@ namespace fastllm {
             DoNumasMergeMOEOnCPU(
                 input, output, index, score, weights, biass,
                 sharedScale, weightsBatch, topk, activeExperts,
-                fastllmMoeDataManagerNumas, nullptr,
+                q4MoeDataManagerNumas, nullptr,
                 swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert,
                 nullptr, fp8EagerMode
             );
@@ -10047,7 +8145,7 @@ namespace fastllm {
         // existing CPU/GPU placement decision so prefill GPU assistance is
         // preserved; its CPU subset uses the same grouped backend below.
         const bool useGroupedHostBatch = n > 1 &&
-            std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") == nullptr;
+            ::q4core::Environment("FASTQ4_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") == nullptr;
 
         if (input.dims[0] < kNumasMoeGpuPrefillMinRows) {
             waitForCpuInput();
@@ -10055,7 +8153,7 @@ namespace fastllm {
             std::unique_ptr<Data> pinnedDecodeOutputAlias;
             if (returnDecodeOutputToCuda) {
                 uint8_t *pinnedOutput =
-                    fastllmMoeDataManagerNumas.EnsurePinnedOutput(
+                    q4MoeDataManagerNumas.EnsurePinnedOutput(
                         output.GetBytes());
                 pinnedDecodeOutputAlias.reset(new Data(
                     output.dataType, output.dims,
@@ -10072,7 +8170,7 @@ namespace fastllm {
                 DoNumasMergeMOEOnCPU(
                     input, *cpuOutput, index, score, weights, biass,
                     sharedScale, weightsBatch, topk, activeExperts,
-                    fastllmMoeDataManagerNumas, nullptr,
+                    q4MoeDataManagerNumas, nullptr,
                     swigluLimit, deepSeekV4Mode, activationQuantBlock,
                     quantizeSharedExpert);
             } else {
@@ -10099,7 +8197,7 @@ namespace fastllm {
                         profileLast = NumasProfileNowMs();
                     }
                     auto &v =
-                        fastllmMoeDataManagerNumas.selectedExperts;
+                        q4MoeDataManagerNumas.selectedExperts;
                     v.clear();
                     v.reserve(topk + 1);
                     for (int j = 0; j < topk; j++) {
@@ -10108,7 +8206,7 @@ namespace fastllm {
                         float expertScore = scoreData[o * topk + j];
                         int routedExpertCount = weightsBatch / 2 - 1;
                         if (expertIdx < 0 || expertIdx >= routedExpertCount) {
-                            ErrorInFastLLM(
+                            Q4Error(
                                 "NumasMergeMOE small batch: invalid routed expert " +
                                 std::to_string(expertIdx) + " at layer " +
                                 std::to_string(layer) + ", row " +
@@ -10132,7 +8230,7 @@ namespace fastllm {
                     for (auto &expert : v) {
                         int e = expert.first;
                         if (weights[e * 2] == nullptr || weights[e * 2 + 1] == nullptr) {
-                            ErrorInFastLLM("NumasMergeMOE small batch: missing expert weight.\n");
+                            Q4Error("NumasMergeMOE small batch: missing expert weight.\n");
                         }
                         if (weights[e * 2]->numasData.empty() && weights[e * 2]->cpuData != nullptr) {
                             RegisterNumas(weights[e * 2], "linearSwiglu");
@@ -10148,23 +8246,23 @@ namespace fastllm {
                     DataType downInputDataType = GetNumasLinearActDataType(weights[3], 1);
 
                     const bool enableDeepSeekV4MoeFast = deepSeekV4Mode &&
-                        std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_FAST") == nullptr;
+                        ::q4core::Environment("FASTQ4_DSV4_DISABLE_NUMAS_MOE_FAST") == nullptr;
                     const bool directGemmEnabled = enableDeepSeekV4MoeFast &&
-                        std::getenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_DIRECT_GEMM") == nullptr;
+                        ::q4core::Environment("FASTQ4_DSV4_DISABLE_NUMAS_MOE_DIRECT_GEMM") == nullptr;
                     if (directGemmEnabled && activationQuantBlock == 32 &&
                         TryMxfp4Avx2Decode(input, *cpuOutput, weights, biass, v, swigluLimit)) {
                         profileLap(profileAvx2Ms);
                         continue;
                     }
 
-                    // 从 fastllmMoeDataManagerNumas 获取缓存的 vector，并根据需要调整大小
-                    auto& realInput = fastllmMoeDataManagerNumas.realInput;
-                    auto& inputFloat32 = fastllmMoeDataManagerNumas.inputFloat32;
-                    auto& gateUpOutput = fastllmMoeDataManagerNumas.gateUpOutput;
-                    auto& swigluOutput = fastllmMoeDataManagerNumas.swigluOutput;
-                    auto& downInput = fastllmMoeDataManagerNumas.downInput;
-                    auto& downOutput = fastllmMoeDataManagerNumas.downOutput;
-                    auto& reduceOutput = fastllmMoeDataManagerNumas.reduceOutput;
+                    // 从 q4MoeDataManagerNumas 获取缓存的 vector，并根据需要调整大小
+                    auto& realInput = q4MoeDataManagerNumas.realInput;
+                    auto& inputFloat32 = q4MoeDataManagerNumas.inputFloat32;
+                    auto& gateUpOutput = q4MoeDataManagerNumas.gateUpOutput;
+                    auto& swigluOutput = q4MoeDataManagerNumas.swigluOutput;
+                    auto& downInput = q4MoeDataManagerNumas.downInput;
+                    auto& downOutput = q4MoeDataManagerNumas.downOutput;
+                    auto& reduceOutput = q4MoeDataManagerNumas.reduceOutput;
 
                     // 计算所需大小
                     size_t realInputSize = GetDataBytes(startDataType, 1, inputDim);
@@ -10213,7 +8311,7 @@ namespace fastllm {
                             } else if (input.dataType == DataType::BFLOAT16) {
                                 BFloat16ToFloat32((uint16_t*)input.cpuData + o * inputDim, inputFloat32.data(), inputDim);
                             } else {
-                                ErrorInFastLLM("NumasMergeMOE: unsupported input dataType.\n");
+                                Q4Error("NumasMergeMOE: unsupported input dataType.\n");
                             }
                             inputF32Ptr = inputFloat32.data();
                         }
@@ -10272,8 +8370,8 @@ namespace fastllm {
                         downInputDataType == DataType::FLOAT16 ||
                         downInputDataType == DataType::BFLOAT16 ||
                         canFuseGroup32;
-                    auto &decodeContext = fastllmMoeDataManagerNumas.decodeContext;
-                    auto &rowWorkers = fastllmMoeDataManagerNumas.rowWorkers;
+                    auto &decodeContext = q4MoeDataManagerNumas.decodeContext;
+                    auto &rowWorkers = q4MoeDataManagerNumas.rowWorkers;
                     if (!useDeepSeekV4MoeFast) {
                         decodeContext.weights = weights;
                         decodeContext.experts = &v;
@@ -10312,7 +8410,7 @@ namespace fastllm {
                             for (const auto &expert : v) {
                                 for (int phase = 0; phase < 2; ++phase) {
                                     Data *weight = weights[expert.first * 2 + phase];
-                                    AssertInFastLLM((int)weight->numasData.size() > nid &&
+                                    Q4Check((int)weight->numasData.size() > nid &&
                                                     weight->numasData[nid] != nullptr,
                                                     "NUMA decode weight is missing a shard.\n");
                                 }
@@ -10320,7 +8418,7 @@ namespace fastllm {
                         }
                     }
                     if (useDeepSeekV4MoeFast) {
-                        auto &expertOrder = fastllmMoeDataManagerNumas.expertOrder;
+                        auto &expertOrder = q4MoeDataManagerNumas.expertOrder;
                         expertOrder.clear();
                         if (expertOrder.capacity() <
                             (size_t)totalExperts) {
@@ -10358,7 +8456,7 @@ namespace fastllm {
                                  nid < numaConfig->numaCnt; nid++) {
                                 for (int expertIdx : expertOrder) {
                                     int e = v[expertIdx].first;
-                                    AssertInFastLLM(
+                                    Q4Check(
                                         (int)weights[e * 2]->
                                                 numasData.size() > nid &&
                                         weights[e * 2]->
@@ -10381,8 +8479,8 @@ namespace fastllm {
                             ScheduleNumasMoeGemmQueue(
                                 contexts);
                         } else {
-                            auto &gateTaskStorage = fastllmMoeDataManagerNumas.gemmTaskStorage;
-                            auto &gateTasks = fastllmMoeDataManagerNumas.taskPointers;
+                            auto &gateTaskStorage = q4MoeDataManagerNumas.gemmTaskStorage;
+                            auto &gateTasks = q4MoeDataManagerNumas.taskPointers;
                             gateTaskStorage.resize(
                                 numaConfig->numaCnt);
                             gateTasks.resize(numaConfig->numaCnt);
@@ -10399,7 +8497,7 @@ namespace fastllm {
                                 int base = kPer * nid;
                                 for (int expertIdx : expertOrder) {
                                     int e = v[expertIdx].first;
-                                    AssertInFastLLM(
+                                    Q4Check(
                                         (int)weights[e * 2]->
                                                 numasData.size() > nid &&
                                         weights[e * 2]->
@@ -10463,8 +8561,8 @@ namespace fastllm {
                             (size_t)totalExperts *
                             ((interDim + swigluRowsPerTask - 1) /
                              swigluRowsPerTask);
-                        auto &prepareTaskStorage = fastllmMoeDataManagerNumas.prepareTaskStorage;
-                        auto &prepareTasks = fastllmMoeDataManagerNumas.taskPointers;
+                        auto &prepareTaskStorage = q4MoeDataManagerNumas.prepareTaskStorage;
+                        auto &prepareTasks = q4MoeDataManagerNumas.taskPointers;
                         prepareTaskStorage.resize(numaConfig->numaCnt);
                         prepareTasks.resize(numaConfig->numaCnt);
                         size_t tasksPerNode =
@@ -10551,7 +8649,7 @@ namespace fastllm {
                     k = outputDim;
                     kPer = k / numaConfig->numaCnt;
                     if (useDeepSeekV4MoeFast) {
-                        auto &expertOrder = fastllmMoeDataManagerNumas.expertOrder;
+                        auto &expertOrder = q4MoeDataManagerNumas.expertOrder;
                         expertOrder.clear();
                         if (expertOrder.capacity() <
                             (size_t)totalExperts) {
@@ -10595,7 +8693,7 @@ namespace fastllm {
                                  nid < numaConfig->numaCnt; nid++) {
                                 for (int expertIdx : expertOrder) {
                                     int e = v[expertIdx].first;
-                                    AssertInFastLLM(
+                                    Q4Check(
                                         (int)weights[e * 2 + 1]->
                                                 numasData.size() > nid &&
                                         weights[e * 2 + 1]->
@@ -10620,8 +8718,8 @@ namespace fastllm {
                             ScheduleNumasMoeGemmQueue(
                                 contexts);
                         } else {
-                            auto &downTaskStorage = fastllmMoeDataManagerNumas.gemmTaskStorage;
-                            auto &downTasks = fastllmMoeDataManagerNumas.taskPointers;
+                            auto &downTaskStorage = q4MoeDataManagerNumas.gemmTaskStorage;
+                            auto &downTasks = q4MoeDataManagerNumas.taskPointers;
                             downTaskStorage.resize(
                                 numaConfig->numaCnt);
                             downTasks.resize(numaConfig->numaCnt);
@@ -10641,7 +8739,7 @@ namespace fastllm {
                                 int base = kPer * nid;
                                 for (int expertIdx : expertOrder) {
                                     int e = v[expertIdx].first;
-                                    AssertInFastLLM(
+                                    Q4Check(
                                         (int)weights[e * 2 + 1]->
                                                 numasData.size() > nid &&
                                         weights[e * 2 + 1]->
@@ -10716,7 +8814,7 @@ namespace fastllm {
                         int reduceThreads = std::min(
                             {(int)pool->threads.size(),
                              16, outputDim});
-                        auto &reduceOps = fastllmMoeDataManagerNumas.reduceOps;
+                        auto &reduceOps = q4MoeDataManagerNumas.reduceOps;
                         reduceOps.clear();
                         reduceOps.reserve(reduceThreads);
                         int per = outputDim / reduceThreads;
@@ -10790,7 +8888,7 @@ namespace fastllm {
                     double total = profileRegisterMs + profileResizeMs + profileInputMs + profileGatePrepMs +
                                    profileGateMs + profileSwigluConvertMs + profileDownPrepMs + profileDownMs +
                                    profileReduceMs + profileOutputMs + profileAvx2Ms;
-                    printf("[fastllm-profile-numas-moe] small_batch bs=%d topk=%d experts=%d register=%.3f resize=%.3f input=%.3f gate_prep=%.3f gate_swiglu=%.3f swiglu_convert=%.3f down_prep=%.3f down=%.3f reduce=%.3f output=%.3f avx2=%.3f total=%.3f\n",
+                    printf("[fastq4-profile-numas-moe] small_batch bs=%d topk=%d experts=%d register=%.3f resize=%.3f input=%.3f gate_prep=%.3f gate_swiglu=%.3f swiglu_convert=%.3f down_prep=%.3f down=%.3f reduce=%.3f output=%.3f avx2=%.3f total=%.3f\n",
                            bs, topk, profileExpertCalls, profileRegisterMs, profileResizeMs, profileInputMs,
                            profileGatePrepMs, profileGateMs, profileSwigluConvertMs, profileDownPrepMs,
                            profileDownMs, profileReduceMs, profileOutputMs, profileAvx2Ms, total);
@@ -10803,14 +8901,14 @@ namespace fastllm {
                     DataDevice::CUDA,
                     std::vector<int>{cudaDeviceId}, false);
                 output.Allocate(false);
-                AssertInFastLLM(
+                Q4Check(
                     output.cudaData != nullptr &&
-                    FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
+                    Q4CudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
                         output.cudaData, cpuOutput->cpuData,
                         output.GetBytes()),
                     "NUMA MergeMOE failed to enqueue the decode output "
                     "H2D copy.");
-                fastllmMoeDataManagerNumas.RecordDecodeOutputCopy(
+                q4MoeDataManagerNumas.RecordDecodeOutputCopy(
                     cudaDeviceId);
             }
         } else {
@@ -10868,14 +8966,14 @@ namespace fastllm {
                     // 真正的搬运由该卡的 worker 线程在自己的 per-thread stream
                     // 上异步发起，与 root 卡的专家计算和 CPU 专家并行。
                     if (assistStagingReady) {
-                        Data *staged = fastllmMoeDataManagerNumas.
+                        Data *staged = q4MoeDataManagerNumas.
                             EnsureGpuInputReplica(input, device);
                         cudaInputReplicas.push_back(
                             {device, staged->cudaData});
                         deferredStagingDevices.insert(device);
                     } else {
                         waitForCpuInput();
-                        Data *staged = fastllmMoeDataManagerNumas.
+                        Data *staged = q4MoeDataManagerNumas.
                             StageGpuInputReplica(input, device);
                         cudaInputReplicas.push_back(
                             {device, staged->cudaData});
@@ -10899,7 +8997,7 @@ namespace fastllm {
 
             if (profileDetail) {
                 printf(
-                    "[Fastllm] NUMA MoE decision layer=%d gpu_prefill=%d "
+                    "[fastq4] NUMA MoE decision layer=%d gpu_prefill=%d "
                     "replicas=%zu\n",
                     layer, gpuPrefill,
                     cudaInputReplicas.size()
@@ -10930,25 +9028,25 @@ namespace fastllm {
             std::vector<int> cacheOwnerCounts(cudaInputReplicas.size(), 1);
             if (gpuPrefill) {
                 for (size_t i = 0; i < cudaInputReplicas.size(); ++i) {
-                    FastllmCudaSetDevice(cudaInputReplicas[i].deviceId);
-                    FastllmCudaMoePrefillResidents view;
+                    Q4CudaSetDevice(cudaInputReplicas[i].deviceId);
+                    Q4CudaMoePrefillResidents view;
                     const bool nativeGlm = deepSeekV4Mode && activationQuantBlock == 128 &&
                         input.dataType == BFLOAT16 && weights[2] &&
                         (weights[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED ||
                          weights[2]->dataType == DATA_GGUF_FORMAT ||
                          weights[2]->dataType == FP8_E4M3_BLOCK_128);
-                    if (!FastllmCudaGetMoePrefillResidents(weights, m, view,
+                    if (!Q4CudaGetMoePrefillResidents(weights, m, view,
                             nativeGlm && (i == 0 || weights[2]->dataType == DATA_GGUF_FORMAT))) continue;
                     if (!view.sharedWeights) {
                         bool groupedSupported = false;
                         if (view.weightType == DATA_GGUF_FORMAT) {
-                            if (nativeGlm) groupedSupported = fastllm_gguf_mmq::Glm5GroupedWorkspaceBytes(
+                            if (nativeGlm) groupedSupported = q4_gguf_mmq::Glm5GroupedWorkspaceBytes(
                                 view.gateType, view.downType, bs, view.hidden, view.inter, m, topk) != 0;
                             else if (deepSeekV4Mode && activationQuantBlock == 32)
-                                groupedSupported = FastllmCudaV41GGUFStreamedSupported(
+                                groupedSupported = Q4CudaV41GGUFStreamedSupported(
                                     view.gateType, view.downType, bs, view.hidden, view.inter, m, topk);
                             else
-                            groupedSupported = FastllmCudaMoeGGUFGroupedWorkspaceBytes(view.gateType,
+                            groupedSupported = Q4CudaMoeGGUFGroupedWorkspaceBytes(view.gateType,
                                 view.downType, bs, view.hidden, view.inter, m, topk) != 0;
                         }
                         if (view.weightType == DATA_GGUF_FORMAT ? !groupedSupported : !nativeGlm) continue;
@@ -10961,7 +9059,7 @@ namespace fastllm {
                         residentExperts[e] = residentExperts[e] || resident;
                     }
                 }
-                FastllmCudaSetDevice(cudaInputReplicas.front().deviceId);
+                Q4CudaSetDevice(cudaInputReplicas.front().deviceId);
                 // Preserve placement flexibility for PP and partial deployments.
                 // When all EP owners participate, sending a hot expert to an
                 // assist device would re-upload the same weight on every chunk.
@@ -11032,7 +9130,7 @@ namespace fastllm {
                     }
                     if (profileDetail) {
                         printf(
-                            "[fastllm-profile-numas-moe-assist] layer=%d "
+                            "[fastq4-profile-numas-moe-assist] layer=%d "
                             "measured_limit=%d predict_cpu=%.2fms "
                             "predict_gpu=%.2fms\n",
                             layer, measuredLimit, predictCpuMs,
@@ -11046,7 +9144,7 @@ namespace fastllm {
                     const NumasMoeCudaInputReplica &profileReplica =
                         cudaInputReplicas.front();
                     if (deferHostInput) waitForCpuInput();
-                    FastllmCudaSetDevice(profileReplica.deviceId);
+                    Q4CudaSetDevice(profileReplica.deviceId);
                     Data profileInput(
                         input.dataType, input.dims,
                         DataDevice::CPU, input.cpuData);
@@ -11103,7 +9201,7 @@ namespace fastllm {
                 input.dataType == BFLOAT16 && output.dataType == BFLOAT16 &&
                 weights[2] && (weights[2]->dataType == NVFP4_BLOCK_32_E8M0 ||
                                weights[2]->dataType == NVFP4);
-            Data &partialOutput = floatPartials ? fastllmMoeDataManagerNumas.prefillFloatOutput : output;
+            Data &partialOutput = floatPartials ? q4MoeDataManagerNumas.prefillFloatOutput : output;
             if (floatPartials) {
                 partialOutput.dataType = FLOAT32;
                 partialOutput.UpdateUnitSize();
@@ -11171,18 +9269,18 @@ namespace fastllm {
                     // streamed miss from running on another participating GPU.
                     if (worker < 0 && !residentExperts[expert])
                         worker = std::min_element(predictedMs.begin(), predictedMs.end()) - predictedMs.begin();
-                    AssertInFastLLM(worker >= 0, "NUMA prefill lost resident expert owner.");
+                    Q4Check(worker >= 0, "NUMA prefill lost resident expert owner.");
                     gpuExpertSets[worker].insert(expert);
                     gpuExpertLoads[worker] += expertTasks[expert].size();
                     predictedMs[worker] += useMeasuredCost ? workerUnitCost[worker] : expertTasks[expert].size();
                 }
 
                 gpuId = cudaInputReplicas.front().deviceId;
-                FastllmCudaSetDevice(gpuId);
+                Q4CudaSetDevice(gpuId);
                 partialOutput.ToDevice(
                     DataDevice::CUDA, std::vector<int>{gpuId}, false);
                 partialOutput.Allocate(false);
-                AssertInFastLLM(
+                Q4Check(
                     partialOutput.cudaData != nullptr &&
                     GetPointerDeviceId(partialOutput.cudaData) == gpuId,
                     "NumasMergeMOE failed to allocate the root GPU partial output.");
@@ -11212,7 +9310,7 @@ namespace fastllm {
                             new Data(partialOutput.dataType, partialOutput.dims));
                         outputPartial->dataDevice = DataDevice::CUDA;
                         outputPartial->dataDeviceIds = {replica.deviceId};
-                        FastllmCudaSetDevice(replica.deviceId);
+                        Q4CudaSetDevice(replica.deviceId);
                         outputPartial->Allocate(false);
                         gpuOutputPartials.push_back(
                             std::move(outputPartial));
@@ -11226,13 +9324,13 @@ namespace fastllm {
                     for (int i = 1; i < gpuWorkerCount; i++) {
                         const int assistDevice =
                             cudaInputReplicas[i].deviceId;
-                        assistReduceTargets[i] = fastllmMoeDataManagerNumas.
+                        assistReduceTargets[i] = q4MoeDataManagerNumas.
                             EnsureAssistReduceStaging(
                                 assistDevice, gpuId, outputBytes);
-                        assistPartialEvents[i] = fastllmMoeDataManagerNumas.
+                        assistPartialEvents[i] = q4MoeDataManagerNumas.
                             EnsureAssistPartialReadyEvent(assistDevice);
                     }
-                    FastllmCudaSetDevice(gpuId);
+                    Q4CudaSetDevice(gpuId);
                 }
 
                 if (profileDetail) {
@@ -11241,7 +9339,7 @@ namespace fastllm {
                         cpuRoutes += expertTasks[expert].size();
                     }
                     printf(
-                        "[Fastllm] NUMA MoE prefill layer=%d limit=%d "
+                        "[fastq4] NUMA MoE prefill layer=%d limit=%d "
                         "cpu_experts=%d cpu_routes=%zu",
                         layer, expertLimit, (int)cpuExperts.size(),
                         cpuRoutes);
@@ -11257,7 +9355,7 @@ namespace fastllm {
                     fflush(stdout);
                 }
 
-                assistPartialEvents[0] = fastllmMoeDataManagerNumas.EnsureAssistPartialReadyEvent(gpuId);
+                assistPartialEvents[0] = q4MoeDataManagerNumas.EnsureAssistPartialReadyEvent(gpuId);
                 prefillGpuTasks.reserve(gpuWorkerCount);
                 for (int i = 0; i < gpuWorkerCount; i++) {
                     int workerDevice = cudaInputReplicas[i].deviceId;
@@ -11267,7 +9365,7 @@ namespace fastllm {
                     const size_t workerOutputBytes = outputBytes;
                     auto gpuTask = [&, i, workerDevice, workerInputBytes, workerOutputBytes,
                                     scratch = CudaPrefillReservationScope::ForWorker(workerDevice)]() {
-                        FastllmCudaSetDevice(workerDevice);
+                        Q4CudaSetDevice(workerDevice);
                         CudaPrefillReservationScope reservation(&scratch);
                         // 输入搬运：主线程只分配了副本缓冲，这里在本线程的
                         // per-thread stream 上排队，与 root 卡的专家计算和
@@ -11277,17 +9375,17 @@ namespace fastllm {
                             const size_t inputBytes = workerInputBytes;
                             void *replicaData =
                                 cudaInputReplicas[i].cudaData;
-                            FastllmCudaCurrentThreadStreamWaitEvent(
+                            Q4CudaCurrentThreadStreamWaitEvent(
                                 assistSourceEvent);
-                            if (!FastllmCudaMemcpyPeerAsyncCurrentThread(
+                            if (!Q4CudaMemcpyPeerAsyncCurrentThread(
                                     workerDevice, replicaData,
                                     cudaDeviceId, rawInput.cudaData,
                                     inputBytes)) {
                                 if (deferHostInput) enqueueHostInput();
-                                FastllmCudaCurrentThreadStreamWaitEvent(
+                                Q4CudaCurrentThreadStreamWaitEvent(
                                     assistHostReadyEvent);
-                                AssertInFastLLM(
-                                    FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
+                                Q4Check(
+                                    Q4CudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
                                         replicaData, assistPinnedInputHost,
                                         inputBytes),
                                     "NUMA MergeMOE failed to stage the assist "
@@ -11297,7 +9395,7 @@ namespace fastllm {
                             // 卡都不受影响，但下面的耗时采样就只包含真正的专家
                             // 计算，不会把 staging 记到这张卡的「每专家毫秒」上
                             // （否则 assist 卡会被误判成慢卡而越分越少）。
-                            FastllmCudaSyncCurrentThreadStream();
+                            Q4CudaSyncCurrentThreadStream();
                         }
                         const auto workerStart = speedTracker
                             ? std::chrono::steady_clock::now()
@@ -11358,45 +9456,45 @@ namespace fastllm {
                         // root stream 上等这个事件，然后做一次 AddTo。
                         if (i > 0 && assistReduceTargets[i] != nullptr) {
                             const size_t outputBytes = workerOutputBytes;
-                            if (FastllmCudaMemcpyPeerAsyncCurrentThread(
+                            if (Q4CudaMemcpyPeerAsyncCurrentThread(
                                     gpuId, assistReduceTargets[i],
                                     workerDevice,
                                     gpuOutputPartials[i]->cudaData,
                                     outputBytes)) {
-                                FastllmCudaEventRecordCurrentThread(
+                                Q4CudaEventRecordCurrentThread(
                                     assistPartialEvents[i]);
                                 // 线程退出时 per-thread 默认流上还挂着这次
                                 // 拷贝，语义上不可依赖，这里显式排空。传输
                                 // 本身仍与主线程的 CPU 专家、root 卡的剩余
                                 // 专家并行，只是不再跨越线程生命周期。
-                                FastllmCudaSyncCurrentThreadStream();
+                                Q4CudaSyncCurrentThreadStream();
                             } else {
                                 // 没有 peer 通路：pinned host 中转，全部在本
                                 // 线程内完成。事件置空，主线程直接读缓冲。
                                 uint8_t *bounce =
-                                    fastllmMoeDataManagerNumas.
+                                    q4MoeDataManagerNumas.
                                         EnsureAssistBounceHost(
                                             workerDevice, outputBytes);
-                                AssertInFastLLM(
-                                    FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(
+                                Q4Check(
+                                    Q4CudaCopyFromDeviceToHostAsyncCurrentThread(
                                         bounce,
                                         gpuOutputPartials[i]->cudaData,
                                         outputBytes),
                                     "NUMA MergeMOE failed to read back the "
                                     "assist partial output.");
-                                FastllmCudaSyncCurrentThreadStream();
-                                FastllmCudaSetDevice(gpuId);
-                                FastllmCudaCopyFromPinnedHostToDevice(
+                                Q4CudaSyncCurrentThreadStream();
+                                Q4CudaSetDevice(gpuId);
+                                Q4CudaCopyFromPinnedHostToDevice(
                                     assistReduceTargets[i], bounce,
                                     outputBytes);
-                                FastllmCudaSetDevice(workerDevice);
+                                Q4CudaSetDevice(workerDevice);
                                 assistPartialEvents[i] = nullptr;
                             }
                         }
                         if (i == 0) {
                             // Native experts may leave the final BF16 cast in
                             // flight. A finished host task is not GPU completion.
-                            FastllmCudaEventRecordCurrentThread(assistPartialEvents[0]);
+                            Q4CudaEventRecordCurrentThread(assistPartialEvents[0]);
                         }
                     };
                     prefillDevices.push_back(workerDevice);
@@ -11412,14 +9510,14 @@ namespace fastllm {
                 }
                 if (!cpuExperts.empty()) {
                     if (gpuPrefill && !gpuExperts.empty()) {
-                        cpuOutputPinned = fastllmMoeDataManagerNumas.EnsurePinnedOutput(partialOutput.GetBytes());
+                        cpuOutputPinned = q4MoeDataManagerNumas.EnsurePinnedOutput(partialOutput.GetBytes());
                     }
                     const auto cpuExpertStart = speedTracker
                         ? std::chrono::steady_clock::now()
                         : std::chrono::steady_clock::time_point{};
                     DoNumasMergeMOEOnCPU(
                         input, partialOutput, index, score, weights, biass,
-                        sharedScale, weightsBatch, topk, cpuExperts, fastllmMoeDataManagerNumas,
+                        sharedScale, weightsBatch, topk, cpuExperts, q4MoeDataManagerNumas,
                         cpuOutputPinned, swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert
                     );
                     if (speedTracker) {
@@ -11435,11 +9533,11 @@ namespace fastllm {
                     }
                     // CPU partial 直接写入 pinned buffer，再异步搬到复用的 GPU staging buffer。
                     if (gpuPrefill && !gpuExperts.empty() && cpuOutputPinned != nullptr) {
-                        FastllmCudaSetDevice(gpuId);
+                        Q4CudaSetDevice(gpuId);
                         size_t outputBytes = partialOutput.GetBytes();
-                        cpuOutputStaging = fastllmMoeDataManagerNumas.EnsureGpuOutputStaging(outputBytes, gpuId);
-                        cpuOutputCopyStream = fastllmMoeDataManagerNumas.EnsureGpuOutputCopyStream(gpuId);
-                        FastllmCudaCopyFromPinnedHostToDeviceAsync(
+                        cpuOutputStaging = q4MoeDataManagerNumas.EnsureGpuOutputStaging(outputBytes, gpuId);
+                        cpuOutputCopyStream = q4MoeDataManagerNumas.EnsureGpuOutputCopyStream(gpuId);
+                        Q4CudaCopyFromPinnedHostToDeviceAsync(
                             cpuOutputStaging, cpuOutputPinned, outputBytes, cpuOutputCopyStream
                         );
                     }
@@ -11456,8 +9554,8 @@ namespace fastllm {
                     else {
                         try { prefillGpuTasks[rank - 1](); }
                         catch (...) {
-                            FastllmCudaSetDevice(prefillDevices[rank]);
-                            FastllmCudaSyncCurrentThreadStream();
+                            Q4CudaSetDevice(prefillDevices[rank]);
+                            Q4CudaSyncCurrentThreadStream();
                             throw;
                         }
                     }
@@ -11465,9 +9563,9 @@ namespace fastllm {
                 // Drain both sides before propagating errors: every task borrows
                 // this layer's input, partialOutput and routing metadata.
                 for (const auto &error : errors) if (error) {
-                    FastllmCudaSetDevice(cudaInputReplicas[0].deviceId);
+                    Q4CudaSetDevice(cudaInputReplicas[0].deviceId);
                     for (void *event : assistPartialEvents)
-                        if (event) FastllmCudaEventSynchronize(event);
+                        if (event) Q4CudaEventSynchronize(event);
                     std::rethrow_exception(error);
                 }
             } else
@@ -11478,21 +9576,21 @@ namespace fastllm {
                 if (numasMoePipelineCpuLock && numasMoePipelineCpuLock->owns_lock())
                     numasMoePipelineCpuLock->unlock();
                 phaseLap(phaseJoinMs);
-                FastllmCudaSetDevice(gpuId);
-                FastllmCudaCurrentThreadStreamWaitEvent(assistPartialEvents[0]);
+                Q4CudaSetDevice(gpuId);
+                Q4CudaCurrentThreadStreamWaitEvent(assistPartialEvents[0]);
                 Data gpuOutputAlias(
                     partialOutput.dataType, partialOutput.dims,
                     DataDevice::CUDA, partialOutput.cudaData);
                 const bool pipelineOutput = gpuOutputPartials.size() == 1;
                 if (cpuOutputStaging != nullptr) {
                     if (pipelineOutput) {
-                        fastllmMoeDataManagerNumas.WaitPrefillOutputCopy(
+                        q4MoeDataManagerNumas.WaitPrefillOutputCopy(
                             cpuOutputCopyStream, gpuId);
                     } else {
-                        FastllmCudaStreamSynchronize(cpuOutputCopyStream);
+                        Q4CudaStreamSynchronize(cpuOutputCopyStream);
                     }
                     Data cpuOutputAlias(partialOutput.dataType, partialOutput.dims, DataDevice::CUDA, cpuOutputStaging);
-                    FastllmCudaAddTo(gpuOutputAlias, cpuOutputAlias, 1.0f);
+                    Q4CudaAddTo(gpuOutputAlias, cpuOutputAlias, 1.0f);
                 }
                 if (gpuOutputPartials.size() > 1) {
                     // Workers have copied each partial into its own root-device
@@ -11500,13 +9598,13 @@ namespace fastllm {
                     for (int i = 1; i < (int)gpuOutputPartials.size(); i++) {
                         if (assistReduceTargets[i] == nullptr) continue;
                         if (assistPartialEvents[i] != nullptr) {
-                            FastllmCudaCurrentThreadStreamWaitEvent(
+                            Q4CudaCurrentThreadStreamWaitEvent(
                                 assistPartialEvents[i]);
                         }
                         Data reduceAlias(
                             partialOutput.dataType, partialOutput.dims,
                             DataDevice::CUDA, assistReduceTargets[i]);
-                        FastllmCudaAddTo(gpuOutputAlias, reduceAlias, 1.0f);
+                        Q4CudaAddTo(gpuOutputAlias, reduceAlias, 1.0f);
                     }
                 }
                 // 重叠路径把中间的每一次同步都省掉了，这里统一同步一次：
@@ -11516,34 +9614,34 @@ namespace fastllm {
                     // same stream. Reuse/free of its private pinned output
                     // already waits for this event in EnsurePinnedOutput and
                     // ClearNumasMoeRuntimeCache, including shape changes.
-                    if (!floatPartials) fastllmMoeDataManagerNumas.RecordDecodeOutputCopy(gpuId);
+                    if (!floatPartials) q4MoeDataManagerNumas.RecordDecodeOutputCopy(gpuId);
                 } else if (cpuOutputStaging != nullptr ||
                            gpuOutputPartials.size() > 1) {
-                    FastllmCudaSyncCurrentThreadStream();
+                    Q4CudaSyncCurrentThreadStream();
                 }
                 partialOutput.dataDevice = DataDevice::CUDA;
                 partialOutput.dataDeviceIds = {gpuId};
                 for (int i = 1;
                      i < (int)gpuOutputPartials.size(); i++) {
-                    FastllmCudaSetDevice(
+                    Q4CudaSetDevice(
                         cudaInputReplicas[i].deviceId);
                     gpuOutputPartials[i].reset();
                 }
-                FastllmCudaSetDevice(gpuId);
+                Q4CudaSetDevice(gpuId);
             }
             if (floatPartials) {
-                FastllmCudaSetDevice(gpuId);
+                Q4CudaSetDevice(gpuId);
                 output.ToDevice(DataDevice::CUDA, {gpuId}, false);
                 output.Allocate(false);
-                FastllmFloatToBF16(partialOutput.cudaData, output.cudaData, output.Count(0));
+                Q4FloatToBF16(partialOutput.cudaData, output.cudaData, output.Count(0));
                 // Clear/resize must also wait for the final cast to consume
                 // the persistent FP32 scratch, including an all-GPU split.
-                fastllmMoeDataManagerNumas.RecordDecodeOutputCopy(gpuId);
+                q4MoeDataManagerNumas.RecordDecodeOutputCopy(gpuId);
             }
             phaseLap(phaseReduceMs);
             if (profileDetail) {
                 printf(
-                    "[fastllm-profile-numas-moe-assist] layer=%d tokens=%d "
+                    "[fastq4-profile-numas-moe-assist] layer=%d tokens=%d "
                     "stage=%.3f limit=%.3f prep=%.3f cpu=%.3f join=%.3f "
                     "reduce=%.3f total=%.3f\n",
                     layer, bs, phaseStageMs, phaseLimitMs, phasePrepMs,

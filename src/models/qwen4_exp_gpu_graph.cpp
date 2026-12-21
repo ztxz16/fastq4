@@ -3,9 +3,9 @@
 #include "qwen4_exp_execution.h"
 #include "models/qwen4_paged_cache.h"
 #include "utils.h"
-#include "fastllm-cuda.cuh"
-#include "fastllm-cuda-mtp.cuh"
-namespace fastllm {
+#include "cuda_common.cuh"
+#include "cuda-mtp.cuh"
+namespace q4core {
     Qwen4ExpModel::DecodeGraphPolicy Qwen4ExpModel::GpuDecodeGraphPolicy() const {
         if (Qwen4ResidentExperts::Get(this)) return {false, true};
         return {false, Qwen4CudaOnlyDeviceMap(moeDeviceMap) &&
@@ -48,12 +48,12 @@ namespace fastllm {
                     linearAttentionInput.FakeFrom(carriedInput,0);linearAttentionInput.Resize(carriedInput.dims);
                     linearAttentionInjection.FakeFrom(carriedInjection,0);linearAttentionInjection.Resize(carriedInjection.dims);
                 }
-                AssertInFastLLM(
+                Q4Check(
                     model.IsLinearAttentionLayer(layer),
                     "Qwen4 decode graph can only enter before a linear-attention layer.");
                 model.RunLinearAttention(layer, linearAttentionInput, pastKeyValues[layer].first,
                     pastKeyValues[layer].second, linearAttentionOutput, verificationCapture, graphSequence > 1);
-                if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
+                if (Q4CudaGraphIsCapturingFast() && Q4CudaGetThreadError()) return;
                 currentAttentionOutput = &linearAttentionOutput;
                 currentAttentionInjection = &linearAttentionInjection;
             }
@@ -63,7 +63,7 @@ namespace fastllm {
             model.HyperRead(graphState->hiddenStates[0],mlpHyperPrefix,mlpInput,&mlpInjection,
                 currentAttentionOutput,currentAttentionInjection,&graphState->hiddenStates[1]);
             model.RunMoE(layer, mlpInput, mlpOutput);
-            if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
+            if (Q4CudaGraphIsCapturingFast() && Q4CudaGetThreadError()) return;
 
             if (layer + 1 == model.block_cnt) {
                 const std::string finalHyperPrefix =
@@ -97,7 +97,7 @@ namespace fastllm {
             }
             RunGpuSegmentBody(startLayer, nextFullLayer,
                               startLayer != graphStartLayer || !startBeforeAttention);
-            if (FastllmCudaGraphIsCapturingFast() && FastllmCudaGetThreadError()) return;
+            if (Q4CudaGraphIsCapturingFast() && Q4CudaGetThreadError()) return;
             if (nextFullLayer >= model.block_cnt) {
                 break;
             }
@@ -105,7 +105,7 @@ namespace fastllm {
             if (!runFullAttentionGraph(
                     nextFullLayer, graphState->attentionInput, pastKeyValues[nextFullLayer].first,
                     pastKeyValues[nextFullLayer].second, graphState->attentionOutput)) {
-                FastllmCudaSetThreadError();
+                Q4CudaSetThreadError();
                 return;
             }
             startLayer = nextFullLayer;
@@ -155,4 +155,4 @@ namespace fastllm {
             }
         }
     }
-} // namespace fastllm
+} // namespace q4core

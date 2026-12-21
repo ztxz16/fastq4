@@ -7,7 +7,7 @@
 #include <unistd.h>
 #endif
 
-namespace fastllm {
+namespace q4core {
 namespace detail {
 
 // The caller exclusively owns this writable, unregistered host allocation and
@@ -32,4 +32,4 @@ inline size_t DiscardUnusedHostBufferPages(void *buffer, size_t bytes) {
 }
 
 } // namespace detail
-} // namespace fastllm
+} // namespace q4core

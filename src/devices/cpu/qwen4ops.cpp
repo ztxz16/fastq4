@@ -1,3 +1,4 @@
+#include "core/runtime.h"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cpu/alivethreadpool.h"
 #include "utils.h"
@@ -12,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
     namespace {
         class Qwen4RangeTask final : public MultiThreadBaseOp {
         public:
@@ -96,7 +97,7 @@ namespace fastllm {
             const float rounded = half_to_float(result);
             // float_to_half uses nearest rounding. Move one representable
             // value toward zero only when it rounded away from the input.
-            // This matches FastllmCudaFloat2HalfKernel's __float2half_rz.
+            // This matches Q4CudaFloat2HalfKernel's __float2half_rz.
             if (std::fabs(rounded) > std::fabs(value) &&
                 (result & 0x7fff) != 0) {
                 result--;
@@ -115,7 +116,7 @@ namespace fastllm {
         }
 
         float Qwen4SigmoidCpu(float value) {
-            // Keep the same evaluation order as FastLLM's Sigmoid op.  The
+            // Keep the same evaluation order as fastq4's Sigmoid op.  The
             // algebraically equivalent negative-input branch changes the last
             // few bits and those differences accumulate through 36 layers.
             return 1.0f / (1.0f + std::exp(-value));
@@ -128,7 +129,7 @@ namespace fastllm {
 
         void Qwen4AssertCpuTensor(const Data &data,
                                   const std::string &name) {
-            AssertInFastLLM(data.dataDevice == DataDevice::CPU &&
+            Q4Check(data.dataDevice == DataDevice::CPU &&
                             data.cpuData != nullptr &&
                             Qwen4ActivationType(data.dataType),
                             name + " must be a CPU float32/float16/bfloat16 tensor.\n");
@@ -136,7 +137,7 @@ namespace fastllm {
     }
 
     void CpuQwen4GroupedRMSNormOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -145,12 +146,12 @@ namespace fastllm {
         const float eps = floatParams.find("eps") == floatParams.end()
             ? 1e-6f : floatParams.find("eps")->second;
 
-        AssertInFastLLM(!input.dims.empty() && groups > 0 &&
+        Q4Check(!input.dims.empty() && groups > 0 &&
                         input.dims.back() % groups == 0,
                         "Qwen4GroupedRMSNorm received an invalid shape or group count.\n");
         Qwen4AssertCpuTensor(input, "Qwen4GroupedRMSNorm input");
         Qwen4AssertCpuTensor(weight, "Qwen4GroupedRMSNorm weight");
-        AssertInFastLLM(weight.Count(0) == (uint64_t)input.dims.back(),
+        Q4Check(weight.Count(0) == (uint64_t)input.dims.back(),
                         "Qwen4GroupedRMSNorm weight shape mismatch.\n");
         output.Allocate(false);
 
@@ -186,19 +187,19 @@ namespace fastllm {
     }
 
     void CpuQwen4PLEGateOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &key = *datas.find("key")->second;
         Data &query = *datas.find("query")->second;
         Data &value = *datas.find("value")->second;
         Data &output = *datas.find("output")->second;
         const int groups = Qwen4Groups(intParams);
-        AssertInFastLLM(!key.dims.empty() && key.dims == query.dims &&
+        Q4Check(!key.dims.empty() && key.dims == query.dims &&
                         groups > 0 && key.dims.back() % groups == 0,
                         "Qwen4PLEGate received incompatible key/query shapes.\n");
         const int channels = key.dims.back();
         const int rows = (int)(key.Count(0) / channels);
-        AssertInFastLLM(value.Count(0) ==
+        Q4Check(value.Count(0) ==
                             (uint64_t)rows * channels / groups,
                         "Qwen4PLEGate received an incompatible value shape.\n");
         output.dataType = DataType::FLOAT32;
@@ -206,7 +207,7 @@ namespace fastllm {
     }
 
     void CpuQwen4PLEGateOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &key = *datas.find("key")->second;
         Data &query = *datas.find("query")->second;
@@ -255,7 +256,7 @@ namespace fastllm {
     }
 
     void CpuQwen4PLECausalConvOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &gated = *datas.find("gated")->second;
@@ -265,7 +266,7 @@ namespace fastllm {
         const int kernel = intParams.find("kernel")->second;
         const int dilation = intParams.find("dilation")->second;
         const int historyLength = (kernel - 1) * dilation;
-        AssertInFastLLM(input.dims.size() == 3 && input.dims[0] == 1 &&
+        Q4Check(input.dims.size() == 3 && input.dims[0] == 1 &&
                         input.dims == gated.dims && kernel > 1 &&
                         dilation > 0 && history.dims ==
                             std::vector<int>({historyLength,
@@ -278,7 +279,7 @@ namespace fastllm {
     }
 
     void CpuQwen4PLECausalConvOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &gated = *datas.find("gated")->second;
@@ -295,7 +296,7 @@ namespace fastllm {
         Qwen4AssertCpuTensor(gated, "Qwen4PLECausalConv gated input");
         Qwen4AssertCpuTensor(weight, "Qwen4PLECausalConv weight");
         Qwen4AssertCpuTensor(history, "Qwen4PLECausalConv history");
-        AssertInFastLLM(weight.dataType == DataType::FLOAT32 &&
+        Q4Check(weight.dataType == DataType::FLOAT32 &&
                         history.dataType == DataType::FLOAT32 &&
                         weight.Count(0) == (uint64_t)channels * kernel,
                         "Qwen4PLECausalConv requires float32 weight/history.\n");
@@ -352,7 +353,7 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperMixOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &mixLogits = *datas.find("mixLogits")->second;
@@ -375,7 +376,7 @@ namespace fastllm {
         } else {
             compatible = compatible && input.dims == mixLogits.dims;
         }
-        AssertInFastLLM(compatible,
+        Q4Check(compatible,
                         "Qwen4HyperMix received incompatible shapes.\n");
         std::vector<int> dims = input.dims;
         dims.back() /= groups;
@@ -385,7 +386,7 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperMixOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &normalized = *datas.find("input")->second;
         Data &mixLogits = *datas.find("mixLogits")->second;
@@ -441,7 +442,7 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperProjectOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &downWeight = *datas.find("downWeight")->second;
@@ -449,7 +450,7 @@ namespace fastllm {
         Data &activated = *datas.find("output")->second;
         Data &injection = *datas.find("injection")->second;
         const int groups = Qwen4Groups(intParams);
-        AssertInFastLLM(
+        Q4Check(
             !input.dims.empty() && downWeight.dims.size() == 2 &&
             injectionWeight.dims.size() == 2 && groups > 0 &&
             input.dims.back() == downWeight.dims[1] &&
@@ -466,7 +467,7 @@ namespace fastllm {
         auto outputTypeIt = intParams.find("outputType");
         const DataType outputType = outputTypeIt == intParams.end()
             ? input.dataType : (DataType)outputTypeIt->second;
-        AssertInFastLLM(Qwen4ActivationType(outputType),
+        Q4Check(Qwen4ActivationType(outputType),
                         "Qwen4HyperProject output type is invalid.\n");
         activated.dataType = outputType;
         injection.dataType = outputType;
@@ -477,7 +478,7 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperProjectOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &downWeight = *datas.find("downWeight")->second;
@@ -556,25 +557,25 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperPrepareOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &activated = *datas.find("output")->second;
         const int groups = Qwen4Groups(intParams);
-        AssertInFastLLM(!input.dims.empty() && groups > 0,
+        Q4Check(!input.dims.empty() && groups > 0,
                         "Qwen4HyperPrepare received an invalid shape.\n");
         activated.dataType = input.dataType;
         activated.Resize(input.dims);
     }
 
     void CpuQwen4HyperPrepareOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &activated = *datas.find("output")->second;
         const int groups = Qwen4Groups(intParams);
         Qwen4AssertCpuTensor(input, "Qwen4HyperPrepare input");
-        AssertInFastLLM(!input.dims.empty() && groups > 0,
+        Q4Check(!input.dims.empty() && groups > 0,
                         "Qwen4HyperPrepare received an invalid shape.\n");
         activated.Allocate(false);
 
@@ -596,13 +597,13 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperInjectOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &output = *datas.find("output")->second;
         const int groups = Qwen4Groups(intParams);
         Qwen4AssertCpuTensor(input, "Qwen4HyperInject input");
-        AssertInFastLLM(groups > 0 && !input.dims.empty() &&
+        Q4Check(groups > 0 && !input.dims.empty() &&
                         input.dims.back() == groups,
                         "Qwen4HyperInject received an invalid shape.\n");
         output.Allocate(false);
@@ -621,7 +622,7 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperCombineOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &hyperInput = *datas.find("input")->second;
         Data &blockOutput = *datas.find("blockOutput")->second;
@@ -631,14 +632,14 @@ namespace fastllm {
         Qwen4AssertCpuTensor(hyperInput, "Qwen4HyperCombine hyper input");
         Qwen4AssertCpuTensor(blockOutput, "Qwen4HyperCombine block output");
         Qwen4AssertCpuTensor(injection, "Qwen4HyperCombine injection");
-        AssertInFastLLM(!hyperInput.dims.empty() && groups > 0 &&
+        Q4Check(!hyperInput.dims.empty() && groups > 0 &&
                         hyperInput.dims.back() % groups == 0,
                         "Qwen4HyperCombine received incompatible tensors.\n");
 
         const int channels = hyperInput.dims.back();
         const int blockChannels = channels / groups;
         const int rows = (int)(hyperInput.Count(0) / channels);
-        AssertInFastLLM(blockOutput.Count(0) ==
+        Q4Check(blockOutput.Count(0) ==
                             (uint64_t)rows * blockChannels &&
                         injection.Count(0) == (uint64_t)rows * groups,
                         "Qwen4HyperCombine shape mismatch.\n");
@@ -674,7 +675,7 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperCombineRMSNormOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &output = *datas.find("output")->second;
@@ -690,7 +691,7 @@ namespace fastllm {
             auto storageTypeIt = intParams.find("normalizedStorageType");
             const DataType storageType = storageTypeIt == intParams.end()
                 ? DataType::FLOAT16 : (DataType)storageTypeIt->second;
-            AssertInFastLLM(
+            Q4Check(
                 Qwen4ActivationType(storageType),
                 "Qwen4HyperCombineRMSNorm storage type is invalid.\n");
             Data &storage = *storageIt->second;
@@ -701,7 +702,7 @@ namespace fastllm {
     }
 
     void CpuQwen4HyperCombineRMSNormOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &hyperInput = *datas.find("input")->second;
         Data &blockOutput = *datas.find("blockOutput")->second;
@@ -723,14 +724,14 @@ namespace fastllm {
                              "Qwen4HyperCombineRMSNorm injection");
         Qwen4AssertCpuTensor(weight,
                              "Qwen4HyperCombineRMSNorm weight");
-        AssertInFastLLM(!hyperInput.dims.empty() && groups > 0 &&
+        Q4Check(!hyperInput.dims.empty() && groups > 0 &&
                         hyperInput.dims.back() % groups == 0,
                         "Qwen4HyperCombineRMSNorm received incompatible tensors.\n");
 
         const int channels = hyperInput.dims.back();
         const int groupChannels = channels / groups;
         const int rows = (int)(hyperInput.Count(0) / channels);
-        AssertInFastLLM(
+        Q4Check(
             blockOutput.Count(0) == (uint64_t)rows * groupChannels &&
             injection.Count(0) == (uint64_t)rows * groups &&
             weight.Count(0) == (uint64_t)channels,
@@ -802,7 +803,7 @@ namespace fastllm {
     }
 
     bool CpuCausalDepthwiseConv1DDecodeOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -823,7 +824,7 @@ namespace fastllm {
     }
 
     bool CpuCausalDepthwiseConv1DPrefillOp::CanRun(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -844,7 +845,7 @@ namespace fastllm {
     }
 
     void CpuQwen4QSASelectOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &query = *datas.find("query")->second;
         Data &output = *datas.find("output")->second;
@@ -856,14 +857,14 @@ namespace fastllm {
         const auto queryStartIt = intParams.find("queryStart");
         const int queryStart = queryStartIt == intParams.end()
             ? -1 : queryStartIt->second;
-        AssertInFastLLM(keyLength > 0 && heads > 0 && headDim > 0 &&
+        Q4Check(keyLength > 0 && heads > 0 && headDim > 0 &&
                         tokenBudget > 0 &&
                         compressRatio > 0 &&
                         query.Count(0) % ((uint64_t)heads * headDim) == 0,
                         "Qwen4QSASelect received invalid dimensions.\n");
         const int rows = (int)(query.Count(0) /
                                ((uint64_t)heads * headDim));
-        AssertInFastLLM(queryStart == -1 ||
+        Q4Check(queryStart == -1 ||
                         (queryStart >= 0 && queryStart + rows <= keyLength),
                         "Qwen4QSASelect received an invalid causal range.\n");
         const int outputWidth = queryStart >= 0
@@ -875,7 +876,7 @@ namespace fastllm {
     }
 
     void CpuQwen4QSASelectOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &query = *datas.find("query")->second;
         Data &compressedKeys = *datas.find("compressedKeys")->second;
@@ -899,7 +900,7 @@ namespace fastllm {
         Qwen4AssertCpuTensor(query, "Qwen4QSASelect query");
         Qwen4AssertCpuTensor(compressedKeys,
                              "Qwen4QSASelect compressed keys");
-        AssertInFastLLM(compressedKeys.dataType == DataType::FLOAT32 &&
+        Q4Check(compressedKeys.dataType == DataType::FLOAT32 &&
                         compressedKeys.dims.size() == 2 &&
                         compressedKeys.dims[0] >= completeBlocks &&
                         compressedKeys.dims[1] == headDim &&
@@ -977,20 +978,20 @@ namespace fastllm {
                      token < visibleLength; token++) {
                     rowOutput[cursor++] = token;
                 }
-                AssertInFastLLM(cursor <= outputWidth,
+                Q4Check(cursor <= outputWidth,
                                 "Qwen4QSASelect output width overflow.\n");
             }
         });
     }
 
     void CpuQwen4QSABuildMaskOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &indices = *datas.find("indices")->second;
         Data &reference = *datas.find("reference")->second;
         Data &output = *datas.find("output")->second;
         const int keyLength = intParams.find("keyLength")->second;
-        AssertInFastLLM(indices.dims.size() == 2 && keyLength > 0 &&
+        Q4Check(indices.dims.size() == 2 && keyLength > 0 &&
                         Qwen4ActivationType(reference.dataType),
                         "Qwen4QSABuildMask received invalid dimensions.\n");
         output.dataType = reference.dataType;
@@ -999,13 +1000,13 @@ namespace fastllm {
     }
 
     void CpuQwen4QSABuildMaskOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &indices = *datas.find("indices")->second;
         Data &reference = *datas.find("reference")->second;
         Data &output = *datas.find("output")->second;
         const int keyLength = intParams.find("keyLength")->second;
-        AssertInFastLLM(indices.dataDevice == DataDevice::CPU &&
+        Q4Check(indices.dataDevice == DataDevice::CPU &&
                         indices.dataType == DataType::INT32 &&
                         indices.cpuData != nullptr &&
                         reference.dataDevice == DataDevice::CPU &&
@@ -1038,7 +1039,7 @@ namespace fastllm {
     }
 
     void CpuQwen4SparseAttentionOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &query = *datas.find("query")->second;
         Data &output = *datas.find("output")->second;
@@ -1048,7 +1049,7 @@ namespace fastllm {
     }
 
     void CpuQwen4SparseAttentionOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &query = *datas.find("query")->second;
         Data &key = *datas.find("key")->second;
@@ -1060,7 +1061,7 @@ namespace fastllm {
         Qwen4AssertCpuTensor(query, "Qwen4SparseAttention query");
         Qwen4AssertCpuTensor(key, "Qwen4SparseAttention key");
         Qwen4AssertCpuTensor(value, "Qwen4SparseAttention value");
-        AssertInFastLLM(indices.dataDevice == DataDevice::CPU &&
+        Q4Check(indices.dataDevice == DataDevice::CPU &&
                         indices.dataType == DataType::INT32 &&
                         indices.cpuData != nullptr &&
                         query.dims.size() == 3 && key.dims.size() == 3 &&
@@ -1099,7 +1100,7 @@ namespace fastllm {
                     if (keyIndex < 0) {
                         break;
                     }
-                    AssertInFastLLM(keyIndex < keyLength,
+                    Q4Check(keyIndex < keyLength,
                                     "Qwen4SparseAttention index is out of range.\n");
                     const uint64_t keyBase =
                         ((uint64_t)keyHead * keyLength + keyIndex) * headDim;
@@ -1115,7 +1116,7 @@ namespace fastllm {
                     maximum = std::max(maximum, logits[selected]);
                     valid++;
                 }
-                AssertInFastLLM(valid > 0,
+                Q4Check(valid > 0,
                                 "Qwen4SparseAttention selected no keys.\n");
                 float sum = 0.0f;
                 for (int selected = 0; selected < valid; selected++) {
@@ -1146,19 +1147,19 @@ namespace fastllm {
     }
 
     void CpuCausalDepthwiseConv1DDecodeOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
         Data &state = *datas.find("state")->second;
         Data &output = *datas.find("output")->second;
         const int kernel = intParams.find("kernel")->second;
-        AssertInFastLLM(input.dims.size() == 3 && input.dims[2] == 1 &&
+        Q4Check(input.dims.size() == 3 && input.dims[2] == 1 &&
                         kernel > 0,
                         "CausalDepthwiseConv1DDecode expects one token.\n");
         const int batch = input.dims[0];
         const int channels = input.dims[1];
-        AssertInFastLLM(weight.dataType == DataType::FLOAT32 &&
+        Q4Check(weight.dataType == DataType::FLOAT32 &&
                         weight.Count(0) == (uint64_t)channels * kernel,
                         "CausalDepthwiseConv1DDecode weight shape mismatch.\n");
         if (state.dims.empty()) {
@@ -1166,7 +1167,7 @@ namespace fastllm {
             state.UpdateUnitSize();
             state.Resize({batch, channels, kernel});
         } else {
-            AssertInFastLLM(
+            Q4Check(
                 state.dataType == DataType::FLOAT32 &&
                 state.dims == std::vector<int>({batch, channels, kernel}),
                 "CausalDepthwiseConv1DDecode state shape mismatch.\n");
@@ -1176,19 +1177,19 @@ namespace fastllm {
     }
 
     void CpuCausalDepthwiseConv1DPrefillOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
         Data &state = *datas.find("state")->second;
         Data &output = *datas.find("output")->second;
         const int kernel = intParams.find("kernel")->second;
-        AssertInFastLLM(input.dims.size() == 3 && input.dims[0] > 0 &&
+        Q4Check(input.dims.size() == 3 && input.dims[0] > 0 &&
                         input.dims[1] > 0 && input.dims[2] > 0 && kernel > 0,
                         "CausalDepthwiseConv1DPrefill expects [B, S, C].\n");
         const int batch = input.dims[0];
         const int channels = input.dims[2];
-        AssertInFastLLM(weight.dataType == DataType::FLOAT32 &&
+        Q4Check(weight.dataType == DataType::FLOAT32 &&
                         weight.Count(0) == (uint64_t)channels * kernel,
                         "CausalDepthwiseConv1DPrefill weight shape mismatch.\n");
         if (state.dims.empty()) {
@@ -1196,7 +1197,7 @@ namespace fastllm {
             state.UpdateUnitSize();
             state.Resize({batch, channels, kernel});
         } else {
-            AssertInFastLLM(
+            Q4Check(
                 state.dataType == DataType::FLOAT32 &&
                 state.dims == std::vector<int>({batch, channels, kernel}),
                 "CausalDepthwiseConv1DPrefill state shape mismatch.\n");
@@ -1204,7 +1205,7 @@ namespace fastllm {
         auto outputTypeIt = intParams.find("outputType");
         const DataType outputType = outputTypeIt == intParams.end()
             ? DataType::FLOAT32 : (DataType)outputTypeIt->second;
-        AssertInFastLLM(Qwen4ActivationType(outputType),
+        Q4Check(Qwen4ActivationType(outputType),
                         "CausalDepthwiseConv1DPrefill output type is invalid.\n");
         output.dataType = outputType;
         output.UpdateUnitSize();
@@ -1212,7 +1213,7 @@ namespace fastllm {
     }
 
     void CpuCausalDepthwiseConv1DPrefillOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -1225,7 +1226,7 @@ namespace fastllm {
         state.Allocate(false);
         output.Allocate(false);
         Qwen4AssertCpuTensor(input, "CausalDepthwiseConv1DPrefill input");
-        AssertInFastLLM(weight.cpuData != nullptr &&
+        Q4Check(weight.cpuData != nullptr &&
                         weight.dataType == DataType::FLOAT32 &&
                         state.cpuData != nullptr &&
                         state.dataType == DataType::FLOAT32,
@@ -1305,7 +1306,7 @@ namespace fastllm {
     }
 
     void CpuCausalDepthwiseConv1DDecodeOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &input = *datas.find("input")->second;
         Data &weight = *datas.find("weight")->second;
@@ -1318,7 +1319,7 @@ namespace fastllm {
         state.Allocate(false);
         output.Allocate(false);
         Qwen4AssertCpuTensor(input, "CausalDepthwiseConv1DDecode input");
-        AssertInFastLLM(weight.cpuData != nullptr &&
+        Q4Check(weight.cpuData != nullptr &&
                         weight.dataType == DataType::FLOAT32 &&
                         state.cpuData != nullptr &&
                         state.dataType == DataType::FLOAT32,
@@ -1358,14 +1359,14 @@ namespace fastllm {
     }
 
     void CpuQwen4GatedDeltaRuleDecodeOp::Reshape(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         Data &qkv = *datas.find("input")->second;
         Data &state = *datas.find("state")->second;
         Data &output = *datas.find("output")->second;
         const int valueHeads = intParams.find("valueHeads")->second;
         const int valueDim = intParams.find("valueDim")->second;
-        AssertInFastLLM(qkv.dims.size() == 3 && qkv.dims[1] > 0 &&
+        Q4Check(qkv.dims.size() == 3 && qkv.dims[1] > 0 &&
                         valueHeads > 0 && valueDim > 0,
                         "GatedDeltaRuleSequence expects a non-empty sequence.\n");
         output.dataType = DataType::FLOAT32;
@@ -1380,7 +1381,7 @@ namespace fastllm {
     }
 
     void CpuQwen4GatedDeltaRuleDecodeOp::Run(
-            const std::string &opType, const DataDict &datas,
+            Op opType, const DataDict &datas,
             const FloatDict &floatParams, const IntDict &intParams) {
         const bool betaIsProbability = intParams.count("betaIsProbability") && intParams.at("betaIsProbability");
         Data &qkv = *datas.find("input")->second;
@@ -1410,13 +1411,13 @@ namespace fastllm {
         Qwen4AssertCpuTensor(aLog, "GatedDeltaRuleSequence A_log");
         Qwen4AssertCpuTensor(dtBias, "GatedDeltaRuleSequence dt_bias");
         Qwen4AssertCpuTensor(state, "GatedDeltaRuleSequence state");
-        AssertInFastLLM(qkv.dataType == DataType::FLOAT32 &&
+        Q4Check(qkv.dataType == DataType::FLOAT32 &&
                         state.dataType == DataType::FLOAT32 &&
                         aLog.dataType == DataType::FLOAT32 &&
                         dtBias.dataType == DataType::FLOAT32 &&
                         output.dataType == DataType::FLOAT32,
                         "GatedDeltaRuleSequence keeps qkv, state and parameters in float32.\n");
-        AssertInFastLLM(keyHeads > 0 && valueHeads > 0 &&
+        Q4Check(keyHeads > 0 && valueHeads > 0 &&
                         valueHeads % keyHeads == 0 &&
                         keyDim > 0 && valueDim > 0 &&
                         qkv.dims.size() == 3 && sequence > 0 &&
@@ -1430,7 +1431,7 @@ namespace fastllm {
                         state.dims == std::vector<int>({batch, valueHeads,
                                                        keyDim, valueDim}),
                         "GatedDeltaRuleSequence shape mismatch.\n");
-        AssertInFastLLM(
+        Q4Check(
                         stateOutput == nullptr ||
                         (stateOutput->dataType == DataType::FLOAT32 &&
                          stateOutput->dims == state.dims),

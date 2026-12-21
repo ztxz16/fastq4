@@ -1,7 +1,7 @@
 #pragma once
 
 // Included only by diskdevice.cpp in the CUDA (non-ROCm) build.
-namespace fastllm {
+namespace q4core {
 struct DiskMoeHandoffCounters {
     inline static std::atomic<uint64_t> downloads{0}, downloadBytes{0}, waitUs{0};
     inline static std::atomic<uint64_t> uploads{0}, uploadBytes{0};
@@ -15,16 +15,16 @@ class DiskMoeHandoffWorkspace {
     void *downloadReady = nullptr, *uploadDone = nullptr;
     bool uploadPending = false;
     struct DeviceGuard {
-        int previous = FastllmCudaGetDevice();
-        explicit DeviceGuard(int device) { FastllmCudaSetDevice(device); }
-        ~DeviceGuard() { FastllmCudaSetDevice(previous); }
+        int previous = Q4CudaGetDevice();
+        explicit DeviceGuard(int device) { Q4CudaSetDevice(device); }
+        ~DeviceGuard() { Q4CudaSetDevice(previous); }
     };
     static bool Ensure(void *&host, size_t &capacity, size_t bytes) {
         if (bytes <= capacity) return true;
-        if (host) FastllmCudaHostFree(host);
-        host = FastllmCudaHostMalloc(bytes);
+        if (host) Q4CudaHostFree(host);
+        host = Q4CudaHostMalloc(bytes);
         capacity = host ? bytes : 0;
-        if (!host) FastllmCudaClearThreadError();
+        if (!host) Q4CudaClearThreadError();
         return host != nullptr;
     }
 public:
@@ -32,11 +32,11 @@ public:
     explicit DiskMoeHandoffWorkspace(int device) : device(device) {}
     ~DiskMoeHandoffWorkspace() {
         DeviceGuard guard(device);
-        if (uploadPending) FastllmCudaEventSynchronize(uploadDone);
-        if (downloadReady) FastllmCudaEventDestroy(downloadReady);
-        if (uploadDone) FastllmCudaEventDestroy(uploadDone);
-        if (download) FastllmCudaHostFree(download);
-        if (upload) FastllmCudaHostFree(upload);
+        if (uploadPending) Q4CudaEventSynchronize(uploadDone);
+        if (downloadReady) Q4CudaEventDestroy(downloadReady);
+        if (uploadDone) Q4CudaEventDestroy(uploadDone);
+        if (download) Q4CudaHostFree(download);
+        if (upload) Q4CudaHostFree(upload);
     }
     static DiskMoeHandoffWorkspace &Get(int device) {
         // Per submitting thread: another request cannot overwrite an in-flight
@@ -85,23 +85,23 @@ public:
         }
         struct Drain {
             bool pending = false;
-            ~Drain() { if (pending) FastllmCudaSyncCurrentThreadStream(); }
+            ~Drain() { if (pending) Q4CudaSyncCurrentThreadStream(); }
         } drain;
         uint64_t transferred = 0;
         for (int i = 0; i < 3; ++i) if (src[i]->dataDevice == CUDA) {
             drain.pending = true;
-            if (!FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(
+            if (!Q4CudaCopyFromDeviceToHostAsyncCurrentThread(
                     static_cast<uint8_t *>(download) + offsets[i], src[i]->cudaData, src[i]->GetBytes())) {
-                FastllmCudaSyncCurrentThreadStream(); drain.pending = false;
-                FastllmCudaClearThreadError(); return false;
+                Q4CudaSyncCurrentThreadStream(); drain.pending = false;
+                Q4CudaClearThreadError(); return false;
             }
             transferred += src[i]->GetBytes();
         }
         if (copies) {
-            if (!downloadReady) downloadReady = FastllmCudaEventCreate();
-            FastllmCudaEventRecordCurrentThread(downloadReady);
+            if (!downloadReady) downloadReady = Q4CudaEventCreate();
+            Q4CudaEventRecordCurrentThread(downloadReady);
             const auto begin = std::chrono::steady_clock::now();
-            FastllmCudaEventSynchronize(downloadReady);
+            Q4CudaEventSynchronize(downloadReady);
             const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - begin).count();
             drain.pending = false;
@@ -117,7 +117,7 @@ public:
     void Upload(const Data &source, Data &output) {
         DeviceGuard guard(device);
         if (uploadPending) {
-            FastllmCudaEventSynchronize(uploadDone); uploadPending = false;
+            Q4CudaEventSynchronize(uploadDone); uploadPending = false;
         }
         const size_t bytes = source.GetBytes();
         const bool pinned = Ensure(upload, uploadCapacity, bytes);
@@ -129,16 +129,16 @@ public:
             output.dataType = source.dataType; output.UpdateUnitSize();
         }
         output.dataDeviceIds = {device}; output.Resize(source.dims); output.Allocate(false);
-        if (pinned && FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(output.cudaData, upload, bytes)) {
-            if (!uploadDone) uploadDone = FastllmCudaEventCreate();
-            FastllmCudaEventRecordCurrentThread(uploadDone);
+        if (pinned && Q4CudaCopyFromPinnedHostToDeviceAsyncCurrentThread(output.cudaData, upload, bytes)) {
+            if (!uploadDone) uploadDone = Q4CudaEventCreate();
+            Q4CudaEventRecordCurrentThread(uploadDone);
             uploadPending = true;
         } else {
-            FastllmCudaSyncCurrentThreadStream(); FastllmCudaClearThreadError();
-            FastllmCudaCopyFromHostToDevice(output.cudaData, source.cpuData, bytes);
+            Q4CudaSyncCurrentThreadStream(); Q4CudaClearThreadError();
+            Q4CudaCopyFromHostToDevice(output.cudaData, source.cpuData, bytes);
         }
         DiskMoeHandoffCounters::uploads.fetch_add(1, std::memory_order_relaxed);
         DiskMoeHandoffCounters::uploadBytes.fetch_add(bytes, std::memory_order_relaxed);
     }
 };
-} // namespace fastllm
+} // namespace q4core

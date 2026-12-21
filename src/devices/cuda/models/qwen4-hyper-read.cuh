@@ -1,25 +1,26 @@
+#include "json11.hpp"
 namespace {
-bool HyperReadDense(const fastllm::Data &d) {
+bool HyperReadDense(const q4core::Data &d) {
     uint64_t stride = 1;
     if (d.dims.empty() || d.strides.size() != d.dims.size()) return false;
     for (int i = int(d.dims.size()) - 1; i >= 0; --i) {
         if (d.dims[i] <= 0 || (d.dims[i] > 1 && d.strides[i] != stride)) return false;
         stride *= d.dims[i];
     }
-    return d.dataDevice == fastllm::CUDA && d.cudaData;
+    return d.dataDevice == q4core::CUDA && d.cudaData;
 }
-bool HyperReadOverlap(const fastllm::Data &a, const fastllm::Data &b) {
+bool HyperReadOverlap(const q4core::Data &a, const q4core::Data &b) {
     const uintptr_t x = reinterpret_cast<uintptr_t>(a.cudaData), y = reinterpret_cast<uintptr_t>(b.cudaData);
     return x < y + b.GetBytes() && y < x + a.GetBytes();
 }
 }
 
-bool FastllmCudaQwen4HyperRead(const fastllm::Data &input,
-        const fastllm::Data *block, const fastllm::Data *oldInjection,
-        const fastllm::Data &normWeight, const fastllm::Data &down,
-        const fastllm::Data &up, const fastllm::Data *inject, fastllm::Data *residual,
-        fastllm::Data &mixed, fastllm::Data *injection, int groups, float eps, int rowTile, int columns, bool planar) {
-    using namespace fastllm;
+bool Q4CudaQwen4HyperRead(const q4core::Data &input,
+        const q4core::Data *block, const q4core::Data *oldInjection,
+        const q4core::Data &normWeight, const q4core::Data &down,
+        const q4core::Data &up, const q4core::Data *inject, q4core::Data *residual,
+        q4core::Data &mixed, q4core::Data *injection, int groups, float eps, int rowTile, int columns, bool planar) {
+    using namespace q4core;
     if (groups <= 0 || !HyperReadDense(input) || input.dataType != FLOAT32 ||
         input.dims.back() <= 0 || input.dims.back() % groups || !std::isfinite(eps) || eps < 0 ||
         (rowTile != 1 && rowTile != 4) || (columns != 2 && columns != 4 && columns != 8 && columns != 16)) return false;
@@ -62,12 +63,12 @@ bool FastllmCudaQwen4HyperRead(const fastllm::Data &input,
         for (size_t j = 0; j < i; ++j) if (HyperReadOverlap(*writes[i], *writes[j])) return false;
     }
     int capacity = 0;
-    if (cudaDeviceGetAttribute(&capacity, cudaDevAttrMaxSharedMemoryPerBlock, FastllmCudaGetDevice()) != cudaSuccess ||
+    if (cudaDeviceGetAttribute(&capacity, cudaDevAttrMaxSharedMemoryPerBlock, Q4CudaGetDevice()) != cudaSuccess ||
         capacity < int(std::min<uint64_t>(rows, rowTile) * width * sizeof(float) + 8 * 4 * sizeof(float))) return false;
     // Four is a physical tile, not a limit on logical rows. Scratch stays bounded.
     Data scratch(FLOAT32,{rowTile,groups,rank+groups+1});
     scratch.ToDevice(CUDA,input.dataDeviceIds,false); scratch.Allocate(false);
-    using namespace fastllm_strata_hc;
+    using namespace q4_strata_hc;
     for (uint64_t first = 0; first < rows; first += rowTile) {
         GrMulti m{}; m.T = int(std::min<uint64_t>(rows-first,rowTile));
         for (int t=0;t<m.T;++t) {
@@ -108,32 +109,32 @@ bool FastllmCudaQwen4HyperRead(const fastllm::Data &input,
 }
 
 namespace {
-const fastllm::kernels::Family hyperReadFamily{11,"qwen4.hyper_read","3",{
+const q4core::kernels::Family hyperReadFamily{11,"qwen4.hyper_read","3",{
     {"cuda.hc.reference",json11::Json::object{{"backend","cuda"},{"algorithm","existing norm/projection/mix"},{"rows","arbitrary"}}},
     {"cuda.hc.strata.cols4",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"geometry","2560 x 4, rank 320"},{"weights","FP16"},{"row_tile",4},{"column_tile",4},{"rows","arbitrary"},{"architecture","CUDA, no tensor cores"}}},
     {"cuda.hc.strata.cols8",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"geometry","2560 x 4, rank 320"},{"weights","FP16"},{"row_tile",4},{"column_tile",8},{"rows","arbitrary"},{"architecture","CUDA, no tensor cores"}}},
     {"cuda.hc.planar.cols4",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"geometry","2560 x 4, rank 320"},{"weights","FP16"},{"row_tile",4},{"column_tile",4},{"rows","arbitrary"},{"shared_layout","bank-conflict-free float4 planes"},{"architecture","CUDA, no tensor cores"}}},
     {"cuda.hc.planar.cols8",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"geometry","2560 x 4, rank 320"},{"weights","FP16"},{"row_tile",4},{"column_tile",8},{"rows","arbitrary"},{"shared_layout","bank-conflict-free float4 planes"},{"architecture","CUDA, no tensor cores"}}}
 }};
-const bool hyperReadRegistered=[] {fastllm::kernels::Register(&hyperReadFamily);return true;}();
+const bool hyperReadRegistered=[] {q4core::kernels::Register(&hyperReadFamily);return true;}();
 }
-bool FastllmCudaQwen4SelectHyperRead(const fastllm::Data &input,
-    const fastllm::Data *block, const fastllm::Data *oldInjection,
-    const fastllm::Data &norm, const fastllm::Data &down, const fastllm::Data &up,
-    const fastllm::Data *inject, fastllm::Data *residual, fastllm::Data &mixed,
-    fastllm::Data *injection, int groups, float eps, bool referenceMode,
+bool Q4CudaQwen4SelectHyperRead(const q4core::Data &input,
+    const q4core::Data *block, const q4core::Data *oldInjection,
+    const q4core::Data &norm, const q4core::Data &down, const q4core::Data &up,
+    const q4core::Data *inject, q4core::Data *residual, q4core::Data &mixed,
+    q4core::Data *injection, int groups, float eps, bool referenceMode,
     const std::function<void()> &reference) {
-    using namespace fastllm;
+    using namespace q4core;
     if(!kernels::Enabled())return false;
     const int rows=input.Count(0)/input.dims.back();
     std::function<bool(int)> run=[&](int implementation) {
         if(!implementation){reference();return true;}
-        return FastllmCudaQwen4HyperRead(input,block,oldInjection,norm,down,up,inject,
+        return Q4CudaQwen4HyperRead(input,block,oldInjection,norm,down,up,inject,
             residual,mixed,injection,groups,eps,4,(implementation==1 || implementation==3)?4:8,implementation>=3);
     };
     int capacity=0;
     checkCudaErrors("HC shared memory capacity",cudaDeviceGetAttribute(&capacity,
-        cudaDevAttrMaxSharedMemoryPerBlock,FastllmCudaGetDevice()));
+        cudaDevAttrMaxSharedMemoryPerBlock,Q4CudaGetDevice()));
     struct Case { std::function<bool(int)> *run; bool supported; } operation{&run,
         groups==4 && input.dims.back()==10240 && down.dims==std::vector<int>({320,10240}) &&
         up.dims==std::vector<int>({10240,320}) && capacity>=std::min(rows,4)*2560*4+128};
@@ -145,7 +146,7 @@ bool FastllmCudaQwen4SelectHyperRead(const fastllm::Data &input,
     if(residual)benchmark.outputs.push_back({residual->cudaData,residual->Count(0),FLOAT32});
     if(injection)benchmark.outputs.push_back({injection->cudaData,injection->Count(0),FLOAT32});
     uint32_t epsilon;std::memcpy(&epsilon,&eps,sizeof(epsilon));
-    kernels::Signature signature{{11,FastllmCudaRuntimeArch(),FastllmCudaGetDevice(),rows,
+    kernels::Signature signature{{11,Q4CudaRuntimeArch(),Q4CudaGetDevice(),rows,
         input.dims.back(),down.dims[0],groups,block?int(block->dataType):-1,
         oldInjection?int(oldInjection->dataType):-1,bool(inject),int(mixed.dataType) | (int(referenceMode)<<8),epsilon}};
     const int selected=kernels::SelectCudaOutputs(hyperReadFamily,signature,benchmark,0);

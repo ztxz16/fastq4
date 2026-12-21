@@ -1,3 +1,5 @@
+#include "core/runtime.h"
+#include "devices/cpu/alivethreadpool.h"
 #include "exl3.h"
 #include "devices/cpu/computeutils.h"
 #include "utils.h"
@@ -15,7 +17,7 @@
 #include <arm_neon.h>
 #endif
 
-namespace fastllm {
+namespace q4core {
 namespace {
 const std::array<float, 1024> &SumCodebook() {
     static const auto table = [] {
@@ -69,21 +71,21 @@ bool Exl3BitRateSupported(int bits) {
     return (bits >= 2 && bits <= 16 && bits % 2 == 0) || bits == 3 || bits == 5 || bits == 7;
 }
 uint64_t Exl3PartBytes(int outputs, int inputs, int twiceBits) {
-    AssertInFastLLM(outputs > 0 && inputs > 0 && outputs % 128 == 0 && inputs % 128 == 0 &&
+    Q4Check(outputs > 0 && inputs > 0 && outputs % 128 == 0 && inputs % 128 == 0 &&
                     Exl3BitRateSupported(twiceBits), "EXL3: invalid dimensions or bit rate.");
     return uint64_t(outputs) * inputs * twiceBits / 16 + uint64_t(inputs + outputs) * 2;
 }
 uint64_t Exl3StorageBytes(const Data &weight) {
     if (weight.dims.size() == 3) {
-        AssertInFastLLM(weight.blockM == weight.dims[0], "EXL3: invalid grouped projection count.");
+        Q4Check(weight.blockM == weight.dims[0], "EXL3: invalid grouped projection count.");
         return uint64_t(weight.blockM) * Exl3PartBytes(weight.dims[1], weight.dims[2], weight.blockK);
     }
-    AssertInFastLLM(weight.dims.size() == 2 && weight.blockM > 0 &&
+    Q4Check(weight.dims.size() == 2 && weight.blockM > 0 &&
                     weight.dims[0] % weight.blockM == 0, "EXL3: invalid projection count.");
     return weight.blockM * Exl3PartBytes(weight.dims[0] / weight.blockM, weight.dims[1], weight.blockK);
 }
 void Exl3Hadamard128(float *values, size_t count) {
-    AssertInFastLLM(count % 128 == 0, "EXL3: rotations require complete 128-value blocks.");
+    Q4Check(count % 128 == 0, "EXL3: rotations require complete 128-value blocks.");
     constexpr float normalization = 0.08838834764831845f;
     for (size_t base = 0; base < count; base += 128) {
         float *block = values + base;
@@ -427,7 +429,7 @@ template<class Apply> void Exl3Scales(const Data &w, int part, int first, bool i
 }
 void Exl3CopyRowShard(const Data &weight, uint8_t *destination, int node, int nodes) {
     const Exl3ShardView v(weight, nodes);
-    AssertInFastLLM(weight.cpuData && nodes > 0 && node >= 0 && node < nodes &&
+    Q4Check(weight.cpuData && nodes > 0 && node >= 0 && node < nodes &&
         v.outputs % (16 * nodes) == 0 && v.inputs % (16 * nodes) == 0,
         "EXL3: invalid row shard");
     const size_t line = size_t(v.outputs / nodes) * weight.blockK;
@@ -445,7 +447,7 @@ void Exl3CopyRowShard(const Data &weight, uint8_t *destination, int node, int no
 void Exl3CopyCanonical(const Data &weight, uint8_t *destination) {
     if (weight.cpuData) { std::memcpy(destination, weight.cpuData, weight.GetBytes()); return; }
     const int nodes = weight.numasData.size();
-    AssertInFastLLM(nodes > 0, "EXL3: no host storage");
+    Q4Check(nodes > 0, "EXL3: no host storage");
     const Exl3ShardView v(weight, nodes);
     const size_t line = size_t(v.outputs / nodes) * weight.blockK;
     for (int part = 0; part < weight.blockM; ++part) for (int node = 0; node < nodes; ++node) {
@@ -535,7 +537,7 @@ struct Projection {
 };
 void AddProjections(const Data &input, const Data &weight, const Data &bias, Data &output,
                     std::vector<Projection> &plans) {
-    AssertInFastLLM((weight.cpuData || !weight.numasData.empty()) && input.cpuData && weight.dataType == EXL3 &&
+    Q4Check((weight.cpuData || !weight.numasData.empty()) && input.cpuData && weight.dataType == EXL3 &&
                     input.dims.back() == weight.dims[1] && ActivationTypeSupported(input) &&
                     ActivationTypeSupported(output) && (bias.dims.empty() || ActivationTypeSupported(bias)),
                     "EXL3: invalid CPU linear input, output or bias type.");
@@ -624,12 +626,12 @@ void RunProjections(std::vector<Projection> &plans, const std::function<void()> 
 }
 }
 void Exl3GroupedCPU(const Data &input, const Data &weight, Data &output) {
-    AssertInFastLLM(weight.dims.size() == 3 && ActivationTypeSupported(input) &&
+    Q4Check(weight.dims.size() == 3 && ActivationTypeSupported(input) &&
         ActivationTypeSupported(output), "EXL3: invalid grouped projection");
     Exl3StorageBytes(weight);
     const int groups = weight.dims[0], n = weight.dims[1], k = weight.dims[2];
     const int rows = input.Count(0) / (groups * k);
-    AssertInFastLLM(input.Count(0) == uint64_t(rows) * groups * k &&
+    Q4Check(input.Count(0) == uint64_t(rows) * groups * k &&
         output.Count(0) == uint64_t(rows) * groups * n, "EXL3: grouped dimension mismatch");
     Data empty;
     std::vector<Projection> plans;
@@ -662,7 +664,7 @@ void Exl3LinearCPU(const Data &input, const Data &weight, const Data &bias, Data
 void Exl3MoeCPU(const Data &input, Data &output, const Data &index, const Data &score,
                 Data **weights, int weightsBatch, float sharedScale, float limit) {
     const int rows = input.dims[0], k = input.dims[1], topk = index.dims.back();
-    AssertInFastLLM(index.dataType == INT32 && score.dataType == FLOAT32 &&
+    Q4Check(index.dataType == INT32 && score.dataType == FLOAT32 &&
                     ActivationTypeSupported(input) && ActivationTypeSupported(output),
                     "EXL3 MoE requires INT32 routes, F32 scores and floating activations.");
     const auto *ids = reinterpret_cast<const int32_t *>(index.cpuData);
@@ -750,7 +752,7 @@ void Exl3MoeCPU(const Data &input, Data &output, const Data &index, const Data &
 void Exl3MoeCPUExperts(const float *input, float *output, int rows, Data **weights,
     const int32_t *indices, const int32_t *gpuIndices, const float *scores,
     int topk, float limit, const std::function<void()> &submitGpu) {
-    AssertInFastLLM(weights && weights[2] && rows > 0 && topk > 0,
+    Q4Check(weights && weights[2] && rows > 0 && topk > 0,
         "EXL3 host experts: invalid geometry");
     const int k = weights[2]->dims[1], mid = weights[2]->dims[0] / 2;
     struct Route {

@@ -1,13 +1,15 @@
 // Shared PP host-expert cooperation. Numerical adapters remain in the CUDA backend.
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/moe_api.cuh"
 #include "utils/hybrid_parallel.h"
 #include "utils.h"
-#include "fastllm-multicuda.cuh"
-#include "devices/cuda/fastllm-cuda-moe-policy.h"
-namespace fastllm {
+#include "multicuda.cuh"
+#include "devices/cuda/cuda-moe-policy.h"
+namespace q4core {
 namespace {
 struct HybridCudaDeviceGuard {
-    int previous = FastllmCudaGetDevice();
-    ~HybridCudaDeviceGuard() { FastllmCudaSetDevice(previous); }
+    int previous = Q4CudaGetDevice();
+    ~HybridCudaDeviceGuard() { Q4CudaSetDevice(previous); }
 };
 }
 #if defined(USE_NUMAS) && defined(__linux__)
@@ -31,36 +33,36 @@ HybridMoePeerRuntime::HybridMoePeerRuntime(const std::vector<CudaPrefillStage> &
     workerCpus = GetNumasCudaWorkerCpuSets(devices);
     // Peer copies otherwise silently stage through host memory, even with
     // NVLink present. Failure leaves the existing staged-copy fallback.
-    peerAccess = FastllmCudaPeerAccessInit(devices);
-    experts = FastllmCudaCreateMoeExpertParallel(2);
+    peerAccess = Q4CudaPeerAccessInit(devices);
+    experts = Q4CudaCreateMoeExpertParallel(2);
     for (int rank = 0; rank < 2; ++rank) {
-        FastllmCudaSetDevice(devices[rank]);
-        ready[rank] = FastllmCudaEventCreate();
-        done[rank] = FastllmCudaEventCreate();
+        Q4CudaSetDevice(devices[rank]);
+        ready[rank] = Q4CudaEventCreate();
+        done[rank] = Q4CudaEventCreate();
     }
-    AssertInFastLLM(!FastllmCudaGetThreadError(), "PP MoE event initialization failed.");
+    Q4Check(!Q4CudaGetThreadError(), "PP MoE event initialization failed.");
 }
 HybridMoePeerRuntime::~HybridMoePeerRuntime() {
     workers.Stop();
     HybridCudaDeviceGuard guard;
     experts.reset();
     for (int rank = 0; rank < int(devices.size()); ++rank) {
-        FastllmCudaSetDevice(devices[rank]);
-        FastllmCudaSyncCurrentThreadStream();
+        Q4CudaSetDevice(devices[rank]);
+        Q4CudaSyncCurrentThreadStream();
         peerInput[rank].FreeSpace();
         peerOutput[rank].FreeSpace();
         sum[rank].FreeSpace();
         if (ready[rank])
-            FastllmCudaEventDestroy(ready[rank]);
+            Q4CudaEventDestroy(ready[rank]);
         if (done[rank])
-            FastllmCudaEventDestroy(done[rank]);
+            Q4CudaEventDestroy(done[rank]);
     }
 }
 
 bool HybridMoePeerRuntime::Readback(const Data &input, const Data &index, const Data &score) {
-    const auto found = std::find(devices.begin(), devices.end(), FastllmCudaGetDevice());
+    const auto found = std::find(devices.begin(), devices.end(), Q4CudaGetDevice());
     return found != devices.end() &&
-        FastllmCudaMoeExpertParallelReadback(*experts, found - devices.begin(), input, index, score);
+        Q4CudaMoeExpertParallelReadback(*experts, found - devices.begin(), input, index, score);
 }
 bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
                                const Data &score, Data &output,
@@ -69,26 +71,26 @@ bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
                                Data **deferredPeer, bool preparedReadback) {
     if (input.dataDevice != CUDA ||
         input.dims.size() != 2 || input.dims[0] < 1 ||
-        input.dims[0] > FASTLLM_CUDA_MOE_CACHE_MAX_BATCH || !FastllmCudaMoeCacheRequested() ||
-        FastllmCudaGraphIsCapturingFast())
+        input.dims[0] > FASTQ4_CUDA_MOE_CACHE_MAX_BATCH || !Q4CudaMoeCacheRequested() ||
+        Q4CudaGraphIsCapturingFast())
         return false;
     if (devices.size() != 2)
         return false;
-    const int device = FastllmCudaGetDevice();
+    const int device = Q4CudaGetDevice();
     const auto found = std::find(devices.begin(), devices.end(), device);
     if (found == devices.end())
         return false;
     const int owner = found - devices.begin(), peer = 1 - owner;
     HybridCudaDeviceGuard guard;
     auto prepare = [&](Data &data, int target, DataType type) {
-        FastllmCudaSetDevice(target);
+        Q4CudaSetDevice(target);
         data.dataType = type;
-        data.Resize({FASTLLM_CUDA_MOE_CACHE_MAX_BATCH, input.dims[1]});
+        data.Resize({FASTQ4_CUDA_MOE_CACHE_MAX_BATCH, input.dims[1]});
         data.ToDevice(CUDA, std::vector<int>{target}, false);
         data.Allocate(false);
         data.Resize(input.dims);
     };
-    FastllmCudaEventRecordCurrentThread(ready[owner]);
+    Q4CudaEventRecordCurrentThread(ready[owner]);
     const bool borrowInput =
         peerAccess && input.dataDeviceIds == std::vector<int>{device};
     bool accepted[2] = {false, false};
@@ -105,20 +107,20 @@ bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
             }
             const int rank = worker == 0 ? owner : peer;
             const int target = devices[rank];
-            void *previous = GetExecutor();
+            Executor *previous = GetExecutor();
             struct RestoreExecutor {
-                void *previous;
+                Executor *previous;
                 bool previousCaptureMode;
                 ~RestoreExecutor() {
                     SetCurrentThreadExecutor(previous);
-                    FastllmCudaGraphSetManagedCaptureOnly(previousCaptureMode);
+                    Q4CudaGraphSetManagedCaptureOnly(previousCaptureMode);
                 }
-            } restore{previous, FastllmCudaGraphSetManagedCaptureOnly(true)};
-            FastllmCudaSetDevice(target);
+            } restore{previous, Q4CudaGraphSetManagedCaptureOnly(true)};
+            Q4CudaSetDevice(target);
             if (worker != 0) {
                 // A stream wait cannot protect storage freed by host-side
                 // reallocation. Fence only calls that may replace peer buffers.
-                const uint64_t required = uint64_t(FASTLLM_CUDA_MOE_CACHE_MAX_BATCH) * input.dims[1];
+                const uint64_t required = uint64_t(FASTQ4_CUDA_MOE_CACHE_MAX_BATCH) * input.dims[1];
                 auto needsStorage = [&](const Data &data, DataType type) {
                     return !data.cudaData || data.dataDevice != CUDA ||
                         data.dataDeviceIds.size() != 1 || data.dataDeviceIds[0] != target ||
@@ -126,8 +128,8 @@ bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
                 };
                 if (needsStorage(peerOutput[peer], FLOAT32) ||
                     (!borrowInput && needsStorage(peerInput[peer], input.dataType)))
-                    FastllmCudaEventSynchronize(ready[owner]);
-                FastllmCudaCurrentThreadStreamWaitEvent(ready[owner]);
+                    Q4CudaEventSynchronize(ready[owner]);
+                Q4CudaCurrentThreadStreamWaitEvent(ready[owner]);
                 // Dense graph variants retain this peer output across changing
                 // verifier lengths. Its allocation must not grow on a later row.
                 prepare(peerOutput[peer], target, FLOAT32);
@@ -138,15 +140,15 @@ bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
                 static thread_local std::unique_ptr<Executor> executor(new Executor());
                 executor->SetFirstDevice("cuda:" + std::to_string(target));
                 SetCurrentThreadExecutor(executor.get());
-                if (!borrowInput && !FastllmCudaMemcpyPeerAsyncCurrentThread(
+                if (!borrowInput && !Q4CudaMemcpyPeerAsyncCurrentThread(
                                         target, peerInput[peer].cudaData, device,
                                         input.cudaData, input.GetBytes())) {
-                    FastllmCudaEventSynchronize(ready[owner]);
-                    FastllmCudaMemcpyBetweenDevices(target, peerInput[peer].cudaData,
+                    Q4CudaEventSynchronize(ready[owner]);
+                    Q4CudaMemcpyBetweenDevices(target, peerInput[peer].cudaData,
                                                     device, input.cudaData, input.GetBytes());
                 }
             }
-            accepted[rank] = FastllmCudaMergeMOEExpertParallel(
+            accepted[rank] = Q4CudaMergeMOEExpertParallel(
                 *experts, rank,
                 worker == 0 || borrowInput ? input : peerInput[peer], index, score,
                 worker == 0 ? output : peerOutput[peer], moeWeights,
@@ -154,19 +156,19 @@ bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
                 worker == 0 ? sharedExpert : std::function<void()>(), owner,
                 preparedReadback && worker == 0);
             if (worker != 0)
-                FastllmCudaEventRecordCurrentThread(done[rank]);
+                Q4CudaEventRecordCurrentThread(done[rank]);
             // The persistent peer keeps its stream alive. The owner's event wait
             // below joins GPU completion; do not also block its CPU worker here.
         },
         errors);
-    FastllmCudaSetDevice(device);
+    Q4CudaSetDevice(device);
     for (const auto &error : errors)
         if (error)
             std::rethrow_exception(error);
-    AssertInFastLLM(accepted[0] == accepted[1], "PP MoE collective rejection mismatch.");
+    Q4Check(accepted[0] == accepted[1], "PP MoE collective rejection mismatch.");
     if (!accepted[owner])
         return false;
-    FastllmCudaCurrentThreadStreamWaitEvent(done[peer]);
+    Q4CudaCurrentThreadStreamWaitEvent(done[peer]);
     if (peerAccess && output.dataType == FLOAT32 &&
         peerOutput[peer].dataType == FLOAT32 &&
         output.dims == peerOutput[peer].dims) {
@@ -178,18 +180,18 @@ bool HybridMoePeerRuntime::Run(int layer, const Data &input, const Data &index,
             *deferredPeer = &peerOutput[peer];
             return true;
         }
-        return FastllmCudaAddTo(output, peerOutput[peer], 1.0f);
+        return Q4CudaAddTo(output, peerOutput[peer], 1.0f);
     }
     prepare(sum[owner], device, FLOAT32);
-    if (!FastllmCudaMemcpyPeerAsyncCurrentThread(
+    if (!Q4CudaMemcpyPeerAsyncCurrentThread(
             device, sum[owner].cudaData, devices[peer],
             peerOutput[peer].cudaData, sum[owner].GetBytes())) {
-        FastllmCudaEventSynchronize(done[peer]);
-        FastllmCudaMemcpyBetweenDevices(device, sum[owner].cudaData, devices[peer],
+        Q4CudaEventSynchronize(done[peer]);
+        Q4CudaMemcpyBetweenDevices(device, sum[owner].cudaData, devices[peer],
                                         peerOutput[peer].cudaData,
                                         sum[owner].GetBytes());
     }
     AddTo(output, sum[owner]);
     return true;
 }
-} // namespace fastllm
+} // namespace q4core

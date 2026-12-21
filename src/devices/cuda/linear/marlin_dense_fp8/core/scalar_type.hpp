@@ -1,6 +1,6 @@
 #pragma once
 
-// Torch-free ScalarType for FastLLM dense Marlin (adapted from vLLM).
+// Torch-free ScalarType for fastq4 dense Marlin (adapted from vLLM).
 #include <cstdint>
 #include <string>
 

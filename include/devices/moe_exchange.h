@@ -6,7 +6,7 @@
 #include <limits>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 // Physical host indices are independent of logical (table, expert) ids.
 // A negative home encodes the sole GPU copy as ~slot. The cache tail is
 // ordinary replaceable storage, never the sole copy of a bypassed expert.

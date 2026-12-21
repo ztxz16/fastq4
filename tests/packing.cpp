@@ -26,6 +26,24 @@ void rounding() {
         }
     }
 }
+void bfloatBlocks() {
+    // Exercise every finite BF16 word at several block scales, including
+    // subnormals, clipping, negative zero and an incomplete vector.
+    std::vector<uint16_t> input;
+    for (unsigned i = 0; i < 65536; ++i)
+        if ((i & 0x7fff) < 0x7f80) input.push_back(uint16_t(i));
+    input.push_back(0xbc20);
+    std::vector<uint8_t> output(input.size());
+    for (float scale : {0.f, 1.f, 0.001f, 1.f / 448, 7.5e35f}) {
+        fastq4::packBfloatE4M3(output.data(), input.data(), int(input.size()), scale);
+        for (size_t i = 0; i < input.size(); ++i) {
+            const uint32_t word = uint32_t(input[i]) << 16;
+            float x;
+            std::memcpy(&x, &word, sizeof(x));
+            assert(output[i] == fastq4::e4m3(scale ? x / scale : 0.f));
+        }
+    }
+}
 void pack(int rows, int cols) {
     using Byte = unsigned char;
     const size_t code = rows*cols/2, scale = rows*cols/16;
@@ -99,6 +117,7 @@ void pack(int rows, int cols) {
 }
 int main() {
     rounding();
+    bfloatBlocks();
     int n=0;
     if (cudaGetDeviceCount(&n)!=cudaSuccess || n==0) return 77;
     pack(64,32);

@@ -2,13 +2,13 @@
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 
-namespace fastllm {
+namespace q4core {
     void Qwen4ExpModel::GroupedRMSNorm(const Data &input, Data &normWeight,
                                         Data &output) {
-        AssertInFastLLM(!input.dims.empty() &&
+        Q4Check(!input.dims.empty() &&
                         input.dims.back() == this->hcCount * this->embed_dim,
                         "Qwen4-Exp grouped RMSNorm received an invalid hidden size.");
-        fastllm::Qwen4GroupedRMSNorm(input, normWeight,
+        q4core::Qwen4GroupedRMSNorm(input, normWeight,
                                     this->rms_norm_eps,
                                     this->hcCount, output);
     }
@@ -82,7 +82,7 @@ namespace fastllm {
                  useProjectionStorage)) {
                 const Data &projectionSource = useProjectionStorage
                     ? *projectionStorage : normalized;
-                fastllm::Qwen4HyperProject(
+                q4core::Qwen4HyperProject(
                     projectionSource, downWeight, injectionWeight,
                     this->hcCount, lowRank, *injectionWeights,
                     DataType::FLOAT32);
@@ -90,9 +90,9 @@ namespace fastllm {
                 Linear(normalized, downWeight, Data(), lowRank);
                 Linear(normalized, injectionWeight,
                        Data(), *injectionWeights);
-                fastllm::Qwen4HyperPrepare(
+                q4core::Qwen4HyperPrepare(
                     lowRank, this->hcCount, lowRank);
-                fastllm::Qwen4HyperInject(
+                q4core::Qwen4HyperInject(
                     *injectionWeights, this->hcCount, *injectionWeights);
             }
         } else {
@@ -112,7 +112,7 @@ namespace fastllm {
              (hcRows >= 1 && hcRows <= 64 && qwen4::SupportsSingleProjectedMix(upWeight, hcCount))) &&
             qwen4::TryProjectedMix(normalized, lowRank, upWeight, hcCount, mixedInput)) return;
         Linear(lowRank, upWeight, Data(), inputMix);
-        fastllm::Qwen4HyperMix(normalized, inputMix, hcCount, mixedInput);
+        q4core::Qwen4HyperMix(normalized, inputMix, hcCount, mixedInput);
     }
 
     void Qwen4ExpModel::HyperCombine(const Data &hyperInput,
@@ -122,7 +122,7 @@ namespace fastllm {
         // The operation rounds mixed-dtype block/injection values to the
         // residual dtype internally, matching the previous explicit casts
         // without materializing temporary tensors.
-        fastllm::Qwen4HyperCombine(hyperInput, blockOutput,
+        q4core::Qwen4HyperCombine(hyperInput, blockOutput,
                                   injectionWeights, this->hcCount,
                                   output);
     }
@@ -132,7 +132,7 @@ namespace fastllm {
             const Data &injectionWeights, Data &normWeight,
             Data &output, Data &normalized,
             Data *normalizedStorage) {
-        fastllm::Qwen4HyperCombineRMSNorm(
+        q4core::Qwen4HyperCombineRMSNorm(
             hyperInput, blockOutput, injectionWeights, normWeight,
             this->rms_norm_eps, this->hcCount, output, normalized,
             normalizedStorage,

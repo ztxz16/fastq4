@@ -4,7 +4,7 @@
 #include <cstdlib>
 
 namespace fastq4::bench {
-using Meta = fastllm::qwen4::Sm70MoeRouteMeta;
+using Meta = q4core::qwen4::Sm70MoeRouteMeta;
 constexpr int gateBytes = 1024 * 2048 / 16 * 9 + 128;
 // One serial stream, one slot per request shape, allocated before warmup.
 // Never serialize host or device pointers.

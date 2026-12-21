@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
 // Disk canonical records only. Heat decays every 4096 expert observations;
 // do not interpret a different backend's configured token half-life as this
 // clock. Project one heat window, charge every displaced record and retain
@@ -27,4 +27,4 @@ struct DiskMoeReplacementCost {
         return Pays(candidate, victims.data(), victims.size(), cpu, upload, download);
     }
 };
-} // namespace fastllm
+} // namespace q4core

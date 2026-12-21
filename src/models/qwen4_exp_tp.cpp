@@ -1,4 +1,8 @@
 // Shared TP workers, collectives, weight shards and request lifetimes.
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/sampling_api.cuh"
+#include "core/generation.h"
+#include "core/weights.h"
 #include "qwen4_exp_execution.h"
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_tp.h"
@@ -9,12 +13,12 @@
 #include "executor.h"
 #include "gguf.h"
 #include "utils.h"
-#include "fastllm-multicuda.cuh"
+#include "multicuda.cuh"
 #include "../devices/cuda/linear/packed-half-weights.h"
-#include "devices/cuda/fastllm-prefill-workspace.h"
-#include "devices/cuda/fastllm-nvfp4-prefill.h"
+#include "devices/cuda/prefill-workspace.h"
+#include "devices/cuda/nvfp4-prefill.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "devices/cuda/cuda-moe-activation.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
 #include <algorithm>
 #include <chrono>
@@ -26,7 +30,7 @@
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
-namespace fastllm {
+namespace q4core {
     void Qwen4ExpModel::ThreadTpState::ReleaseCache(const Data *key,
                                                     std::unique_ptr<RequestCache> &cache) {
         if (!cache)
@@ -55,7 +59,7 @@ namespace fastllm {
     void Qwen4ExpModel::ThreadTpState::PendingDraft::Resolve() {
         if (!Active()) return;
         // Events also cover tail restore and target checkpoint updates.
-        for (const auto &slot : slots) FastllmCudaEventSynchronize(slot.done);
+        for (const auto &slot : slots) Q4CudaEventSynchronize(slot.done);
         for (size_t rank = 0; rank < slots.size(); ++rank) Publish(rank);
     }
 
@@ -65,9 +69,9 @@ namespace fastllm {
         for (size_t r = 0; r < pendingDraft.slots.size(); ++r) {
             if (!pendingDraft.slots[r].done) continue;
             Qwen4CudaDeviceGuard guard({devices[r]});
-            FastllmCudaEventDestroy(pendingDraft.slots[r].done);
+            Q4CudaEventDestroy(pendingDraft.slots[r].done);
         }
-        if (pendingDraft.tokens) FastllmCudaHostFreeSafe(pendingDraft.tokens);
+        if (pendingDraft.tokens) Q4CudaHostFreeSafe(pendingDraft.tokens);
         for (auto &item : caches)
             ReleaseCache(item.first, item.second);
         ReleaseCache(nullptr, idleCache);
@@ -115,7 +119,7 @@ namespace fastllm {
         const int count = devices.size();
         const int width = axis == 0 ? source.dims[0] / 2 : source.dims[1];
         if (useEp2) {
-            AssertInFastLLM(source.dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
+            Q4Check(source.dataType == DataType::NVFP4_BLOCK_16_E4M3 &&
                                 down.dataType == DataType::NVFP4_BLOCK_16_E4M3,
                             "Qwen4 --ep 2 requires compact NVFP4 routed experts.");
             const int owner = (expert + layer) & 1;
@@ -130,13 +134,13 @@ namespace fastllm {
         }
         // The expert backend owns tile alignment for both the accelerated and fallback paths.
         int splitUnit = source.dataType == DataType::NVFP4_BLOCK_16_E4M3
-            ? FastllmCudaNvfp4ExpertShardAlignment(devices) : 128;
+            ? Q4CudaNvfp4ExpertShardAlignment(devices) : 128;
         if (source.dataType == DataType::DATA_GGUF_FORMAT) {
-            AssertInFastLLM(down.dataType == DataType::DATA_GGUF_FORMAT && down.ggmlType >= 0,
+            Q4Check(down.dataType == DataType::DATA_GGUF_FORMAT && down.ggmlType >= 0,
                             "Qwen4 TP GGUF expert requires a packed down projection.");
             splitUnit = std::max(32, int(ggml_blck_size((ggml_type)down.ggmlType)));
         }
-        AssertInFastLLM(width > 0 && width % splitUnit == 0,
+        Q4Check(width > 0 && width % splitUnit == 0,
                         "Qwen4 TP expert width cannot satisfy its packed-column alignment.");
         DivisionScheme scheme;
         int offset = 0;
@@ -160,12 +164,12 @@ namespace fastllm {
         Data bias;
         if (source.dims.size() != 2)
             source.Reshape({source.dims[0], (int)source.Count(1)});
-        AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, directMemory),
+        Q4Check(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, directMemory),
                         "Qwen4 TP failed to split " + name);
     }
 
     static void Qwen4CopyTpReplica(const Data &source, Data &local, int device) {
-        FastllmCudaSetDevice(device);
+        Q4CudaSetDevice(device);
         local.CopyFrom(source);
         local.isModelWeight = true;
         local.weightType = source.weightType;
@@ -179,9 +183,9 @@ namespace fastllm {
                                            const std::vector<int> &devices,
                                            int layer, int blockCnt, int numExperts,
                                            bool useEp2) {
-        AssertInFastLLM(!useEp2, "Qwen4 --ep 2 requires compact NVFP4 routed experts.");
+        Q4Check(!useEp2, "Qwen4 --ep 2 requires compact NVFP4 routed experts.");
         const int count = (int)devices.size();
-        AssertInFastLLM(count > 0 && gateUp.dims.size() == 3 && downProj.dims.size() == 3 &&
+        Q4Check(count > 0 && gateUp.dims.size() == 3 && downProj.dims.size() == 3 &&
                             numExperts > 0 && gateUp.dims[0] == numExperts &&
                             downProj.dims[0] == numExperts &&
                             downProj.dims[1] > 0 && downProj.dims[2] > 0 &&
@@ -197,7 +201,7 @@ namespace fastllm {
         const int inter = downProj.dims[2];
         const size_t elemBytes = gateUp.dataType == DataType::FLOAT32 ? 4u : 2u;
         const int splitUnit = (inter % 128 == 0 && (inter / 128) >= count) ? 128 : 1;
-        AssertInFastLLM(inter % splitUnit == 0 && (inter / splitUnit) >= count,
+        Q4Check(inter % splitUnit == 0 && (inter / splitUnit) >= count,
                         "Qwen4 TP packed expert intermediate dimension is not divisible.");
         const int balLayer = std::min(layer, std::max(0, blockCnt - 1));
         std::vector<std::pair<int, int>> ranges(count);
@@ -209,7 +213,7 @@ namespace fastllm {
             ranges[r] = {offset, end};
             offset = end;
         }
-        AssertInFastLLM(offset == inter, "Qwen4 TP packed expert split coverage mismatch.");
+        Q4Check(offset == inter, "Qwen4 TP packed expert split coverage mismatch.");
         gateUp.multiDeviceData = true;
         downProj.multiDeviceData = true;
         const size_t srcGateRowBytes = size_t(hidden) * elemBytes;
@@ -222,7 +226,7 @@ namespace fastllm {
             const int ed = ranges[r].second;
             const int localInter = ed - st;
             const int dev = devices[r];
-            FastllmCudaSetDevice(dev);
+            Q4CudaSetDevice(dev);
             auto localGate = std::make_unique<Data>(gateUp.dataType, std::vector<int>{numExperts, 2 * localInter, hidden});
             localGate->name = gateUp.name;
             localGate->isModelWeight = true;
@@ -239,7 +243,7 @@ namespace fastllm {
                 std::memcpy(dstE, srcE + size_t(st) * srcGateRowBytes, dstGateHalfBytes);
                 std::memcpy(dstE + dstGateHalfBytes, srcE + size_t(inter + st) * srcGateRowBytes, dstGateHalfBytes);
             }
-            FastllmCudaCopyFromHostToDevice(localGate->cudaData, staging.data(), dstGateTotalBytes);
+            Q4CudaCopyFromHostToDevice(localGate->cudaData, staging.data(), dstGateTotalBytes);
             gateUp.multiDeviceDatas.emplace(dev, localGate.get());
             localGate.release();
             auto localDown = std::make_unique<Data>(downProj.dataType, std::vector<int>{numExperts, hidden, localInter});
@@ -261,7 +265,7 @@ namespace fastllm {
                                 dstDownRowBytes);
                 }
             }
-            FastllmCudaCopyFromHostToDevice(localDown->cudaData, staging.data(), dstDownTotalBytes);
+            Q4CudaCopyFromHostToDevice(localDown->cudaData, staging.data(), dstDownTotalBytes);
             downProj.multiDeviceDatas.emplace(dev, localDown.get());
             localDown.release();
         }
@@ -270,7 +274,7 @@ namespace fastllm {
     }
 
     static void Qwen4StreamTpReplica(Data &source, const std::vector<int> &devices) {
-        AssertInFastLLM(source.cpuData && !source.multiDeviceData &&
+        Q4Check(source.cpuData && !source.multiDeviceData &&
                             source.multiDeviceDatas.empty() && source.dims.size() == 2,
                         "Qwen4 TP streaming replica has an invalid source: " + source.name);
         // Own each completed replica even if a later allocation fails.
@@ -361,7 +365,7 @@ namespace fastllm {
             const int layer = StreamingThreadTpExpertLayer(name);
             if (layer < 0)
                 continue;
-            AssertInFastLLM(current < 0 || current == layer,
+            Q4Check(current < 0 || current == layer,
                             "Qwen4 TP expert load group contains multiple layers.");
             current = layer;
         }
@@ -393,7 +397,7 @@ namespace fastllm {
             auto packedGateIt = weight.weight.find(layerPrefix + "gate_up_proj");
             auto packedDownIt = weight.weight.find(layerPrefix + "down_proj");
             if (packedGateIt != weight.weight.end() || packedDownIt != weight.weight.end()) {
-                AssertInFastLLM(packedGateIt != weight.weight.end() &&
+                Q4Check(packedGateIt != weight.weight.end() &&
                                 packedDownIt != weight.weight.end(),
                                 "Qwen4 TP packed expert layer is missing gate_up_proj or down_proj.");
                 Qwen4StreamPackedTpExperts(packedGateIt->second, packedDownIt->second, devices,
@@ -410,7 +414,7 @@ namespace fastllm {
                 std::to_string(expert) + ".";
             Data &gate = weight.weight.at(prefix + "gateup_proj.weight");
             Data &down = weight.weight.at(prefix + "down_proj.weight");
-            AssertInFastLLM(gate.dims.size() == 2 && down.dims.size() == 2,
+            Q4Check(gate.dims.size() == 2 && down.dims.size() == 2,
                             "Qwen4 TP streaming expert has an invalid shape.");
             for (int axis : {0, 1}) {
                 Data &source = axis == 0 ? gate : down;
@@ -434,13 +438,13 @@ namespace fastllm {
         const int count = engineOptions.tp;
         if (count <= 1) return;
         const bool ep2 = engineOptions.ep == 2;
-        AssertInFastLLM(count <= FastllmCudaGetDeviceCount(), "Qwen4 TP exceeds visible CUDA devices.");
-        AssertInFastLLM(Qwen4CudaOnlyDeviceMap(deviceMap), "Qwen4 TP requires CUDA dense weights.");
-        AssertInFastLLM(num_k_heads % count == 0 && num_v_heads % count == 0 &&
+        Q4Check(count <= Q4CudaGetDeviceCount(), "Qwen4 TP exceeds visible CUDA devices.");
+        Q4Check(Qwen4CudaOnlyDeviceMap(deviceMap), "Qwen4 TP requires CUDA dense weights.");
+        Q4Check(num_k_heads % count == 0 && num_v_heads % count == 0 &&
                             num_attention_heads % count == 0 &&
                             (num_key_value_heads % count == 0 || count % num_key_value_heads == 0),
                         "Qwen4 TP degree must divide query and linear attention heads.");
-        AssertInFastLLM(!GetKVCacheInCPU(), "Qwen4 TP requires CUDA KV caches.");
+        Q4Check(!GetKVCacheInCPU(), "Qwen4 TP requires CUDA KV caches.");
         threadTpState.reset(new ThreadTpState());
         for (int d = 0; d < count; ++d) threadTpState->devices.push_back(d);
         threadTpState->prefillPleUpload.resize(threadTpState->devices.size());
@@ -468,7 +472,7 @@ namespace fastllm {
             std::map<int, int> ratios;
             devices = ParseDeviceIds(deviceMap.begin()->first, "cuda", ratios);
             if (devices.empty()) devices.push_back(0);
-            if (devices.size() != 1 || devices.front() < 0 || devices.front() >= FastllmCudaGetDeviceCount()) return {};
+            if (devices.size() != 1 || devices.front() < 0 || devices.front() >= Q4CudaGetDeviceCount()) return {};
         }
         if (!qwen4::DecodeFusion::NeedsHalfProjections(devices, format)) return {};
         // Attention consumes block FP8 directly. The other fused projections
@@ -501,7 +505,7 @@ namespace fastllm {
         const int expertLayer = expertWeight ? (mtpExpert ? block_cnt - 1 :
             std::atoi(name.c_str() + name.find("layers.") + 7)) : -1;
         auto equalScheme = [&](int width, int parts = 1) {
-            AssertInFastLLM(width % count == 0, "Qwen4 TP weight dimension is not divisible.");
+            Q4Check(width % count == 0, "Qwen4 TP weight dimension is not divisible.");
             DivisionScheme result;
             for (int r = 0; r < count; ++r) {
                 for (int part = 0; part < parts; ++part)
@@ -639,13 +643,13 @@ namespace fastllm {
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
             // These short-lived source shards will be replaced by contiguous
             // slices. Mixing them into permanent weight slabs would pin both.
-            direct |= tp.hasDFlash && !tp.hybrid.hostMoe && GetFastllmEnv().cudaGraph &&
+            direct |= tp.hasDFlash && !tp.hybrid.hostMoe && GetBackendOptions().cudaGraph &&
                 source.dataType == FLOAT16 && axis == 0 &&
                 ((linear && name.find(".in_proj_") != std::string::npos) ||
                  (full && (Qwen4EndsWith(name, ".q_proj.weight") ||
                            Qwen4EndsWith(name, ".k_proj.weight") || Qwen4EndsWith(name, ".v_proj.weight"))));
 #endif
-            AssertInFastLLM(
+            Q4Check(
                 SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, direct),
                 "Qwen4 TP failed to split " + name);
         }
@@ -670,7 +674,7 @@ namespace fastllm {
         tp.votes.resize(count);
         tp.draftCandidates.resize(count);
         tp.topProbabilities.resize(count);
-        AssertInFastLLM(FastllmInitNccl(devices), "Qwen4 TP NCCL initialization failed.");
+        Q4Check(Q4InitNccl(devices), "Qwen4 TP NCCL initialization failed.");
         bool canReduceBF16 = count == 2 || count == 4;
         // Prepare capabilities once, then select them per forward. A
         // cache-backed rank can lose all of these fast paths on a page claim.
@@ -681,13 +685,13 @@ namespace fastllm {
         tp.fusedMtp = denseTp && tp.mtpGpuExperts;
         tp.peerMtp = tp.fusedMtp;
         for (int device : devices) {
-            FastllmCudaSetDevice(device);
+            Q4CudaSetDevice(device);
             canReduceBF16 = canReduceBF16 && qwen4::SupportsBFloat16Reduction();
             const auto policy = qwen4::DecodeFusion::Current();
             tp.parallelPrefill = tp.parallelPrefill && policy.parallelPrefill(count);
             tp.fusedMtp = tp.fusedMtp && policy.fusedMtp(count);
             tp.peerMtp = tp.peerMtp && tp.fusedMtp && policy.peerMtpSampling(count);
-            AssertInFastLLM(FastllmCudaGraphPrepareCaptureDevice(),
+            Q4Check(Q4CudaGraphPrepareCaptureDevice(),
                             "Qwen4 TP could not prepare CUDA graph device storage.");
         }
         tp.bf16MoeReduce = canReduceBF16 && (useCustomMoeAtype ? moeAtype : dataType) == BFLOAT16;
@@ -808,7 +812,7 @@ namespace fastllm {
                     devices, draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
             }
             if (!tp2DraftHead && devices.size() == 2) {
-                tp2DraftHead = FastllmInitTP2DraftHead(
+                tp2DraftHead = Q4InitTP2DraftHead(
                     devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
             }
             tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead, devices);
@@ -885,7 +889,7 @@ namespace fastllm {
                         local.Reshape(dims);
                     }
                     if (isPacked3DExpert) {
-                        AssertInFastLLM(local.dims.size() == 3 && local.dims[0] == num_experts &&
+                        Q4Check(local.dims.size() == 3 && local.dims[0] == num_experts &&
                                         local.dataDevice == DataDevice::CUDA && local.cudaData != nullptr,
                                         "Qwen4 TP packed expert shard has invalid GPU layout.");
                         const std::string layerPrefix = packedExpertLayer == block_cnt
@@ -928,7 +932,7 @@ namespace fastllm {
                     // Repack each layer immediately to release small source
                     // allocations before their CUDA page overhead exhausts memory.
                     for (int r = 0; r < count; ++r) {
-                        FastllmCudaSetDevice(devices[r]);
+                        Q4CudaSetDevice(devices[r]);
                         auto &experts =
                             mtpExpert ? tp.ranks[r]->mtpMoeWeights : tp.ranks[r]->weights[layer];
                         if (experts[2]->dims[0] == 0)
@@ -939,8 +943,8 @@ namespace fastllm {
 #endif
                             continue;
                         }
-                        AssertInFastLLM(
-                            FastllmCudaPrepareNVFP4E4M3Moe(experts.data(), experts.size()),
+                        Q4Check(
+                            Q4CudaPrepareNVFP4E4M3Moe(experts.data(), experts.size()),
                             "Qwen4 TP could not prepare compact NVFP4 layer " +
                                 std::to_string(layer));
                     }
@@ -948,12 +952,12 @@ namespace fastllm {
             }
         }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-        if (tp.hasDFlash && !tp.hybrid.hostMoe && GetFastllmEnv().cudaGraph) {
+        if (tp.hasDFlash && !tp.hybrid.hostMoe && GetBackendOptions().cudaGraph) {
             // Keep the same FP16 shards for single projections and packed GEMM.
             // The parent's shard descriptors are non-owning aliases of the ranks.
             for (int r = 0; r < count; ++r) {
                 const int device = devices[r];
-                FastllmCudaSetDevice(device);
+                Q4CudaSetDevice(device);
                 auto pack = [&](const std::string &prefix, std::initializer_list<const char *> names) {
                     Data *local[4], *aliases[4];
                     int n = 0;
@@ -968,7 +972,7 @@ namespace fastllm {
                         local[n] = &shard->second;
                         aliases[n++] = alias->second;
                     }
-                    if (FastllmCudaCoalesceHalfWeights(local, n))
+                    if (Q4CudaCoalesceHalfWeights(local, n))
                         for (int i = 0; i < n; ++i) aliases[i]->cudaData = local[i]->cudaData;
                 };
                 for (int layer = 0; layer < block_cnt; ++layer) {
@@ -1008,7 +1012,7 @@ namespace fastllm {
                 rank->threadTpRank = -1; // Rank-local dense layers and request state.
             }
         }
-        FastllmCudaSetDevice(devices.front());
+        Q4CudaSetDevice(devices.front());
 #if defined(__GLIBC__)
         // Return released TP source allocations before prefill warmup peaks.
         malloc_trim(0);
@@ -1039,7 +1043,7 @@ namespace fastllm {
         const int device = threadTpOwner->devices[threadTpRank];
         const size_t rowBytes = (size_t)selected.dims[1] * sizeof(int32_t);
         if (tpSize == 2 &&
-            FastllmTryTP2DirectP2PExchangeSlices(
+            Q4TryTP2DirectP2PExchangeSlices(
                 selected.cudaData,
                 (size_t)rowStarts[0] * rowBytes, (size_t)rowCounts[0] * rowBytes,
                 (size_t)rowStarts[1] * rowBytes, (size_t)rowCounts[1] * rowBytes,
@@ -1048,10 +1052,10 @@ namespace fastllm {
         }
         std::vector<int> elemCounts(tpSize);
         for (int r = 0; r < tpSize; ++r) elemCounts[r] = rowCounts[r] * selected.dims[1];
-        return FastllmNcclAllGatherVInplace(selected.cudaData, elemCounts, DataType::INT32, device);
+        return Q4NcclAllGatherVInplace(selected.cudaData, elemCounts, DataType::INT32, device);
     }
 
-    bool Qwen4ExpModel::ThreadTpReduceScatterRows(Data &data, const fastllm::TpPrefillCombine &combine) {
+    bool Qwen4ExpModel::ThreadTpReduceScatterRows(Data &data, const q4core::TpPrefillCombine &combine) {
         if (threadTpRank < 0 || !threadTpOwner) return false;
         const int tpSize = (int)threadTpOwner->devices.size();
         if ((tpSize != 2 && !(tpSize == 4 && threadTpOwner->parallelPrefill && !combine)) ||
@@ -1077,28 +1081,28 @@ namespace fastllm {
         local.Allocate(false);
         bool ok = false;
         if ((!threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this)) &&
-            !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
+            !(threadTpOwner->dpVerifyWave && Q4CudaGraphIsCapturingFast())) {
             if (uneven) {
-                ok = FastllmTryTP2DirectP2PReduceScatterV(data.cudaData, local.cudaData, int(data.Count(0)),
+                ok = Q4TryTP2DirectP2PReduceScatterV(data.cudaData, local.cudaData, int(data.Count(0)),
                     ThreadTpState::RowStart(rows, tpSize, 1) * cols, data.dataType, device);
             } else ok = tpSize == 4
-                ? FastllmTryTP4DirectP2PReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device)
-                : FastllmTryTP2DirectP2PCombineReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0),
+                ? Q4TryTP4DirectP2PReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device)
+                : Q4TryTP2DirectP2PCombineReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0),
                                                              data.dataType, device, combine);
         }
         if (!ok && uneven) {
             // NCCL ReduceScatter requires equal counts. Fall back to reducing
             // the original tensor, without inserting a row into the KV stream.
-            FastllmNcclAllReduceNoCustom(data.cudaData, data.cudaData, int(data.Count(0)), data.dataType, device);
+            Q4NcclAllReduceNoCustom(data.cudaData, data.cudaData, int(data.Count(0)), data.dataType, device);
             const size_t offset = size_t(first) * cols * data.unitSize;
-            ok = FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+            ok = Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
                 local.cudaData, static_cast<const char *>(data.cudaData) + offset, local.GetBytes());
         } else if (!ok) {
             if (combine) {
                 combine(0, nullptr, data.cudaData);
                 combine(1, nullptr, static_cast<char *>(data.cudaData) + local.GetBytes());
             }
-            ok = FastllmNcclReduceScatter(
+            ok = Q4NcclReduceScatter(
                 data.cudaData, local.cudaData, (int)local.Count(0), data.dataType, device);
         }
         if (!ok) return false;
@@ -1142,26 +1146,26 @@ namespace fastllm {
         }
         if (rows % tpSize) {
             const size_t rowBytes = size_t(cols) * local.unitSize;
-            if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+            if (!Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
                     static_cast<char *>(full.cudaData) + first * rowBytes, local.cudaData, localRows * rowBytes))
                 return false;
             const int split = ThreadTpState::RowStart(rows, tpSize, 1);
             if (tpSize == 2 && (!threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this)) &&
-                FastllmTryTP2DirectP2PExchangeSlices(full.cudaData, 0, split * rowBytes, split * rowBytes,
+                Q4TryTP2DirectP2PExchangeSlices(full.cudaData, 0, split * rowBytes, split * rowBytes,
                                                      (rows - split) * rowBytes, device)) return true;
             if (tpSize != 2) return false;
-            return FastllmNcclAllGatherVInplace(full.cudaData, {split * cols, (rows - split) * cols},
+            return Q4NcclAllGatherVInplace(full.cudaData, {split * cols, (rows - split) * cols},
                                                local.dataType, device);
         }
         bool ok = false;
         if ((!threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this)) &&
-            !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
+            !(threadTpOwner->dpVerifyWave && Q4CudaGraphIsCapturingFast())) {
             ok = tpSize == 4
-                ? FastllmTryTP4DirectP2PAllGather(local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device)
-                : FastllmTryTP2DirectP2PAllGather(local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device);
+                ? Q4TryTP4DirectP2PAllGather(local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device)
+                : Q4TryTP2DirectP2PAllGather(local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device);
         }
         if (!ok) {
-            ok = FastllmNcclAllGather(
+            ok = Q4NcclAllGather(
                 local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device);
         }
         return ok;
@@ -1171,58 +1175,58 @@ namespace fastllm {
         if (threadTpRank < 0 || !threadTpOwner) return;
         const int device = threadTpOwner->devices[threadTpRank];
         const int rootDevice = threadTpOwner->devices[rootRank];
-        FastllmNcclBroadcast(data.cudaData, (int)data.Count(0), data.dataType, rootDevice, device);
+        Q4NcclBroadcast(data.cudaData, (int)data.Count(0), data.dataType, rootDevice, device);
     }
 
     void Qwen4ExpModel::ThreadTpAllReduce(Data &data) {
         if (threadTpRank < 0)
             return;
-        AssertInFastLLM(data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr &&
+        Q4Check(data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr &&
                             data.Count(0) <= std::numeric_limits<int>::max(),
                         "Qwen4 TP reduction has invalid storage.");
         if (attentionDpRank >= 0 && threadTpOwner->dpVerifyWave && !qwen4SpReduceScatter) {
-            FastllmNcclAllReduceNoCustom(data.cudaData, data.cudaData, data.Count(0), data.dataType,
+            Q4NcclAllReduceNoCustom(data.cudaData, data.cudaData, data.Count(0), data.dataType,
                                          threadTpOwner->devices[threadTpRank]);
             return;
         }
         if (qwen4SpReduceScatter) {
-            AssertInFastLLM(ThreadTpReduceScatterRows(data), "Qwen4 TP row reduce-scatter failed.");
+            Q4Check(ThreadTpReduceScatterRows(data), "Qwen4 TP row reduce-scatter failed.");
             return;
         }
         const int device = threadTpOwner->devices[threadTpRank];
         const bool gpuOnly = !threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this);
         if (gpuOnly &&
             threadTpOwner->devices.size() == 2 &&
-            FastllmTryTP2HostAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType,
+            Q4TryTP2HostAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType,
                                        device)) {
             return;
         }
         if ((qwen4IndependentDecode || qwen4MtpDecodeEquivalentTarget) &&
             gpuOnly &&
             (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
-            FastllmCudaGraphIsCapturingFast()) {
+            Q4CudaGraphIsCapturingFast()) {
             // All ranks capture the same segment concurrently. Bind this
             // graph's buffers directly and leave unsupported links to NCCL.
             TransientAllReduceInputs capturedInputs(true);
-            FastllmNcclAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType, device);
+            Q4NcclAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType, device);
             return;
         }
         if (gpuOnly &&
-            FastllmTryTP2P2PAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType,
+            Q4TryTP2P2PAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType,
                                       device)) {
             return;
         }
         if (gpuOnly && qwen4::TryLargePeerReduction(
                 data.cudaData, data.cudaData, data.Count(0), data.dataType, device)) return;
         if (gpuOnly && threadTpOwner->devices.size() == 2 &&
-            FastllmTryTP2DirectP2PAllReduce(data.cudaData, data.Count(0), data.dataType, device)) {
+            Q4TryTP2DirectP2PAllReduce(data.cudaData, data.Count(0), data.dataType, device)) {
             return;
         }
         // The NCCL wrapper owns both host submission boundaries and bypasses
         // them during capture. Repeating those waits here adds another rank
         // wakeup without extending the protected submission interval.
         // Other capture modes and unsupported eager peer paths use NCCL.
-        FastllmNcclAllReduceNoCustom(data.cudaData, data.cudaData, data.Count(0), data.dataType,
+        Q4NcclAllReduceNoCustom(data.cudaData, data.cudaData, data.Count(0), data.dataType,
                                      device);
     }
 
@@ -1312,12 +1316,12 @@ namespace fastllm {
                                                     const std::function<bool()> &tryConsumeShards) {
         const auto range = qwen4_tp::VocabRange(vocabSize, devices.size(), rank);
         const int width = range.second - range.first;
-        AssertInFastLLM(width > 0 && logits.dataDevice == CUDA && logits.dataType == FLOAT32 &&
+        Q4Check(width > 0 && logits.dataDevice == CUDA && logits.dataType == FLOAT32 &&
                         logits.cudaData && !logits.dims.empty() && logits.dims.back() == width,
                         "Qwen4 TP sampling needs contiguous vocabulary shards.");
         const int rows = int(logits.Count(0) / width);
         shardLogits[rank] = &logits;
-        if (rank != 0) FastllmCudaSyncCurrentThreadStream();
+        if (rank != 0) Q4CudaSyncCurrentThreadStream();
         Barrier();
         if (rank == 0) {
             Qwen4CudaDeviceGuard deviceGuard({devices.front()});
@@ -1328,13 +1332,13 @@ namespace fastllm {
             }
             auto dims = logits.dims;
             dims.back() = vocabSize;
-            AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,
+            Q4Check(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,
                                                              dims, devices[0]),
                             "Qwen4 TP could not allocate full sampling logits.");
             // Other ranks can release their shards as soon as they leave the barrier,
             // including when sampling throws after one or more copies were enqueued.
             struct FinishShardReads {
-                ~FinishShardReads() { FastllmCudaSyncCurrentThreadStream(); }
+                ~FinishShardReads() { Q4CudaSyncCurrentThreadStream(); }
             } finishShardReads;
             for (int r = 0; r < (int)devices.size(); ++r) {
                 const auto part = qwen4_tp::VocabRange(vocabSize, devices.size(), r);
@@ -1342,11 +1346,11 @@ namespace fastllm {
                 float *src = static_cast<float *>(shardLogits[r]->cudaData);
                 float *dst = static_cast<float *>(gatheredLogits.cudaData) + part.first;
                 const size_t bytes = partWidth * sizeof(float);
-                if (!FastllmCudaCopyPeerRowsAsync(devices[0], dst, size_t(vocabSize) * sizeof(float),
+                if (!Q4CudaCopyPeerRowsAsync(devices[0], dst, size_t(vocabSize) * sizeof(float),
                         devices[r], src, bytes, bytes, rows)) {
-                    AssertInFastLLM(r != 0, "Qwen4 TP local logits copy failed.");
+                    Q4Check(r != 0, "Qwen4 TP local logits copy failed.");
                     for (int row = 0; row < rows; ++row)
-                        FastllmCudaCopyOrderedPeer(devices[0], dst + size_t(row) * vocabSize, devices[r],
+                        Q4CudaCopyOrderedPeer(devices[0], dst + size_t(row) * vocabSize, devices[r],
                                                    src + size_t(row) * partWidth, bytes);
                 }
             }
@@ -1365,7 +1369,7 @@ namespace fastllm {
         const auto range = qwen4_tp::VocabRange(vocabSize, devices.size(), rank);
         const int width = range.second - range.first;
         const int rows = logits.dims.empty() ? 0 : (int)(logits.Count(0) / width);
-        AssertInFastLLM(logits.dataDevice == DataDevice::CUDA &&
+        Q4Check(logits.dataDevice == DataDevice::CUDA &&
                             logits.dataType == DataType::FLOAT32 && rows > 0 &&
                             logits.dims.back() == width && (rows == 1 || tokens != nullptr),
                         "Qwen4 TP vocabulary shard has invalid logits.");
@@ -1384,7 +1388,7 @@ namespace fastllm {
                     append(id);
                 if (rows == 1) {
                     if (config.output_token_least > cacheLength - config.input_token_length)
-                        FastllmResetLogitsOfEOSAll(1, &logits, localEos);
+                        Q4ResetLogitsOfEOSAll(1, &logits, localEos);
                 } else if (!localEos.empty()) {
                     std::vector<int> lengths(rows), counts(rows, localEos.size()), ids;
                     for (int row = 0; row < rows; ++row) {
@@ -1392,7 +1396,7 @@ namespace fastllm {
                                        config.input_token_length;
                         ids.insert(ids.end(), localEos.begin(), localEos.end());
                     }
-                    FastllmResetLogitsOfEOS(rows, &logits, lengths, counts, ids);
+                    Q4ResetLogitsOfEOS(rows, &logits, lengths, counts, ids);
                 }
             }
             Data top;
@@ -1404,7 +1408,7 @@ namespace fastllm {
             for (int row = 0; row < rows; ++row)
                 local[row] = {(int)(values[row * 2] + 1e-3f) + range.first, values[row * 2 + 1]};
             if (topProbability != nullptr) {
-                AssertInFastLLM(rows == 1, "MTP confidence requires one draft row.");
+                Q4Check(rows == 1, "MTP confidence requires one draft row.");
                 topProbabilities[rank] = {values[1], Qwen4TopProbability(logits, values[1])};
             }
             Barrier();
@@ -1462,25 +1466,25 @@ namespace fastllm {
             CudaPrefillReservationScope reservation(r < (int)ranks.size() && ranks[r]
                 ? &ranks[r]->prefillReservation : nullptr);
             hybrid.BindWorker(r);
-            FastllmCudaSetDevice(devices[r]);
+            Q4CudaSetDevice(devices[r]);
             static thread_local Executor executor;
             struct Restore {
-                void *old;
+                Executor *old;
                 bool oldTp;
                 bool oldCaptureMode;
                 ~Restore() {
                     SetCurrentThreadExecutor(old);
                     qwen4ThreadTpExecution = oldTp;
-                    FastllmCudaGraphSetManagedCaptureOnly(oldCaptureMode);
+                    Q4CudaGraphSetManagedCaptureOnly(oldCaptureMode);
                 }
             } restore{GetExecutor(), qwen4ThreadTpExecution,
-                      FastllmCudaGraphSetManagedCaptureOnly(true)};
+                      Q4CudaGraphSetManagedCaptureOnly(true)};
             qwen4ThreadTpExecution = true;
             SetCurrentThreadExecutor(&executor);
             executor.SetFirstDevice("cuda:" + std::to_string(devices[r]));
             try {
                 run(r);
-                if (syncStreams) FastllmCudaSyncCurrentThreadStream();
+                if (syncStreams) Q4CudaSyncCurrentThreadStream();
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "[Qwen4 TP rank %d error]: %s\n", r, e.what());
                 failRank();
@@ -1577,7 +1581,7 @@ namespace fastllm {
             // Fresh TP requests can reuse storage without reusing contents.
             // Host experts cannot enter a whole CUDA graph, but their KV and
             // pinned QSA buffers have the same reusable lifetime.
-            const bool cudaGraph = GetFastllmEnv().cudaGraph;
+            const bool cudaGraph = GetBackendOptions().cudaGraph;
             const bool fresh = batch == 1 && (cudaGraph || tp.hybrid.hostMoe) &&
                 Qwen4TpDecodeFitsCapacityClass(generationConfig, indexerBudget) &&
                 std::all_of(pastKeyValues.begin(), pastKeyValues.end(),
@@ -1815,7 +1819,7 @@ namespace fastllm {
         if (cache->reuseMtpGraphs) {
             Qwen4CudaDeviceGuard deviceGuard;
             for (size_t r = 0; r < tp.ranks.size(); ++r) {
-                FastllmCudaSetDevice(tp.devices[r]);
+                Q4CudaSetDevice(tp.devices[r]);
                 ForceDeviceSync();
                 auto &model = *tp.ranks[r];
                 auto &local = cache->ranks[r];
@@ -1839,7 +1843,7 @@ namespace fastllm {
             if (!cache->reuseMtpGraphs) {
                 Qwen4CudaDeviceGuard deviceGuard;
                 for (size_t r = 0; r < tp.ranks.size(); ++r) {
-                    FastllmCudaSetDevice(tp.devices[r]);
+                    Q4CudaSetDevice(tp.devices[r]);
                     ForceDeviceSync();
                 }
             }
@@ -1857,4 +1861,4 @@ namespace fastllm {
             for (auto &rankModel : tp.ranks) rankModel->peakVerifyBatch.store(0, std::memory_order_relaxed);
         }
     }
-} // namespace fastllm
+} // namespace q4core

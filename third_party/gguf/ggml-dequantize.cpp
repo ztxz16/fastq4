@@ -9,7 +9,7 @@ void dequantize_row_mxfp8(const block_mxfp8 * restrict x, float * restrict y, in
     // Reuse the portable FP8 table, with the E4M3FN reserved codes mapped to
     // NaN. Do not change the historical FP8 decoding used by other formats.
     static const auto fp8 = []() {
-        fastllm::FP8E4M3ToFP32Manager table;
+        q4core::FP8E4M3ToFP32Manager table;
         table.dict[0x7f] = std::numeric_limits<float>::quiet_NaN();
         table.dict[0xff] = -std::numeric_limits<float>::quiet_NaN();
         return table;

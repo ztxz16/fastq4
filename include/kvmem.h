@@ -1,12 +1,12 @@
-#ifndef FASTLLM_KVMEM_H
-#define FASTLLM_KVMEM_H
+#ifndef FASTQ4_KVMEM_H
+#define FASTQ4_KVMEM_H
 
 #include <cstdint>
 #include <cstddef>
 #include <functional>
 #include <vector>
 
-namespace fastllm {
+namespace q4core {
     // Model-local, opt-in KV storage policy.
     struct KvMemConfig {
         bool enabled = false;

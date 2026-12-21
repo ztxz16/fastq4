@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace fastllm {
+namespace q4core {
 namespace dflash {
 
 // A covered punctuation token should not immediately re-enable a shortlist
@@ -114,4 +114,4 @@ inline int RejectProposals(int steps, int proposalWidth, const int *proposal,
 }
 
 } // namespace dflash
-} // namespace fastllm
+} // namespace q4core

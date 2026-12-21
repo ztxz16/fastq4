@@ -1,8 +1,8 @@
 #pragma once
 
-#include "fastllm.h"
+#include "core/operators.h"
 
-namespace fastllm {
+namespace q4core {
     // FP32 expansion of the model-quantized BF16 row in the order used by the FP4 nibbles.
     struct Mxfp4GemvInput {
         std::vector<float, alignedAllocator<float, 64>> values;

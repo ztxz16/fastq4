@@ -1340,7 +1340,7 @@ static void LaunchUnionPrefill(const T *query, const void *key, const void *valu
         };
         if constexpr (!FP8 && FusedGate && std::is_same_v<T, half>) {
             const bool pipeline = rows == 8192 && heads == 16 && kvHeads == 2 &&
-                                  FastllmCudaRuntimeArch() == 89;
+                                  Q4CudaRuntimeArch() == 89;
             if (pipeline) launch(std::true_type{});
             else launch(std::false_type{});
         } else launch(std::false_type{});

@@ -33,7 +33,7 @@ typedef struct __tile_config {
     uint8_t rows[16];
 } __tilecfg;
 
-#include "fastllm.h"
+#include "core/operators.h"
 #include "utils.h"
 // ARCH_REQ_XCOMP_PERM 系统调用
 #define ARCH_GET_XCOMP_PERM     0x1022
@@ -42,7 +42,7 @@ typedef struct __tile_config {
 #define XFEATURE_XTILEDATA      18
 #include <sys/syscall.h>
 
-namespace fastllm {
+namespace q4core {
     extern CPUInstructInfo cpuInstructInfo;
     extern void AddBiasAVX512(float *outputData, float *biasData, int n, int k, int st, int end);
 

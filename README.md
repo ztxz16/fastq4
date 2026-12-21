@@ -130,8 +130,13 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 
 - `app/` 是命令行、HTTP、分词器和推理接口。改协议不需要编译 CUDA。`app/engine.cpp` 把参数转为后端配置。
 - `src/weights/` 负责放置估算、文件读取、逐张量计划和投影转换。`src/model.cpp` 处理权重映射，模型只保留 Qwen4。不同厂商导出和不匹配布局保留兼容读取。
+- `include/core/` 分开定义张量、权重、分词表、分页缓存、生成参数与算子。内部命名空间为 `q4core`。算子 ID 统一在 `ops.inc` 中声明，设备通过固定表分发。CUDA 代码按需引用 `devices/cuda/` 下的 `linear_api.cuh`、`moe_api.cuh`、`gdn_api.cuh` 和 `sampling_api.cuh` 等头文件。
 - `src/models/qwen4_exp*` 实现模型、图与并行路径，`draft.cpp` 保留 DFlash 所需的代码。`src/devices/cuda/models/qwen4-*.cu` 分别编译 IO、GDN、QSA、索引、稀疏计算、PLE 和权重打包。采样和验证在 `src/devices/cuda/qwen4-sampling.cu`。
 - `tests/` 里有内存拦截、并发复用、截断文件、量化布局、协议和真实模型前缀分叉测试。`--output-ids` 输出 token ID，模型诊断走 stderr。`--ids` 输入为小端 int32 文件，`--encode-only` 输出为十进制文本。
+
+模型部分按修改范围单独编译。修改权重布局先看 `qwen4_exp_weights.cpp`，单请求前向看 `qwen4_exp_forward.cpp`，批处理和推测看 `qwen4_exp_batch.cpp` 与 `qwen4_exp_mtp.cpp`。前缀、PLE、视觉和服务逻辑分别位于 `_prefix.cpp`、`_ple.cpp`、`_vision.cpp` 和 `_serving.cpp`。改图的适用条件时先检查 `qwen4_exp_graph_policy.h`。
+
+仍保留的后端调优项优先读 `FASTQ4_` 前缀，只有该键不存在时才兼容同名 `FASTLLM_` 前缀。显式空值也会阻止回退。该兼容规则不恢复已移除的选项。权重文件中的旧格式标识保持兼容。
 
 ### 调试严格回放
 

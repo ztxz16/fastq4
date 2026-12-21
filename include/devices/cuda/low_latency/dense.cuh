@@ -4,7 +4,7 @@
 // retains two BF16 rounding boundaries. Original row-major weights; no packing,
 // global scratch, model state or collective state. The caller checks image and
 // shared-memory availability before launch, otherwise uses its existing path.
-namespace fastllm::cuda::low_latency {
+namespace q4core::cuda::low_latency {
 using BF16 = __nv_bfloat16;
 template<int H, int Rows=8> constexpr int DenseGateUpSharedBytes = Rows*H*2+8*128*4+32*Rows*4;
 template<int K, int Rows=8> constexpr int DenseDownSharedBytes = Rows*K*2+8*128*4;
@@ -18,7 +18,7 @@ template<int Width, int Rows=8> __device__ __forceinline__ void DenseLoad(const 
     __syncthreads();
 }
 // Vector loads retain each row in registers while its warp reduces the RMS.
-// The two BF16 normalization boundaries remain the native FastLLM contract.
+// The two BF16 normalization boundaries remain the native fastq4 contract.
 template<int H, int Rows=8> __device__ void DenseNormalize(const __nv_bfloat16 *x,const float *gamma,
     __nv_bfloat16 *shared,int rows,float eps) {
     static_assert(H % 256 == 0);
@@ -109,4 +109,4 @@ __global__ __launch_bounds__(256,1) void DenseDown(const BF16 *x,const BF16 *wei
     }};
     projection::project_rows_mma<Rows,Intermediate,2,4,8,128>(0,Hidden/16,pointer,input,partial,emit);
 }
-} // namespace fastllm::cuda::low_latency
+} // namespace q4core::cuda::low_latency

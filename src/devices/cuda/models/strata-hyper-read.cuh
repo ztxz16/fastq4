@@ -1,5 +1,5 @@
 // Derived from Strata fused_gr.cu, pinned commit 9f7d977d220e9fdf2ec53cf2620cdadac1cfb24e.
-// See third_party/strata/README.md for provenance and FastLLM adaptations.
+// See third_party/strata/README.md for provenance and fastq4 adaptations.
 /*
 MIT License
 
@@ -24,7 +24,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 #pragma once
-namespace fastllm_strata_hc {
+namespace q4_strata_hc {
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int THREADS = 256, WARPS = 8, UPM_COLS = 16, UPM_BLOCKS = N / UPM_COLS;
 constexpr int kFusedGrMaxT = 4;
@@ -43,7 +43,7 @@ __device__ __forceinline__ float load_block(const FusedGrArgs &a, size_t i) {
     return Qwen4CudaLoadActivation(a.bo_prev, a.blockType, i);
 }
 __device__ __forceinline__ float4 load_block4(const FusedGrArgs &a, size_t i) {
-    if (a.blockType == int(fastllm::FLOAT32)) return *reinterpret_cast<const float4*>(static_cast<const float*>(a.bo_prev)+i);
+    if (a.blockType == int(q4core::FLOAT32)) return *reinterpret_cast<const float4*>(static_cast<const float*>(a.bo_prev)+i);
     return make_float4(load_block(a,i),load_block(a,i+1),load_block(a,i+2),load_block(a,i+3));
 }
 __device__ __forceinline__ float load_injection(const FusedGrArgs &a, size_t i) {
@@ -112,7 +112,7 @@ __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
     return dot8u_ptr(unpack8(w), x);
 }
 
-// FastLLM layout: the low/high float4 halves of a warp's eight-value
+// fastq4 layout: the low/high float4 halves of a warp's eight-value
 // vectors occupy separate contiguous planes. This removes shared-bank
 // conflicts while preserving every multiply and reduction in its old order.
 template<bool PLANAR> __device__ __forceinline__ int shared_index(int i) {
@@ -529,9 +529,9 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
         const float value = sum / (float) HC;
         // Preserve the original FP32 mix followed by the activation cast,
         // without an intermediate tensor or graph node.
-        if (m.a[k].mixedType == int(fastllm::FLOAT32))
+        if (m.a[k].mixedType == int(q4core::FLOAT32))
             static_cast<float *>(m.a[k].mixed)[d0 + col] = value;
-        else if (m.a[k].mixedType == int(fastllm::FLOAT16))
+        else if (m.a[k].mixedType == int(q4core::FLOAT16))
             static_cast<half *>(m.a[k].mixed)[d0 + col] = __float2half_rn(value);
         else
             static_cast<__nv_bfloat16 *>(m.a[k].mixed)[d0 + col] = __float2bfloat16_rn(value);
@@ -542,4 +542,4 @@ template<int T,int COLS,bool PLANAR=false> void launch(const GrMulti &m, float *
     gr_down_v3_kernel<1,T,true,1,1,false,PLANAR><<<dim3(LR/WARPS+1,HC),THREADS,T*N*sizeof(float),cudaStreamPerThread>>>(m,part,ssg);
     gr_up_v3_kernel<1,T,true,1,COLS,PLANAR><<<N/COLS,THREADS,0,cudaStreamPerThread>>>(m,part,ssg);
 }
-} // namespace fastllm_strata_hc
+} // namespace q4_strata_hc

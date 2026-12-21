@@ -1,7 +1,7 @@
 #pragma once
-#include "fastllm.h"
+#include "core/operators.h"
 
-namespace fastllm {
+namespace q4core {
 // Packed weights may encode block geometry or a sequence of independent
 // projections. Keep those layouts out of the checkpoint merge scheduler.
 inline bool CanConcatWeightRows(const Data &part, const Data &first) {
@@ -19,10 +19,10 @@ inline bool CanConcatWeightRows(const Data &part, const Data &first) {
 
 inline void ConfigureWeightRowConcat(Data &merged, const std::vector<const Data *> &parts) {
     if (merged.dataType != EXL3) return;
-    AssertInFastLLM(!parts.empty(), "Cannot concatenate an empty weight list.");
+    Q4Check(!parts.empty(), "Cannot concatenate an empty weight list.");
     merged.blockM = 0;
     for (const Data *part : parts) {
-        AssertInFastLLM(part && CanConcatWeightRows(*part, *parts.front()),
+        Q4Check(part && CanConcatWeightRows(*part, *parts.front()),
                        "Incompatible packed weight projections.");
         merged.blockM += part->blockM;
     }

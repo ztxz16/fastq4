@@ -1,8 +1,8 @@
 #pragma once
-#include "fastllm.h"
+#include "core/operators.h"
 #include <memory>
 
-namespace fastllm {
+namespace q4core {
 // Logical weights assembled from several checkpoint tensors. Ordinary tensors
 // retain the direct file path; compound sources own format validation/readback.
 struct TensorSource {

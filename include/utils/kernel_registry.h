@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace fastllm::kernels {
+namespace q4core::kernels {
 // A semantic family may implement one operation or a fused, multi-kernel block.
 // Adapters supply actual shapes/layouts, never the server's maximum batch size.
 struct Signature {
@@ -63,9 +63,9 @@ std::string Catalog();
 }
 
 extern "C" {
-int fastllm_kernel_configure(const char *json);
-void fastllm_kernel_freeze();
-const char *fastllm_kernel_report();
-const char *fastllm_kernel_catalog();
-const char *fastllm_kernel_error();
+int q4_kernel_configure(const char *json);
+void q4_kernel_freeze();
+const char *q4_kernel_report();
+const char *q4_kernel_catalog();
+const char *q4_kernel_error();
 }

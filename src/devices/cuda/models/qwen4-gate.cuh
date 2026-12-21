@@ -1,7 +1,7 @@
 #pragma once
 #include "qwen4-route.cuh"
-#include "../linear/fastllm-nvfp4-gate-s884.cuh"
-#include "devices/cuda/fastllm-mma16816.cuh"
+#include "../linear/nvfp4-gate-s884.cuh"
+#include "devices/cuda/mma16816.cuh"
 
 // Keep the device passes in sync with DecodeFusion::hasLocalKernels.
 // The host pass needs the declarations for all supported images.
@@ -25,7 +25,7 @@
 #define FASTQ4_GRID_CONSTANT
 #endif
 
-namespace fastllm::mma16816 {
+namespace q4core::mma16816 {
 // The dense checkpoint supplies independent, row-major [N,K] expert matrices.
 // Load a quad's 32 K elements directly, with the same K permutation for W and X.
 template<int K, int Splits>
@@ -50,9 +50,9 @@ __device__ __forceinline__ void halfExpert(float *acc, const uint8_t *weights, i
 
 template<int K, int Splits>
 __device__ __forceinline__ void fp8Expert(float *, const uint8_t *, const float *, int, const half *, int);
-} // namespace fastllm::mma16816
+} // namespace q4core::mma16816
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 namespace {
 template <int Pair>
 __device__ __forceinline__ unsigned DecodePairFast(unsigned word, half2 sc14) {
@@ -320,4 +320,4 @@ inline void launchSharedFp8Gate(uint8_t **weights, Sm70MoeRouteMeta *meta, half 
         <<<dim3(16, tiles, 64), 256, 0, stream>>>(weights, nullptr, nullptr, meta, out);
 }
 } // namespace
-} // namespace fastllm::qwen4
+} // namespace q4core::qwen4

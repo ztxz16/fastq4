@@ -1,4 +1,4 @@
-// Included in fastllm_qsa_batch after the shared request and geometry types.
+// Included in q4_qsa_batch after the shared request and geometry types.
 #pragma once
 
 // Native SM80+ FP16 Tensor Core split-K sparse paged GQA attention + 8-warp split-parallel MergeGate.

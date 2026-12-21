@@ -314,7 +314,7 @@ MappedExperts::~MappedExperts() {
 // Eager preparation visits the widest window first. All projections use
 // the same stream and retire before the next layer touches this workspace.
 void *MappedExperts::workspace(size_t bytes) {
-    if (!loading || !fastllm::FastQ4FixedPrefillCapture()) return nullptr;
+    if (!loading || !q4core::FastQ4FixedPrefillCapture()) return nullptr;
     auto &s = *loading->storage;
     if (!s.work) {
         cudaStreamCaptureStatus status;
@@ -362,12 +362,12 @@ void finishExpertPrompt(MappedExperts::Layer *layer) {
 }
 
 void MappedExperts::decode(Layer *layer, const int *ids, int rows) {
-    if (rows > 32 || fastllm::FastQ4FixedPrefillCapture()) return;
+    if (rows > 32 || q4core::FastQ4FixedPrefillCapture()) return;
     choose<<<1, Experts, 0, cudaStreamPerThread>>>(layer, ids, rows * Top);
     stage<<<dim3(128, 4), 128, 0, cudaStreamPerThread>>>(layer);
 }
 bool MappedExperts::prepareGate(Layer *layer, const int *ids, int rows) {
-    if (!pipe || rows > 8 || fastllm::FastQ4FixedPrefillCapture()) return false;
+    if (!pipe || rows > 8 || q4core::FastQ4FixedPrefillCapture()) return false;
     choose<<<1, Experts, 0, cudaStreamPerThread>>>(layer, ids, rows * Top);
     stage<1><<<dim3(96, 4), 128, 0, cudaStreamPerThread>>>(layer);
     check(cudaEventRecord(pipe->start, cudaStreamPerThread));

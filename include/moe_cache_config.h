@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace fastllm {
+namespace q4core {
 
 // Hybrid decode admission for registered expert caches. Configure before loading a model;
 // each cache takes a snapshot, so changing this does not mutate a live policy.
@@ -43,4 +43,4 @@ bool GetMoeCudaCacheReserve(int device, uint64_t &bytes);
 void SetMoeCacheConfig(const MoeCacheConfig &config);
 MoeCacheConfig GetMoeCacheConfig();
 
-} // namespace fastllm
+} // namespace q4core

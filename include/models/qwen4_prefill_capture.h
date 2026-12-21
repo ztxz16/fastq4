@@ -1,4 +1,4 @@
 #pragma once
-namespace fastllm {
+namespace q4core {
     bool FastQ4FixedPrefillCapture();
 }

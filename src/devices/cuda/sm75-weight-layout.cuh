@@ -1,10 +1,10 @@
 #pragma once
 
-#include "fastllm-cuda.cuh"
+#include "cuda_common.cuh"
 #include <mutex>
 #include <unordered_map>
 
-namespace fastllm::sm75 {
+namespace q4core::sm75 {
 
 // Only metadata lives here. CUDA addresses can be recycled across model loads.
 // Retire the entry together with the owning allocation, including on device moves.
@@ -30,7 +30,7 @@ inline Layout StoredLayout(const void *ptr) {
 }
 
 inline Layout WeightLayout(const void *ptr) {
-    return FastllmCudaRuntimeArch() == 75 ? StoredLayout(ptr) : Layout::Plain;
+    return Q4CudaRuntimeArch() == 75 ? StoredLayout(ptr) : Layout::Plain;
 }
 
 inline void ReleaseWeight(const void *ptr) {
@@ -41,10 +41,10 @@ inline void ReleaseWeight(const void *ptr) {
 
 template<auto Kernel, bool CarveMaxShared = false>
 inline bool LinearReady() {
-    if (FastllmCudaRuntimeArch() != 75) return false;
+    if (Q4CudaRuntimeArch() != 75) return false;
     static thread_local int cachedDevice = -1;
     static thread_local bool ready = false;
-    const int device = FastllmCudaGetDevice();
+    const int device = Q4CudaGetDevice();
     if (device != cachedDevice) {
         cudaFuncAttributes attr{};
         int sms = 0;
@@ -59,4 +59,4 @@ inline bool LinearReady() {
     return ready;
 }
 
-} // namespace fastllm::sm75
+} // namespace q4core::sm75

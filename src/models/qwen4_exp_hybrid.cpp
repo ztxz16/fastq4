@@ -1,10 +1,13 @@
 // Independent hybrid forward; tensor blocks and CUDA kernels remain shared.
+#include "core/environment.h"
+#include "devices/cuda/moe_api.cuh"
+#include "core/generation.h"
 #include "qwen4_exp_execution.h"
 #include <optional>
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_hybrid.h"
 #include "devices/cuda/host-nvfp4-graph.h"
-#include "devices/cuda/fastllm-moe-exchange.h"
+#include "devices/cuda/moe-exchange.h"
 #include "devices/moe_decode_scheduler.h"
 #include "qwen4_exp_tp.h"
 #include "models/qwen4_paged_cache.h"
@@ -12,8 +15,8 @@
 #include "devices/disk/diskdevice.h"
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/fastllm-cuda-moe-policy.h"
-#include "devices/cuda/fastllm-moe-prefetch.h"
+#include "devices/cuda/cuda-moe-policy.h"
+#include "devices/cuda/moe-prefetch.h"
 #include "devices/numas/numasdevice.h"
 #include "models/qwen4_kvmem.h"
 
@@ -25,7 +28,7 @@
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
-namespace fastllm {
+namespace q4core {
     bool Qwen4ExpModel::IsStreamingHybridBackboneWeight(const std::string &name) const {
         const auto format = weight.dicts.find("gguf_architecture");
         if (executionMode != ExecutionMode::Hybrid || threadTpRank >= 0 ||
@@ -80,7 +83,7 @@ namespace fastllm {
             const auto devices = ParseDeviceIds(device, "cuda", ratios);
             if (devices.size() > 1) continue; // Legacy sharding still needs its host source.
             Qwen4CudaDeviceGuard deviceGuard;
-            if (FastllmCudaGetWeightSlabBytes() == 0) data.directMemory = true;
+            if (Q4CudaGetWeightSlabBytes() == 0) data.directMemory = true;
             data.ToDevice(DataDevice::CUDA, devices);
         }
 #if defined(__GLIBC__)
@@ -144,14 +147,14 @@ namespace fastllm {
         const bool hostPrefill =
             hostMoe && !ep2Hybrid && sharedHostMoe && batch * sequence >= kNumasMoeGpuPrefillMinRows;
         const std::vector<int> prefillDevices =
-            prefill ? std::vector<int>{FastllmCudaGetDevice()} : std::vector<int>{};
+            prefill ? std::vector<int>{Q4CudaGetDevice()} : std::vector<int>{};
         NumasMoeCudaAssistScope assistScope(
             prefill ? &prefillDevices : (hostPrefill ? &threadTpOwner->devices : nullptr));
         // Stage buffers remain distinct while CPU jobs share the same pool.
         // Unsupported/CPU-only paths simply keep the outer lock until return.
         if (runRoutedExperts && batch * sequence <= kNumasMoePrefetchMaxRows &&
             flattened.dataDevice == DataDevice::CUDA && sharedHostMoe &&
-            !FastllmCudaMoeCacheRequested() && !FastllmCudaGraphIsCapturing()) {
+            !Q4CudaMoeCacheRequested() && !Q4CudaGraphIsCapturing()) {
             selectExperts();
             PrefetchNumasMoeDecodeInput(flattened, expertIndex, expertScore, deviceLayer);
         }
@@ -160,7 +163,7 @@ namespace fastllm {
         // capture these markers let the generic MoE graph optimizer turn the
         // following serial region into two branches. They are no-ops for
         // eager, CPU and mixed-device execution.
-        FastllmCudaGraphMarkParallelFork(deviceLayer);
+        Q4CudaGraphMarkParallelFork(deviceLayer);
         // Keep every shared-branch allocation alive through the routed
         // branch's join marker.  The graph optimizer may execute those two
         // branches concurrently, so allowing the capture memory pool to
@@ -178,8 +181,8 @@ namespace fastllm {
         };
         // A verifier can pack several independent requests into one routing
         // batch. Keep ordinary prompt chunks on the prefill path.
-        const bool packedFp8 = (prepared || batchWorkspace) && FastllmCudaMoePackedFp8Candidate(moeWeights);
-        const int epRows = packedFp8 ? FASTLLM_CUDA_MOE_FP8_EP_MAX_ROWS : FASTLLM_CUDA_MOE_CACHE_MAX_BATCH;
+        const bool packedFp8 = (prepared || batchWorkspace) && Q4CudaMoePackedFp8Candidate(moeWeights);
+        const int epRows = packedFp8 ? FASTQ4_CUDA_MOE_FP8_EP_MAX_ROWS : FASTQ4_CUDA_MOE_CACHE_MAX_BATCH;
         // Hybrid experts produce FP32 for every verifier row. Borrow the
         // stable graph boundary for small batches as well as single decode;
         // unsupported backends retain the owning-result/copy fallback.
@@ -191,7 +194,7 @@ namespace fastllm {
                 (prepared->outputTarget->cudaData == nullptr ||
                  prepared->outputTarget->dataType == DataType::FLOAT32) &&
                 qwen4::PrepareOutput(*prepared->outputTarget, DataType::FLOAT32,
-                                                         flattened.dims, FastllmCudaGetDevice())) {
+                                                         flattened.dims, Q4CudaGetDevice())) {
                 borrowed.FakeFrom(*prepared->outputTarget, 0);
                 borrowed.Resize(flattened.dims);
                 target = &borrowed;
@@ -204,7 +207,7 @@ namespace fastllm {
             return accepted;
         };
         auto finishHybrid = [&](bool expertParallel = false) {
-            FastllmCudaGraphMarkParallelJoin(deviceLayer);
+            Q4CudaGraphMarkParallelJoin(deviceLayer);
             output.Reshape(input.dims);
             sharedOutput.Reshape(input.dims);
             ApplyDeviceMap(this->deviceMap, deviceLayer + 1, this->block_cnt);
@@ -228,8 +231,8 @@ namespace fastllm {
             }
         }
         if (!prefill && threadTpRank < 0 && sharedHostMoe &&
-            batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
-            FastllmCudaMoeCacheRequested()) {
+            batch * sequence <= FASTQ4_CUDA_MOE_CACHE_MAX_BATCH &&
+            Q4CudaMoeCacheRequested()) {
             selectExperts();
             if (runExpertParallel([&](Data &target) {
                     return TryRunPipelineMoe(
@@ -246,7 +249,7 @@ namespace fastllm {
             batch * sequence <= epRows && MoeCudaCacheRequested()) {
             selectExperts();
             if (runExpertParallel([&](Data &target) {
-                    return FastllmCudaMergeMOEExpertParallel(
+                    return Q4CudaMergeMOEExpertParallel(
                         *threadTpOwner->hybrid.expertParallel, threadTpRank, flattened, expertIndex,
                         expertScore, target, moeWeights.data(), moeWeights.size(), deviceLayer,
                         [&] { runSharedExpert(sharedOutput); }, 0,
@@ -260,20 +263,20 @@ namespace fastllm {
         // Only the FP8 routing backend has the larger per-route workspace.
         const bool wideVerify = batchWorkspace && packedFp8 && !prefill && !prepared &&
             threadTpRank < 0 && qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode &&
-            batch * sequence > FASTLLM_CUDA_MOE_CACHE_MAX_BATCH && batch * sequence <= epRows;
+            batch * sequence > FASTQ4_CUDA_MOE_CACHE_MAX_BATCH && batch * sequence <= epRows;
         if (runRoutedExperts && sharedHostMoe &&
-            (batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH || wideVerify) &&
+            (batch * sequence <= FASTQ4_CUDA_MOE_CACHE_MAX_BATCH || wideVerify) &&
             SelectDeviceFromMap(this->deviceMap, deviceLayer + 1, this->block_cnt).find("cuda") == 0 &&
-            FastllmCudaMoeCacheRequested()) {
+            Q4CudaMoeCacheRequested()) {
             selectExperts();
             // Verification has the same independent shared/routed branches as
             // single-token decode. Submit shared work after routing readback,
             // beside NUMA experts, rather than making every layer's readback
             // wait for the shared projection. Join at the next dense graph.
             if (runExpertParallel([&](Data &target) {
-                    std::optional<FastllmCudaMoeRouteScope> phase;
-                    if (wideVerify) phase.emplace(FastllmMoeRoutePhase::Verify);
-                    return fastllm::RunHybridMoe(flattened, expertIndex, expertScore,
+                    std::optional<Q4CudaMoeRouteScope> phase;
+                    if (wideVerify) phase.emplace(Q4MoeRoutePhase::Verify);
+                    return q4core::RunHybridMoe(flattened, expertIndex, expertScore,
                         target, moeWeights.data(), moeWeights.size(), deviceLayer,
                         [&] { runSharedExpert(sharedOutput); });
                 })) {
@@ -288,7 +291,7 @@ namespace fastllm {
                 finishHybrid();
                 return;
             }
-            if (!FastllmCudaGraphIsCapturingFast()) {
+            if (!Q4CudaGraphIsCapturingFast()) {
                 DiskMergeMOE disk;
                 if (disk.RunGpuGGUFDecode(flattened, expertIndex, expertScore, output, moeWeights,
                         [&] { runSharedExpert(sharedOutput); })) {
@@ -307,12 +310,12 @@ namespace fastllm {
             // Drain both producers before either device's worker can reuse
             // those buffers. Single-row decode and MTP verification stay on
             // their existing stream-local paths.
-            FastllmCudaSyncCurrentThreadStream();
+            Q4CudaSyncCurrentThreadStream();
             threadTpOwner->Barrier();
         }
 
-        FastllmCudaGraphMarkParallelFirstDone(deviceLayer);
-        FastllmCudaGraphMarkParallelSecondBegin(deviceLayer);
+        Q4CudaGraphMarkParallelFirstDone(deviceLayer);
+        Q4CudaGraphMarkParallelSecondBegin(deviceLayer);
         if (!runRoutedExperts ||
             (threadTpRank >= 0 && moeWeights.size() >= 4 && moeWeights[2] != nullptr &&
              moeWeights[3] != nullptr &&
@@ -321,7 +324,7 @@ namespace fastllm {
             // Host experts contribute once on their owner; other ranks retain
             // their shared-expert slice and join the same final reduction.
             // Empty CUDA routed slices use the same additive identity.
-            FastllmCudaGraphMarkParallelJoin(deviceLayer);
+            Q4CudaGraphMarkParallelJoin(deviceLayer);
             if (runRoutedExperts)
                 output.CopyFrom(sharedOutput);
             output.Reshape(input.dims);
@@ -345,12 +348,12 @@ namespace fastllm {
             SelectDeviceFromMap(this->deviceMap, deviceLayer + 1, this->block_cnt);
         bool hybridMoe = false;
         if (outputDevice.find("cuda") == 0) {
-            hybridMoe = fastllm::RunHybridMoe(flattened, expertIndex, expertScore, output,
+            hybridMoe = q4core::RunHybridMoe(flattened, expertIndex, expertScore, output,
                                               moeWeights.data(), moeWeights.size(), deviceLayer);
             if (!hybridMoe && ep2Hybrid) {
                 hybridMoe = RunCachedMoeRows(flattened, expertIndex, expertScore, output,
                                              moeWeights.data(), moeWeights.size());
-                AssertInFastLLM(hybridMoe, "Qwen4 hybrid rank could not execute its local expert cache.");
+                Q4Check(hybridMoe, "Qwen4 hybrid rank could not execute its local expert cache.");
             }
         }
         const bool useMoeCudaCache =
@@ -379,7 +382,7 @@ namespace fastllm {
             MergeMOE(flattened, *routedIndex, *routedScore, moeWeights, moeBiass, w1, w2, w3,
                      temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer);
         }
-        FastllmCudaGraphMarkParallelJoin(deviceLayer);
+        Q4CudaGraphMarkParallelJoin(deviceLayer);
         routedOutput.Reshape(input.dims);
         sharedOutput.Reshape(input.dims);
 
@@ -437,7 +440,7 @@ namespace fastllm {
         std::map<int, int> ratios;
         const auto devices = ParseDeviceIds(backbone, "cuda", ratios);
         if (devices.size() == 1) return devices.front();
-        return backbone == "cuda" ? FastllmCudaGetDevice() : -1;
+        return backbone == "cuda" ? Q4CudaGetDevice() : -1;
     }
 
     void Qwen4ExpModel::PrepareHybridExpertLoad() {
@@ -548,7 +551,7 @@ namespace fastllm {
                         threadTpState->hybrid.hybridEp = true;
                         threadTpState->hybrid.expertParallel.reset();
                         std::fprintf(stderr,
-                            "[Fastllm] Qwen4 TP-Hybrid EP%d Exchange ready: %d ranks x %d disjoint experts/layer (%d/rank), exclusive GPU/NUMA exchange.\n",
+                            "[fastq4] Qwen4 TP-Hybrid EP%d Exchange ready: %d ranks x %d disjoint experts/layer (%d/rank), exclusive GPU/NUMA exchange.\n",
                             world, world, localExperts, localExperts * block_cnt);
                         WarmupNumaMoeWeights();
                         return;
@@ -589,7 +592,7 @@ namespace fastllm {
                     threadTpState->hybrid.hybridEp = true;
                     threadTpState->hybrid.expertParallel.reset();
                     std::fprintf(stderr,
-                        "[Fastllm] Qwen4 TP-Hybrid EP%d ready: %d ranks x %d disjoint experts/layer (%d/rank), independent GPU caches.\n",
+                        "[fastq4] Qwen4 TP-Hybrid EP%d ready: %d ranks x %d disjoint experts/layer (%d/rank), independent GPU caches.\n",
                         world, world, localExperts, localExperts * block_cnt);
                     return;
                 }
@@ -629,7 +632,7 @@ namespace fastllm {
                 if (allExchange) {
                     hybridOwnedPp = true;
                     std::fprintf(stderr,
-                        "[Fastllm] Qwen4 PP-Hybrid Exchange ready: %zu stages (%d layers total), per-stage exclusive GPU/NUMA exchange.\n",
+                        "[fastq4] Qwen4 PP-Hybrid Exchange ready: %zu stages (%d layers total), per-stage exclusive GPU/NUMA exchange.\n",
                         ppStages.size(), block_cnt);
                     WarmupNumaMoeWeights();
                     return;
@@ -641,9 +644,9 @@ namespace fastllm {
         if (MoeCudaCacheRequested() && !diskCache) {
             HybridMoeCachePlan cache(HybridMoeMath::Qwen38FlashNext);
             std::vector<CudaPrefillStage> stages;
-            const char *owned = std::getenv("FASTLLM_QWEN38_OWNED_PP");
+            const char *owned = ::q4core::Environment("FASTQ4_QWEN38_OWNED_PP");
             hybridOwnedPp = owned && std::string(owned) == "1" &&
-                GetFastllmEnv().cudaGraph && !threadTpState && threadTpRank < 0 &&
+                GetBackendOptions().cudaGraph && !threadTpState && threadTpRank < 0 &&
                 BuildCudaPrefillStages(deviceMap, block_cnt, stages);
             auto cacheOwner = [&](int layer) {
                 if (hybridOwnedPp) for (const auto &stage : stages)
@@ -664,7 +667,7 @@ namespace fastllm {
             const bool cachePrepared = cache.Prepare(registerNumaWeights);
             if (!cachePrepared) {
                 hybridOwnedPp = false;
-                std::fprintf(stderr, "[Fastllm] Qwen4 CUDA expert cache unavailable; using the "
+                std::fprintf(stderr, "[fastq4] Qwen4 CUDA expert cache unavailable; using the "
                                      "configured MoE device.\n");
             }
         }
@@ -701,7 +704,7 @@ namespace fastllm {
             kvMemConfig = config;
             return;
         }
-        if (GetFastllmEnv().skipWarmup) throw std::invalid_argument("KVMem requires warmup");
+        if (GetBackendOptions().skipWarmup) throw std::invalid_argument("KVMem requires warmup");
         const uint64_t hostBytes = CheckKvMemBudget(config);
         kvMemConfig = config;
         if (config.hostBytes == UINT64_MAX) kvMemConfig.hostBytes = hostBytes;
@@ -760,7 +763,7 @@ namespace fastllm {
             existing->Reset();
             return;
         }
-        AssertInFastLLM(key.dataDevice == DataDevice::CUDA && key.dataDeviceIds.size() == 1,
+        Q4Check(key.dataDevice == DataDevice::CUDA && key.dataDeviceIds.size() == 1,
                         "Qwen4 KVMem requires a rank-local CUDA cache.");
         std::shared_ptr<Qwen4KvMem> storage;
         if (servingCache) {
@@ -797,7 +800,7 @@ namespace fastllm {
             auto owner = layer == block_cnt ? mtp : cache[layer].first.kvMemCache;
             if (!owner) continue;
             auto storage = std::dynamic_pointer_cast<Qwen4KvMem>(owner);
-            AssertInFastLLM(storage != nullptr, "Qwen4 KV storage type mismatch.");
+            Q4Check(storage != nullptr, "Qwen4 KV storage type mismatch.");
             bytes += storage->gpuBytes;
             reserved.kvMemStorage.emplace(layer, std::move(storage));
         }
@@ -807,7 +810,7 @@ namespace fastllm {
     void Qwen4ExpModel::FinishQsaKvMemWarmup() {
         if (kvMemConfig.enabled) {
             kvMemLocked = true;
-            std::printf("[Fastllm] Qwen4 KVMem: logical=%d, resident=%d tokens/layer; exact QSA selection, host backing, CUDA Graph enabled when available.\n",
+            std::printf("[fastq4] Qwen4 KVMem: logical=%d, resident=%d tokens/layer; exact QSA selection, host backing, CUDA Graph enabled when available.\n",
                 kvMemConfig.maxTokens, kvMemConfig.residentTokens);
         }
     }
@@ -874,4 +877,4 @@ namespace fastllm {
         diskAsync.Finish();
         return result;
     }
-} // namespace fastllm
+} // namespace q4core

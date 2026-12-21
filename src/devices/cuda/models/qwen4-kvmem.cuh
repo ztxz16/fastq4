@@ -3,8 +3,8 @@
 // Overflow reads the host backing directly, never drops an attention token.
 #include "models/qwen4_paged_cache.h"
 #include "devices/cuda/cudaworkspace.h"
-#include "devices/cuda/fastllm-cuda-mapped-host.h"
-#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/cuda-mapped-host.h"
+#include "devices/cuda/prefill-workspace.h"
 namespace {
     void Qwen4KvMemCheck(cudaError_t status) {
         if (status != cudaSuccess) throw std::runtime_error(
@@ -12,11 +12,11 @@ namespace {
     }
 
     struct Qwen4IndexBacking {
-        fastllm::cuda::MappedHostBuffer storage;
-        fastllm::Data view{fastllm::FLOAT32};
+        q4core::cuda::MappedHostBuffer storage;
+        q4core::Data view{q4core::FLOAT32};
         ~Qwen4IndexBacking() {
             if (storage.Device()) {
-                fastllm::Qwen4CudaDeviceGuard guard(view.dataDeviceIds);
+                q4core::Qwen4CudaDeviceGuard guard(view.dataDeviceIds);
                 cudaDeviceSynchronize();
                 storage.Reset();
             }
@@ -156,7 +156,7 @@ namespace {
     }
 }
 
-namespace fastllm {
+namespace q4core {
     enum class Qwen4IndexPlacement { Host, PreferDevice, DeviceOnly };
 
     static std::shared_ptr<Data> CreateQwen4Index(int device, int blocks, int dim, Qwen4IndexPlacement placement,
@@ -184,7 +184,7 @@ namespace fastllm {
             const size_t bytes = size_t(std::max(blocks, slotBlocks)) * dim * sizeof(float);
             view.cudaData = AllocateCudaWorkspace(indexArena, bytes, false);
         }
-        if (preferDevice && !view.cudaData && FastllmCudaGetMemoryInfo(device, free, total)) {
+        if (preferDevice && !view.cudaData && Q4CudaGetMemoryInfo(device, free, total)) {
             const uint64_t reserve = uint64_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
             const uint64_t headroom = std::max<uint64_t>(128ULL << 20, view.expansionBytes);
             if (free > reserve + headroom + view.expansionBytes) {
@@ -194,10 +194,10 @@ namespace fastllm {
                 // Expanded prefix indices must return their bytes to the driver.
                 // The eager pool cannot reuse a smaller block for a larger index.
                 const auto result = placement == Qwen4IndexPlacement::DeviceOnly
-                    ? FastllmCudaTryDirectMalloc(&view.cudaData, view.expansionBytes)
-                    : FastllmCudaTryMalloc(&view.cudaData, view.expansionBytes);
+                    ? Q4CudaTryDirectMalloc(&view.cudaData, view.expansionBytes)
+                    : Q4CudaTryMalloc(&view.cudaData, view.expansionBytes);
                 view.directMemory = view.cudaData && placement == Qwen4IndexPlacement::DeviceOnly;
-                AssertInFastLLM(result != FASTLLM_CUDA_TRY_MALLOC_ERROR, "Qwen4 KVMem index allocation failed.");
+                Q4Check(result != FASTQ4_CUDA_TRY_MALLOC_ERROR, "Qwen4 KVMem index allocation failed.");
             }
         }
         // cudaMemGetInfo excludes reclaimed warmup storage. A workspace
@@ -317,7 +317,7 @@ namespace fastllm {
             hostValue = static_cast<uint8_t *>(valueStorage->Host()) + valueOffset;
             mappedValue = static_cast<uint8_t *>(valueStorage->Device()) + valueOffset;
             if (keyStorage->Registrations() || valueStorage->Registrations())
-                std::fprintf(stderr, "[Fastllm] Qwen4 KV backing uses bounded host registrations: key=%zu value=%zu bytes=%zu.\n",
+                std::fprintf(stderr, "[fastq4] Qwen4 KV backing uses bounded host registrations: key=%zu value=%zu bytes=%zu.\n",
                     keyStorage->Registrations(), valueStorage->Registrations(), bytes);
             for (auto p : {&deviceKey, &deviceValue})
                 Qwen4KvMemCheck(cudaMalloc(p, size_t(residentPages) * pageBytes));

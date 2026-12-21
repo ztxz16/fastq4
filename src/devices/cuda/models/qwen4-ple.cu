@@ -1,7 +1,7 @@
 // PLE transfer, gather and dequantization have a separate build unit so
 // changes here do not recompile the attention and GDN kernels.
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "fastllm-cuda.cuh"
+#include "cuda_common.cuh"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -18,7 +18,7 @@ static constexpr __device__ int8_t kPleIq4NlValues[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
-struct FastllmQwen4PinnedPleContext {
+struct Q4Qwen4PinnedPleContext {
     int device = -1;
     int shardCount = 0;
     int rowsPerShard = 0;
@@ -26,7 +26,7 @@ struct FastllmQwen4PinnedPleContext {
     int headsPerNgram = 0;
     int ngramHeadDim = 0;
     int eosToken = 0;
-    int pleFormat = FASTLLM_QWEN4_PLE_FP8_E4M3;
+    int pleFormat = FASTQ4_QWEN4_PLE_FP8_E4M3;
     size_t rowBytes = 0;
     bool shardsAligned16 = true;
     bool shardsAligned8 = true;
@@ -93,14 +93,14 @@ static __device__ __forceinline__ void decode_pinned_ple_row_generic(
         const float * __restrict__ fp8Lut,
         float * __restrict__ dstRow,
         int pleFormat, size_t rowBytes, int headDim, int tid) {
-    if (pleFormat == FASTLLM_QWEN4_PLE_BF16) {
+    if (pleFormat == FASTQ4_QWEN4_PLE_BF16) {
         for (int c = tid; c < headDim; c += blockDim.x) {
             const uint32_t bits = uint32_t(srcRow[2 * c]) | (uint32_t(srcRow[2 * c + 1]) << 8);
             dstRow[c] = __uint_as_float(bits << 16);
         }
         return;
     }
-    if (pleFormat == FASTLLM_QWEN4_PLE_IQ4_NL) {
+    if (pleFormat == FASTQ4_QWEN4_PLE_IQ4_NL) {
         if (headDim <= 512 && (reinterpret_cast<uintptr_t>(srcRow) & 1u) == 0u) {
             __shared__ uint16_t sRow[144]; // up to 288 bytes (headDim <= 512 -> 16 * 18 = 288B)
             const int nHalf = static_cast<int>(rowBytes >> 1);
@@ -136,7 +136,7 @@ static __device__ __forceinline__ void decode_pinned_ple_row_generic(
         }
         return;
     }
-    if (pleFormat == FASTLLM_QWEN4_PLE_Q8_0) {
+    if (pleFormat == FASTQ4_QWEN4_PLE_Q8_0) {
         if (headDim <= 256 && (reinterpret_cast<uintptr_t>(srcRow) & 1u) == 0u) {
             __shared__ uint16_t sRow[136]; // up to 272 bytes (headDim <= 256 -> 8 * 34 = 272B)
             const int nHalf = static_cast<int>(rowBytes >> 1);
@@ -711,11 +711,11 @@ void Qwen4GatherPinnedPle128IQ4NLKernel(
     }
 }
 
-static std::mutex g_fastllmPinnedPleRegMutex;
+static std::mutex g_q4PinnedPleRegMutex;
 } // namespace
 
-void FastllmCudaQwen4DestroyPinnedPle(void *opaque) {
-    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+void Q4CudaQwen4DestroyPinnedPle(void *opaque) {
+    auto *ctx = static_cast<Q4Qwen4PinnedPleContext *>(opaque);
     if (!ctx) return;
     int prevDev = -1;
     cudaGetDevice(&prevDev);
@@ -743,7 +743,7 @@ void FastllmCudaQwen4DestroyPinnedPle(void *opaque) {
     if (ctx->hRawPinned) cudaFreeHost(ctx->hRawPinned);
     if (ctx->dAsyncTok) cudaFree(ctx->dAsyncTok);
     if (ctx->hAsyncTokPinned) cudaFreeHost(ctx->hAsyncTokPinned);
-    for (int i = 0; i < FastllmQwen4PinnedPleContext::kDirectRingSlots; ++i) {
+    for (int i = 0; i < Q4Qwen4PinnedPleContext::kDirectRingSlots; ++i) {
         if (ctx->directRingEvents[i]) {
             if (ctx->directRingArmed[i]) cudaEventSynchronize(ctx->directRingEvents[i]);
             cudaEventDestroy(ctx->directRingEvents[i]);
@@ -758,7 +758,7 @@ void FastllmCudaQwen4DestroyPinnedPle(void *opaque) {
     if (ctx->dDirectLarge) cudaFree(ctx->dDirectLarge);
     if (ctx->hDirectLarge) cudaFreeHost(ctx->hDirectLarge);
     {
-        std::lock_guard<std::mutex> regLock(g_fastllmPinnedPleRegMutex);
+        std::lock_guard<std::mutex> regLock(g_q4PinnedPleRegMutex);
         for (void *p : ctx->registeredHostPtrs) {
             cudaHostUnregister(p);
         }
@@ -767,7 +767,7 @@ void FastllmCudaQwen4DestroyPinnedPle(void *opaque) {
     delete ctx;
 }
 
-void *FastllmCudaQwen4CreatePinnedPle(
+void *Q4CudaQwen4CreatePinnedPle(
         int device,
         const void *const *hostShards, const size_t *shardBytes, int shardCount,
         int rowsPerShard, int ngramHeads, int headsPerNgram, int ngramHeadDim, int eosToken,
@@ -780,15 +780,15 @@ void *FastllmCudaQwen4CreatePinnedPle(
         return nullptr;
     }
     size_t expectedRowBytes = 0;
-    if (pleFormat == FASTLLM_QWEN4_PLE_BF16) {
+    if (pleFormat == FASTQ4_QWEN4_PLE_BF16) {
         expectedRowBytes = size_t(ngramHeadDim) * sizeof(uint16_t);
-    } else if (pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3) {
+    } else if (pleFormat == FASTQ4_QWEN4_PLE_FP8_E4M3) {
         if (!fp8Lut256) return nullptr;
         expectedRowBytes = static_cast<size_t>(ngramHeadDim);
-    } else if (pleFormat == FASTLLM_QWEN4_PLE_Q8_0) {
+    } else if (pleFormat == FASTQ4_QWEN4_PLE_Q8_0) {
         if ((ngramHeadDim % 32) != 0) return nullptr;
         expectedRowBytes = (static_cast<size_t>(ngramHeadDim) / 32u) * 34u;
-    } else if (pleFormat == FASTLLM_QWEN4_PLE_IQ4_NL) {
+    } else if (pleFormat == FASTQ4_QWEN4_PLE_IQ4_NL) {
         if ((ngramHeadDim % 32) != 0) return nullptr;
         expectedRowBytes = (static_cast<size_t>(ngramHeadDim) / 32u) * 18u;
     } else {
@@ -813,7 +813,7 @@ void *FastllmCudaQwen4CreatePinnedPle(
     }
     // Mapped host memory and read-only registration are separate capabilities.
     const unsigned registerFlags = cudaHostRegisterMapped | (readOnlySupported ? cudaHostRegisterReadOnly : 0u);
-    auto *ctx = new FastllmQwen4PinnedPleContext();
+    auto *ctx = new Q4Qwen4PinnedPleContext();
     ctx->device = device;
     ctx->shardCount = shardCount;
     ctx->rowsPerShard = rowsPerShard;
@@ -834,7 +834,7 @@ void *FastllmCudaQwen4CreatePinnedPle(
     std::vector<uint8_t *> devPtrs(shardCount, nullptr);
     bool ok = true;
     {
-    std::lock_guard<std::mutex> regLock(g_fastllmPinnedPleRegMutex);
+    std::lock_guard<std::mutex> regLock(g_q4PinnedPleRegMutex);
     for (int i = 0; i < shardCount; ++i) {
         void *hPtr = const_cast<void *>(hostShards[i]);
         cudaError_t rc = cudaHostRegister(hPtr, shardBytes[i], registerFlags);
@@ -862,7 +862,7 @@ void *FastllmCudaQwen4CreatePinnedPle(
         devPtrs[i] = static_cast<uint8_t *>(dPtr);
     }
     }
-    const bool needLut = (pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3);
+    const bool needLut = (pleFormat == FASTQ4_QWEN4_PLE_FP8_E4M3);
     if (ok) {
         if (cudaMalloc(&ctx->dShardPtrs, size_t(shardCount) * sizeof(uint8_t *)) != cudaSuccess ||
             cudaMalloc(&ctx->dMultipliers, size_t(multCount) * sizeof(uint64_t)) != cudaSuccess ||
@@ -880,24 +880,24 @@ void *FastllmCudaQwen4CreatePinnedPle(
     }
     if (prevDev >= 0) cudaSetDevice(prevDev);
     if (!ok) {
-        FastllmCudaQwen4DestroyPinnedPle(ctx);
+        Q4CudaQwen4DestroyPinnedPle(ctx);
         return nullptr;
     }
     return ctx;
 }
 
-bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+bool Q4CudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
                                      void *outputDevice, int rows, int requests) {
-    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+    auto *ctx = static_cast<Q4Qwen4PinnedPleContext *>(opaque);
     if (!ctx || !tokenIdsDevice || !historyDevice || !outputDevice || rows <= 0 || rows > 65535) return false;
     const bool outAligned16 = (reinterpret_cast<uintptr_t>(outputDevice) & 15u) == 0u;
-    const bool allowSmallGridPle = (rows >= 32 || ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && rows <= 16));
+    const bool allowSmallGridPle = (rows >= 32 || ((Q4CudaRuntimeArch() == 70 || Q4CudaRuntimeArch() == 120) && rows <= 16));
     if (requests < 1) return false;
-    if (requests > 1 && !(ctx->pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3 &&
+    if (requests > 1 && !(ctx->pleFormat == FASTQ4_QWEN4_PLE_FP8_E4M3 &&
             ctx->shardsAligned16 && allowSmallGridPle && outAligned16 &&
             ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && requests <= 65535)) {
         for (int i = 0; i < requests; ++i) {
-            if (!FastllmCudaQwen4GatherPinnedPle(opaque,
+            if (!Q4CudaQwen4GatherPinnedPle(opaque,
                     static_cast<const int32_t *>(tokenIdsDevice) + size_t(i) * rows,
                     static_cast<const int32_t *>(historyDevice) + size_t(i) * 2,
                     static_cast<float *>(outputDevice) + size_t(i) * rows * ctx->ngramHeads * ctx->ngramHeadDim,
@@ -905,7 +905,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
         }
         return true;
     }
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_BF16 && ctx->shardsAligned16 &&
+    if (ctx->pleFormat == FASTQ4_QWEN4_PLE_BF16 && ctx->shardsAligned16 &&
         ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && outAligned16) {
         Qwen4GatherPinnedPle128Bf16Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
             static_cast<const int32_t *>(tokenIdsDevice),
@@ -916,7 +916,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
             ctx->headsPerNgram, ctx->eosToken);
         return cudaGetLastError() == cudaSuccess;
     }
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_IQ4_NL && ctx->shardsAligned8 && rows >= 8 &&
+    if (ctx->pleFormat == FASTQ4_QWEN4_PLE_IQ4_NL && ctx->shardsAligned8 && rows >= 8 &&
         ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && outAligned16) {
         Qwen4GatherPinnedPle128IQ4NLKernel<<<rows, 128, 0, cudaStreamPerThread>>>(
             static_cast<const int32_t *>(tokenIdsDevice),
@@ -927,7 +927,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
             ctx->headsPerNgram, ctx->eosToken);
         return cudaGetLastError() == cudaSuccess;
     }
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_Q8_0 && ctx->shardsAligned16 && allowSmallGridPle &&
+    if (ctx->pleFormat == FASTQ4_QWEN4_PLE_Q8_0 && ctx->shardsAligned16 && allowSmallGridPle &&
         ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && outAligned16) {
         Qwen4GatherPinnedPle128Q8Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
             static_cast<const int32_t *>(tokenIdsDevice),
@@ -938,7 +938,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
             ctx->headsPerNgram, ctx->eosToken);
         return cudaGetLastError() == cudaSuccess;
     }
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3 && ctx->shardsAligned16 && allowSmallGridPle && outAligned16) {
+    if (ctx->pleFormat == FASTQ4_QWEN4_PLE_FP8_E4M3 && ctx->shardsAligned16 && allowSmallGridPle && outAligned16) {
         if (ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16) {
             Qwen4GatherPinnedPle128Kernel<<<dim3(rows, requests), 128, 0, cudaStreamPerThread>>>(
                 static_cast<const int32_t *>(tokenIdsDevice),
@@ -971,9 +971,9 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTokens, int32_t p1, int32_t p2,
+bool Q4CudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTokens, int32_t p1, int32_t p2,
                                              void *outputDevice, int rows) {
-    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+    auto *ctx = static_cast<Q4Qwen4PinnedPleContext *>(opaque);
     if (!ctx || !hostTokens || !outputDevice || rows <= 0 || rows > 65535) return false;
     const size_t totalInts = static_cast<size_t>(rows) + 2u;
     const size_t copyBytes = totalInts * sizeof(int32_t);
@@ -986,7 +986,7 @@ bool FastllmCudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTo
             cudaGetLastError();
             return false;
         }
-        const bool ok = FastllmCudaQwen4GatherPinnedPle(opaque, device + 2, device, outputDevice, rows);
+        const bool ok = Q4CudaQwen4GatherPinnedPle(opaque, device + 2, device, outputDevice, rows);
         if (cudaEventRecord(event, cudaStreamPerThread) != cudaSuccess) {
             cudaGetLastError();
             cudaStreamSynchronize(cudaStreamPerThread);
@@ -995,10 +995,10 @@ bool FastllmCudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTo
         armed = true;
         return ok;
     };
-    if (totalInts <= FastllmQwen4PinnedPleContext::kDirectRingMaxInts) {
+    if (totalInts <= Q4Qwen4PinnedPleContext::kDirectRingMaxInts) {
         if (!ctx->hDirectRing) {
-            const size_t ringBytes = static_cast<size_t>(FastllmQwen4PinnedPleContext::kDirectRingSlots) *
-                FastllmQwen4PinnedPleContext::kDirectRingMaxInts * sizeof(int32_t);
+            const size_t ringBytes = static_cast<size_t>(Q4Qwen4PinnedPleContext::kDirectRingSlots) *
+                Q4Qwen4PinnedPleContext::kDirectRingMaxInts * sizeof(int32_t);
             if (cudaHostAlloc(&ctx->hDirectRing, ringBytes, cudaHostAllocDefault) != cudaSuccess ||
                 cudaMalloc(&ctx->dDirectRing, ringBytes) != cudaSuccess) {
                 cudaGetLastError();
@@ -1021,13 +1021,13 @@ bool FastllmCudaQwen4GatherPinnedPleFromHost(void *opaque, const int32_t *hostTo
             }
         }
         const int slot = ctx->directRingCursor;
-        ctx->directRingCursor = (slot + 1) % FastllmQwen4PinnedPleContext::kDirectRingSlots;
+        ctx->directRingCursor = (slot + 1) % Q4Qwen4PinnedPleContext::kDirectRingSlots;
         auto &event = ctx->directRingEvents[slot];
         if (ctx->directRingArmed[slot]) {
             if (cudaEventSynchronize(event) != cudaSuccess) return false;
             ctx->directRingArmed[slot] = false;
         }
-        const size_t slotOff = static_cast<size_t>(slot) * FastllmQwen4PinnedPleContext::kDirectRingMaxInts;
+        const size_t slotOff = static_cast<size_t>(slot) * Q4Qwen4PinnedPleContext::kDirectRingMaxInts;
         int32_t *hSlot = ctx->hDirectRing + slotOff;
         int32_t *dSlot = ctx->dDirectRing + slotOff;
         return gather(hSlot, dSlot, event, ctx->directRingArmed[slot]);
@@ -1099,9 +1099,9 @@ void Qwen4GatherPinnedPleIndependentKernel(
 }
 } // namespace
 
-bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
+bool Q4CudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
                                                 void *outputDevice, int rows) {
-    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+    auto *ctx = static_cast<Q4Qwen4PinnedPleContext *>(opaque);
     if (!ctx || !tokenIdsDevice || !historyDevice || !outputDevice || rows <= 0 || rows > 65535) return false;
     Qwen4GatherPinnedPleIndependentKernel<<<dim3(ctx->ngramHeads, rows), 128, 0, cudaStreamPerThread>>>(
         static_cast<const int32_t *>(tokenIdsDevice),
@@ -1115,7 +1115,7 @@ bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenI
 }
 
 namespace {
-void PleGatherWorkerLoop(FastllmQwen4PinnedPleContext *ctx, int workerId, int numWorkers) {
+void PleGatherWorkerLoop(Q4Qwen4PinnedPleContext *ctx, int workerId, int numWorkers) {
     cudaSetDevice(ctx->device);
     uint64_t seenGen = 0;
     for (;;) {
@@ -1205,22 +1205,22 @@ void PleGatherWorkerLoop(FastllmQwen4PinnedPleContext *ctx, int workerId, int nu
 }
 } // namespace
 
-bool FastllmCudaQwen4PrefetchPinnedPleHalfAsync(
+bool Q4CudaQwen4PrefetchPinnedPleHalfAsync(
         void *opaque, const int32_t *hostTokenIds, int32_t p1, int32_t p2,
         void *outputHalfDevice, int rows) {
-    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+    auto *ctx = static_cast<Q4Qwen4PinnedPleContext *>(opaque);
     if (!ctx || !hostTokenIds || !outputHalfDevice || rows < 32 || rows > 65535) return false;
     if (ctx->ngramHeadDim != 128 || ctx->ngramHeads != 16 ||
         ctx->ngramHeads != 2 * ctx->headsPerNgram ||
         (reinterpret_cast<uintptr_t>(outputHalfDevice) & 15u) != 0u) {
         return false;
     }
-    if (ctx->pleFormat != FASTLLM_QWEN4_PLE_FP8_E4M3 &&
-        ctx->pleFormat != FASTLLM_QWEN4_PLE_Q8_0 &&
-        ctx->pleFormat != FASTLLM_QWEN4_PLE_IQ4_NL) {
+    if (ctx->pleFormat != FASTQ4_QWEN4_PLE_FP8_E4M3 &&
+        ctx->pleFormat != FASTQ4_QWEN4_PLE_Q8_0 &&
+        ctx->pleFormat != FASTQ4_QWEN4_PLE_IQ4_NL) {
         return false;
     }
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3 && !ctx->shardsAligned16) {
+    if (ctx->pleFormat == FASTQ4_QWEN4_PLE_FP8_E4M3 && !ctx->shardsAligned16) {
         return false;
     }
 
@@ -1247,7 +1247,7 @@ bool FastllmCudaQwen4PrefetchPinnedPleHalfAsync(
     // and completes well inside Layer 0 (~2.0 ms). Larger chunks (e.g. 8K) use multi-thread
     // CPU compressed gather + Copy Engine DMA (~47 GB/s) overlapped behind Layer 0 (~11 ms)
     // with zero SM contention.
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_IQ4_NL && ctx->shardsAligned8 && rows <= 2048) {
+    if (ctx->pleFormat == FASTQ4_QWEN4_PLE_IQ4_NL && ctx->shardsAligned8 && rows <= 2048) {
         const size_t totalInts = static_cast<size_t>(rows) + 2u;
         if (totalInts > ctx->asyncTokCap) {
             const size_t newCap = std::max<size_t>(totalInts, 2050u);
@@ -1340,8 +1340,8 @@ bool FastllmCudaQwen4PrefetchPinnedPleHalfAsync(
     return true;
 }
 
-bool FastllmCudaQwen4WaitPinnedPleAsync(void *opaque) {
-    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+bool Q4CudaQwen4WaitPinnedPleAsync(void *opaque) {
+    auto *ctx = static_cast<Q4Qwen4PinnedPleContext *>(opaque);
     if (!ctx || !ctx->asyncDoneEvent) return false;
     if (!ctx->asyncInFlight) return true;
     if (ctx->asyncDirectHalf) {
@@ -1363,15 +1363,15 @@ bool FastllmCudaQwen4WaitPinnedPleAsync(void *opaque) {
         cudaGetLastError();
         return false;
     }
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3) {
+    if (ctx->pleFormat == FASTQ4_QWEN4_PLE_FP8_E4M3) {
         const size_t totalVec16 = (size_t(ctx->pendingRows) * size_t(ctx->ngramHeads) * size_t(ctx->ngramHeadDim)) >> 4;
         Qwen4DecodeRawFp8ToHalfKernel<<<(totalVec16 + 255) / 256, 256, 0, cudaStreamPerThread>>>(
             ctx->dRaw, ctx->dFp8Lut, static_cast<half *>(ctx->pendingOutHalf), totalVec16);
-    } else if (ctx->pleFormat == FASTLLM_QWEN4_PLE_Q8_0) {
+    } else if (ctx->pleFormat == FASTQ4_QWEN4_PLE_Q8_0) {
         const size_t totalBlocks = (size_t(ctx->pendingRows) * size_t(ctx->ngramHeads) * size_t(ctx->ngramHeadDim)) >> 5;
         Qwen4DecodeRawQ8ToHalfKernel<<<(totalBlocks * 8u + 255u) / 256u, 256, 0, cudaStreamPerThread>>>(
             ctx->dRaw, static_cast<half *>(ctx->pendingOutHalf), totalBlocks);
-    } else if (ctx->pleFormat == FASTLLM_QWEN4_PLE_IQ4_NL) {
+    } else if (ctx->pleFormat == FASTQ4_QWEN4_PLE_IQ4_NL) {
         const size_t totalBlocks = (size_t(ctx->pendingRows) * size_t(ctx->ngramHeads) * size_t(ctx->ngramHeadDim)) >> 5;
         Qwen4DecodeRawIQ4NLToHalfKernel<<<(totalBlocks * 8u + 255u) / 256u, 256, 0, cudaStreamPerThread>>>(
             ctx->dRaw, static_cast<half *>(ctx->pendingOutHalf), totalBlocks);
@@ -1386,8 +1386,8 @@ bool FastllmCudaQwen4WaitPinnedPleAsync(void *opaque) {
     return true;
 }
 
-void FastllmCudaQwen4SyncPinnedPleAsync(void *opaque) {
-    auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
+void Q4CudaQwen4SyncPinnedPleAsync(void *opaque) {
+    auto *ctx = static_cast<Q4Qwen4PinnedPleContext *>(opaque);
     if (!ctx) return;
     if (ctx->asyncInFlight) {
         std::unique_lock<std::mutex> lk(ctx->poolMu);

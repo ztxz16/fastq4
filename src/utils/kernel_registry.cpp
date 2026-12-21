@@ -1,3 +1,4 @@
+#include "json11.hpp"
 #include "utils/kernel_registry.h"
 #include <algorithm>
 #include <chrono>
@@ -8,7 +9,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace fastllm::kernels {
+namespace q4core::kernels {
 using Json = json11::Json;
 std::atomic<bool> enabled{false};
 thread_local int bypassDepth = 0;
@@ -265,10 +266,10 @@ std::string Report() {
 }
 
 namespace {thread_local std::string kernelResult,kernelError;}
-extern "C" int fastllm_kernel_configure(const char *json) {
-    kernelError.clear();return fastllm::kernels::Configure(json?json:"",kernelError)?1:0;
+extern "C" int q4_kernel_configure(const char *json) {
+    kernelError.clear();return q4core::kernels::Configure(json?json:"",kernelError)?1:0;
 }
-extern "C" void fastllm_kernel_freeze(){fastllm::kernels::Freeze();}
-extern "C" const char *fastllm_kernel_report(){kernelResult=fastllm::kernels::Report();return kernelResult.c_str();}
-extern "C" const char *fastllm_kernel_catalog(){kernelResult=fastllm::kernels::Catalog();return kernelResult.c_str();}
-extern "C" const char *fastllm_kernel_error(){return kernelError.c_str();}
+extern "C" void q4_kernel_freeze(){q4core::kernels::Freeze();}
+extern "C" const char *q4_kernel_report(){kernelResult=q4core::kernels::Report();return kernelResult.c_str();}
+extern "C" const char *q4_kernel_catalog(){kernelResult=q4core::kernels::Catalog();return kernelResult.c_str();}
+extern "C" const char *q4_kernel_error(){return kernelError.c_str();}

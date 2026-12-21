@@ -1,7 +1,7 @@
-#include "baseblock.h"
-#include "fastllm.h"
+#include "linear_swiglu.h"
+#include "core/operators.h"
 
-namespace fastllm {
+namespace q4core {
     /*
     output = Swiglu(Linear(input, weight, bias))
     */

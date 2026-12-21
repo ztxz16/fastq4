@@ -17,10 +17,10 @@
 
 #include "fp8-convert.h"
 #include "utils.h"
-#include "fastllm.h"
+#include "core/operators.h"
 #include "mxfp4gemv.h"
 
-namespace fastllm {
+namespace q4core {
 #ifdef __AVX2__
     // BF16到FP32的转换辅助函数
     inline __m256 bf16_to_fp32_avx2(__m128i bf16_data) {
@@ -373,7 +373,7 @@ namespace fastllm {
         return true;
     }
 
-    bool FastllmGemmFP8Block128_AVX2(
+    bool Q4GemmFP8Block128_AVX2(
             const void *A, long lda, const void *B, long ldb, void *C, long ldc,
             int n, int m, int st, int end) {
 #ifdef __AVX2__
@@ -1726,7 +1726,7 @@ namespace fastllm {
     }
 
     template <int ROWS>
-    static void FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run(
+    static void Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run(
         const void *A, long lda, const void *B, long ldb,
         void *C, long ldc, int m, int st, int end
     ) {
@@ -2054,7 +2054,7 @@ namespace fastllm {
                 acc[3] = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_unpackhi_epi8(zero,odd)),_mm256_load_ps(x+24),acc[3]);
             }
             if (i != m) {
-                FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run<1>(A,m*2,B,ldb,C,end*4,m,row,row+1);
+                Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run<1>(A,m*2,B,ldb,C,end*4,m,row,row+1);
             } else {
                 // Reconstruct the four accumulator vectors in the original
                 // GEMV's reduction order after processing all 32-value blocks.
@@ -2074,7 +2074,7 @@ namespace fastllm {
     void RunMxfp4Avx2Gemv(const uint16_t *, const Mxfp4GemvInput &, const uint8_t *, float *, int, int) {}
 #endif
 
-    bool FastllmGemmBFloat16NVFP4Block32E8M0_AVX2(
+    bool Q4GemmBFloat16NVFP4Block32E8M0_AVX2(
         const void *A, long lda, const void *B, long ldb,
         void *C, long ldc, int n, int m, int k, int st, int end
     ) {
@@ -2083,20 +2083,20 @@ namespace fastllm {
         if (n <= 0 || m <= 0 || st >= end) {
             return true;
         }
-#define FASTLLM_RUN_NVFP4_BLOCK32_AVX2(ROWS) \
-        FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run<ROWS>( \
+#define FASTQ4_RUN_NVFP4_BLOCK32_AVX2(ROWS) \
+        Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run<ROWS>( \
             A, lda, B, ldb, C, ldc, m, st, end); \
         return true
         switch (n) {
-            case 1: FASTLLM_RUN_NVFP4_BLOCK32_AVX2(1);
-            case 2: FASTLLM_RUN_NVFP4_BLOCK32_AVX2(2);
-            case 3: FASTLLM_RUN_NVFP4_BLOCK32_AVX2(3);
-            case 4: FASTLLM_RUN_NVFP4_BLOCK32_AVX2(4);
-            case 5: FASTLLM_RUN_NVFP4_BLOCK32_AVX2(5);
-            case 6: FASTLLM_RUN_NVFP4_BLOCK32_AVX2(6);
+            case 1: FASTQ4_RUN_NVFP4_BLOCK32_AVX2(1);
+            case 2: FASTQ4_RUN_NVFP4_BLOCK32_AVX2(2);
+            case 3: FASTQ4_RUN_NVFP4_BLOCK32_AVX2(3);
+            case 4: FASTQ4_RUN_NVFP4_BLOCK32_AVX2(4);
+            case 5: FASTQ4_RUN_NVFP4_BLOCK32_AVX2(5);
+            case 6: FASTQ4_RUN_NVFP4_BLOCK32_AVX2(6);
             default: break;
         }
-#undef FASTLLM_RUN_NVFP4_BLOCK32_AVX2
+#undef FASTQ4_RUN_NVFP4_BLOCK32_AVX2
         // Wider activations reuse each decoded weight vector in bounded row
         // tiles. Keep the accumulator working set independent of the total
         // batch size.
@@ -2105,12 +2105,12 @@ namespace fastllm {
             const uint8_t *rowA = (const uint8_t*)A + (size_t)row * lda;
             uint8_t *rowC = (uint8_t*)C + (size_t)row * ldc;
             switch (rows) {
-                case 1: FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run<1>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
-                case 2: FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run<2>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
-                case 3: FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run<3>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
-                case 4: FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run<4>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
-                case 5: FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run<5>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
-                default: FastllmGemmBFloat16NVFP4Block32E8M0_AVX2_Run<6>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
+                case 1: Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run<1>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
+                case 2: Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run<2>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
+                case 3: Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run<3>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
+                case 4: Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run<4>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
+                case 5: Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run<5>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
+                default: Q4GemmBFloat16NVFP4Block32E8M0_AVX2_Run<6>(rowA, lda, B, ldb, rowC, ldc, m, st, end); break;
             }
         }
         return true;
@@ -2145,15 +2145,15 @@ namespace fastllm {
             const uint8_t *rowA = (const uint8_t*)A + (size_t)row * lda;
             uint8_t *rowC = (uint8_t*)C + (size_t)row * ldc;
             for (int col = st; col < end; col++) {
-#define FASTLLM_NVFP4_BLOCK16_ROWS(ROWS) \
+#define FASTQ4_NVFP4_BLOCK16_ROWS(ROWS) \
                 NVFP4Block16GemmRows_AVX2<ROWS, COMPACT>(rowA, lda, (const uint8_t*)B, ldb, rowC, ldc, col, fullBlocks, tail); break
                 switch (std::min(4, n - row)) {
-                    case 1: FASTLLM_NVFP4_BLOCK16_ROWS(1);
-                    case 2: FASTLLM_NVFP4_BLOCK16_ROWS(2);
-                    case 3: FASTLLM_NVFP4_BLOCK16_ROWS(3);
-                    case 4: FASTLLM_NVFP4_BLOCK16_ROWS(4);
+                    case 1: FASTQ4_NVFP4_BLOCK16_ROWS(1);
+                    case 2: FASTQ4_NVFP4_BLOCK16_ROWS(2);
+                    case 3: FASTQ4_NVFP4_BLOCK16_ROWS(3);
+                    case 4: FASTQ4_NVFP4_BLOCK16_ROWS(4);
                 }
-#undef FASTLLM_NVFP4_BLOCK16_ROWS
+#undef FASTQ4_NVFP4_BLOCK16_ROWS
             }
         }
         return true;
@@ -2164,14 +2164,14 @@ namespace fastllm {
 #endif
     }
 
-    bool FastllmGemmBFloat16NVFP4Block16_AVX2(
+    bool Q4GemmBFloat16NVFP4Block16_AVX2(
         const void *A, long lda, const void *B, long ldb,
         void *C, long ldc, int n, int m, int k, int st, int end
     ) {
         return RunNVFP4Block16_AVX2<false>(A, lda, B, ldb, C, ldc, n, m, k, st, end);
     }
 
-    bool FastllmGemmBFloat16NVFP4Block16E4M3Packed_AVX2(
+    bool Q4GemmBFloat16NVFP4Block16E4M3Packed_AVX2(
         const void *A, long lda, const void *B, long ldb,
         void *C, long ldc, int n, int m, int k, int st, int end
     ) {

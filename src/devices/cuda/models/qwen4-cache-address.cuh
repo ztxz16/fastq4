@@ -1,3 +1,4 @@
+#include "core/pages.h"
 #pragma once
 #include "qwen4-device.cuh"
 namespace {
@@ -31,8 +32,8 @@ namespace {
         return Qwen4Fp8Unpack8(*reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(base) + offset));
     }
 
-    inline bool Qwen4IsQuantizedKV(fastllm::DataType type) {
-        return type == fastllm::FP8_E4M3 || type == fastllm::FP4_E2M1;
+    inline bool Qwen4IsQuantizedKV(q4core::DataType type) {
+        return type == q4core::FP8_E4M3 || type == q4core::FP4_E2M1;
     }
 
     struct Qwen4CacheAddress {
@@ -51,10 +52,10 @@ namespace {
             __device__ __forceinline__ float Load(int col) const {
                 __nv_fp8_e4m3 scale;
                 scale.__x = __ldg(scales + col / 16);
-                return FastllmFP4KVDecode(__ldg(data + col / 2) >> ((col & 1) * 4)) * float(scale);
+                return Q4FP4KVDecode(__ldg(data + col / 2) >> ((col & 1) * 4)) * float(scale);
             }
             __device__ __forceinline__ uint4 Load8(int col) const {
-                return FastllmReadFP4KVHalf8(data + col / 2, scales + col / 16);
+                return Q4ReadFP4KVHalf8(data + col / 2, scales + col / 16);
             }
         };
         __device__ __forceinline__ PackedRow Fp4Row(const void *base, uint64_t offset) const {
@@ -119,7 +120,7 @@ namespace {
                 asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q,%2,%1; cvt.u32.u8 %0,q; }"
                     : "=r"(pair) : "f"(lo), "f"(hi));
 #else
-                pair = FastllmFP4KVEncode(lo) | (unsigned(FastllmFP4KVEncode(hi)) << 4);
+                pair = Q4FP4KVEncode(lo) | (unsigned(Q4FP4KVEncode(hi)) << 4);
 #endif
                 codes |= pair << (4 * i);
             }
@@ -139,10 +140,10 @@ namespace {
                     ((uint64_t(slot) * 4 + token % 4) * heads + head) * rowBytes;
                 auto *host = static_cast<uint8_t *>(value ? hostValue : hostKey) +
                     (uint64_t(token) * heads + head) * rowBytes;
-                FastllmWriteFP4KVBlock(host, input, col, headDim, mirror);
+                Q4WriteFP4KVBlock(host, input, col, headDim, mirror);
                 return;
             }
-            FastllmWriteFP4KVBlock(static_cast<uint8_t *>(base), input,
+            Q4WriteFP4KVBlock(static_cast<uint8_t *>(base), input,
                 Offset(value, head, token, stride) + col, uint64_t(fp4Blocks) * 16);
         }
 
@@ -160,18 +161,18 @@ namespace {
         __device__ __forceinline__ float LoadFloat(const T *base, uint64_t offset) const {
             if (fp4Blocks) return Fp4Row(base, offset).Load(offset & 1);
             return fp8 ? float(reinterpret_cast<const __nv_fp8_e4m3 *>(base)[offset])
-                       : FastllmAttentionValueToFloat(base[offset]);
+                       : Q4AttentionValueToFloat(base[offset]);
         }
 
         template <typename T>
         __device__ __forceinline__ T Load(bool value, const T *base, int head, int token,
                                           uint64_t stride, int col) const {
             if (fp4Blocks) {
-                return FastllmAttentionFloatToValue<T>(ReadFp4Row(value, base, head, token, stride).Load(col));
+                return Q4AttentionFloatToValue<T>(ReadFp4Row(value, base, head, token, stride).Load(col));
             }
             if (fp8) {
                 const auto *row = Read(value, reinterpret_cast<const __nv_fp8_e4m3 *>(base), head, token, stride);
-                return FastllmAttentionFloatToValue<T>(float(row[col]));
+                return Q4AttentionFloatToValue<T>(float(row[col]));
             }
             return Read(value, base, head, token, stride)[col];
         }
@@ -193,7 +194,7 @@ namespace {
         __device__ __forceinline__ void Store(
                 bool value, T *base, int head, int token, uint64_t stride, int col, T v) const {
             if (fp8) StoreEncoded(value, reinterpret_cast<__nv_fp8_e4m3 *>(base), head, token, stride, col,
-                                  __nv_fp8_e4m3(FastllmAttentionValueToFloat(v)));
+                                  __nv_fp8_e4m3(Q4AttentionValueToFloat(v)));
             else StoreEncoded(value, base, head, token, stride, col, v);
         }
 
@@ -255,34 +256,34 @@ namespace {
         }
     };
 
-    void *Qwen4CachePayload(const fastllm::Data &cache) {
+    void *Qwen4CachePayload(const q4core::Data &cache) {
         return cache.isPagedKVCache ? cache.pagedKVCacheData->cudaData : cache.cudaData;
     }
 
-    static void *Qwen4BorrowSparsePlan(const fastllm::Data &value, size_t bytes, bool &own) {
+    static void *Qwen4BorrowSparsePlan(const q4core::Data &value, size_t bytes, bool &own) {
         size_t available = 0;
-        void *plan = FastllmBorrowCudaTempBuffer(bytes, &available, &own);
-        if (plan && (available < bytes || !fastllm::qwen4::QsaPlanFits(plan, bytes, Qwen4CachePayload(value)))) {
-            FastllmReleaseCudaTempBuffer(plan, own);
+        void *plan = Q4BorrowCudaTempBuffer(bytes, &available, &own);
+        if (plan && (available < bytes || !q4core::qwen4::QsaPlanFits(plan, bytes, Qwen4CachePayload(value)))) {
+            Q4ReleaseCudaTempBuffer(plan, own);
             return nullptr;
         }
         return plan;
     }
 
-    Qwen4CacheAddress Qwen4GetCacheAddress(const fastllm::Data &key,
-                                           const fastllm::Data &value) {
+    Qwen4CacheAddress Qwen4GetCacheAddress(const q4core::Data &key,
+                                           const q4core::Data &value) {
         Qwen4CacheAddress address;
-        address.fp8 = key.dataType == fastllm::FP8_E4M3;
+        address.fp8 = key.dataType == q4core::FP8_E4M3;
         address.heads = key.dims.empty() ? key.expansionDims[0] : key.dims[0];
         address.headDim = key.dims.empty() ? key.expansionDims.back() : key.dims.back();
-        if (auto *cache = fastllm::Qwen4GetKvMem(key)) {
-            fastllm::AssertInFastLLM(key.kvMemCache == value.kvMemCache,
+        if (auto *cache = q4core::Qwen4GetKvMem(key)) {
+            q4core::Q4Check(key.kvMemCache == value.kvMemCache,
                                    "Qwen4 KVMem key/value owners differ.");
             address.residentSlots = cache->pageSlots;
             address.hostKey = cache->mappedKey;
             address.hostValue = cache->mappedValue;
         } else if (key.isPagedKVCache || value.isPagedKVCache) {
-            fastllm::AssertInFastLLM(
+            q4core::Q4Check(
                 key.isPagedKVCache && value.isPagedKVCache &&
                 key.pagedKVCacheData && value.pagedKVCacheData &&
                 key.pageLen > 0 && key.pageLen == value.pageLen &&
@@ -292,7 +293,7 @@ namespace {
             address.valuePages = (const int32_t*)value.cudaData;
             address.pageLen = key.pageLen;
         }
-        if (key.dataType == fastllm::FP4_E2M1) {
+        if (key.dataType == q4core::FP4_E2M1) {
             const unsigned elements = address.pageLen ? address.pageLen * address.heads * address.headDim : address.headDim;
             address.fp4Blocks = elements / 16;
         }
@@ -307,16 +308,16 @@ namespace {
         }
     };
 
-    static bool Qwen4HasIndexPages(const fastllm::Data &index) {
+    static bool Qwen4HasIndexPages(const q4core::Data &index) {
         return index.isFake && !index.isPagedKVCache && index.pagedKVCacheData && index.pagedKVCacheData->auxiliaryPages;
     }
 
-    static Qwen4IndexPages Qwen4IndexMapping(const fastllm::Data &index) {
+    static Qwen4IndexPages Qwen4IndexMapping(const q4core::Data &index) {
         if (!Qwen4HasIndexPages(index)) return {};
         return {(const int*)index.cudaData, index.pageLen};
     }
 
-    static float *Qwen4IndexPayload(const fastllm::Data &index) {
+    static float *Qwen4IndexPayload(const q4core::Data &index) {
         return static_cast<float*>(Qwen4HasIndexPages(index)
             ? index.pagedKVCacheData->auxiliaryPages->cudaData : index.cudaData);
     }

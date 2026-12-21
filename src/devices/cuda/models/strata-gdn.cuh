@@ -24,7 +24,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 #pragma once
-namespace fastllm_strata_gdn {
+namespace q4_strata_gdn {
 constexpr int S = 128;
 __device__ __forceinline__ float GdnToFloat(half x) { return __half2float(x); }
 __device__ __forceinline__ float GdnToFloat(__nv_bfloat16 x) { return __bfloat162float(x); }
@@ -69,7 +69,7 @@ struct IndirectRequestsT {
 using Request = RequestT<half>;
 using Requests = RequestsT<half>;
 using IndirectRequests = IndirectRequestsT<half>;
-// FastLLM adapter: [head,K,V] state and grouped value heads, explicit
+// fastq4 adapter: [head,K,V] state and grouped value heads, explicit
 // state input/output for safe tuning, original Q/K normalization and FP16
 // output boundaries. Independent requests occupy grid.y; no logical row cap.
 template<int RG, bool PDL = false, class Batch = Requests>
@@ -323,4 +323,4 @@ void step_norm_tiled_kernel(
     if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
-} // namespace fastllm_strata_gdn
+} // namespace q4_strata_gdn

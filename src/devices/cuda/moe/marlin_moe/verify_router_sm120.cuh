@@ -1,13 +1,13 @@
 // Eight BF16 verification rows, 256 FP32 router weights and 64 Marlin routes.
 #pragma once
 #include "verify_expert_tile.cuh"
-#include "devices/cuda/fastllm-norm-rows-router.cuh"
+#include "devices/cuda/norm-rows-router.cuh"
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cfloat>
 #include <cstdint>
 
-namespace fastllm_marlin_moe {
+namespace q4_marlin_moe {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void ProjectVerifyRouterDots(const __nv_bfloat16 *input, const float *weight,
                                                         float *probabilities) {
@@ -208,9 +208,9 @@ __global__ void NormRowsMarlinVerifyRoutes(const __nv_bfloat16 *hidden, const fl
         int32_t *ids, float *scores, int32_t *sortedIds, int32_t *experts, int32_t *padded,
         unsigned *finished, bool normalize, float scale, int *verifyReady) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < fastllm_marlin_verify::kRoutes)
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < q4_marlin_verify::kRoutes)
         verifyReady[threadIdx.x] = 0;
-    fastllm_norm_rows::NormRowsRouterBody<VerifyRouterExperts, VerifyRouterRows, false, 8, false, WaitForSwa, true>(
+    q4_norm_rows::NormRowsRouterBody<VerifyRouterExperts, VerifyRouterRows, false, 8, false, WaitForSwa, true>(
         hidden, weight, probs, gamma, normed, eps, 8, {});
     FinishVerifyRoutes(probs, bias, ids, scores, sortedIds, experts, padded, finished, normalize, scale);
 #endif
@@ -221,9 +221,9 @@ __global__ void ProjectMarlinVerifyRoutesSm120(const __nv_bfloat16 *input, const
         int32_t *experts, int32_t *padded, unsigned *finished, bool normalize, float scale, int *verifyReady) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int t = threadIdx.x;
-    if (verifyReady && blockIdx.x == 0 && t < fastllm_marlin_verify::kRoutes) verifyReady[t] = 0;
+    if (verifyReady && blockIdx.x == 0 && t < q4_marlin_verify::kRoutes) verifyReady[t] = 0;
     ProjectVerifyRouterDots(input, weight, probs);
     FinishVerifyRoutes(probs, bias, ids, scores, sortedIds, experts, padded, finished, normalize, scale);
 #endif
 }
-}  // namespace fastllm_marlin_moe
+}  // namespace q4_marlin_moe

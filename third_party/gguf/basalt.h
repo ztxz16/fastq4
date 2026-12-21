@@ -1,9 +1,10 @@
 #pragma once
 
 #include "gguf.h"
+#include "json11.hpp"
 #include "basalt-i8.h"
 
-namespace fastllm {
+namespace q4core {
     struct BasaltModel {
         json11::Json params;
         std::vector<ReadGGUFTask> weights;

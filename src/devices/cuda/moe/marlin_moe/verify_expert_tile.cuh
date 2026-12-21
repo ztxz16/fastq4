@@ -4,7 +4,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace fastllm_marlin_verify {
+namespace q4_marlin_verify {
 
 // Eight tokens with eight routes each can select up to 64 distinct experts.
 // The router clears one state word per grouped expert before verification.
@@ -56,4 +56,4 @@ struct ExpertTile {
     }
 };
 
-}  // namespace fastllm_marlin_verify
+}  // namespace q4_marlin_verify

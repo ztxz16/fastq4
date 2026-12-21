@@ -1,8 +1,9 @@
 #pragma once
-#include "fastllm.h"
+#include "core/tensor.h"
+#include <thread>
 #include <functional>
 
-namespace fastllm {
+namespace q4core {
 struct MoeExchangeLoad;
 // A decode graph stages the selected compact expert records after the router
 // runs. All serial layers of a request share one fixed-address transfer buffer.

@@ -9,10 +9,10 @@ struct DiskCompactRecord {
         if (gate) gate->numasData.clear();
         if (down) down->numasData.clear();
         if (device >= 0) {
-            const int previous = FastllmCudaGetDevice();
-            FastllmCudaSetDevice(device);
+            const int previous = Q4CudaGetDevice();
+            Q4CudaSetDevice(device);
             gate.reset(); down.reset();
-            FastllmCudaSetDevice(previous);
+            Q4CudaSetDevice(previous);
         }
     }
 };
@@ -20,7 +20,7 @@ using DiskCompactLease = std::shared_ptr<DiskCompactRecord>;
 
 static void SetDiskCompactNumaViews(Data &data) {
     const int nodes = GetNumasMoeShardCount();
-    AssertInFastLLM(data.dims[0] % nodes == 0, "Disk expert cannot split NUMA rows.\n");
+    Q4Check(data.dims[0] % nodes == 0, "Disk expert cannot split NUMA rows.\n");
     const size_t shardBytes = data.GetBytes() / nodes;
     for (int node = 0; node < nodes; ++node)
         data.numasData.push_back(data.cpuData + node * shardBytes);
@@ -43,9 +43,9 @@ static DiskCompactLease PackDiskCompact(std::unique_ptr<DiskCachedExpert> source
 }
 
 struct DiskCompactDeviceScope {
-    const int previous = FastllmCudaGetDevice();
-    explicit DiskCompactDeviceScope(int device) { FastllmCudaSetDevice(device); }
-    ~DiskCompactDeviceScope() { FastllmCudaSetDevice(previous); }
+    const int previous = Q4CudaGetDevice();
+    explicit DiskCompactDeviceScope(int device) { Q4CudaSetDevice(device); }
+    ~DiskCompactDeviceScope() { Q4CudaSetDevice(previous); }
 };
 static DiskCompactLease DownloadDiskCompact(const DiskCompactLease &deviceRecord) {
     DiskCompactDeviceScope device(deviceRecord->device);
@@ -54,7 +54,7 @@ static DiskCompactLease DownloadDiskCompact(const DiskCompactLease &deviceRecord
         const Data &src = part ? *deviceRecord->down : *deviceRecord->gate;
         auto dst = std::make_unique<Data>(src.dataType, src.dims);
         dst->blockK = 1; dst->blockM = 16; dst->Allocate(false);
-        FastllmCudaCopyFromDeviceToHost(dst->cpuData, src.cudaData, src.GetBytes());
+        Q4CudaCopyFromDeviceToHost(dst->cpuData, src.cudaData, src.GetBytes());
         SetDiskCompactNumaViews(*dst);
         (part ? record->down : record->gate) = std::move(dst);
     }
@@ -68,10 +68,10 @@ static DiskCompactLease UploadDiskCompact(const DiskCompactLease &host, int devi
         const Data &src = part ? *host->down : *host->gate;
         auto dst = std::make_unique<Data>(src.dataType, src.dims);
         dst->blockK = 1; dst->blockM = 16; dst->directMemory = true;
-        dst->cudaData = FastllmCudaDirectMalloc(src.GetBytes());
+        dst->cudaData = Q4CudaDirectMalloc(src.GetBytes());
         dst->expansionBytes = src.GetBytes(); dst->expansionSize = src.Count(0);
         dst->dataDevice = CUDA; dst->dataDeviceIds = {device};
-        FastllmCudaCopyFromHostToDevice(dst->cudaData, src.cpuData, src.GetBytes());
+        Q4CudaCopyFromHostToDevice(dst->cudaData, src.cpuData, src.GetBytes());
         (part ? record->down : record->gate) = std::move(dst);
     }
     return record;
@@ -92,20 +92,20 @@ struct DiskCompactGpuJob {
             ((float*)scores.cpuData)[i] = score[routes[i]];
         }
         input.ToDevice(CUDA, {device}, true); scores.ToDevice(CUDA, {device}, true);
-        start = FastllmCudaEventCreateTiming(); end = FastllmCudaEventCreateTiming();
+        start = Q4CudaEventCreateTiming(); end = Q4CudaEventCreateTiming();
     }
     ~DiskCompactGpuJob() {
         // A disk read can fail after resident kernels were queued. Drain them
         // before their input/output buffers return to the shared CUDA pool.
-        if (queued && !completed) FastllmCudaEventSynchronize(end);
-        FastllmCudaEventDestroy(start); FastllmCudaEventDestroy(end);
+        if (queued && !completed) Q4CudaEventSynchronize(end);
+        Q4CudaEventDestroy(start); Q4CudaEventDestroy(end);
     }
     void Run(const DiskCompactLease &weight, float limit) {
         record = weight;
-        FastllmCudaEventRecordCurrentThread(start);
-        AssertInFastLLM(FastllmCudaGlm5DiskExpert(input, scores, *record->gate, *record->down,
+        Q4CudaEventRecordCurrentThread(start);
+        Q4Check(Q4CudaGlm5DiskExpert(input, scores, *record->gate, *record->down,
             activation, output, limit), "Disk compact CUDA expert unsupported.\n");
-        FastllmCudaEventRecordCurrentThread(end);
+        Q4CudaEventRecordCurrentThread(end);
         queued = true;
     }
     void Gather(float *perRoute, int hidden) {
@@ -169,7 +169,7 @@ struct DiskCompactGroup {
             ramBudget, std::max<uint64_t>(stride, std::min<uint64_t>(256ULL << 20, ramBudget / 16))) : 0;
         int capacity = std::min<uint64_t>(experts * layers.size(), (ramBudget - stagingLimit) / stride);
         ram = std::make_unique<DiskCompactTier>(experts * layers.size(), capacity, layers.size(), stride);
-        std::fprintf(stderr, "[Fastllm] Disk compact frequency: %zu layers, %d experts/layer, %.3f MiB/expert; RAM %d slots + %.1f MiB staging.\n",
+        std::fprintf(stderr, "[fastq4] Disk compact frequency: %zu layers, %d experts/layer, %.3f MiB/expert; RAM %d slots + %.1f MiB staging.\n",
             layers.size(), experts, double(stride) / (1 << 20), capacity, double(stagingLimit) / (1 << 20));
     }
     bool CanHoldHost() const { return !ram->slots.empty() || stagingLimit >= stride; }
@@ -295,7 +295,7 @@ struct DiskCompactGroup {
         for (auto &gpu : gpus) {
             for (auto a : gpu.second->policy.EndStep()) {
                 auto host = FindHost(a.key);
-                AssertInFastLLM(bool(host) || !CanHoldHost(), "Disk GPU admission lost its host record.\n");
+                Q4Check(bool(host) || !CanHoldHost(), "Disk GPU admission lost its host record.\n");
                 const int old = gpu.second->owners[a.slot];
                 promotions.push_back({gpu.second.get(), gpu.first, old, a, std::move(host)});
                 if (old >= 0) {
@@ -324,7 +324,7 @@ struct DiskCompactGroup {
                 record = DownloadDiskCompact(demotions.at(a.key));
                 ++stats.cudaDemotions; stats.cudaDemotionBytes += record->Bytes();
             }
-            AssertInFastLLM(bool(record), "Disk RAM admission lost its available record.\n");
+            Q4Check(bool(record), "Disk RAM admission lost its available record.\n");
             InstallRam(a, std::move(record));
         }
         for (const auto &p : promotions) {
@@ -455,9 +455,9 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
     if (entry == DiskCompactRegistry().end()) return false;
     auto &g = *entry->second.first;
     int layer = entry->second.second, rows = input.dims[0], topk = index.dims[1], hidden = g.hidden;
-    AssertInFastLLM(ip.at("weights___batch") == int(g.layers[layer].size()), "Disk expert table changed.\n");
+    Q4Check(ip.at("weights___batch") == int(g.layers[layer].size()), "Disk expert table changed.\n");
     int device = -1;
-    device = FastllmCudaGetDevice();
+    device = Q4CudaGetDevice();
     auto *gpu = g.Gpu(device);
     const bool prefill = rows > 9;
     if (!prefill) g.Begin();
@@ -468,7 +468,7 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
     std::vector<int> histogram(g.experts, 0);
     std::vector<DiskCompactLease> residents(g.experts), host(g.experts);
     for (int r = 0; r < rows * topk; ++r) {
-        AssertInFastLLM(ids[r] >= 0 && ids[r] < g.experts, "Disk expert route out of range.\n");
+        Q4Check(ids[r] >= 0 && ids[r] < g.experts, "Disk expert route out of range.\n");
         routes[ids[r]].push_back(r); ++histogram[ids[r]];
     }
     for (int e = 0; e < g.experts; ++e) if (!routes[e].empty()) {
@@ -601,7 +601,7 @@ static bool RunDiskCompact(const DataDict &datas, const FloatDict &fp, const Int
         } else submit();
         for (auto &job : jobs) {
             job->Gather(perRoute.data(), hidden);
-            t.residentExpert.Observe(FastllmCudaEventElapsedTime(job->start, job->end) * 1000 / job->routes.size());
+            t.residentExpert.Observe(Q4CudaEventElapsedTime(job->start, job->end) * 1000 / job->routes.size());
         }
         ++t.calls;
     }

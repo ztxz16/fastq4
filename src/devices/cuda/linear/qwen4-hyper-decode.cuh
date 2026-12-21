@@ -5,7 +5,7 @@
 // loads and warp-shuffle reductions (zero shared memory, zero block barriers).
 template <int WARPS_PER_BLOCK, typename OutT = float, bool PDL = false>
 __global__ __launch_bounds__(WARPS_PER_BLOCK * 32)
-void FastllmQwen4HyperMixGeneralDecodeKernel(
+void Q4Qwen4HyperMixGeneralDecodeKernel(
         const float * __restrict__ normalized, const float * __restrict__ lowRank,
         const half * __restrict__ weight, OutT * __restrict__ output,
         int rank, int channels) {
@@ -108,7 +108,7 @@ void FastllmQwen4HyperMixGeneralDecodeKernel(
 // DRAM fetches overlap with the preceding combine_norm / grouped_rmsnorm kernel.
 template <bool PDL>
 __global__ __launch_bounds__(256)
-void FastllmGemvFp32Fp16HyperProjectCpAsyncKernel(
+void Q4GemvFp32Fp16HyperProjectCpAsyncKernel(
         float * A, const half * __restrict__ downWeight,
         const half * __restrict__ injectionWeight,
         float * __restrict__ activated, float * __restrict__ injection,
@@ -227,7 +227,7 @@ void FastllmGemvFp32Fp16HyperProjectCpAsyncKernel(
 // lowRank in shared memory with bank-conflict-free [row][lane_sub][lane] layout.
 template <int WARPS_PER_BLOCK, int STATIC_ROWS, typename OutT = float>
 __global__ __launch_bounds__(WARPS_PER_BLOCK * 32)
-void FastllmQwen4HyperMixMultiRowKernel(
+void Q4Qwen4HyperMixMultiRowKernel(
         const float * __restrict__ normalized, const float * __restrict__ lowRank,
         const half * __restrict__ weight, OutT * __restrict__ output,
         int n, int rank, int channels) {
@@ -356,7 +356,7 @@ void FastllmQwen4HyperMixMultiRowKernel(
 // and reuses unpacked weights across all rows (coherent ld.global.ca.v4.f32).
 template <bool PDL, int STATIC_ROWS>
 __global__ __launch_bounds__(256)
-void FastllmGemvFp32Fp16HyperProjectMultiRowCpAsyncKernel(
+void Q4GemvFp32Fp16HyperProjectMultiRowCpAsyncKernel(
         float * A, const half * __restrict__ downWeight,
         const half * __restrict__ injectionWeight,
         float * __restrict__ activated, float * __restrict__ injection,
@@ -487,7 +487,7 @@ void FastllmGemvFp32Fp16HyperProjectMultiRowCpAsyncKernel(
 }
 
 
-namespace fastllm_hc_tc {
+namespace q4_hc_tc {
 constexpr int ProjectionSplits = 16;
 __device__ __forceinline__ void mma_m16n8k16(
         float &d0, float &d1, float &d2, float &d3,
@@ -546,13 +546,13 @@ __device__ __forceinline__ void wait_group() {
 #endif
 }
 
-} // namespace fastllm_hc_tc
+} // namespace q4_hc_tc
 
 // SM80+ Tensor Core (m16n8k16) fused multi-row (2..8) HC up-projection + 4-group mix.
 // 8 warps = 4 groups x 2 K-halves; double-buffered cp.async weight staging; direct FP16/FP32 output.
 template <typename OutT = float, bool PDL = false>
 __global__ __launch_bounds__(256)
-void FastllmQwen4HyperMixTCKernel(
+void Q4Qwen4HyperMixTCKernel(
         const float * __restrict__ normalized, const float * __restrict__ lowRank,
         const half * __restrict__ upWeight, OutT * __restrict__ output,
         int n, int rank, int channels) {
@@ -592,11 +592,11 @@ void FastllmQwen4HyperMixTCKernel(
             const int r = idx >> 3, c8 = (idx & 7) * 8;
 
             if (chBase + r < channels && colBase + c8 < rank)
-                fastllm_hc_tc::stage_16(&smem.w[buf][g][kh][r][c8], upWeight + (size_t)(rowBase + r) * rank + colBase + c8);
+                q4_hc_tc::stage_16(&smem.w[buf][g][kh][r][c8], upWeight + (size_t)(rowBase + r) * rank + colBase + c8);
             else
                 *reinterpret_cast<uint4 *>(&smem.w[buf][g][kh][r][c8]) = make_uint4(0, 0, 0, 0);
         }
-        fastllm_hc_tc::commit_group();
+        q4_hc_tc::commit_group();
     };
 
     const int numTiles = (rank + K_STEP - 1) / K_STEP;
@@ -633,8 +633,8 @@ void FastllmQwen4HyperMixTCKernel(
         const int kBase = t * K_STEP, cur = t & 1;
         if (t + 1 < numTiles) stageW(cur ^ 1, kBase + K_STEP);
         loadB(kBase);
-        if (t + 1 < numTiles) fastllm_hc_tc::wait_group<1>();
-        else fastllm_hc_tc::wait_group<0>();
+        if (t + 1 < numTiles) q4_hc_tc::wait_group<1>();
+        else q4_hc_tc::wait_group<0>();
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
@@ -642,10 +642,10 @@ void FastllmQwen4HyperMixTCKernel(
             const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
             uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[cur][g][kh][ldRow][ko + ldCol]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
             const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sB[groupID][kh][ko + tidInGroup * 2]);
             const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sB[groupID][kh][ko + tidInGroup * 2 + 8]);
-            fastllm_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            q4_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
         if (t + 1 < numTiles) __syncthreads();
     }
@@ -685,10 +685,10 @@ void FastllmQwen4HyperMixTCKernel(
             const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
             uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[0][g][kh][ldRow][ko + ldCol]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
             const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sB[groupID][kh][ko + tidInGroup * 2]);
             const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sB[groupID][kh][ko + tidInGroup * 2 + 8]);
-            fastllm_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            q4_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
         if (t + 1 < numTiles) {
             __syncthreads();
@@ -747,7 +747,7 @@ void FastllmQwen4HyperMixTCKernel(
 // with deterministic split-K=16 last-block epilogue and optional SM90+ PDL.
 template <bool PDL>
 __global__ __launch_bounds__(128)
-void FastllmGemvFp32Fp16HyperProjectTCKernel(
+void Q4GemvFp32Fp16HyperProjectTCKernel(
         float * A, const half * __restrict__ downWeight, const half * __restrict__ injectionWeight,
         float * __restrict__ activated, float * __restrict__ injection,
         const float * __restrict__ downBias, const float * __restrict__ injectionBias,
@@ -755,7 +755,7 @@ void FastllmGemvFp32Fp16HyperProjectTCKernel(
         int n, int m, int downRows, int injectionRows, int groups) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int K_STEP = 128;
-    constexpr int SPLIT_K = fastllm_hc_tc::ProjectionSplits;
+    constexpr int SPLIT_K = q4_hc_tc::ProjectionSplits;
     constexpr int W_STRIDE = K_STEP + 8;
     constexpr int W_BUFS = 2;
 #if __CUDA_ARCH__ >= 800
@@ -789,11 +789,11 @@ void FastllmGemvFp32Fp16HyperProjectTCKernel(
             const int r = idx >> 4;
             const int c8 = (idx & 15) * 8;
             if (rowBase + r < maxRows && kBase + c8 < m)
-                fastllm_hc_tc::stage_16(&sW[buf][r][c8], wBase + (size_t)(rowBase + r) * m + kBase + c8);
+                q4_hc_tc::stage_16(&sW[buf][r][c8], wBase + (size_t)(rowBase + r) * m + kBase + c8);
             else
                 *reinterpret_cast<uint4 *>(&sW[buf][r][c8]) = make_uint4(0, 0, 0, 0);
         }
-        fastllm_hc_tc::commit_group();
+        q4_hc_tc::commit_group();
     };
 
     auto loadA = [&](int buf, int kBase) {
@@ -837,18 +837,18 @@ void FastllmGemvFp32Fp16HyperProjectTCKernel(
         const int kBase = (stepStart + t) * K_STEP, cur = t & 1;
         if (t + 1 < numSteps) stageW(cur ^ 1, kBase + K_STEP);
         loadA(0, kBase);
-        if (t + 1 < numSteps) fastllm_hc_tc::wait_group<1>();
-        else fastllm_hc_tc::wait_group<0>();
+        if (t + 1 < numSteps) q4_hc_tc::wait_group<1>();
+        else q4_hc_tc::wait_group<0>();
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
             const int ko = koBase + ks;
             uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[cur][ldRow][ko + ldCol]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
             const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sA[0][groupID][ko + tidInGroup * 2]);
             const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sA[0][groupID][ko + tidInGroup * 2 + 8]);
-            fastllm_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            q4_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
         if (t + 1 < numSteps) __syncthreads();
     }
@@ -887,10 +887,10 @@ void FastllmGemvFp32Fp16HyperProjectTCKernel(
             const int ko = koBase + ks;
             uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[cur][ldRow][ko + ldCol]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
             const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sA[cur][groupID][ko + tidInGroup * 2]);
             const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sA[cur][groupID][ko + tidInGroup * 2 + 8]);
-            fastllm_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            q4_hc_tc::mma_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
         }
         if (t + 1 < numSteps) {
 #pragma unroll
@@ -954,7 +954,7 @@ void FastllmGemvFp32Fp16HyperProjectTCKernel(
 // 16 rows/CTA with 2x weight reuse, grid.y = (n + 15) / 16.
 template <typename OutT = float, bool PDL = false>
 __global__ __launch_bounds__(256)
-void FastllmQwen4HyperMixTC16Kernel(
+void Q4Qwen4HyperMixTC16Kernel(
         const float * __restrict__ normalized, const float * __restrict__ lowRank,
         const half * __restrict__ upWeight, OutT * __restrict__ output,
         int n, int rank, int channels) {
@@ -991,11 +991,11 @@ void FastllmQwen4HyperMixTC16Kernel(
             const int idx = it * 32 + lane;
             const int r = idx >> 3, c8 = (idx & 7) * 8;
             if (chBase + r < channels && colBase + c8 < rank)
-                fastllm_hc_tc::stage_16(&sW[buf][g][kh][r][c8], upWeight + (size_t)(rowBase + r) * rank + colBase + c8);
+                q4_hc_tc::stage_16(&sW[buf][g][kh][r][c8], upWeight + (size_t)(rowBase + r) * rank + colBase + c8);
             else
                 *reinterpret_cast<uint4 *>(&sW[buf][g][kh][r][c8]) = make_uint4(0, 0, 0, 0);
         }
-        fastllm_hc_tc::commit_group();
+        q4_hc_tc::commit_group();
     };
 
     const int numTiles = (rank + K_STEP - 1) / K_STEP;
@@ -1036,8 +1036,8 @@ void FastllmQwen4HyperMixTC16Kernel(
             *reinterpret_cast<half2 *>(&sB[r][h][cLocal + 2]) = h1;
         }
         if constexpr (W_BUFS == 2) {
-            if (t + 1 < numTiles) fastllm_hc_tc::wait_group<1>();
-            else fastllm_hc_tc::wait_group<0>();
+            if (t + 1 < numTiles) q4_hc_tc::wait_group<1>();
+            else q4_hc_tc::wait_group<0>();
         }
         __syncthreads();
 #pragma unroll
@@ -1046,12 +1046,12 @@ void FastllmQwen4HyperMixTC16Kernel(
             const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
             uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[cur][g][kh][ldRow][ko + ldCol]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2 + 8]);
-                fastllm_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+                q4_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
             }
         }
         if (t + 1 < numTiles) __syncthreads();
@@ -1101,7 +1101,7 @@ void FastllmQwen4HyperMixTC16Kernel(
 // coalesced epilogue (16 consecutive channels per half-warp).
 template <int ROW_TILE, typename InT = float, typename OutT = float, bool PDL = false>
 __global__ __launch_bounds__(256)
-void FastllmQwen4HyperMixTCMultiKernel(
+void Q4Qwen4HyperMixTCMultiKernel(
         const float * __restrict__ normalized, const InT * __restrict__ lowRank,
         const half * __restrict__ upWeight, OutT * __restrict__ output,
         int n, int rank, int channels) {
@@ -1152,11 +1152,11 @@ void FastllmQwen4HyperMixTCMultiKernel(
             const int idx = it * 32 + lane;
             const int r = idx >> 3, c8 = (idx & 7) * 8;
             if (chBase + r < channels && colBase + c8 < rank)
-                fastllm_hc_tc::stage_16(&smem.w[buf][g][kh][r][c8], upWeight + (size_t)(rowBase + r) * rank + colBase + c8);
+                q4_hc_tc::stage_16(&smem.w[buf][g][kh][r][c8], upWeight + (size_t)(rowBase + r) * rank + colBase + c8);
             else
                 *reinterpret_cast<uint4 *>(&smem.w[buf][g][kh][r][c8]) = make_uint4(0, 0, 0, 0);
         }
-        fastllm_hc_tc::commit_group();
+        q4_hc_tc::commit_group();
     };
 
     auto loadB = [&](int kBase, int rowStart) {
@@ -1222,8 +1222,8 @@ void FastllmQwen4HyperMixTCMultiKernel(
         const int kBase = t * K_STEP, cur = t & 1;
         if (t + 1 < numTiles) stageW(cur ^ 1, kBase + K_STEP);
         loadB(kBase, 0);
-        if (t + 1 < numTiles) fastllm_hc_tc::wait_group<1>();
-        else fastllm_hc_tc::wait_group<0>();
+        if (t + 1 < numTiles) q4_hc_tc::wait_group<1>();
+        else q4_hc_tc::wait_group<0>();
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
@@ -1231,12 +1231,12 @@ void FastllmQwen4HyperMixTCMultiKernel(
             const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
             uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[cur][g][kh][ldRow][ko + ldCol]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
             for (int nt = 0; nt < B_NT; ++nt) {
                 const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2 + 8]);
-                fastllm_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+                q4_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
             }
         }
         if constexpr (B_PASSES == 2) {
@@ -1249,12 +1249,12 @@ void FastllmQwen4HyperMixTCMultiKernel(
                 const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
                 uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[cur][g][kh][ldRow][ko + ldCol]));
                 uint32_t a0, a1, a2, a3;
-                fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+                q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
                 for (int nt = 0; nt < B_NT; ++nt) {
                     const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2]);
                     const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2 + 8]);
-                    fastllm_hc_tc::mma_m16n8k16(d0[B_NT + nt], d1[B_NT + nt], d2[B_NT + nt], d3[B_NT + nt], a0, a1, a2, a3, b0, b1);
+                    q4_hc_tc::mma_m16n8k16(d0[B_NT + nt], d1[B_NT + nt], d2[B_NT + nt], d3[B_NT + nt], a0, a1, a2, a3, b0, b1);
                 }
             }
         }
@@ -1309,12 +1309,12 @@ void FastllmQwen4HyperMixTCMultiKernel(
                 const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
                 uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[0][g][kh][ldRow][ko + ldCol]));
                 uint32_t a0, a1, a2, a3;
-                fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+                q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
                 for (int nt = 0; nt < B_NT; ++nt) {
                     const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2]);
                     const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2 + 8]);
-                    fastllm_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+                    q4_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
                 }
             }
             if (t + 1 < numTiles) {
@@ -1348,12 +1348,12 @@ void FastllmQwen4HyperMixTCMultiKernel(
                 const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
                 uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[0][g][kh][ldRow][ko + ldCol]));
                 uint32_t a0, a1, a2, a3;
-                fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+                q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
                 for (int nt = 0; nt < B_NT; ++nt) {
                     const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2]);
                     const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2 + 8]);
-                    fastllm_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+                    q4_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
                 }
             }
             __syncthreads();
@@ -1365,12 +1365,12 @@ void FastllmQwen4HyperMixTCMultiKernel(
                 const int ldRow = lane & 15, ldCol = (lane >> 4) * 8;
                 uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.w[0][g][kh][ldRow][ko + ldCol]));
                 uint32_t a0, a1, a2, a3;
-                fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+                q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
                 for (int nt = 0; nt < B_NT; ++nt) {
                     const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2]);
                     const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sB[nt * 8 + groupID][kh][ko + tidInGroup * 2 + 8]);
-                    fastllm_hc_tc::mma_m16n8k16(d0[B_NT + nt], d1[B_NT + nt], d2[B_NT + nt], d3[B_NT + nt], a0, a1, a2, a3, b0, b1);
+                    q4_hc_tc::mma_m16n8k16(d0[B_NT + nt], d1[B_NT + nt], d2[B_NT + nt], d3[B_NT + nt], a0, a1, a2, a3, b0, b1);
                 }
             }
             if (t + 1 < numTiles) __syncthreads();
@@ -1428,7 +1428,7 @@ void FastllmQwen4HyperMixTCMultiKernel(
 // with deterministic split-K=16 last-block epilogue and optional SM90+ PDL.
 template <int ROW_TILE, bool PDL>
 __global__ __launch_bounds__(128)
-void FastllmGemvFp32Fp16HyperProjectTCMultiKernel(
+void Q4GemvFp32Fp16HyperProjectTCMultiKernel(
         float * A, const half * __restrict__ downWeight, const half * __restrict__ injectionWeight,
         float * __restrict__ activated, float * __restrict__ injection,
         const float * __restrict__ downBias, const float * __restrict__ injectionBias,
@@ -1440,7 +1440,7 @@ void FastllmGemvFp32Fp16HyperProjectTCMultiKernel(
     constexpr int ROW_SHIFT = (ROW_TILE == 32) ? 5 : 4;
     constexpr int TILE_ELEMS = 16 * ROW_TILE;
     constexpr int K_STEP = 128;
-    constexpr int SPLIT_K = fastllm_hc_tc::ProjectionSplits;
+    constexpr int SPLIT_K = q4_hc_tc::ProjectionSplits;
     constexpr int W_BUFS = 2;
 #if __CUDA_ARCH__ >= 800
     constexpr int W_STRIDE = K_STEP + 8;
@@ -1502,11 +1502,11 @@ void FastllmGemvFp32Fp16HyperProjectTCMultiKernel(
             const int sc8 = (c8idx ^ (r & 7)) * 8;
 #endif
             if (rowBase + r < maxRows && kBase + c8 < m)
-                fastllm_hc_tc::stage_16(&smem.tile.w[buf][r][sc8], wBase + (size_t)(rowBase + r) * m + kBase + c8);
+                q4_hc_tc::stage_16(&smem.tile.w[buf][r][sc8], wBase + (size_t)(rowBase + r) * m + kBase + c8);
             else
                 *reinterpret_cast<uint4 *>(&smem.tile.w[buf][r][sc8]) = make_uint4(0, 0, 0, 0);
         }
-        fastllm_hc_tc::commit_group();
+        q4_hc_tc::commit_group();
     };
 
     auto loadA = [&](int buf, int kBase) {
@@ -1559,20 +1559,20 @@ void FastllmGemvFp32Fp16HyperProjectTCMultiKernel(
         const int kBase = (stepStart + t) * K_STEP, cur = t & 1;
         if (t + 1 < numSteps) stageW(cur ^ 1, kBase + K_STEP);
         loadA(0, kBase);
-        if (t + 1 < numSteps) fastllm_hc_tc::wait_group<1>();
-        else fastllm_hc_tc::wait_group<0>();
+        if (t + 1 < numSteps) q4_hc_tc::wait_group<1>();
+        else q4_hc_tc::wait_group<0>();
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
             const int ko = koBase + ks;
             uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.tile.w[cur][ldRow][ko + ldCol]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&smem.tile.a[0][nt * 8 + groupID][ko + tidInGroup * 2]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&smem.tile.a[0][nt * 8 + groupID][ko + tidInGroup * 2 + 8]);
-                fastllm_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+                q4_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
             }
         }
         __syncthreads();
@@ -1670,14 +1670,14 @@ void FastllmGemvFp32Fp16HyperProjectTCMultiKernel(
             const int swColW = (((ko + ldCol) >> 3) ^ (ldRow & 7)) << 3;
             uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.tile.w[cur][ldRow][swColW]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
             const int swColA0 = ((((ko >> 1) + tidInGroup) ^ ((groupID & 7) << 2)) << 1);
             const int swColA1 = ((((ko >> 1) + 4 + tidInGroup) ^ ((groupID & 7) << 2)) << 1);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&smem.tile.a[cur][nt * 8 + groupID][swColA0]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&smem.tile.a[cur][nt * 8 + groupID][swColA1]);
-                fastllm_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+                q4_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
             }
         }
         if (t + 1 < numSteps) {
@@ -1765,7 +1765,7 @@ void FastllmGemvFp32Fp16HyperProjectTCMultiKernel(
 // (8 = 136 CTAs = 1 wave on 140-SM Blackwell, 16 = 272 CTAs) and SM90+ PDL overlap.
 template <int ROW_TILE, typename InT, typename OutActT, int SPLIT_K, int STAGES, bool PDL>
 __global__ __launch_bounds__(128)
-void FastllmGemvHyperProjectTCV2Kernel(
+void Q4GemvHyperProjectTCV2Kernel(
         const InT * __restrict__ A, const half * __restrict__ downWeight, const half * __restrict__ injectionWeight,
         OutActT * __restrict__ activated, float * __restrict__ injection,
         const float * __restrict__ downBias, const float * __restrict__ injectionBias,
@@ -1927,7 +1927,7 @@ void FastllmGemvHyperProjectTCV2Kernel(
             const int kOff = (warp * 2 + ks) * 16;
             const uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[cur][wRow][swz(wRow, kOff + wCol)]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 const int ar = nt * 8 + aRow;
@@ -1935,7 +1935,7 @@ void FastllmGemvHyperProjectTCV2Kernel(
                 uint32_t b0, b1;
                 asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n"
                              : "=r"(b0), "=r"(b1) : "r"(saddrB));
-                fastllm_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+                q4_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
             }
         }
     }
@@ -2007,7 +2007,7 @@ void FastllmGemvHyperProjectTCV2Kernel(
 // eliminating cross-warp kh reduction, bank conflicts, and FP32->FP16 overhead when InT=half.
 template <int ROW_TILE, typename InT, typename OutT, int STAGES, bool PDL>
 __global__ __launch_bounds__(128)
-void FastllmQwen4HyperMixTCV2Kernel(
+void Q4Qwen4HyperMixTCV2Kernel(
         const float * __restrict__ normalized, const InT * __restrict__ lowRank,
         const half * __restrict__ upWeight, OutT * __restrict__ output,
         int n, int rank, int channels) {
@@ -2155,7 +2155,7 @@ void FastllmQwen4HyperMixTCV2Kernel(
             const int kOff = ks * 16;
             const uint32_t saddrA = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.stage.sW[cur][g][wRow][swz(wRow, kOff + wCol)]));
             uint32_t a0, a1, a2, a3;
-            fastllm_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
+            q4_hc_tc::ldmatrix_x4(a0, a1, a2, a3, saddrA);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 const int ar = nt * 8 + aRow;
@@ -2163,7 +2163,7 @@ void FastllmQwen4HyperMixTCV2Kernel(
                 uint32_t b0, b1;
                 asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n"
                              : "=r"(b0), "=r"(b1) : "r"(saddrB));
-                fastllm_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
+                q4_hc_tc::mma_m16n8k16(d0[nt], d1[nt], d2[nt], d3[nt], a0, a1, a2, a3, b0, b1);
             }
         }
     }
@@ -2208,7 +2208,7 @@ void FastllmQwen4HyperMixTCV2Kernel(
 
 
 
-namespace fastllm_hc_v8 {
+namespace q4_hc_v8 {
 template <bool PDL>
 __device__ __forceinline__ float4 ld_f4_in(const float *p) {
     float4 v;
@@ -2223,7 +2223,7 @@ __device__ __forceinline__ float4 ld_f4_in(const float *p) {
 }
 
 __device__ __forceinline__ float dot_h16_f4(
-        const FastllmU32x8 &w, const float4 &a0, const float4 &a1,
+        const Q4U32x8 &w, const float4 &a0, const float4 &a1,
         const float4 &a2, const float4 &a3, float acc) {
     const half2 *h = reinterpret_cast<const half2 *>(w.v);
     float2 b;
@@ -2237,14 +2237,14 @@ __device__ __forceinline__ float dot_h16_f4(
     b = __half22float2(h[7]); acc = fmaf(a3.z, b.x, acc); acc = fmaf(a3.w, b.y, acc);
     return acc;
 }
-} // namespace fastllm_hc_v8
+} // namespace q4_hc_v8
 
 // SM120 Direct-TC v8.b32 pipelined HC down+injection projection for n in [2..8], FP16 input.
 // Uses WARPS=8, SPLIT_K=6 (102 CTAs = 1 full wave on 110-SM GPUs) with 2-step weight prefetch
 // before PDL sync and early PDL trigger before split-K reduction.
 template <typename OutActT, int WARPS, int SPLIT_K, bool PDL>
 __global__ __launch_bounds__(WARPS * 32)
-void FastllmGemvHyperProjectDirectTcV8Sm120Kernel(
+void Q4GemvHyperProjectDirectTcV8Sm120Kernel(
         const half * __restrict__ A, const half * __restrict__ downWeight,
         const half * __restrict__ injectionWeight,
         OutActT * __restrict__ activated, float * __restrict__ injection,
@@ -2274,14 +2274,14 @@ void FastllmGemvHyperProjectDirectTcV8Sm120Kernel(
 
     const int s0 = stepStart + warp;
     const int s1 = s0 + WARPS;
-    FastllmU32x8 w0c{}, w1c{}, w0n{}, w1n{};
+    Q4U32x8 w0c{}, w1c{}, w0n{}, w1n{};
     if (s0 < stepEnd) {
-        w0c = FastllmFp16LdV8EvictBoth(wPtr0 + (s0 << 6) + t * 16);
-        w1c = FastllmFp16LdV8EvictBoth(wPtr1 + (s0 << 6) + t * 16);
+        w0c = Q4Fp16LdV8EvictBoth(wPtr0 + (s0 << 6) + t * 16);
+        w1c = Q4Fp16LdV8EvictBoth(wPtr1 + (s0 << 6) + t * 16);
     }
     if (s1 < stepEnd) {
-        w0n = FastllmFp16LdV8EvictBoth(wPtr0 + (s1 << 6) + t * 16);
-        w1n = FastllmFp16LdV8EvictBoth(wPtr1 + (s1 << 6) + t * 16);
+        w0n = Q4Fp16LdV8EvictBoth(wPtr0 + (s1 << 6) + t * 16);
+        w1n = Q4Fp16LdV8EvictBoth(wPtr1 + (s1 << 6) + t * 16);
     }
 #if CUDART_VERSION >= 12000
     if constexpr (PDL) {
@@ -2292,12 +2292,12 @@ void FastllmGemvHyperProjectDirectTcV8Sm120Kernel(
 
     float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
     for (int step = s0; step < stepEnd; step += WARPS) {
-        const FastllmU32x8 x0 = FastllmFp16LdV8CacheA(aPtr + (step << 6) + t * 16);
+        const Q4U32x8 x0 = Q4Fp16LdV8CacheA(aPtr + (step << 6) + t * 16);
         const int sn = step + 2 * WARPS;
-        FastllmU32x8 w0f{}, w1f{};
+        Q4U32x8 w0f{}, w1f{};
         if (sn < stepEnd) {
-            w0f = FastllmFp16LdV8EvictBoth(wPtr0 + (sn << 6) + t * 16);
-            w1f = FastllmFp16LdV8EvictBoth(wPtr1 + (sn << 6) + t * 16);
+            w0f = Q4Fp16LdV8EvictBoth(wPtr0 + (sn << 6) + t * 16);
+            w1f = Q4Fp16LdV8EvictBoth(wPtr1 + (sn << 6) + t * 16);
         }
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
@@ -2378,7 +2378,7 @@ void FastllmGemvHyperProjectDirectTcV8Sm120Kernel(
 // ZERO shared memory, ZERO __syncthreads()), prefetches all 8 weight v8 loads before PDL sync.
 template <typename OutT, bool PDL>
 __global__ __launch_bounds__(32)
-void FastllmQwen4HyperMixDirectTcV8Sm120Kernel(
+void Q4Qwen4HyperMixDirectTcV8Sm120Kernel(
         const float * __restrict__ normalized, const half * __restrict__ lowRank,
         const half * __restrict__ upWeight, OutT * __restrict__ output,
         int n, int channels) {
@@ -2392,14 +2392,14 @@ void FastllmQwen4HyperMixDirectTcV8Sm120Kernel(
     const half *wPtr1 = upWeight + (size_t)((grp0 + 2) * channels + ch) * 256;
     const half *aPtr = lowRank + (size_t)(g < n ? g : 0) * 256;
 
-    const FastllmU32x8 w0_0 = FastllmFp16LdV8EvictBoth(wPtr0 + t * 16);
-    const FastllmU32x8 w1_0 = FastllmFp16LdV8EvictBoth(wPtr1 + t * 16);
-    const FastllmU32x8 w0_1 = FastllmFp16LdV8EvictBoth(wPtr0 + 64 + t * 16);
-    const FastllmU32x8 w1_1 = FastllmFp16LdV8EvictBoth(wPtr1 + 64 + t * 16);
-    const FastllmU32x8 w0_2 = FastllmFp16LdV8EvictBoth(wPtr0 + 128 + t * 16);
-    const FastllmU32x8 w1_2 = FastllmFp16LdV8EvictBoth(wPtr1 + 128 + t * 16);
-    const FastllmU32x8 w0_3 = FastllmFp16LdV8EvictBoth(wPtr0 + 192 + t * 16);
-    const FastllmU32x8 w1_3 = FastllmFp16LdV8EvictBoth(wPtr1 + 192 + t * 16);
+    const Q4U32x8 w0_0 = Q4Fp16LdV8EvictBoth(wPtr0 + t * 16);
+    const Q4U32x8 w1_0 = Q4Fp16LdV8EvictBoth(wPtr1 + t * 16);
+    const Q4U32x8 w0_1 = Q4Fp16LdV8EvictBoth(wPtr0 + 64 + t * 16);
+    const Q4U32x8 w1_1 = Q4Fp16LdV8EvictBoth(wPtr1 + 64 + t * 16);
+    const Q4U32x8 w0_2 = Q4Fp16LdV8EvictBoth(wPtr0 + 128 + t * 16);
+    const Q4U32x8 w1_2 = Q4Fp16LdV8EvictBoth(wPtr1 + 128 + t * 16);
+    const Q4U32x8 w0_3 = Q4Fp16LdV8EvictBoth(wPtr0 + 192 + t * 16);
+    const Q4U32x8 w1_3 = Q4Fp16LdV8EvictBoth(wPtr1 + 192 + t * 16);
 #if CUDART_VERSION >= 12000
     if constexpr (PDL) {
         cudaGridDependencySynchronize();
@@ -2408,12 +2408,12 @@ void FastllmQwen4HyperMixDirectTcV8Sm120Kernel(
 #endif
 
     float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-    const FastllmU32x8 x0 = FastllmFp16LdV8CacheA(aPtr + t * 16);
-    const FastllmU32x8 x1 = FastllmFp16LdV8CacheA(aPtr + 64 + t * 16);
-    const FastllmU32x8 x2 = FastllmFp16LdV8CacheA(aPtr + 128 + t * 16);
-    const FastllmU32x8 x3 = FastllmFp16LdV8CacheA(aPtr + 192 + t * 16);
-    auto mma4 = [&](const FastllmU32x8 &wa, const FastllmU32x8 &wb,
-                    const FastllmU32x8 &xa) {
+    const Q4U32x8 x0 = Q4Fp16LdV8CacheA(aPtr + t * 16);
+    const Q4U32x8 x1 = Q4Fp16LdV8CacheA(aPtr + 64 + t * 16);
+    const Q4U32x8 x2 = Q4Fp16LdV8CacheA(aPtr + 128 + t * 16);
+    const Q4U32x8 x3 = Q4Fp16LdV8CacheA(aPtr + 192 + t * 16);
+    auto mma4 = [&](const Q4U32x8 &wa, const Q4U32x8 &wb,
+                    const Q4U32x8 &xa) {
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
             asm volatile(
@@ -2467,7 +2467,7 @@ void FastllmQwen4HyperMixDirectTcV8Sm120Kernel(
 // register prefetch before PDL sync (zero smem weight staging) and early PDL trigger.
 template <bool PDL>
 __global__ __launch_bounds__(256)
-void FastllmGemvFp32Fp16HyperProjectV8Sm120Kernel(
+void Q4GemvFp32Fp16HyperProjectV8Sm120Kernel(
         const float * __restrict__ A, const half * __restrict__ downWeight,
         const half * __restrict__ injectionWeight,
         float * __restrict__ activated, float * __restrict__ injection,
@@ -2487,24 +2487,24 @@ void FastllmGemvFp32Fp16HyperProjectV8Sm120Kernel(
     const int tid = threadIdx.x;
     const int k0 = tid * 16;
     const int k1 = 4096 + k0;
-    const FastllmU32x8 w0 = FastllmFp16LdV8EvictBoth(W + k0);
-    const FastllmU32x8 w1 = FastllmFp16LdV8EvictBoth(W + k1);
+    const Q4U32x8 w0 = Q4Fp16LdV8EvictBoth(W + k0);
+    const Q4U32x8 w1 = Q4Fp16LdV8EvictBoth(W + k1);
 #if CUDART_VERSION >= 12000
     if constexpr (PDL) {
         cudaGridDependencySynchronize();
         asm volatile("" ::: "memory");
     }
 #endif
-    float sum = fastllm_hc_v8::dot_h16_f4(w0,
-        fastllm_hc_v8::ld_f4_in<PDL>(A + k0),
-        fastllm_hc_v8::ld_f4_in<PDL>(A + k0 + 4),
-        fastllm_hc_v8::ld_f4_in<PDL>(A + k0 + 8),
-        fastllm_hc_v8::ld_f4_in<PDL>(A + k0 + 12), 0.f);
-    sum = fastllm_hc_v8::dot_h16_f4(w1,
-        fastllm_hc_v8::ld_f4_in<PDL>(A + k1),
-        fastllm_hc_v8::ld_f4_in<PDL>(A + k1 + 4),
-        fastllm_hc_v8::ld_f4_in<PDL>(A + k1 + 8),
-        fastllm_hc_v8::ld_f4_in<PDL>(A + k1 + 12), sum);
+    float sum = q4_hc_v8::dot_h16_f4(w0,
+        q4_hc_v8::ld_f4_in<PDL>(A + k0),
+        q4_hc_v8::ld_f4_in<PDL>(A + k0 + 4),
+        q4_hc_v8::ld_f4_in<PDL>(A + k0 + 8),
+        q4_hc_v8::ld_f4_in<PDL>(A + k0 + 12), 0.f);
+    sum = q4_hc_v8::dot_h16_f4(w1,
+        q4_hc_v8::ld_f4_in<PDL>(A + k1),
+        q4_hc_v8::ld_f4_in<PDL>(A + k1 + 4),
+        q4_hc_v8::ld_f4_in<PDL>(A + k1 + 8),
+        q4_hc_v8::ld_f4_in<PDL>(A + k1 + 12), sum);
 #if CUDART_VERSION >= 12000
     if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -2530,7 +2530,7 @@ void FastllmGemvFp32Fp16HyperProjectV8Sm120Kernel(
 // 16 threads/ch read the entire 256-half weight row in 1 v8.b32 load before PDL sync.
 template <typename OutT, bool PDL>
 __global__ __launch_bounds__(64)
-void FastllmQwen4HyperMixV8DecodeSm120Kernel(
+void Q4Qwen4HyperMixV8DecodeSm120Kernel(
         const float * __restrict__ normalized, const float * __restrict__ lowRank,
         const half * __restrict__ upWeight, OutT * __restrict__ output,
         int channels) {
@@ -2545,24 +2545,24 @@ void FastllmQwen4HyperMixV8DecodeSm120Kernel(
         return;
     }
     const int k = sl * 16;
-    const FastllmU32x8 w0 = FastllmFp16LdV8EvictBoth(upWeight + (size_t)ch * 256 + k);
-    const FastllmU32x8 w1 = FastllmFp16LdV8EvictBoth(upWeight + (size_t)(channels + ch) * 256 + k);
-    const FastllmU32x8 w2 = FastllmFp16LdV8EvictBoth(upWeight + (size_t)(2 * channels + ch) * 256 + k);
-    const FastllmU32x8 w3 = FastllmFp16LdV8EvictBoth(upWeight + (size_t)(3 * channels + ch) * 256 + k);
+    const Q4U32x8 w0 = Q4Fp16LdV8EvictBoth(upWeight + (size_t)ch * 256 + k);
+    const Q4U32x8 w1 = Q4Fp16LdV8EvictBoth(upWeight + (size_t)(channels + ch) * 256 + k);
+    const Q4U32x8 w2 = Q4Fp16LdV8EvictBoth(upWeight + (size_t)(2 * channels + ch) * 256 + k);
+    const Q4U32x8 w3 = Q4Fp16LdV8EvictBoth(upWeight + (size_t)(3 * channels + ch) * 256 + k);
 #if CUDART_VERSION >= 12000
     if constexpr (PDL) {
         cudaGridDependencySynchronize();
         asm volatile("" ::: "memory");
     }
 #endif
-    const float4 a0 = fastllm_hc_v8::ld_f4_in<PDL>(lowRank + k);
-    const float4 a1 = fastllm_hc_v8::ld_f4_in<PDL>(lowRank + k + 4);
-    const float4 a2 = fastllm_hc_v8::ld_f4_in<PDL>(lowRank + k + 8);
-    const float4 a3 = fastllm_hc_v8::ld_f4_in<PDL>(lowRank + k + 12);
-    float s0 = fastllm_hc_v8::dot_h16_f4(w0, a0, a1, a2, a3, 0.f);
-    float s1 = fastllm_hc_v8::dot_h16_f4(w1, a0, a1, a2, a3, 0.f);
-    float s2 = fastllm_hc_v8::dot_h16_f4(w2, a0, a1, a2, a3, 0.f);
-    float s3 = fastllm_hc_v8::dot_h16_f4(w3, a0, a1, a2, a3, 0.f);
+    const float4 a0 = q4_hc_v8::ld_f4_in<PDL>(lowRank + k);
+    const float4 a1 = q4_hc_v8::ld_f4_in<PDL>(lowRank + k + 4);
+    const float4 a2 = q4_hc_v8::ld_f4_in<PDL>(lowRank + k + 8);
+    const float4 a3 = q4_hc_v8::ld_f4_in<PDL>(lowRank + k + 12);
+    float s0 = q4_hc_v8::dot_h16_f4(w0, a0, a1, a2, a3, 0.f);
+    float s1 = q4_hc_v8::dot_h16_f4(w1, a0, a1, a2, a3, 0.f);
+    float s2 = q4_hc_v8::dot_h16_f4(w2, a0, a1, a2, a3, 0.f);
+    float s3 = q4_hc_v8::dot_h16_f4(w3, a0, a1, a2, a3, 0.f);
 #if CUDART_VERSION >= 12000
     if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -2594,13 +2594,13 @@ void FastllmQwen4HyperMixV8DecodeSm120Kernel(
 
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
 static bool Qwen4HyperProjectSupportsPdl() {
-    if (FastllmCudaRuntimeArch() < 90) return false;
+    if (Q4CudaRuntimeArch() < 90) return false;
     static thread_local int previous = -1;
     static thread_local bool supported = false;
-    const int device = FastllmCudaGetDevice();
+    const int device = Q4CudaGetDevice();
     if (device != previous) {
         cudaFuncAttributes attr{};
-        const auto rc = cudaFuncGetAttributes(&attr, FastllmGemvFp32Fp16HyperProjectCpAsyncKernel<true>);
+        const auto rc = cudaFuncGetAttributes(&attr, Q4GemvFp32Fp16HyperProjectCpAsyncKernel<true>);
         supported = rc == cudaSuccess && attr.binaryVersion >= 90 && attr.ptxVersion >= 90;
         if (rc != cudaSuccess) cudaGetLastError();
         previous = device;
@@ -2616,7 +2616,7 @@ static bool Qwen4HyperProjectSupportsPdl() {
 // K=32 step. Each K partition writes one plane for ordered FP32 reduction.
 template <int NT, int N_WARPS, int SUBS_W, int K_WARPS, int SPLIT_K>
 __global__ __launch_bounds__(N_WARPS * K_WARPS * 32)
-void FastllmGemvFp32Fp16HyperProjectSm75NoSmemKernel(
+void Q4GemvFp32Fp16HyperProjectSm75NoSmemKernel(
         const float * __restrict__ A,
         const half * __restrict__ downW,
         const half * __restrict__ injW,
@@ -2722,10 +2722,10 @@ void FastllmGemvFp32Fp16HyperProjectSm75NoSmemKernel(
             for (int s = 0; s < SUBS_W; ++s) {
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].x, a1[s].x, b0[nt]);
-                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].y, a1[s].y, b1[nt]);
-                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].z, a1[s].z, b2[nt]);
-                    fastllm_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].w, a1[s].w, b3[nt]);
+                    q4_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].x, a1[s].x, b0[nt]);
+                    q4_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].y, a1[s].y, b1[nt]);
+                    q4_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].z, a1[s].z, b2[nt]);
+                    q4_sm75::Mma(d0[s][nt], d1[s][nt], d2[s][nt], d3[s][nt], a0[s].w, a1[s].w, b3[nt]);
                 }
             }
 
@@ -2778,7 +2778,7 @@ __global__ void Sm75HyperProjectFinish(const float *partials, float *activated, 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * total) return;
     const int row = i / total, col = i % total;
-    float sum = fastllm_sm75::SumSplits<Splits>(partials, rows * total, i);
+    float sum = q4_sm75::SumSplits<Splits>(partials, rows * total, i);
     const bool inject = col >= downRows;
     const int j = inject ? col - downRows : col;
     const float *bias = inject ? injBias : downBias;
@@ -2791,7 +2791,7 @@ __global__ void Sm75HyperProjectFinish(const float *partials, float *activated, 
 // Load W and X directly into registers for the 17 to 32 row SM75 mix.
 template <int NT, int K_WARPS, typename OutT>
 __global__ __launch_bounds__(4 * K_WARPS * 32)
-void FastllmQwen4HyperMixSm75NoSmemKernel(
+void Q4Qwen4HyperMixSm75NoSmemKernel(
         const float * __restrict__ normalized,
         const float * __restrict__ lowRank,
         const half * __restrict__ upWeight,
@@ -2841,10 +2841,10 @@ void FastllmQwen4HyperMixSm75NoSmemKernel(
             uint32_t b1 = *reinterpret_cast<uint32_t *>(&h1);
             uint32_t b2 = *reinterpret_cast<uint32_t *>(&h2);
             uint32_t b3 = *reinterpret_cast<uint32_t *>(&h3);
-            fastllm_sm75::Mma(d0[nt], d1[nt], d2[nt], d3[nt], a0.x, a1.x, b0);
-            fastllm_sm75::Mma(d0[nt], d1[nt], d2[nt], d3[nt], a0.y, a1.y, b1);
-            fastllm_sm75::Mma(d0[nt], d1[nt], d2[nt], d3[nt], a0.z, a1.z, b2);
-            fastllm_sm75::Mma(d0[nt], d1[nt], d2[nt], d3[nt], a0.w, a1.w, b3);
+            q4_sm75::Mma(d0[nt], d1[nt], d2[nt], d3[nt], a0.x, a1.x, b0);
+            q4_sm75::Mma(d0[nt], d1[nt], d2[nt], d3[nt], a0.y, a1.y, b1);
+            q4_sm75::Mma(d0[nt], d1[nt], d2[nt], d3[nt], a0.z, a1.z, b2);
+            q4_sm75::Mma(d0[nt], d1[nt], d2[nt], d3[nt], a0.w, a1.w, b3);
         }
     }
 

@@ -1,4 +1,5 @@
 // Basalt v2 wire layout: Basalt include/basalt/core/model_format.hpp and tools/model_file.py.
+#include "core/environment.h"
 #include "basalt.h"
 
 #include <algorithm>
@@ -12,7 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace fastllm {
+namespace q4core {
 namespace {
     struct Section { uint64_t offset, bytes; };
 
@@ -144,7 +145,7 @@ namespace {
         const int valueHeads = params["qwen4exp.ssm.time_step_rank"].int_value();
         const int keyDim = params["qwen4exp.ssm.state_size"].int_value();
         const int inner = params["qwen4exp.ssm.inner_size"].int_value();
-        const char *hc = std::getenv("FASTLLM_BASALT_HC_I8_PREFILL");
+        const char *hc = ::q4core::Environment("FASTQ4_BASALT_HC_I8_PREFILL");
         const bool includeHc = !hc || std::strcmp(hc, "1") == 0;
         for (const auto &[name, entry] : index["tensors"].object_items()) {
             if (!includeHc && (name.find(".hc_") != std::string::npos || name.compare(0, 10, "output_hc_") == 0)) continue;
@@ -304,8 +305,8 @@ BasaltModel ReadBasaltModel(const std::string &path, bool readWeights) {
     require(!model.params["qwen4exp.ple.layers"].array_items().empty(), "missing Qwen4 PLE layer configuration");
     if (readWeights) {
         readDense(model, file, meta["tensors"], path);
-#if defined(FASTLLM_ENABLE_BASALT_I8_SM120)
-        const char *denseI8 = std::getenv("FASTLLM_BASALT_DENSE_I8_PREFILL");
+#if defined(FASTQ4_ENABLE_BASALT_I8_SM120)
+        const char *denseI8 = ::q4core::Environment("FASTQ4_BASALT_DENSE_I8_PREFILL");
         if (!denseI8 || std::strcmp(denseI8, "1") == 0) readDenseI8(model, file, meta, path);
 #endif
         selectHcWeights(model, file);

@@ -1,4 +1,4 @@
-// Adapted from Basalt v0.7.0 src/prefill/i8_gemm.cu. The FP16 epilogue is used by FastLLM.
+// Adapted from Basalt v0.7.0 src/prefill/i8_gemm.cu. The FP16 epilogue is used by fastq4.
 // See LICENSE and THIRD_PARTY_LICENSES in this directory.
 // Adapted from NInfer (Apache-2.0), src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh and
 // fp8_schedule.cuh (the row-scaled A8 TMA schedule): one producer warp streams 128-byte-swizzled TMA tiles of the
@@ -20,7 +20,7 @@
 
 #include <stdexcept>
 
-namespace fastllm::basalt_i8 {
+namespace q4core::basalt_i8 {
 namespace {
 
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
@@ -645,4 +645,4 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     ck("gemv");
 }
 
-}  // namespace fastllm::basalt_i8
+}  // namespace q4core::basalt_i8

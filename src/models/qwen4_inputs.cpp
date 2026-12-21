@@ -1,9 +1,9 @@
 #include "qwen4_exp.h"
-namespace fastllm {
+namespace q4core {
     void Qwen4ExpModel::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          q4core::Data &inputIds, q4core::Data &attentionMask,
+                                          q4core::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

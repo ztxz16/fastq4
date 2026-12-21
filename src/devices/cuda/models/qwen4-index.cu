@@ -1,3 +1,4 @@
+#include "devices/cuda/qwen4_ops.cuh"
 #include "qwen4-rank.cuh"
 namespace {
     template <typename T>
@@ -2072,7 +2073,7 @@ namespace {
             }
             __syncthreads();
 
-            // Match FastllmRMSNormKernelInner1<64>(float, channels=128):
+            // Match Q4RMSNormKernelInner1<64>(float, channels=128):
             // lanes 0..31 each reduce one float4, the second warp contributes 0,
             // and warp 0 performs the same two-warp final reduction.
             float sum2 = 0.0f;
@@ -2120,7 +2121,7 @@ namespace {
             if (commitBlock >= 0 && commitBlock < compressedCapacity) {
                 const int block = pages.Row(commitBlock);
                 if (tid < kRotaryPart / 2) {
-                    const float angle = FastllmPreciseRopeAngle(
+                    const float angle = Q4PreciseRopeAngle(
                         (float)ropeIndex[axes == 3 && tid % 3 == 1 && tid < 3 * sectionH ? 1 :
                                             axes == 3 && tid % 3 == 2 && tid < 3 * sectionW ? 2 : 0],
                         tid, kRotaryPart, ropeTheta);
@@ -2266,12 +2267,12 @@ static bool Qwen4SelectBlocksRaw(const float *scores, int32_t *selectedBlocks,
     return true;
 }
 
-static bool FastllmCudaQwen4QSASelectLaunch(
-        const fastllm::Data &query,
-        const fastllm::Data &compressedKeys,
+static bool Q4CudaQwen4QSASelectLaunch(
+        const q4core::Data &query,
+        const q4core::Data &compressedKeys,
         const int32_t *decodeMeta,
         float *scores, int32_t *selectedBlocks,
-        fastllm::Data *indices,
+        q4core::Data *indices,
         int rows, int scoreCapacity, int selectedK, int outputWidth,
         int heads, int headDim,
         int compressRatio, int queryStart, int keyLength, int firstRow = 0,
@@ -2328,7 +2329,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
             if constexpr (std::is_same_v<T, half>) {
                 const int skipRowBlocks = (indices != nullptr && queryStart >= 0) ? selectedK : 0;
                 if (splitKHi != nullptr && splitKLo != nullptr &&
-                    FastllmCudaRuntimeArch() >= 80 &&
+                    Q4CudaRuntimeArch() >= 80 &&
                     Qwen4HasKernelImage<Qwen4QSAScorePrefillSplitCpAsyncKernel, 80>() &&
                     (uintptr_t(typedQuery) & 15u) == 0u &&
                     (uintptr_t(splitKHi) & 15u) == 0u && (uintptr_t(splitKLo) & 15u) == 0u) {
@@ -2369,7 +2370,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
                     // Match the last tile without enlarging the workspace,
                     // changing the key split or reordering the accumulations.
                     using Tile64 = std::integral_constant<int, 64>;
-                    if (FastllmCudaRuntimeArch() == 75 && activeBlocks >= 1024) {
+                    if (Q4CudaRuntimeArch() == 75 && activeBlocks >= 1024) {
                         if (rows > 32 && rows <= 48)
                             run(std::integral_constant<int, 48>{}, Tile64{});
                         else
@@ -2388,7 +2389,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
         }
         if (tiledPrefill) {
             if constexpr (std::is_same_v<T, half> || std::is_same_v<T, float>) {
-                const int arch = FastllmCudaRuntimeArch();
+                const int arch = Q4CudaRuntimeArch();
                 if (arch >= 80 &&
                     (uintptr_t(typedQuery) & 15u) == 0u &&
                     (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
@@ -2405,7 +2406,7 @@ static bool FastllmCudaQwen4QSASelectLaunch(
                 }
             }
             if constexpr (std::is_same_v<T, half>) {
-                const int arch = FastllmCudaRuntimeArch();
+                const int arch = Q4CudaRuntimeArch();
                 const bool packed = arch == 75 && (uintptr_t(typedQuery) & 7u) == 0u;
                 const bool wmma = arch == 70 && (uintptr_t(typedQuery) & 15u) == 0u;
                 if ((packed || wmma) && (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
@@ -2445,9 +2446,9 @@ static bool FastllmCudaQwen4QSASelectLaunch(
             queryStart, compressRatio, decodeMeta);
         return true;
     };
-    const bool scored = query.dataType == fastllm::DataType::FLOAT32
+    const bool scored = query.dataType == q4core::DataType::FLOAT32
         ? launchScore((const float*)query.cudaData)
-        : query.dataType == fastllm::DataType::FLOAT16
+        : query.dataType == q4core::DataType::FLOAT16
             ? launchScore((const half*)query.cudaData)
             : launchScore((const __nv_bfloat16*)query.cudaData);
     if (!scored) return false;
@@ -2497,9 +2498,9 @@ static bool FastllmCudaQwen4QSASelectLaunch(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4SelectBlocks(const fastllm::Data &scores,
-        int selectedK, int queryStart, int compressRatio, fastllm::Data &selected) {
-    using namespace fastllm;
+bool Q4CudaQwen4SelectBlocks(const q4core::Data &scores,
+        int selectedK, int queryStart, int compressRatio, q4core::Data &selected) {
+    using namespace q4core;
     if (scores.dataDevice != DataDevice::CUDA || scores.dataType != FLOAT32 ||
         !scores.cudaData || scores.dims.size() != 3 || scores.dims[0] != 1 ||
         scores.dims[1] != 1 || scores.dims[2] <= 0 || selectedK <= 0 ||
@@ -2515,10 +2516,10 @@ bool FastllmCudaQwen4SelectBlocks(const fastllm::Data &scores,
         queryStart, compressRatio, nullptr);
 }
 
-bool FastllmCudaQwen4ExpandSelectedBlocks(const fastllm::Data &selected,
-        int keyLength, int queryStart, int compressRatio, fastllm::Data &indices,
-        const fastllm::Data *pageTable, int pageLen) {
-    using namespace fastllm;
+bool Q4CudaQwen4ExpandSelectedBlocks(const q4core::Data &selected,
+        int keyLength, int queryStart, int compressRatio, q4core::Data &indices,
+        const q4core::Data *pageTable, int pageLen) {
+    using namespace q4core;
     if (selected.dataDevice != DataDevice::CUDA || selected.dataType != INT32 ||
         !selected.cudaData || selected.dims.size() != 2 || selected.dims[0] <= 0 ||
         selected.dims[1] <= 0 || compressRatio <= 0 || queryStart < 0 ||
@@ -2542,9 +2543,9 @@ bool FastllmCudaQwen4ExpandSelectedBlocks(const fastllm::Data &selected,
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaHybridDsaSelect(const fastllm::Data &scores, const fastllm::Data &position,
-        const fastllm::Data &pageTable, int pageLen, fastllm::Data &indices) {
-    using namespace fastllm;
+bool Q4CudaHybridDsaSelect(const q4core::Data &scores, const q4core::Data &position,
+        const q4core::Data &pageTable, int pageLen, q4core::Data &indices) {
+    using namespace q4core;
     if (scores.dataDevice != DataDevice::CUDA || scores.dataType != FLOAT32 || !scores.cudaData ||
         scores.dims.size() != 3 || scores.dims[0] != 1 || scores.dims[1] != 1 || scores.dims[2] < 512 ||
         position.dataDevice != DataDevice::CUDA || position.dataType != INT32 || !position.cudaData ||
@@ -2574,28 +2575,28 @@ bool FastllmCudaHybridDsaSelect(const fastllm::Data &scores, const fastllm::Data
 // is free until sparse attention. Reuse it instead of leaving a series
 // of growing score allocations in the CUDA pool as the prompt advances.
 struct Qwen4PrefillScores {
-    std::unique_ptr<void, decltype(&FastllmCudaFree)> owned{nullptr, FastllmCudaFree};
+    std::unique_ptr<void, decltype(&Q4CudaFree)> owned{nullptr, Q4CudaFree};
     float *data = nullptr;
-    Qwen4PrefillScores(const fastllm::Data &keys, int rows, int blocks) {
+    Qwen4PrefillScores(const q4core::Data &keys, int rows, int blocks) {
         const size_t bytes = size_t(rows) * blocks * sizeof(float);
-        if (keys.isFake && !keys.pagedKVCacheData && !FastllmCudaGraphIsCapturingFast()) {
+        if (keys.isFake && !keys.pagedKVCacheData && !Q4CudaGraphIsCapturingFast()) {
             size_t capacity = 0;
-            void *arena = FastllmCudaTryGetFlashInferFloatWorkspace(&capacity);
-            if (arena && fastllm::qwen4::QsaValueTail(arena, capacity, keys.GetBytes()) == keys.cudaData &&
-                fastllm::qwen4::QsaPlanFits(arena, bytes, keys.cudaData)) {
+            void *arena = Q4CudaTryGetFlashInferFloatWorkspace(&capacity);
+            if (arena && q4core::qwen4::QsaValueTail(arena, capacity, keys.GetBytes()) == keys.cudaData &&
+                q4core::qwen4::QsaPlanFits(arena, bytes, keys.cudaData)) {
                 data = static_cast<float *>(arena);
                 return;
             }
         }
-        owned.reset(FastllmCudaMalloc(bytes));
+        owned.reset(Q4CudaMalloc(bytes));
         data = static_cast<float *>(owned.get());
     }
 };
 
-bool FastllmCudaQwen4QSASelect(
-        const fastllm::Data &query,
-        const fastllm::Data &compressedKeys,
-        fastllm::Data &indices, int keyLength,
+bool Q4CudaQwen4QSASelect(
+        const q4core::Data &query,
+        const q4core::Data &compressedKeys,
+        q4core::Data &indices, int keyLength,
         int heads, int headDim, int tokenBudget,
         int compressRatio, int queryStart) {
     const int completeBlocks = compressRatio > 0
@@ -2609,13 +2610,13 @@ bool FastllmCudaQwen4QSASelect(
             ? tokenBudget + compressRatio - 1
             : tokenBudget + keyLength % compressRatio)
         : 0;
-    if (query.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKeys.dataDevice != fastllm::DataDevice::CUDA ||
-        indices.dataDevice != fastllm::DataDevice::CUDA ||
+    if (query.dataDevice != q4core::DataDevice::CUDA ||
+        compressedKeys.dataDevice != q4core::DataDevice::CUDA ||
+        indices.dataDevice != q4core::DataDevice::CUDA ||
         query.cudaData == nullptr || compressedKeys.cudaData == nullptr ||
         indices.cudaData == nullptr || !Qwen4CudaActivationType(query.dataType) ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
-        indices.dataType != fastllm::DataType::INT32 ||
+        compressedKeys.dataType != q4core::DataType::FLOAT32 ||
+        indices.dataType != q4core::DataType::INT32 ||
         compressedKeys.dims.size() != 2 ||
         compressedKeys.dims[0] < completeBlocks ||
         compressedKeys.dims[1] != headDim || rows <= 0 || heads <= 0 ||
@@ -2630,57 +2631,57 @@ bool FastllmCudaQwen4QSASelect(
 
     // A query's top-K uses all its visible blocks, independently of other
     // query rows. Reuse the score storage on the same stream across tiles.
-    const int tileRows = fastllm::qwen4::QsaScoreTileRows(rows, completeBlocks);
+    const int tileRows = q4core::qwen4::QsaScoreTileRows(rows, completeBlocks);
     Qwen4PrefillScores scores(compressedKeys, tileRows, completeBlocks);
-    int32_t *selectedBlocks = (int32_t*)FastllmCudaMalloc(
+    int32_t *selectedBlocks = (int32_t*)Q4CudaMalloc(
         (size_t)tileRows * selectedK * sizeof(int32_t));
     if (scores.data == nullptr || selectedBlocks == nullptr) {
-        FastllmCudaFree(selectedBlocks);
+        Q4CudaFree(selectedBlocks);
         return false;
     }
     half *splitKHi = nullptr;
     half *splitKLo = nullptr;
     if (rows > 1 && heads == 4 && headDim == 128 &&
-        query.dataType == fastllm::DataType::FLOAT16 &&
-        FastllmCudaRuntimeArch() >= 80 &&
+        query.dataType == q4core::DataType::FLOAT16 &&
+        Q4CudaRuntimeArch() >= 80 &&
         (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
         const size_t splitBytes = (size_t)completeBlocks * headDim * sizeof(half);
-        splitKHi = (half *)FastllmCudaMalloc(splitBytes);
-        splitKLo = (half *)FastllmCudaMalloc(splitBytes);
+        splitKHi = (half *)Q4CudaMalloc(splitBytes);
+        splitKLo = (half *)Q4CudaMalloc(splitBytes);
         if (splitKHi != nullptr && splitKLo != nullptr) {
             const int totalVec = completeBlocks * 32;
             Qwen4SplitCompressedKeysKernel<<<(totalVec + 255) / 256, 256, 0, cudaStreamPerThread>>>(
                 Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys),
                 splitKHi, splitKLo, completeBlocks);
             if (cudaGetLastError() != cudaSuccess) {
-                FastllmCudaFree(splitKHi);
-                FastllmCudaFree(splitKLo);
+                Q4CudaFree(splitKHi);
+                Q4CudaFree(splitKLo);
                 splitKHi = splitKLo = nullptr;
             }
         } else {
-            FastllmCudaFree(splitKHi);
-            FastllmCudaFree(splitKLo);
+            Q4CudaFree(splitKHi);
+            Q4CudaFree(splitKLo);
             splitKHi = splitKLo = nullptr;
         }
     }
     bool success = true;
     for (int first = 0; first < rows && success; first += tileRows) {
-        success = FastllmCudaQwen4QSASelectLaunch(
+        success = Q4CudaQwen4QSASelectLaunch(
             query, compressedKeys, nullptr, scores.data, selectedBlocks, &indices,
             std::min(tileRows, rows - first), completeBlocks, selectedK, outputWidth,
             heads, headDim, compressRatio, queryStart < 0 ? queryStart : queryStart + first,
             keyLength, first, splitKHi, splitKLo);
     }
-    FastllmCudaFree(splitKHi);
-    FastllmCudaFree(splitKLo);
-    FastllmCudaFree(selectedBlocks);
+    Q4CudaFree(splitKHi);
+    Q4CudaFree(splitKLo);
+    Q4CudaFree(selectedBlocks);
     return success;
 }
 
-bool FastllmCudaQwen4QSASelectBlocksRange(
-        const fastllm::Data &query,
-        const fastllm::Data &compressedKeys,
-        fastllm::Data &selectedBlocks, int keyLength,
+bool Q4CudaQwen4QSASelectBlocksRange(
+        const q4core::Data &query,
+        const q4core::Data &compressedKeys,
+        q4core::Data &selectedBlocks, int keyLength,
         int heads, int headDim, int tokenBudget,
         int compressRatio, int queryStart,
         int rowStart, int rowCount) {
@@ -2688,14 +2689,14 @@ bool FastllmCudaQwen4QSASelectBlocksRange(
     const int selectedK = compressRatio > 0 ? tokenBudget / compressRatio : 0;
     const int totalRows = heads > 0 && headDim > 0
         ? (int)(query.Count(0) / ((uint64_t)heads * headDim)) : 0;
-    if (query.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKeys.dataDevice != fastllm::DataDevice::CUDA ||
-        selectedBlocks.dataDevice != fastllm::DataDevice::CUDA ||
+    if (query.dataDevice != q4core::DataDevice::CUDA ||
+        compressedKeys.dataDevice != q4core::DataDevice::CUDA ||
+        selectedBlocks.dataDevice != q4core::DataDevice::CUDA ||
         compressedKeys.dataDeviceIds != query.dataDeviceIds || selectedBlocks.dataDeviceIds != query.dataDeviceIds ||
         query.cudaData == nullptr || compressedKeys.cudaData == nullptr ||
         selectedBlocks.cudaData == nullptr || !Qwen4CudaActivationType(query.dataType) ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
-        selectedBlocks.dataType != fastllm::DataType::INT32 ||
+        compressedKeys.dataType != q4core::DataType::FLOAT32 ||
+        selectedBlocks.dataType != q4core::DataType::INT32 ||
         compressedKeys.dims.size() != 2 ||
         compressedKeys.dims[0] < completeBlocks ||
         compressedKeys.dims[1] != headDim || totalRows <= 0 || heads <= 0 ||
@@ -2707,7 +2708,7 @@ bool FastllmCudaQwen4QSASelectBlocksRange(
         return false;
     }
 
-    const int tileRows = fastllm::qwen4::QsaScoreTileRows(rowCount, completeBlocks);
+    const int tileRows = q4core::qwen4::QsaScoreTileRows(rowCount, completeBlocks);
     Qwen4PrefillScores scores(compressedKeys, tileRows, completeBlocks);
     if (!scores.data) return false;
     bool success = true;
@@ -2715,7 +2716,7 @@ bool FastllmCudaQwen4QSASelectBlocksRange(
         const int first = rowStart + offset;
         const int n = std::min(tileRows, rowCount - offset);
         int32_t *dst = static_cast<int32_t *>(selectedBlocks.cudaData) + (size_t)first * selectedK;
-        success = FastllmCudaQwen4QSASelectLaunch(
+        success = Q4CudaQwen4QSASelectLaunch(
             query, compressedKeys, nullptr, scores.data, dst, nullptr,
             n, completeBlocks, selectedK, 0,
             heads, headDim, compressRatio, queryStart < 0 ? queryStart : queryStart + first,
@@ -2724,13 +2725,13 @@ bool FastllmCudaQwen4QSASelectBlocksRange(
     return success;
 }
 
-bool FastllmCudaQwen4QSAAppendRaggedGraph(
-        const fastllm::Data &rawKey,
-        const fastllm::Data &position,
+bool Q4CudaQwen4QSAAppendRaggedGraph(
+        const q4core::Data &rawKey,
+        const q4core::Data &position,
         const int32_t *decodeMeta, int tokenOffset,
         int compressRatio,
-        fastllm::Data &tailKeys,
-        fastllm::Data &tailPositions, const int32_t *validRows) {
+        q4core::Data &tailKeys,
+        q4core::Data &tailPositions, const int32_t *validRows) {
     const int headDim = tailKeys.dims.size() == 2
         ? tailKeys.dims[1] : 0;
     const int tailCapacity = tailKeys.expansionDims.size() == 2
@@ -2740,16 +2741,16 @@ bool FastllmCudaQwen4QSAAppendRaggedGraph(
         ? tailPositions.expansionDims[0]
         : (tailPositions.dims.size() == 1 ? tailPositions.dims[0] : 0);
     if (decodeMeta == nullptr || tokenOffset < 0 || compressRatio <= 0 ||
-        rawKey.dataDevice != fastllm::DataDevice::CUDA ||
-        position.dataDevice != fastllm::DataDevice::CUDA ||
-        tailKeys.dataDevice != fastllm::DataDevice::CUDA ||
-        tailPositions.dataDevice != fastllm::DataDevice::CUDA ||
+        rawKey.dataDevice != q4core::DataDevice::CUDA ||
+        position.dataDevice != q4core::DataDevice::CUDA ||
+        tailKeys.dataDevice != q4core::DataDevice::CUDA ||
+        tailPositions.dataDevice != q4core::DataDevice::CUDA ||
         rawKey.cudaData == nullptr || position.cudaData == nullptr ||
         tailKeys.cudaData == nullptr || tailPositions.cudaData == nullptr ||
-        rawKey.dataType != fastllm::DataType::FLOAT32 ||
-        position.dataType != fastllm::DataType::FLOAT32 ||
-        tailKeys.dataType != fastllm::DataType::FLOAT32 ||
-        tailPositions.dataType != fastllm::DataType::FLOAT32 ||
+        rawKey.dataType != q4core::DataType::FLOAT32 ||
+        position.dataType != q4core::DataType::FLOAT32 ||
+        tailKeys.dataType != q4core::DataType::FLOAT32 ||
+        tailPositions.dataType != q4core::DataType::FLOAT32 ||
         headDim <= 0 || rawKey.Count(0) != (uint64_t)headDim ||
         position.Count(0) < 1 || tailCapacity < compressRatio ||
         positionCapacity < compressRatio || tailKeys.strides.size() != 2 ||
@@ -2768,11 +2769,11 @@ bool FastllmCudaQwen4QSAAppendRaggedGraph(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4QSACommitRaggedGraph(
-        const fastllm::Data &compressedKey,
+bool Q4CudaQwen4QSACommitRaggedGraph(
+        const q4core::Data &compressedKey,
         const int32_t *decodeMeta, int tokenOffset,
         int compressRatio,
-        fastllm::Data &compressedKeys, const int32_t *validRows) {
+        q4core::Data &compressedKeys, const int32_t *validRows) {
     const int headDim = compressedKeys.dims.size() == 2
         ? compressedKeys.dims[1] : 0;
     const int capacity = compressedKeys.expansionDims.size() == 2
@@ -2780,12 +2781,12 @@ bool FastllmCudaQwen4QSACommitRaggedGraph(
         : (compressedKeys.dims.size() == 2
             ? compressedKeys.dims[0] : 0);
     if (decodeMeta == nullptr || tokenOffset < 0 || compressRatio <= 0 ||
-        compressedKey.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKeys.dataDevice != fastllm::DataDevice::CUDA ||
+        compressedKey.dataDevice != q4core::DataDevice::CUDA ||
+        compressedKeys.dataDevice != q4core::DataDevice::CUDA ||
         compressedKey.cudaData == nullptr ||
         compressedKeys.cudaData == nullptr ||
-        compressedKey.dataType != fastllm::DataType::FLOAT32 ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
+        compressedKey.dataType != q4core::DataType::FLOAT32 ||
+        compressedKeys.dataType != q4core::DataType::FLOAT32 ||
         headDim <= 0 || capacity <= 0 ||
         compressedKey.Count(0) != (uint64_t)headDim ||
         compressedKeys.strides.size() != 2 ||
@@ -2802,15 +2803,15 @@ bool FastllmCudaQwen4QSACommitRaggedGraph(
     return cudaGetLastError() == cudaSuccess;
 }
 
-static bool FastllmCudaQwen4QSAAppendCompress4Launch(
-        const fastllm::Data &rawKeys,
-        const fastllm::Data &positions,
-        const fastllm::Data &normWeight,
+static bool Q4CudaQwen4QSAAppendCompress4Launch(
+        const q4core::Data &rawKeys,
+        const q4core::Data &positions,
+        const q4core::Data &normWeight,
         float ropeTheta,
         const int32_t *decodeMeta, int previousLength,
-        fastllm::Data &tailKeys,
-        fastllm::Data &tailPositions,
-        fastllm::Data &compressedKeys,
+        q4core::Data &tailKeys,
+        q4core::Data &tailPositions,
+        q4core::Data &compressedKeys,
         float eps, const int32_t *validRows) {
     const int sequence = rawKeys.dims.size() == 2 ? rawKeys.dims[0] : 0;
     constexpr int ratio = 4;
@@ -2828,22 +2829,22 @@ static bool FastllmCudaQwen4QSAAppendCompress4Launch(
             : (compressedKeys.dims.size() == 2
                 ? compressedKeys.dims[0] : 0);
     if ((decodeMeta == nullptr && previousLength < 0) ||
-        rawKeys.dataDevice != fastllm::DataDevice::CUDA ||
-        positions.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        tailKeys.dataDevice != fastllm::DataDevice::CUDA ||
-        tailPositions.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKeys.dataDevice != fastllm::DataDevice::CUDA ||
+        rawKeys.dataDevice != q4core::DataDevice::CUDA ||
+        positions.dataDevice != q4core::DataDevice::CUDA ||
+        normWeight.dataDevice != q4core::DataDevice::CUDA ||
+        tailKeys.dataDevice != q4core::DataDevice::CUDA ||
+        tailPositions.dataDevice != q4core::DataDevice::CUDA ||
+        compressedKeys.dataDevice != q4core::DataDevice::CUDA ||
         rawKeys.cudaData == nullptr || positions.cudaData == nullptr ||
         normWeight.cudaData == nullptr || tailKeys.cudaData == nullptr ||
         tailPositions.cudaData == nullptr ||
         compressedKeys.cudaData == nullptr ||
-        rawKeys.dataType != fastllm::DataType::FLOAT32 ||
-        positions.dataType != fastllm::DataType::FLOAT32 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        tailKeys.dataType != fastllm::DataType::FLOAT32 ||
-        tailPositions.dataType != fastllm::DataType::FLOAT32 ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
+        rawKeys.dataType != q4core::DataType::FLOAT32 ||
+        positions.dataType != q4core::DataType::FLOAT32 ||
+        normWeight.dataType != q4core::DataType::FLOAT32 ||
+        tailKeys.dataType != q4core::DataType::FLOAT32 ||
+        tailPositions.dataType != q4core::DataType::FLOAT32 ||
+        compressedKeys.dataType != q4core::DataType::FLOAT32 ||
         sequence < 1 || sequence > ratio ||
         rawKeys.dims != std::vector<int>({sequence, headDim}) ||
         positions.Count(0) < sequence ||
@@ -2873,46 +2874,46 @@ static bool FastllmCudaQwen4QSAAppendCompress4Launch(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4QSAAppendCompress4(
-        const fastllm::Data &rawKeys,
-        const fastllm::Data &positions,
-        const fastllm::Data &normWeight,
+bool Q4CudaQwen4QSAAppendCompress4(
+        const q4core::Data &rawKeys,
+        const q4core::Data &positions,
+        const q4core::Data &normWeight,
         float ropeTheta,
         int previousLength,
-        fastllm::Data &tailKeys,
-        fastllm::Data &tailPositions,
-        fastllm::Data &compressedKeys,
+        q4core::Data &tailKeys,
+        q4core::Data &tailPositions,
+        q4core::Data &compressedKeys,
         float eps) {
-    return FastllmCudaQwen4QSAAppendCompress4Launch(
+    return Q4CudaQwen4QSAAppendCompress4Launch(
         rawKeys, positions, normWeight, ropeTheta,
         nullptr, previousLength, tailKeys, tailPositions,
         compressedKeys, eps, nullptr);
 }
 
-bool FastllmCudaQwen4QSAAppendCompress4RaggedGraph(
-        const fastllm::Data &rawKeys,
-        const fastllm::Data &positions,
-        const fastllm::Data &normWeight,
+bool Q4CudaQwen4QSAAppendCompress4RaggedGraph(
+        const q4core::Data &rawKeys,
+        const q4core::Data &positions,
+        const q4core::Data &normWeight,
         float ropeTheta,
         const int32_t *decodeMeta,
-        fastllm::Data &tailKeys,
-        fastllm::Data &tailPositions,
-        fastllm::Data &compressedKeys,
+        q4core::Data &tailKeys,
+        q4core::Data &tailPositions,
+        q4core::Data &compressedKeys,
         float eps, const int32_t *validRows) {
     if (decodeMeta == nullptr) {
         return false;
     }
-    return FastllmCudaQwen4QSAAppendCompress4Launch(
+    return Q4CudaQwen4QSAAppendCompress4Launch(
         rawKeys, positions, normWeight, ropeTheta,
         decodeMeta, 0, tailKeys, tailPositions,
         compressedKeys, eps, validRows);
 }
 
-bool FastllmCudaQwen4QSASelectGraph(
-        const fastllm::Data &query,
-        const fastllm::Data &compressedKeys,
-        const int32_t *decodeMeta, fastllm::Data &scores,
-        fastllm::Data &selectedBlocks, fastllm::Data &indices,
+bool Q4CudaQwen4QSASelectGraph(
+        const q4core::Data &query,
+        const q4core::Data &compressedKeys,
+        const int32_t *decodeMeta, q4core::Data &scores,
+        q4core::Data &selectedBlocks, q4core::Data &indices,
         int heads, int headDim, int tokenBudget,
         int compressRatio) {
     const int selectedK = compressRatio > 0
@@ -2926,18 +2927,18 @@ bool FastllmCudaQwen4QSASelectGraph(
         : (compressedKeys.dims.size() == 2
             ? compressedKeys.dims[0] : 0);
     if (decodeMeta == nullptr ||
-        query.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKeys.dataDevice != fastllm::DataDevice::CUDA ||
-        scores.dataDevice != fastllm::DataDevice::CUDA ||
-        selectedBlocks.dataDevice != fastllm::DataDevice::CUDA ||
-        indices.dataDevice != fastllm::DataDevice::CUDA ||
+        query.dataDevice != q4core::DataDevice::CUDA ||
+        compressedKeys.dataDevice != q4core::DataDevice::CUDA ||
+        scores.dataDevice != q4core::DataDevice::CUDA ||
+        selectedBlocks.dataDevice != q4core::DataDevice::CUDA ||
+        indices.dataDevice != q4core::DataDevice::CUDA ||
         query.cudaData == nullptr || compressedKeys.cudaData == nullptr ||
         scores.cudaData == nullptr || selectedBlocks.cudaData == nullptr ||
         indices.cudaData == nullptr || !Qwen4CudaActivationType(query.dataType) ||
-        compressedKeys.dataType != fastllm::DataType::FLOAT32 ||
-        scores.dataType != fastllm::DataType::FLOAT32 ||
-        selectedBlocks.dataType != fastllm::DataType::INT32 ||
-        indices.dataType != fastllm::DataType::INT32 ||
+        compressedKeys.dataType != q4core::DataType::FLOAT32 ||
+        scores.dataType != q4core::DataType::FLOAT32 ||
+        selectedBlocks.dataType != q4core::DataType::INT32 ||
+        indices.dataType != q4core::DataType::INT32 ||
         compressedKeys.dims.size() != 2 ||
         compressedKeys.dims[1] != headDim ||
         compressedKeys.strides.size() != 2 ||
@@ -2954,7 +2955,7 @@ bool FastllmCudaQwen4QSASelectGraph(
     }
 
     const int queryStart = rows > 1 ? -2 : -1;
-    return FastllmCudaQwen4QSASelectLaunch(
+    return Q4CudaQwen4QSASelectLaunch(
         query, compressedKeys, decodeMeta,
         reinterpret_cast<float *>(scores.cudaData),
         reinterpret_cast<int32_t *>(selectedBlocks.cudaData), &indices,
@@ -2978,9 +2979,9 @@ __global__ static void Qwen4StoreIndexTail(const float *keys, const float *posit
     }
 }
 
-void FastllmCudaQwen4AppendPagedIndex(const fastllm::Data &keys, const fastllm::Data &positions,
-        const fastllm::Data &norm, int previous, int axes, int sectionH, int sectionW, float eps,
-        float theta, fastllm::Data &tail, fastllm::Data &tailPositions, fastllm::Data &blocks) {
+void Q4CudaQwen4AppendPagedIndex(const q4core::Data &keys, const q4core::Data &positions,
+        const q4core::Data &norm, int previous, int axes, int sectionH, int sectionW, float eps,
+        float theta, q4core::Data &tail, q4core::Data &tailPositions, q4core::Data &blocks) {
     const int rows = keys.dims[0], completed = (previous % 4 + rows) / 4;
     const int stride = positions.Count(0) == uint64_t(rows) * 3 ? rows : 0;
     if (completed) {
@@ -2988,22 +2989,22 @@ void FastllmCudaQwen4AppendPagedIndex(const fastllm::Data &keys, const fastllm::
             (const float*)keys.cudaData, (const float*)positions.cudaData, (const float*)norm.cudaData, theta,
             nullptr, previous, (float*)tail.cudaData, (float*)tailPositions.cudaData, Qwen4IndexPayload(blocks),
             blocks.expansionDims[0], rows, eps, nullptr, Qwen4IndexMapping(blocks), stride, axes, sectionH, sectionW);
-        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA paged compression failed.");
+        q4core::Q4Check(cudaGetLastError() == cudaSuccess, "QSA paged compression failed.");
     }
     if ((previous + rows) % 4) {
         Qwen4StoreIndexTail<<<1, 128, 0, cudaStreamPerThread>>>((const float*)keys.cudaData,
             (const float*)positions.cudaData, (float*)tail.cudaData, (float*)tailPositions.cudaData,
             previous, rows, axes, stride);
-        fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA tail append failed.");
+        q4core::Q4Check(cudaGetLastError() == cudaSuccess, "QSA tail append failed.");
     }
 }
 
-bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fastllm::Data &positions,
-        const fastllm::Data &norm, int ratio, int rotary, float eps, float theta, fastllm::Data &output) {
-    const int device = FastllmCudaGetDevice();
+bool Q4CudaQwen4CompressPrefillGroups(const q4core::Data &keys, const q4core::Data &positions,
+        const q4core::Data &norm, int ratio, int rotary, float eps, float theta, q4core::Data &output) {
+    const int device = Q4CudaGetDevice();
     if (ratio != 4 || rotary != 64 || keys.dims.size() != 2 || keys.dims[1] != 128 ||
         keys.dims[0] < 4 || positions.dims != std::vector<int>{keys.dims[0]} ||
-        norm.dims != std::vector<int>{128} || keys.dataType != fastllm::FLOAT32 ||
+        norm.dims != std::vector<int>{128} || keys.dataType != q4core::FLOAT32 ||
         positions.dataType != keys.dataType || norm.dataType != keys.dataType ||
         !Qwen4AttentionCudaData(keys, device) || !Qwen4AttentionCudaData(positions, device) ||
         !Qwen4AttentionCudaData(norm, device) || (uintptr_t(norm.cudaData) & 15)) return false;
@@ -3012,22 +3013,22 @@ bool FastllmCudaQwen4CompressPrefillGroups(const fastllm::Data &keys, const fast
     Qwen4QSAAppendCompress4ExactKernel<true><<<blocks, 64, 0, cudaStreamPerThread>>>(
         (const float *)keys.cudaData, (const float *)positions.cudaData, (const float *)norm.cudaData, theta,
         nullptr, 0, nullptr, nullptr, (float *)output.cudaData, blocks, 4, eps, nullptr);
-    fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "QSA prefill group compression failed.");
+    q4core::Q4Check(cudaGetLastError() == cudaSuccess, "QSA prefill group compression failed.");
     return true;
 }
 
-bool FastllmCudaQwen4QSABuildMask(
-        const fastllm::Data &indices,
-        const fastllm::Data &reference,
-        fastllm::Data &mask, int keyLength) {
+bool Q4CudaQwen4QSABuildMask(
+        const q4core::Data &indices,
+        const q4core::Data &reference,
+        q4core::Data &mask, int keyLength) {
     const int rows = indices.dims.size() == 2 ? indices.dims[0] : 0;
     const int width = indices.dims.size() == 2 ? indices.dims[1] : 0;
-    if (indices.dataDevice != fastllm::DataDevice::CUDA ||
-        reference.dataDevice != fastllm::DataDevice::CUDA ||
-        mask.dataDevice != fastllm::DataDevice::CUDA ||
+    if (indices.dataDevice != q4core::DataDevice::CUDA ||
+        reference.dataDevice != q4core::DataDevice::CUDA ||
+        mask.dataDevice != q4core::DataDevice::CUDA ||
         indices.cudaData == nullptr || reference.cudaData == nullptr ||
         mask.cudaData == nullptr ||
-        indices.dataType != fastllm::DataType::INT32 ||
+        indices.dataType != q4core::DataType::INT32 ||
         !Qwen4CudaActivationType(reference.dataType) ||
         mask.dataType != reference.dataType ||
         indices.dims.size() != 2 || rows <= 0 || width <= 0 ||
@@ -3041,7 +3042,7 @@ bool FastllmCudaQwen4QSABuildMask(
         1024, (maskCount + threads - 1) / threads);
     const int scatterBlocks = std::min(
         1024, (rows * width + threads - 1) / threads);
-    if (reference.dataType == fastllm::DataType::FLOAT32) {
+    if (reference.dataType == q4core::DataType::FLOAT32) {
         Qwen4QSAFillMaskKernel<<<
             fillBlocks, threads, 0, cudaStreamPerThread>>>(
             (float*)mask.cudaData, maskCount);
@@ -3049,7 +3050,7 @@ bool FastllmCudaQwen4QSABuildMask(
             scatterBlocks, threads, 0, cudaStreamPerThread>>>(
             (const int32_t*)indices.cudaData, (float*)mask.cudaData,
             rows, width, keyLength);
-    } else if (reference.dataType == fastllm::DataType::FLOAT16) {
+    } else if (reference.dataType == q4core::DataType::FLOAT16) {
         Qwen4QSAFillMaskKernel<<<
             fillBlocks, threads, 0, cudaStreamPerThread>>>(
             (half*)mask.cudaData, maskCount);
@@ -3072,18 +3073,18 @@ bool FastllmCudaQwen4QSABuildMask(
 }
 
 
-bool FastllmCudaQwen4QSAAppendGraph(const fastllm::Data &key, const fastllm::Data &position,
-        const int32_t *meta, int token, int ratio, fastllm::Data &tail, fastllm::Data &positions) {
-    return FastllmCudaQwen4QSAAppendRaggedGraph(key, position, meta, token, ratio, tail, positions, nullptr);
+bool Q4CudaQwen4QSAAppendGraph(const q4core::Data &key, const q4core::Data &position,
+        const int32_t *meta, int token, int ratio, q4core::Data &tail, q4core::Data &positions) {
+    return Q4CudaQwen4QSAAppendRaggedGraph(key, position, meta, token, ratio, tail, positions, nullptr);
 }
-bool FastllmCudaQwen4QSACommitGraph(const fastllm::Data &key, const int32_t *meta,
-        int token, int ratio, fastllm::Data &blocks) {
-    return FastllmCudaQwen4QSACommitRaggedGraph(key, meta, token, ratio, blocks, nullptr);
+bool Q4CudaQwen4QSACommitGraph(const q4core::Data &key, const int32_t *meta,
+        int token, int ratio, q4core::Data &blocks) {
+    return Q4CudaQwen4QSACommitRaggedGraph(key, meta, token, ratio, blocks, nullptr);
 }
-bool FastllmCudaQwen4QSAAppendCompress4Graph(const fastllm::Data &keys, const fastllm::Data &positions,
-        const fastllm::Data &norm, float theta, const int32_t *meta, fastllm::Data &tail,
-        fastllm::Data &tailPositions, fastllm::Data &blocks, float eps) {
-    return FastllmCudaQwen4QSAAppendCompress4RaggedGraph(keys, positions, norm, theta, meta,
+bool Q4CudaQwen4QSAAppendCompress4Graph(const q4core::Data &keys, const q4core::Data &positions,
+        const q4core::Data &norm, float theta, const int32_t *meta, q4core::Data &tail,
+        q4core::Data &tailPositions, q4core::Data &blocks, float eps) {
+    return Q4CudaQwen4QSAAppendCompress4RaggedGraph(keys, positions, norm, theta, meta,
         tail, tailPositions, blocks, eps, nullptr);
 }
 

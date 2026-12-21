@@ -2,7 +2,7 @@
 
 #include <random>
 
-namespace fastllm {
+namespace q4core {
 
 void FastQ4Replay::prepareFlashSampling(const std::vector<int> &prompt) {
     // Both proposal and verification use the same normalized request settings.
@@ -27,12 +27,12 @@ void FastQ4Replay::prepareFlashSampling(const std::vector<int> &prompt) {
 void FastQ4Replay::appendFlash(Data &projected, int start, int n) {
     if (n < 1 || n > 8192 || !projected.cudaData || projected.dataType != BFLOAT16 ||
         std::max<size_t>(projected.GetBytes(), projected.expansionBytes) < size_t(n)*10*flashHeads*128*2) fail("invalid DFlash2 projection");
-    auto *rows = reinterpret_cast<FastllmDFlashAcceptedRow *>(flashInput);
+    auto *rows = reinterpret_cast<Q4DFlashAcceptedRow *>(flashInput);
     for (int i=0; i<n; ++i) rows[i]={i,0,start+i,start+i};
     check(cudaMemcpyAsync(flashRows.cudaData,rows,n*sizeof(*rows),cudaMemcpyHostToDevice,cudaStreamPerThread));
-    FastllmCudaDFlashWriteAcceptedKV(projected,*flashNorm,*flashRope,
-        static_cast<const FastllmDFlashAcceptedRow *>(flashRows.cudaData),
-        static_cast<const FastllmDFlashKvView *>(flashViews.cudaData),
+    Q4CudaDFlashWriteAcceptedKV(projected,*flashNorm,*flashRope,
+        static_cast<const Q4DFlashAcceptedRow *>(flashRows.cudaData),
+        static_cast<const Q4DFlashKvView *>(flashViews.cudaData),
         5,n,flashHeads,128,flashEps);
 }
 
@@ -82,7 +82,7 @@ void FastQ4Replay::proposeFlash(int count) {
     pending = 0;
     auto stream = cudaStreamPerThread;
     const int start = std::max(0, position - flashWindow + 1);
-    auto *views = reinterpret_cast<FastllmDFlashKvView *>(flashInput);
+    auto *views = reinterpret_cast<Q4DFlashKvView *>(flashInput);
     for (int l=0; l<5; ++l) {
         auto &v = views[l];
         v = caches[l];
@@ -95,7 +95,7 @@ void FastQ4Replay::proposeFlash(int count) {
         ids[i] = i ? flashMaskToken : previousToken;
         ids[i+flashBlock] = position+i;
     }
-    FastllmDFlashSelection selection{};
+    Q4DFlashSelection selection{};
     selection.tokens = static_cast<int *>(flashOutput.cudaData);
     selection.candidateIds = selection.tokens + drafts;
     selection.probabilities = reinterpret_cast<float *>(selection.candidateIds + drafts*flashTopK);
@@ -131,4 +131,4 @@ void FastQ4Replay::proposeFlash(int count) {
     if (!adaptive && !pending && cutoff < 0) threshold = std::max(0.05f, threshold-0.025f);
 }
 
-} // namespace fastllm
+} // namespace q4core

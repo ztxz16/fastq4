@@ -1,6 +1,7 @@
+#include "core/runtime.h"
 #include "placement.h"
-#include "fastllm.h"
-#include "fastllm-cuda.cuh"
+#include "core/operators.h"
+#include "cuda_common.cuh"
 #include "moe_cache_config.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
@@ -143,7 +144,7 @@ void Placement::apply() {
     hybrid = budget < experts + experts/16;
     uint64_t cache = 0;
     if (hybrid && cfg.strict) {
-        if (!direct || (nvfp4 && FastllmCudaRuntimeArch() != 120))
+        if (!direct || (nvfp4 && Q4CudaRuntimeArch() != 120))
             throw std::invalid_argument("strict overflow needs direct safetensors weights and a supported GPU layout");
         if (limit <= reserved)
             throw std::invalid_argument("insufficient strict GPU budget for backbone and KV, reduce context, batch or chunk");
@@ -154,8 +155,8 @@ void Placement::apply() {
             routeCache = true;
             keepFree = available - limit;
             localBudget = 0;
-            fastllm::SetCudaEmbedding(false);
-            fastllm::SetCudaSlabMB(32);
+            q4core::SetCudaEmbedding(false);
+            q4core::SetCudaSlabMB(32);
         }
         if (peer >= 0) {
             size_t freePeer, totalPeer;
@@ -172,14 +173,14 @@ void Placement::apply() {
     } else if (hybrid) {
         if (limit < fixed + 1024*MiB)
             throw std::invalid_argument("GPU budget too low even with host experts, reduce context or use a smaller checkpoint");
-        fastllm::SetMoeDeviceMap({{"cpu",1}});
-        fastllm::SetCudaSlabMB(64);
+        q4core::SetMoeDeviceMap({{"cpu",1}});
+        q4core::SetCudaSlabMB(64);
         if (budget >= 256*MiB) {
             cache = std::min(budget*7/8, experts);
-            fastllm::SetMoeCudaCacheBytes(cache);
+            q4core::SetMoeCudaCacheBytes(cache);
             // Preserve an explicit memory target when the runtime grows
             // the NVFP4 cache using the free KV tail during warmup.
-            if (nvfp4) fastllm::SetMoeCudaCacheReserve(0, available-limit+512*MiB);
+            if (nvfp4) q4core::SetMoeCudaCacheReserve(0, available-limit+512*MiB);
         }
     }
     std::fprintf(stderr,

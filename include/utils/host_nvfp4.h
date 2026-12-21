@@ -1,8 +1,8 @@
 #pragma once
-#include "fastllm.h"
+#include "core/operators.h"
 #include <functional>
 
-namespace fastllm {
+namespace q4core {
 size_t HostExpertPinBudget(const char *luid, unsigned nodeMask, size_t &pageSize);
 bool HostExpertPinHeadroom();
 bool HostNVFP4DecodeSupported(DataType activation);

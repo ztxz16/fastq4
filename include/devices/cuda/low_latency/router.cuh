@@ -7,7 +7,7 @@
 // Single/Rows use 256 threads. Rows<=8; grid=(experts,ceil(rows/Rows)).
 // Tiled uses 256 threads, grid=(experts/Experts,ceil(rows/Rows)); requires
 // experts%Experts==0 and 16-byte aligned input/weights. Logical rows have tails.
-namespace fastllm::cuda::low_latency {
+namespace q4core::cuda::low_latency {
 using BF16 = __nv_bfloat16;
 template<int Hidden, bool WaitForSwa = false>
 __global__ void RouterSigmoidSingle(const BF16 *input, const float *weight,
@@ -160,4 +160,4 @@ __global__ void RouterSigmoidTiled(const BF16 *input, const float *weight,
                 1.0 / (1.0 + expf(-(value + 0.f)));
     }
 }
-} // namespace fastllm::cuda::low_latency
+} // namespace q4core::cuda::low_latency

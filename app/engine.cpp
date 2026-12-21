@@ -1,3 +1,4 @@
+#include "core/runtime.h"
 #include "memory.h"
 #include <cuda_runtime.h>
 #include "engine.h"
@@ -5,7 +6,7 @@
 #include "mapped-experts.h"
 #include "../src/weights/placement.h"
 #include "model.h"
-#include "fastllm-cuda.cuh"
+#include "cuda_common.cuh"
 #include "cudaworkspace.h"
 #include "qwen4_exp.h"
 #include <stdexcept>
@@ -20,7 +21,7 @@
 void FastQ4PreparePagedWorkspace();
 
 namespace fastq4 {
-using namespace fastllm;
+using namespace q4core;
 struct Engine::State {
     int chunk, devices, prefillRows, slots;
     std::string profileOut;
@@ -29,7 +30,7 @@ struct Engine::State {
     std::vector<std::unique_ptr<CudaMemoryReservation>> budgets;
     Placement layout; // Owns external weight storage until model teardown.
     std::unique_ptr<MappedExperts> experts;
-    std::unique_ptr<basellm> model;
+    std::unique_ptr<ModelRuntime> model;
     PrefillPlan prefill = PrefillPlan::Bounded;
     std::unique_ptr<Replay> replay;
 };
@@ -180,8 +181,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     auto &m = state->model;
     if (layout.direct) {
         auto proj = p.projection == "fp4" ? NVFP4_BLOCK_16 : type(p.projection);
-        m = CreateLLMModelFromHF(p.model, DATA_AUTO_SOURCE, 128, true, "", "", false,
-                                  false, FLOAT32, 128, "", context, false, proj, &layout);
+        m = LoadSafeTensors(p.model, context, proj, &layout);
     } else {
         m = CreateLLMModelFromGGUFFile(p.model, p.tokenizer, p.mtp_file, p.vision, context, &layout);
     }
@@ -205,7 +205,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     if (p.precision == "w4a4" || p.precision == "w4a8")
         static_cast<Qwen4ExpModel *>(m.get())->SetNvfp4PrefillMode(
             p.precision == "w4a4" ? Nvfp4PrefillMode::Fast : Nvfp4PrefillMode::W4A8);
-    else if (p.precision == "auto" && layout.nvfp4 && FastllmCudaRuntimeArch() == 120)
+    else if (p.precision == "auto" && layout.nvfp4 && Q4CudaRuntimeArch() == 120)
         static_cast<Qwen4ExpModel *>(m.get())->SetNvfp4PrefillMode(Nvfp4PrefillMode::Ordered);
     else m->SetMoeAtype(type(p.precision));
     m->SetKVCacheDataType(type(p.kv));
@@ -244,10 +244,10 @@ void Engine::warm() {
     // Short hybrid requests may select paged attention even if the long
     // warmup prompt used a sparse kernel. Prime its per-device host page.
     for (int device = 0; device < state->devices; ++device) {
-        FastllmCudaSetDevice(device);
+        Q4CudaSetDevice(device);
         FastQ4PreparePagedWorkspace();
     }
-    FastllmCudaSetDevice(0);
+    Q4CudaSetDevice(0);
     if (state->layout.routeCache)
         state->experts = std::make_unique<MappedExperts>(state->layout.keepFree);
     state->model->AutoWarmup();
@@ -275,7 +275,7 @@ void Engine::warm() {
         if (state->slots == 1 && state->devices == 1 && !state->layout.draftPath.empty())
             state->reserve += model.DraftCacheBytes(state->chunk);
         if (state->chunk > 1 && state->chunk < std::min(model.DensePrefillLimit(), model.max_positions) &&
-            FastllmCudaFlashInferSupported()) {
+            Q4CudaFlashInferSupported()) {
             int maxSm = 0;
             for (int device = 0; device < state->devices; ++device) {
                 int sm = 0;
@@ -295,7 +295,7 @@ void Engine::warm() {
         }
     }
     if (state->experts) {
-        FastllmCudaReleaseIdleCachedBuffers(0);
+        Q4CudaReleaseIdleCachedBuffers(0);
         state->experts->finish();
     }
     kernels::Freeze();

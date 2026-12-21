@@ -1,3 +1,7 @@
+#include "devices/cuda/linear_api.cuh"
+#include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/qwen4_ops.cuh"
+#include "json11.hpp"
 #include "models/qwen4_prefill_capture.h"
 #include "qwen4-device.cuh"
 #include "qwen4-prefill-l2.cuh"
@@ -21,7 +25,7 @@ namespace {
         const float *groupWeight = weight +
                                    (uint64_t)group * groupChannels;
 
-        // Match the vector mapping used by FastllmCudaRMSNorm.  Besides being
+        // Match the vector mapping used by Q4CudaRMSNorm.  Besides being
         // faster than scalar loads, keeping the same reduction tree preserves
         // the legacy path's floating-point result when the per-stream width is
         // vector aligned (as it is for Qwen4-Exp).
@@ -350,7 +354,7 @@ namespace {
         static std::mutex mutex;
         static std::map<int, Entry> tables;
         std::lock_guard<std::mutex> lock(mutex);
-        const int device = FastllmCudaGetDevice();
+        const int device = Q4CudaGetDevice();
         if (exactFastGate) *exactFastGate = false;
         const auto it = tables.find(device);
         if (it != tables.end()) {
@@ -358,7 +362,7 @@ namespace {
             return it->second.table;
         }
         // On first use the caller can be inside an externally captured graph.
-        if (FastllmCudaGraphIsCapturing()) return nullptr;
+        if (Q4CudaGraphIsCapturing()) return nullptr;
         float *table = nullptr;
         if ((cudaMalloc)((void **)&table, 65536 * sizeof(float) + sizeof(unsigned)) != cudaSuccess) {
             cudaGetLastError();
@@ -756,7 +760,7 @@ namespace {
     }
 
 #if !defined(USE_ROCM) && CUDART_VERSION >= 11030
-    __global__ void Qwen4MoeHyperCombineKernel(fastllm_moe_soa_sm75::SliceInput input,
+    __global__ void Qwen4MoeHyperCombineKernel(q4_moe_soa_sm75::SliceInput input,
             const float *hyper, const float *injection, float *output) {
         const int row = blockIdx.y, route = threadIdx.y, lane = threadIdx.x;
         const int col = blockIdx.x * 32 + lane;
@@ -786,7 +790,7 @@ namespace {
         const uint64_t row = idx / uint64_t(blockChannels4);
         const int ch4 = int(idx - row * uint64_t(blockChannels4));
         float4 b;
-        if (blockType == (int)fastllm::DataType::FLOAT32) {
+        if (blockType == (int)q4core::DataType::FLOAT32) {
             b = reinterpret_cast<const float4 *>(blockOutput)[idx];
         } else {
             const uint2 raw = reinterpret_cast<const uint2 *>(blockOutput)[idx];
@@ -908,9 +912,9 @@ namespace {
                 auto stepCombine = [&](int index, int tileIdx) {
                     const float4 h = packedHyper[index];
                     float4 b;
-                    if (blockType == (int)fastllm::DataType::FLOAT32) {
+                    if (blockType == (int)q4core::DataType::FLOAT32) {
                         b = reinterpret_cast<const float4 *>(static_cast<const float *>(blockOutput) + blockBase)[index];
-                    } else if (blockType == (int)fastllm::DataType::FLOAT16) {
+                    } else if (blockType == (int)q4core::DataType::FLOAT16) {
                         const ushort4 raw = reinterpret_cast<const ushort4 *>(static_cast<const half *>(blockOutput) + blockBase)[index];
                         b = make_float4(__half2float(__ushort_as_half(raw.x)), __half2float(__ushort_as_half(raw.y)),
                                         __half2float(__ushort_as_half(raw.z)), __half2float(__ushort_as_half(raw.w)));
@@ -1161,17 +1165,17 @@ namespace {
 #include "qwen4-hc-prefill-sm75.cuh"
 } // namespace
 
-bool FastllmCudaQwen4GroupedRMSNorm(
-        const fastllm::Data &input, const fastllm::Data &weight,
-        fastllm::Data &output, float eps, int groups) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+bool Q4CudaQwen4GroupedRMSNorm(
+        const q4core::Data &input, const q4core::Data &weight,
+        q4core::Data &output, float eps, int groups) {
+    if (input.dataDevice != q4core::DataDevice::CUDA ||
+        weight.dataDevice != q4core::DataDevice::CUDA ||
+        output.dataDevice != q4core::DataDevice::CUDA ||
         input.cudaData == nullptr || weight.cudaData == nullptr ||
         output.cudaData == nullptr || input.dims.empty() || groups <= 0 ||
         input.dims.back() % groups != 0 ||
         !Qwen4CudaActivationType(input.dataType) ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
+        weight.dataType != q4core::DataType::FLOAT32 ||
         weight.Count(0) != (uint64_t)input.dims.back() ||
         output.dataType != input.dataType || output.dims != input.dims) {
         return false;
@@ -1179,16 +1183,16 @@ bool FastllmCudaQwen4GroupedRMSNorm(
     const int channels = input.dims.back();
     const int groupChannels = channels / groups;
     const int rows = (int)(input.Count(0) / channels);
-    // Qwen4-Exp uses 2560 channels per hyper stream; FastLLM's regular
+    // Qwen4-Exp uses 2560 channels per hyper stream; fastq4's regular
     // RMSNorm maps widths in [512, 4096) to 512 threads.  Use the same launch
     // geometry so the fused grouped form has identical reduction order.
     constexpr int threads = 512;
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == q4core::DataType::FLOAT32) {
         Qwen4GroupedRMSNormKernel<float, threads><<<
             rows * groups, threads, 0, cudaStreamPerThread>>>(
             (const float*)input.cudaData, (const float*)weight.cudaData,
             (float*)output.cudaData, rows, groups, groupChannels, eps);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == q4core::DataType::FLOAT16) {
         Qwen4GroupedRMSNormKernel<half, threads><<<
             rows * groups, threads, 0, cudaStreamPerThread>>>(
             (const half*)input.cudaData, (const float*)weight.cudaData,
@@ -1207,15 +1211,15 @@ bool FastllmCudaQwen4GroupedRMSNorm(
 
 namespace {
 struct PLEGateCase {
-    const fastllm::Data *key, *query, *value;
-    fastllm::Data *output;
+    const q4core::Data *key, *query, *value;
+    q4core::Data *output;
     int rows, groups, width;
 };
-const fastllm::kernels::Family pleGateFamily{10, "qwen4.ple_gate", "2", {
+const q4core::kernels::Family pleGateFamily{10, "qwen4.ple_gate", "2", {
     {"cuda.ple_gate.serial", json11::Json::object{{"backend","cuda"},{"reduction","reference left-to-right"},{"rows","arbitrary"}}},
     {"cuda.ple_gate.block256", json11::Json::object{{"backend","cuda"},{"reduction","parallel FP32 block/warp"},{"rows","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}}
 }};
-const bool pleGateRegistered = [] { fastllm::kernels::Register(&pleGateFamily); return true; }();
+const bool pleGateRegistered = [] { q4core::kernels::Register(&pleGateFamily); return true; }();
 bool RunPLEGate(void *opaque, int implementation) {
     const auto &c = *static_cast<PLEGateCase *>(opaque);
     auto launch = [&](auto scalar) {
@@ -1229,24 +1233,24 @@ bool RunPLEGate(void *opaque, int implementation) {
                 (const T*)c.key->cudaData,(const T*)c.query->cudaData,(const T*)c.value->cudaData,
                 (float*)c.output->cudaData,c.rows,c.groups,c.width);
     };
-    if (c.key->dataType == fastllm::FLOAT32) launch(float{});
-    else if (c.key->dataType == fastllm::FLOAT16) launch(half{});
+    if (c.key->dataType == q4core::FLOAT32) launch(float{});
+    else if (c.key->dataType == q4core::FLOAT16) launch(half{});
     else launch(__nv_bfloat16{});
     return cudaPeekAtLastError() == cudaSuccess;
 }
 }
 
-bool FastllmCudaQwen4PLEGate(
-        const fastllm::Data &key, const fastllm::Data &query,
-        const fastllm::Data &value, fastllm::Data &output, int groups) {
+bool Q4CudaQwen4PLEGate(
+        const q4core::Data &key, const q4core::Data &query,
+        const q4core::Data &value, q4core::Data &output, int groups) {
     const int channels = key.dims.empty() ? 0 : key.dims.back();
     const int groupChannels = groups > 0 ? channels / groups : 0;
     const int rows = channels > 0
         ? (int)(key.Count(0) / channels) : 0;
-    if (key.dataDevice != fastllm::DataDevice::CUDA ||
-        query.dataDevice != fastllm::DataDevice::CUDA ||
-        value.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+    if (key.dataDevice != q4core::DataDevice::CUDA ||
+        query.dataDevice != q4core::DataDevice::CUDA ||
+        value.dataDevice != q4core::DataDevice::CUDA ||
+        output.dataDevice != q4core::DataDevice::CUDA ||
         key.cudaData == nullptr || query.cudaData == nullptr ||
         value.cudaData == nullptr || output.cudaData == nullptr ||
         key.dims.empty() || key.dims != query.dims || groups <= 0 ||
@@ -1254,28 +1258,28 @@ bool FastllmCudaQwen4PLEGate(
         key.dataType != query.dataType || key.dataType != value.dataType ||
         !Qwen4CudaActivationType(key.dataType) ||
         value.Count(0) != (uint64_t)rows * groupChannels ||
-        output.dataType != fastllm::DataType::FLOAT32 ||
+        output.dataType != q4core::DataType::FLOAT32 ||
         output.dims != key.dims) {
         return false;
     }
     PLEGateCase operation{&key, &query, &value, &output, rows, groups, groupChannels};
     int selected = 1;
-    if (fastllm::kernels::Enabled()) {
-        fastllm::kernels::Signature signature{{10, FastllmCudaRuntimeArch(), FastllmCudaGetDevice(),
+    if (q4core::kernels::Enabled()) {
+        q4core::kernels::Signature signature{{10, Q4CudaRuntimeArch(), Q4CudaGetDevice(),
             rows, groups, groupChannels, int(key.dataType)}};
-        fastllm::kernels::CudaOutputsCase benchmark{{&operation, RunPLEGate, [](void *, int) { return std::string{}; }, nullptr, 0, false},
-            {{output.cudaData, output.Count(0), fastllm::FLOAT32}}};
-        selected = fastllm::kernels::SelectCudaOutputs(pleGateFamily, signature, benchmark, 1);
+        q4core::kernels::CudaOutputsCase benchmark{{&operation, RunPLEGate, [](void *, int) { return std::string{}; }, nullptr, 0, false},
+            {{output.cudaData, output.Count(0), q4core::FLOAT32}}};
+        selected = q4core::kernels::SelectCudaOutputs(pleGateFamily, signature, benchmark, 1);
     }
     if (!RunPLEGate(&operation, selected < 0 ? 0 : selected)) return false;
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4PLEDecodeBatch(const fastllm::Data &normalized, const fastllm::Data &gated,
-        const fastllm::Data &weight, const std::vector<float*> &histories, fastllm::Data &residual,
+bool Q4CudaQwen4PLEDecodeBatch(const q4core::Data &normalized, const q4core::Data &gated,
+        const q4core::Data &weight, const std::vector<float*> &histories, q4core::Data &residual,
         int taps, int dilation) {
-    using namespace fastllm;
+    using namespace q4core;
     if (histories.empty() || taps < 2 || dilation <= 0 || residual.dims.size() != 3 ||
         residual.dims[0] != 1 || residual.dims[1] != histories.size() || residual.dims[2] <= 0 ||
         normalized.dims != residual.dims || gated.dims != residual.dims) return false;
@@ -1298,34 +1302,34 @@ bool FastllmCudaQwen4PLEDecodeBatch(const fastllm::Data &normalized, const fastl
     return true;
 }
 
-bool FastllmCudaQwen4PLECausalConv(
-        const fastllm::Data &normalized, const fastllm::Data &gated,
-        const fastllm::Data &weight, const fastllm::Data &history,
-        fastllm::Data &output, fastllm::Data &newHistory,
+bool Q4CudaQwen4PLECausalConv(
+        const q4core::Data &normalized, const q4core::Data &gated,
+        const q4core::Data &weight, const q4core::Data &history,
+        q4core::Data &output, q4core::Data &newHistory,
         int kernel, int dilation) {
     const int channels = normalized.dims.size() == 3
         ? normalized.dims[2] : 0;
     const int sequence = normalized.dims.size() == 3
         ? normalized.dims[1] : 0;
     const int historyLength = (kernel - 1) * dilation;
-    if (normalized.dataDevice != fastllm::DataDevice::CUDA ||
-        gated.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
-        history.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
-        newHistory.dataDevice != fastllm::DataDevice::CUDA ||
+    if (normalized.dataDevice != q4core::DataDevice::CUDA ||
+        gated.dataDevice != q4core::DataDevice::CUDA ||
+        weight.dataDevice != q4core::DataDevice::CUDA ||
+        history.dataDevice != q4core::DataDevice::CUDA ||
+        output.dataDevice != q4core::DataDevice::CUDA ||
+        newHistory.dataDevice != q4core::DataDevice::CUDA ||
         normalized.cudaData == nullptr || gated.cudaData == nullptr ||
         weight.cudaData == nullptr || history.cudaData == nullptr ||
         output.cudaData == nullptr || newHistory.cudaData == nullptr ||
         normalized.dims.size() != 3 || normalized.dims[0] != 1 ||
         normalized.dims != gated.dims || sequence <= 0 || channels <= 0 ||
         kernel <= 1 || dilation <= 0 ||
-        normalized.dataType != fastllm::DataType::FLOAT32 ||
-        gated.dataType != fastllm::DataType::FLOAT32 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
-        history.dataType != fastllm::DataType::FLOAT32 ||
-        output.dataType != fastllm::DataType::FLOAT32 ||
-        newHistory.dataType != fastllm::DataType::FLOAT32 ||
+        normalized.dataType != q4core::DataType::FLOAT32 ||
+        gated.dataType != q4core::DataType::FLOAT32 ||
+        weight.dataType != q4core::DataType::FLOAT32 ||
+        history.dataType != q4core::DataType::FLOAT32 ||
+        output.dataType != q4core::DataType::FLOAT32 ||
+        newHistory.dataType != q4core::DataType::FLOAT32 ||
         weight.Count(0) != (uint64_t)channels * kernel ||
         history.dims != std::vector<int>({historyLength, channels}) ||
         output.dims != normalized.dims ||
@@ -1341,7 +1345,7 @@ bool FastllmCudaQwen4PLECausalConv(
     const int historyBlocks = std::min<uint64_t>(
         65535, (historyCount + threads - 1) / threads);
     if (kernel == 4 && sequence >= 128 && dilation <= 32 && sequence <= 65535 &&
-        !(uintptr_t(weight.cudaData) & 15) && FastllmCudaRuntimeArch() == 75) {
+        !(uintptr_t(weight.cudaData) & 15) && Q4CudaRuntimeArch() == 75) {
         const int waves = (sequence + 8 * dilation - 1) / (8 * dilation);
         Qwen4PLEPrefillConv4Kernel<<<dim3((channels + threads - 1) / threads, waves * dilation),
             threads, 0, cudaStreamPerThread>>>((const float*)normalized.cudaData, (const float*)gated.cudaData,
@@ -1656,7 +1660,7 @@ namespace {
                             float bestMs = 1e30f;
                             cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                             const bool canTime = (found > 1) && (rows >= 2048) &&
-                                                 !FastllmCudaGraphIsCapturingFast() &&
+                                                 !Q4CudaGraphIsCapturingFast() &&
                                                  cudaEventCreate(&ev0) == cudaSuccess &&
                                                  cudaEventCreate(&ev1) == cudaSuccess;
                             for (int i = 0; i < found; ++i) {
@@ -1704,7 +1708,7 @@ namespace {
     }
 }
 
-bool fastllm::qwen4::TryFusedPlePrefillInplace(
+bool q4core::qwen4::TryFusedPlePrefillInplace(
         const Data &embedding, Data &hyperResidual,
         Data &keyProjWeight, Data &valueProjWeight,
         const Data &normKeyWeight, const Data &normQueryWeight, const Data &normConvWeight,
@@ -1713,7 +1717,7 @@ bool fastllm::qwen4::TryFusedPlePrefillInplace(
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
-    if (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast()) return false;
+    if (!q4core::FastQ4FixedPrefillCapture() && Q4CudaGraphIsCapturingFast()) return false;
     if (hcCount != 4 || convKernel != 4 || dilation <= 0) return false;
     if (embedding.dataDevice != DataDevice::CUDA || hyperResidual.dataDevice != DataDevice::CUDA ||
         keyProjWeight.dataDevice != DataDevice::CUDA || valueProjWeight.dataDevice != DataDevice::CUDA ||
@@ -1722,8 +1726,8 @@ bool fastllm::qwen4::TryFusedPlePrefillInplace(
         historyIn.dataDevice != DataDevice::CUDA || historyOut.dataDevice != DataDevice::CUDA)
         return false;
     const bool embIsHalf = (embedding.dataType == DataType::FLOAT16);
-    const bool fp8 = embIsHalf && FastllmCudaCanUnpackBlockFp8LinearWeight(keyProjWeight) &&
-                     FastllmCudaCanUnpackBlockFp8LinearWeight(valueProjWeight);
+    const bool fp8 = embIsHalf && Q4CudaCanUnpackBlockFp8LinearWeight(keyProjWeight) &&
+                     Q4CudaCanUnpackBlockFp8LinearWeight(valueProjWeight);
     if ((!embIsHalf && embedding.dataType != DataType::FLOAT32) || hyperResidual.dataType != DataType::FLOAT32 ||
         (!fp8 && (keyProjWeight.dataType != DataType::FLOAT16 || valueProjWeight.dataType != DataType::FLOAT16)) ||
         normKeyWeight.dataType != DataType::FLOAT32 || normQueryWeight.dataType != DataType::FLOAT32 ||
@@ -1762,7 +1766,7 @@ bool fastllm::qwen4::TryFusedPlePrefillInplace(
         !aligned16(historyIn.cudaData) || !aligned16(historyOut.cudaData))
         return false;
 
-    const int device = FastllmCudaGetDevice();
+    const int device = Q4CudaGetDevice();
     constexpr int kGemmTile = 4096;
     constexpr int kFuseSubTile = 512;
     const int maxGemmTile = std::min(rows, kGemmTile);
@@ -1789,11 +1793,11 @@ bool fastllm::qwen4::TryFusedPlePrefillInplace(
                               probBytes + normBytes + tmpHistCount * histBytes + ltWsBytes;
 
     void *wsRaw = nullptr;
-    if (FastllmCudaTryMalloc(&wsRaw, totalBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS || wsRaw == nullptr)
+    if (Q4CudaTryMalloc(&wsRaw, totalBytes) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS || wsRaw == nullptr)
         return false;
     struct WsGuard {
         void *p;
-        ~WsGuard() { if (p) FastllmCudaFree(p); }
+        ~WsGuard() { if (p) Q4CudaFree(p); }
     } wsGuard{wsRaw};
 
     uint8_t *cur = static_cast<uint8_t *>(wsRaw);
@@ -1843,18 +1847,18 @@ bool fastllm::qwen4::TryFusedPlePrefillInplace(
                 const half alpha = __float2half_rn(256.f), beta = __float2half_rn(0.f);
                 for (int col = 0; col < cols; col += panelRows) {
                     const int panel = std::min(panelRows, cols - col);
-                    FastllmCudaUnpackBlockFp8LinearWeight(weight, col, panel, ltWs);
-                    const auto status = cublasGemmEx(getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                    Q4CudaUnpackBlockFp8LinearWeight(weight, col, panel, ltWs);
+                    const auto status = cublasGemmEx(getQ4CublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
                         panel, cnt, embedDim, &alpha, ltWs, CUDA_R_16F, embedDim, embTileHalf, CUDA_R_16F,
                         embedDim, &beta, dst + col, CUDA_R_16F, cols, CUDA_R_16F, CUBLAS_GEMM_DEFAULT);
-                    AssertInFastLLM(status == CUBLAS_STATUS_SUCCESS, "Qwen FP8 PLE prefill GEMM failed.");
+                    Q4Check(status == CUBLAS_STATUS_SUCCESS, "Qwen FP8 PLE prefill GEMM failed.");
                 }
             };
             project(keyProjWeight, keyHalf);
             project(valueProjWeight, valHalf);
         } else if (!RunPleLtHalf(device, channels, cnt, embedDim, keyW, embTileHalf, keyHalf, ltWs, ltWsBytes, stream) ||
             !RunPleLtHalf(device, groupChannels, cnt, embedDim, valW, embTileHalf, valHalf, ltWs, ltWsBytes, stream)) {
-            AssertInFastLLM(t == 0, "Fused PLE cuBLASLt failed mid-sequence.");
+            Q4Check(t == 0, "Fused PLE cuBLASLt failed mid-sequence.");
             return false;
         }
 
@@ -1890,13 +1894,13 @@ bool fastllm::qwen4::TryFusedPlePrefillInplace(
 #endif
 }
 
-bool FastllmCudaQwen4HyperMix(
-        const fastllm::Data &normalized,
-        const fastllm::Data &mixLogits,
-        fastllm::Data &output, int groups) {
-    if (normalized.dataDevice != fastllm::DataDevice::CUDA ||
-        mixLogits.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+bool Q4CudaQwen4HyperMix(
+        const q4core::Data &normalized,
+        const q4core::Data &mixLogits,
+        q4core::Data &output, int groups) {
+    if (normalized.dataDevice != q4core::DataDevice::CUDA ||
+        mixLogits.dataDevice != q4core::DataDevice::CUDA ||
+        output.dataDevice != q4core::DataDevice::CUDA ||
         normalized.cudaData == nullptr || mixLogits.cudaData == nullptr ||
         output.cudaData == nullptr || normalized.dims.empty() || groups <= 0 ||
         normalized.dims != mixLogits.dims ||
@@ -1910,12 +1914,12 @@ bool FastllmCudaQwen4HyperMix(
     const uint64_t count = normalized.Count(0) / groups;
     constexpr int threads = 256;
     const int blocks = (int)((count + threads - 1) / threads);
-    if (normalized.dataType == fastllm::DataType::FLOAT32) {
-        if (mixLogits.dataType == fastllm::DataType::FLOAT32) {
+    if (normalized.dataType == q4core::DataType::FLOAT32) {
+        if (mixLogits.dataType == q4core::DataType::FLOAT32) {
             Qwen4LaunchHyperMix<float, float>(
                 normalized.cudaData, mixLogits.cudaData, output.cudaData,
                 blocks, threads, count, groups, outputChannels);
-        } else if (mixLogits.dataType == fastllm::DataType::FLOAT16) {
+        } else if (mixLogits.dataType == q4core::DataType::FLOAT16) {
             Qwen4LaunchHyperMix<float, half>(
                 normalized.cudaData, mixLogits.cudaData, output.cudaData,
                 blocks, threads, count, groups, outputChannels);
@@ -1924,12 +1928,12 @@ bool FastllmCudaQwen4HyperMix(
                 normalized.cudaData, mixLogits.cudaData, output.cudaData,
                 blocks, threads, count, groups, outputChannels);
         }
-    } else if (normalized.dataType == fastllm::DataType::FLOAT16) {
-        if (mixLogits.dataType == fastllm::DataType::FLOAT32) {
+    } else if (normalized.dataType == q4core::DataType::FLOAT16) {
+        if (mixLogits.dataType == q4core::DataType::FLOAT32) {
             Qwen4LaunchHyperMix<half, float>(
                 normalized.cudaData, mixLogits.cudaData, output.cudaData,
                 blocks, threads, count, groups, outputChannels);
-        } else if (mixLogits.dataType == fastllm::DataType::FLOAT16) {
+        } else if (mixLogits.dataType == q4core::DataType::FLOAT16) {
             Qwen4LaunchHyperMix<half, half>(
                 normalized.cudaData, mixLogits.cudaData, output.cudaData,
                 blocks, threads, count, groups, outputChannels);
@@ -1939,11 +1943,11 @@ bool FastllmCudaQwen4HyperMix(
                 blocks, threads, count, groups, outputChannels);
         }
     } else {
-        if (mixLogits.dataType == fastllm::DataType::FLOAT32) {
+        if (mixLogits.dataType == q4core::DataType::FLOAT32) {
             Qwen4LaunchHyperMix<__nv_bfloat16, float>(
                 normalized.cudaData, mixLogits.cudaData, output.cudaData,
                 blocks, threads, count, groups, outputChannels);
-        } else if (mixLogits.dataType == fastllm::DataType::FLOAT16) {
+        } else if (mixLogits.dataType == q4core::DataType::FLOAT16) {
             Qwen4LaunchHyperMix<__nv_bfloat16, half>(
                 normalized.cudaData, mixLogits.cudaData, output.cudaData,
                 blocks, threads, count, groups, outputChannels);
@@ -1957,16 +1961,16 @@ bool FastllmCudaQwen4HyperMix(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4HyperMixPromotedFloatLogits(
-        const fastllm::Data &normalized,
-        const fastllm::Data &mixLogits,
-        fastllm::Data &output, int groups) {
-    if (normalized.dataDevice != fastllm::DataDevice::CUDA ||
-        mixLogits.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
-        normalized.dataType != fastllm::DataType::FLOAT32 ||
-        mixLogits.dataType != fastllm::DataType::FLOAT16 ||
-        (output.dataType != fastllm::FLOAT32 && output.dataType != fastllm::FLOAT16) ||
+bool Q4CudaQwen4HyperMixPromotedFloatLogits(
+        const q4core::Data &normalized,
+        const q4core::Data &mixLogits,
+        q4core::Data &output, int groups) {
+    if (normalized.dataDevice != q4core::DataDevice::CUDA ||
+        mixLogits.dataDevice != q4core::DataDevice::CUDA ||
+        output.dataDevice != q4core::DataDevice::CUDA ||
+        normalized.dataType != q4core::DataType::FLOAT32 ||
+        mixLogits.dataType != q4core::DataType::FLOAT16 ||
+        (output.dataType != q4core::FLOAT32 && output.dataType != q4core::FLOAT16) ||
         normalized.cudaData == nullptr || mixLogits.cudaData == nullptr ||
         output.cudaData == nullptr || normalized.dims.empty() || groups <= 0 ||
         normalized.dims != mixLogits.dims ||
@@ -2016,17 +2020,17 @@ bool FastllmCudaQwen4HyperMixPromotedFloatLogits(
                 dst, count, groups, outputChannels);
         }
     };
-    if (output.dataType == fastllm::FLOAT16) launch(static_cast<half *>(output.cudaData));
+    if (output.dataType == q4core::FLOAT16) launch(static_cast<half *>(output.cudaData));
     else launch(static_cast<float *>(output.cudaData));
     DeviceSync();
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4HyperPrepare(
-        const fastllm::Data &input,
-        fastllm::Data &activated, int groups) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        activated.dataDevice != fastllm::DataDevice::CUDA ||
+bool Q4CudaQwen4HyperPrepare(
+        const q4core::Data &input,
+        q4core::Data &activated, int groups) {
+    if (input.dataDevice != q4core::DataDevice::CUDA ||
+        activated.dataDevice != q4core::DataDevice::CUDA ||
         input.cudaData == nullptr || activated.cudaData == nullptr ||
         input.dims.empty() || groups <= 0 ||
         input.dataType != activated.dataType ||
@@ -2039,12 +2043,12 @@ bool FastllmCudaQwen4HyperPrepare(
     }
     constexpr int threads = 256;
     const int blocks = (int)((count + threads - 1) / threads);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == q4core::DataType::FLOAT32) {
         Qwen4HyperPrepareKernel<<<
             blocks, threads, 0, cudaStreamPerThread>>>(
             (const float*)input.cudaData, (float*)activated.cudaData,
             count, groups);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == q4core::DataType::FLOAT16) {
         Qwen4HyperPrepareKernel<<<
             blocks, threads, 0, cudaStreamPerThread>>>(
             (const half*)input.cudaData, (half*)activated.cudaData,
@@ -2060,10 +2064,10 @@ bool FastllmCudaQwen4HyperPrepare(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4HyperInject(
-        const fastllm::Data &input, fastllm::Data &output, int groups) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+bool Q4CudaQwen4HyperInject(
+        const q4core::Data &input, q4core::Data &output, int groups) {
+    if (input.dataDevice != q4core::DataDevice::CUDA ||
+        output.dataDevice != q4core::DataDevice::CUDA ||
         input.cudaData == nullptr || output.cudaData == nullptr ||
         input.dims.empty() || groups <= 0 || input.dims.back() != groups ||
         input.dataType != output.dataType ||
@@ -2073,11 +2077,11 @@ bool FastllmCudaQwen4HyperInject(
     const uint64_t count = input.Count(0);
     constexpr int threads = 256;
     const int blocks = (int)((count + threads - 1) / threads);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == q4core::DataType::FLOAT32) {
         Qwen4HyperInjectKernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
             (const float*)input.cudaData, (float*)output.cudaData,
             count, groups);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == q4core::DataType::FLOAT16) {
         Qwen4HyperInjectKernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
             (const half*)input.cudaData, (half*)output.cudaData,
             count, groups);
@@ -2090,15 +2094,15 @@ bool FastllmCudaQwen4HyperInject(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4HyperCombine(
-        const fastllm::Data &hyperInput,
-        const fastllm::Data &blockOutput,
-        const fastllm::Data &injection,
-        fastllm::Data &output, int groups) {
-    if (hyperInput.dataDevice != fastllm::DataDevice::CUDA ||
-        blockOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        injection.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+bool Q4CudaQwen4HyperCombine(
+        const q4core::Data &hyperInput,
+        const q4core::Data &blockOutput,
+        const q4core::Data &injection,
+        q4core::Data &output, int groups) {
+    if (hyperInput.dataDevice != q4core::DataDevice::CUDA ||
+        blockOutput.dataDevice != q4core::DataDevice::CUDA ||
+        injection.dataDevice != q4core::DataDevice::CUDA ||
+        output.dataDevice != q4core::DataDevice::CUDA ||
         hyperInput.cudaData == nullptr || blockOutput.cudaData == nullptr ||
         injection.cudaData == nullptr || output.cudaData == nullptr ||
         hyperInput.dims.empty() || groups <= 0 ||
@@ -2118,20 +2122,20 @@ bool FastllmCudaQwen4HyperCombine(
     const uint64_t count = hyperInput.Count(0);
     constexpr int threads = 256;
     const int blocks = (int)((count + threads - 1) / threads);
-    if (hyperInput.dataType == fastllm::DataType::FLOAT32) {
+    if (hyperInput.dataType == q4core::DataType::FLOAT32) {
         const bool canVec4 =
             (blockChannels % 4 == 0) &&
-            injection.dataType == fastllm::DataType::FLOAT32 &&
-            (blockOutput.dataType == fastllm::DataType::FLOAT32 ||
-             blockOutput.dataType == fastllm::DataType::FLOAT16) &&
+            injection.dataType == q4core::DataType::FLOAT32 &&
+            (blockOutput.dataType == q4core::DataType::FLOAT32 ||
+             blockOutput.dataType == q4core::DataType::FLOAT16) &&
             ((reinterpret_cast<uintptr_t>(hyperInput.cudaData) |
               reinterpret_cast<uintptr_t>(output.cudaData) |
               reinterpret_cast<uintptr_t>(blockOutput.cudaData)) & 15u) == 0u;
         if (canVec4) {
 #if !defined(USE_ROCM) && CUDART_VERSION >= 11030
-            fastllm_moe_soa_sm75::CapturedReduction reduction;
-            if (groups == 4 && blockChannels == 2048 && blockOutput.dataType == fastllm::FLOAT32 &&
-                FastllmCudaRuntimeArch() == 75 && reduction.match(blockOutput.cudaData, rows)) {
+            q4_moe_soa_sm75::CapturedReduction reduction;
+            if (groups == 4 && blockChannels == 2048 && blockOutput.dataType == q4core::FLOAT32 &&
+                Q4CudaRuntimeArch() == 75 && reduction.match(blockOutput.cudaData, rows)) {
                 // The temporary slice buffer may have been recycled for the residual.
                 auto overlaps = [&](const void *ptr, size_t bytes) {
                     const auto dst = uintptr_t(output.cudaData), src = uintptr_t(ptr);
@@ -2158,7 +2162,7 @@ bool FastllmCudaQwen4HyperCombine(
                 injection.cudaData, (int)injection.dataType,
                 (float*)output.cudaData, count, groups, blockChannels);
         }
-    } else if (hyperInput.dataType == fastllm::DataType::FLOAT16) {
+    } else if (hyperInput.dataType == q4core::DataType::FLOAT16) {
         Qwen4HyperCombineKernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
             (const half*)hyperInput.cudaData,
             blockOutput.cudaData, (int)blockOutput.dataType,
@@ -2176,21 +2180,21 @@ bool FastllmCudaQwen4HyperCombine(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaQwen4HyperCombineRMSNorm(
-        const fastllm::Data &hyperInput,
-        const fastllm::Data &blockOutput,
-        const fastllm::Data &injection,
-        const fastllm::Data &normWeight,
-        fastllm::Data &residual,
-        fastllm::Data &normalized,
+bool Q4CudaQwen4HyperCombineRMSNorm(
+        const q4core::Data &hyperInput,
+        const q4core::Data &blockOutput,
+        const q4core::Data &injection,
+        const q4core::Data &normWeight,
+        q4core::Data &residual,
+        q4core::Data &normalized,
         float eps, int groups,
-        fastllm::Data *normalizedStorage) {
-    if (hyperInput.dataDevice != fastllm::DataDevice::CUDA ||
-        blockOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        injection.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        residual.dataDevice != fastllm::DataDevice::CUDA ||
-        normalized.dataDevice != fastllm::DataDevice::CUDA ||
+        q4core::Data *normalizedStorage) {
+    if (hyperInput.dataDevice != q4core::DataDevice::CUDA ||
+        blockOutput.dataDevice != q4core::DataDevice::CUDA ||
+        injection.dataDevice != q4core::DataDevice::CUDA ||
+        normWeight.dataDevice != q4core::DataDevice::CUDA ||
+        residual.dataDevice != q4core::DataDevice::CUDA ||
+        normalized.dataDevice != q4core::DataDevice::CUDA ||
         hyperInput.cudaData == nullptr || blockOutput.cudaData == nullptr ||
         injection.cudaData == nullptr || normWeight.cudaData == nullptr ||
         residual.cudaData == nullptr || normalized.cudaData == nullptr ||
@@ -2201,11 +2205,11 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
         residual.dims != hyperInput.dims ||
         normalized.dims != hyperInput.dims ||
         (normalizedStorage != nullptr &&
-         (normalizedStorage->dataDevice != fastllm::DataDevice::CUDA ||
+         (normalizedStorage->dataDevice != q4core::DataDevice::CUDA ||
           normalizedStorage->cudaData == nullptr ||
           normalizedStorage->dims != hyperInput.dims ||
           !Qwen4CudaActivationType(normalizedStorage->dataType))) ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
+        normWeight.dataType != q4core::DataType::FLOAT32 ||
         !Qwen4CudaActivationType(hyperInput.dataType) ||
         !Qwen4CudaActivationType(blockOutput.dataType) ||
         !Qwen4CudaActivationType(injection.dataType)) {
@@ -2224,17 +2228,17 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
     void *storageData = normalizedStorage == nullptr
         ? nullptr : normalizedStorage->cudaData;
     const int storageType = normalizedStorage == nullptr
-        ? (int)fastllm::DataType::FLOAT16
+        ? (int)q4core::DataType::FLOAT16
         : (int)normalizedStorage->dataType;
-    if (hyperInput.dataType == fastllm::DataType::FLOAT32) {
+    if (hyperInput.dataType == q4core::DataType::FLOAT32) {
         auto launch = [&](auto tiles) {
             constexpr int TILES = decltype(tiles)::value;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
             if constexpr (TILES > 0) {
-                if (rows >= 1 && rows <= 8 && FastllmCudaRuntimeArch() >= 90) {
+                if (rows >= 1 && rows <= 8 && Q4CudaRuntimeArch() >= 90) {
                     static thread_local int prevDev = -1;
                     static thread_local bool pdlOk = false;
-                    const int dev = FastllmCudaGetDevice();
+                    const int dev = Q4CudaGetDevice();
                     if (dev != prevDev) {
                         cudaFuncAttributes attr{};
                         auto rc = cudaFuncGetAttributes(&attr, Qwen4HyperCombineRMSNormKernel<float, threads, TILES, true>);
@@ -2280,10 +2284,10 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
         // Keep each thread's residual in registers through the RMS reduction.
         // Emit its FP16 projection view from the same FP32 normalized values.
         if (rows >= 1 && groupChannels % 4 == 0 && groupChannels <= 2 * 4 * threads &&
-            (!storageData || storageType == int(fastllm::FLOAT16)))
+            (!storageData || storageType == int(q4core::FLOAT16)))
             launch(std::integral_constant<int, 2>{});
         else launch(std::integral_constant<int, 0>{});
-    } else if (hyperInput.dataType == fastllm::DataType::FLOAT16) {
+    } else if (hyperInput.dataType == q4core::DataType::FLOAT16) {
         Qwen4HyperCombineRMSNormKernel<half, threads><<<
             blocks, threads, 0, cudaStreamPerThread>>>(
             (const half*)hyperInput.cudaData,
@@ -2309,7 +2313,7 @@ bool FastllmCudaQwen4HyperCombineRMSNorm(
     return cudaGetLastError() == cudaSuccess;
 }
 
-namespace fastllm::qwen4 {
+namespace q4core::qwen4 {
 bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection, const Data &weight,
                      int groups, float eps, Data &residual, Data &scales, Data &projection) {
     constexpr int threads = 512, tiles = 2;
@@ -2318,7 +2322,7 @@ bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection
     if (groups != 4 || input.dims.empty() || input.dims.back() <= 0 ||
         input.dims.back() % (4 * groups) || input.dataType != FLOAT32 || weight.dataType != FLOAT32 ||
         !Qwen4CudaActivationType(block.dataType) || !Qwen4CudaActivationType(injection.dataType) ||
-        input.dataDeviceIds.size() != 1 || input.dataDeviceIds.front() != FastllmCudaGetDevice()) return false;
+        input.dataDeviceIds.size() != 1 || input.dataDeviceIds.front() != Q4CudaGetDevice()) return false;
     const int width = input.dims.back() / groups;
     const auto n = input.Count(0) / input.dims.back();
     if (n < 32 || n > INT_MAX / groups || width > tiles * threads * 4 ||
@@ -2339,7 +2343,7 @@ bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection
     if (block.dataType == FLOAT32) launch(static_cast<const float *>(block.cudaData));
     else if (block.dataType == FLOAT16) launch(static_cast<const half *>(block.cudaData));
     else launch(static_cast<const __nv_bfloat16 *>(block.cudaData));
-    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen HC prefill normalization failed.");
+    Q4Check(cudaGetLastError() == cudaSuccess, "Qwen HC prefill normalization failed.");
     return true;
 }
 
@@ -2352,8 +2356,8 @@ bool TrySm75UpMix(const Data &residual, const Data &scales, const Data &weight,
         lowRank.dims.back() != 256 || residual.dims.back() != 8192 ||
         (uintptr_t(residual.cudaData) | uintptr_t(weight.cudaData) | uintptr_t(lowRank.cudaData) |
          uintptr_t(up.cudaData) | uintptr_t(mixed.cudaData)) % 16 ||
-        FastllmCudaRuntimeArch() != 75 ||
-        GetSm75HcKind(up.cudaData, FastllmCudaGetDevice()) != Sm75HcKind::Up8192x256 ||
+        Q4CudaRuntimeArch() != 75 ||
+        GetSm75HcKind(up.cudaData, Q4CudaGetDevice()) != Sm75HcKind::Up8192x256 ||
         !(up.dataType == DATA_GGUF_FORMAT ? Qwen4HasKernelImage<qwen4_sm75::UpMix<true>, 75>()
                                           : Qwen4HasKernelImage<qwen4_sm75::UpMix<false>, 75>())) return false;
     bool arithmetic;
@@ -2367,7 +2371,7 @@ bool TrySm75UpMix(const Data &residual, const Data &scales, const Data &weight,
     };
     if (up.dataType == DATA_GGUF_FORMAT) launch(std::true_type{});
     else launch(std::false_type{});
-    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen HC up projection and mix failed.");
+    Q4Check(cudaGetLastError() == cudaSuccess, "Qwen HC up projection and mix failed.");
     return true;
 #else
     return false;
@@ -2400,16 +2404,16 @@ bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &wei
 }
 }
 
-bool fastllm::qwen4::TryPlePrefillGateNorm(const Data &key, const Data &query, const Data &value,
+bool q4core::qwen4::TryPlePrefillGateNorm(const Data &key, const Data &query, const Data &value,
         Data &normWeight, Data &gated, Data &normalized, int groups, float eps) {
     if (groups != 4 || key.dims.size() != 3 || key.dims[0] != 1 || key.dims[1] < 128 ||
         key.dims[1] > 65535 || key.dims[2] != groups * 2048 || query.dims != key.dims ||
         value.dims.size() != 3 || value.dims[0] != 1 || value.dims[1] != key.dims[1] || value.dims[2] != 2048 ||
         normWeight.Count(0) != size_t(groups * 2048) ||
         normWeight.dataType != FLOAT32 || key.dataType != FLOAT32 || query.dataType != FLOAT32 || value.dataType != FLOAT32 ||
-        fastllm::kernels::Enabled() || FastllmCudaRuntimeArch() != 75 ||
-        (!fastllm::FastQ4FixedPrefillCapture() && FastllmCudaGraphIsCapturingFast())) return false;
-    const int device = FastllmCudaGetDevice();
+        q4core::kernels::Enabled() || Q4CudaRuntimeArch() != 75 ||
+        (!q4core::FastQ4FixedPrefillCapture() && Q4CudaGraphIsCapturingFast())) return false;
+    const int device = Q4CudaGetDevice();
     for (const Data *t : {&key, &query, &value}) {
         if (!Qwen4AttentionCudaData(*t, device) || (uintptr_t(t->cudaData) & 15)) return false;
     }

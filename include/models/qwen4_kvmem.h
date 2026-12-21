@@ -1,9 +1,9 @@
 #pragma once
 
-#include "fastllm.h"
+#include "core/operators.h"
 #include "kvmem.h"
 
-namespace fastllm {
+namespace q4core {
 namespace cuda { class MappedHostBuffer; }
 // One rank of one request. Each layer keeps its own reference to the
 // allocation so prefix snapshots can outlive the request or its allocator.
