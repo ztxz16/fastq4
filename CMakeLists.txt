@@ -151,6 +151,13 @@ if(FASTQ4_TESTS)
     set_tests_properties(cli-conflict PROPERTIES PASS_REGULAR_EXPRESSION "choose MTP or DFlash2")
     set(FASTQ4_TEST_MODEL "" CACHE PATH "Optional Qwen4 checkpoint for tokenizer and GPU smoke tests")
     if(FASTQ4_TEST_MODEL)
+        # A short nonuniform prompt routes to many more disk experts than
+        # the full single-token-pattern warmup and can pick a different HC kernel.
+        string(REPEAT " red green blue zero one 2" 12 disk_prompt)
+        add_test(NAME disk-experts COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --pooled-memory
+            --moe disk --layers 2 --ngram disk --threads 16 --context 4096 --chunk 128
+            --temperature 0 --top-k 1 --raw --prompt "${disk_prompt}" --bench 16 --runs 2)
+        set_tests_properties(disk-experts PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" TIMEOUT 300 RUN_SERIAL TRUE)
         add_test(NAME tokenize COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --effort off --prompt "你好" --encode-only)
         set_tests_properties(tokenize PROPERTIES PASS_REGULAR_EXPRESSION "[0-9]+ [0-9]+ [0-9]+")
         foreach(test IN ITEMS prefix replay slots)

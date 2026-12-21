@@ -363,10 +363,16 @@ namespace {
         }
         // On first use the caller can be inside an externally captured graph.
         if (Q4CudaGraphIsCapturing()) return nullptr;
+        // A device without room for the lookup can use the arithmetic
+        // kernel. Remember that choice so sealed inference never retries.
+        auto unavailable = [&]() -> const float * {
+            tables.emplace(device, Entry{nullptr, false});
+            return nullptr;
+        };
         float *table = nullptr;
         if ((cudaMalloc)((void **)&table, 65536 * sizeof(float) + sizeof(unsigned)) != cudaSuccess) {
             cudaGetLastError();
-            return nullptr;
+            return unavailable();
         }
         unsigned *mismatch = reinterpret_cast<unsigned *>(table + 65536), hostMismatch = 1;
         const auto stream = cudaStreamPerThread;
@@ -379,7 +385,7 @@ namespace {
             status = cudaMemcpyAsync(&hostMismatch, mismatch, sizeof(unsigned), cudaMemcpyDeviceToHost, stream);
         if (status != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
             cudaFree(table);
-            return nullptr;
+            return unavailable();
         }
         tables.emplace(device, Entry{table, hostMismatch == 0});
         if (exactFastGate) *exactFastGate = hostMismatch == 0;
@@ -1164,6 +1170,10 @@ namespace {
 
 #include "qwen4-hc-prefill-sm75.cuh"
 } // namespace
+
+void FastQ4PrepareHyperMix() {
+    Qwen4PromotedSigmoidTable();
+}
 
 bool Q4CudaQwen4GroupedRMSNorm(
         const q4core::Data &input, const q4core::Data &weight,

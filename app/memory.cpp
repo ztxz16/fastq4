@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "memory.h"
+#include "pool.h"
 #include <atomic>
 #include <cstdint>
 #include <cerrno>
@@ -16,11 +17,7 @@
 
 namespace {
 using namespace fastq4::memory;
-struct alignas(16) Header {
-    Header *next;
-    uint32_t index;
-    uint32_t extra;
-};
+using fastq4::memory::detail::Header;
 struct alignas(64) Bin {
     std::mutex lock;
     Header *head = nullptr;
@@ -60,8 +57,7 @@ void *borrow(size_t n, size_t alignment) noexcept {
     if (alignment < 16) alignment = 16;
     if (n > storage.capacity || alignment > (1u << 30) || (alignment & (alignment - 1)))
         denied("host request", n);
-    size_t need = n + sizeof(Header) + (alignment - 16);
-    unsigned index = 64 - __builtin_clzll(need <= 32 ? 31 : need - 1);
+    const unsigned index = detail::binIndex(n + (alignment - 16));
     if (index >= 40) denied("host size", n);
     size_t size = size_t(1) << index;
     auto &bin = storage.bins[index];

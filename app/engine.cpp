@@ -19,6 +19,7 @@
 // Defined beside the paged attention workspace so no FlashInfer headers
 // enter the frontend build.
 void FastQ4PreparePagedWorkspace();
+void FastQ4PrepareHyperMix();
 
 namespace fastq4 {
 using namespace q4core;
@@ -27,6 +28,7 @@ struct Engine::State {
     std::string profileOut;
     size_t reserve = 0;
     size_t hostBytes = 512ull << 20;
+    bool diskExperts = false;
     std::vector<std::unique_ptr<CudaMemoryReservation>> budgets;
     Placement layout; // Owns external weight storage until model teardown.
     std::unique_ptr<MappedExperts> experts;
@@ -131,6 +133,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     if (budget > INT_MAX - 65536) throw std::invalid_argument("KV token budget overflow");
     if (p.patches) state->hostBytes += (1ull << 30) * std::min(p.batch, 8);
     state->devices = std::max(p.tp,p.pp);
+    state->diskExperts = p.moe == "disk";
     // Larger verification batches may need a half-precision output head.
     // KVMem indices grow as a request crosses compressed-page boundaries.
     if (p.batch >= 8) state->reserve += (p.batch > 16 ? 2560ull : 1280ull) << 20;
@@ -246,6 +249,9 @@ void Engine::warm() {
     for (int device = 0; device < state->devices; ++device) {
         Q4CudaSetDevice(device);
         FastQ4PreparePagedWorkspace();
+        // A full warmup chunk can take a fused path. A shorter tail may
+        // still use the FP16 sigmoid lookup in the projected HyperMix.
+        if (!state->layout.options.strict) FastQ4PrepareHyperMix();
     }
     Q4CudaSetDevice(0);
     if (state->layout.routeCache)
@@ -270,6 +276,7 @@ void Engine::warm() {
         // chunk. Reserve FlashInfer's peak partial output and LSE before
         // sealing. Strict graphs have already pinned their exact storage.
         const auto &model = *static_cast<Qwen4ExpModel *>(state->model.get());
+        if (state->diskExperts) state->hostBytes += model.DiskExpertPoolBytes();
         // Single-lane DFlash appends a whole prefill chunk before trimming
         // its sliding KV. The sampling reserve alone cannot hold these rows.
         if (state->slots == 1 && state->devices == 1 && !state->layout.draftPath.empty())

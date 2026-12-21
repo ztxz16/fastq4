@@ -66,6 +66,7 @@ namespace q4core {
         ExecutionMode GetExecutionMode() const { return executionMode; }
         int DensePrefillLimit() const { return indexerBudget; }
         size_t DraftCacheBytes(int chunkRows) const;
+        size_t DiskExpertPoolBytes() const;
         void ConfigureKvMem(const KvMemConfig &config) override;
         struct KvMemServingBudget {
             size_t pinned = 0, device = 0, snapshots = 0;

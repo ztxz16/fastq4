@@ -5,7 +5,7 @@
 #include "core/weights.h"
 #include "qwen4_ple_history.h"
 #include "devices/cuda/mapped-experts.h"
-#include "../../app/memory.h"
+#include "../../app/pool.h"
 #include "qwen_dflash_runtime.h"
 #include <climits>
 #include "qwen4_exp.h"
@@ -957,6 +957,36 @@ namespace q4core {
 
     bool Qwen4ExpModel::HasDFlashDraft() const {
         return dflash || (threadTpOwner && threadTpOwner->hasDFlash);
+    }
+
+    size_t Qwen4ExpModel::DiskExpertPoolBytes() const {
+        // A real prefill can visit every expert even when a homogeneous
+        // warmup visits only a few. One disk layer is live at a time.
+        size_t peak = 0;
+        for (const auto &layer : weights) {
+            size_t live = 0;
+            auto account = [&](size_t payload) {
+                if (!payload) return;
+                constexpr size_t limit = size_t(1) << 38;
+                if (payload > limit || fastq4::memory::detail::blockBytes(payload) > limit - live)
+                    throw std::length_error("disk expert layer exceeds host pool capacity");
+                live += fastq4::memory::detail::blockBytes(payload);
+            };
+            for (const auto *w : layer) {
+                if (!w || !w->isDiskWeight) continue;
+                account(w->GetBytes());
+                account(w->scales.size() * sizeof(float));
+                // PrepareNVFP4LinearScales expands one float per scale block.
+                if (w->dataType == NVFP4_BLOCK_16_E4M3 && w->dims.size() == 2 &&
+                    w->blockK > 0 && w->blockM > 0) {
+                    const size_t rows = (size_t(w->dims[0]) + w->blockK - 1) / w->blockK;
+                    const size_t cols = (size_t(w->dims[1]) + w->blockM - 1) / w->blockM;
+                    account(rows * cols * sizeof(float));
+                }
+            }
+            peak = std::max(peak, live);
+        }
+        return peak;
     }
 
     size_t Qwen4ExpModel::DraftCacheBytes(int chunkRows) const {

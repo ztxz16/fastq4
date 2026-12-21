@@ -1,9 +1,11 @@
 #include "deny.h"
+#include "../app/pool.h"
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <atomic>
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 #include <cstdlib>
 #include <new>
 #include <malloc.h>
@@ -77,6 +79,13 @@ int main() {
     });
     fastq4::memory::seal(1u<<20);
     ::operator delete(before);
+    // Power-of-two scale buffers cross a bin boundary due to the header.
+    for (size_t bytes : {size_t(256) - 16, size_t(256), size_t(128) << 10}) {
+        const auto previous = fastq4::memory::stats().used;
+        auto *buffer = ::operator new(bytes);
+        assert(fastq4::memory::stats().used - previous == fastq4::memory::detail::blockBytes(bytes));
+        ::operator delete(buffer);
+    }
     ready = true;
     for (auto &t : users) t.join();
     auto s = fastq4::memory::stats();
