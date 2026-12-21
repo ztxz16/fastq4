@@ -9,7 +9,6 @@
 #include "devices/cpu/alivethreadpool.h"
 #include "devices/cpu/cpudevice.h"
 #include "exl3.h"
-#include "devices/cpu/deepseekv41-reference-math.h"
 #include "executor.h"
 #include "devices/numas/numasdevice.h"
 #include "devices/cpu/computeutils.h"
@@ -70,429 +69,6 @@ namespace q4core {
     static double CpuProfileNowMs() {
         using Clock = std::chrono::steady_clock;
         return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
-    }
-
-    struct MultiThreadDeepSeekV4MoeDownPrepareOp : MultiThreadBaseOp {
-        float *gateUpData;
-        float *swigluData;
-        uint16_t *downInputData;
-        int mid, st, end, quantBlock;
-        bool routed, computeActivation, quantize, convert;
-        float routeWeight, swigluLimit;
-
-        MultiThreadDeepSeekV4MoeDownPrepareOp(
-            float *gateUpData, float *swigluData, uint16_t *downInputData,
-            int mid, int st, int end, bool routed, float routeWeight,
-            float swigluLimit, bool computeActivation, bool quantize,
-            bool convert, int quantBlock = 128
-        ) : gateUpData(gateUpData), swigluData(swigluData),
-            downInputData(downInputData), mid(mid), st(st), end(end),
-            quantBlock(quantBlock), routed(routed), computeActivation(computeActivation),
-            quantize(quantize), convert(convert), routeWeight(routeWeight),
-            swigluLimit(swigluLimit) {}
-
-        void Run() override {
-            if (computeActivation) {
-                for (int i = st; i < end; i++) {
-                    float gate = RoundFloat32ToBFloat16RNE(gateUpData[i]);
-                    float up = RoundFloat32ToBFloat16RNE(gateUpData[mid + i]);
-                    if (routed && swigluLimit > 0.0f) {
-                        gate = std::min(gate, swigluLimit);
-                        up = std::max(-swigluLimit, std::min(up, swigluLimit));
-                    }
-                    float exponent = quantBlock == 32 && V41ReferenceMathEnabled() ? V41CPUMath().Exp(-gate) : std::exp(-gate);
-                    float h = (gate / (1.0f + exponent)) * up;
-                    swigluData[i] = RoundFloat32ToBFloat16RNE(routeWeight * h);
-                }
-            }
-            if (quantize) {
-                // Tasks are block-128 aligned, so quantizing a task at a time
-                // preserves the official per-block activation scales exactly.
-                QuantizeDequantizeFP8E4M3Blocks(swigluData + st, end - st, quantBlock);
-            }
-            if (convert) {
-                Float32ToBFloat16(swigluData + st, downInputData + st, end - st);
-            }
-        }
-    };
-
-    struct MultiThreadDeepSeekV4MoeReduceOp : MultiThreadBaseOp {
-        std::vector<std::vector<float>> *results;
-        float *output;
-        int expertCount, st, end;
-
-        MultiThreadDeepSeekV4MoeReduceOp(
-            std::vector<std::vector<float>> *results, float *output,
-            int expertCount, int st, int end
-        ) : results(results), output(output), expertCount(expertCount),
-            st(st), end(end) {}
-
-        void Run() override {
-            for (int expert = 0; expert < expertCount; expert++) {
-                float *curOutput = (*results)[expert].data();
-                for (int d = st; d < end; d++) {
-                    curOutput[d] =
-                        RoundFloat32ToBFloat16RNE(curOutput[d]);
-                }
-                int d = st;
-#ifdef __AVX2__
-                const __m256 one = _mm256_set1_ps(1.0f);
-                for (; d + 7 < end; d += 8) {
-                    __m256 cur = _mm256_loadu_ps(curOutput + d);
-                    __m256 sum = _mm256_loadu_ps(output + d);
-                    sum = _mm256_add_ps(
-                        sum, _mm256_mul_ps(cur, one));
-                    _mm256_storeu_ps(output + d, sum);
-                }
-#endif
-                for (; d < end; d++) {
-                    output[d] += curOutput[d] * 1.0f;
-                }
-            }
-        }
-    };
-
-    struct MultiThreadDeepSeekV4MoeTaskQueueOp : MultiThreadBaseOp {
-        std::vector<MultiThreadBaseOp*> *tasks;
-        std::atomic<int> *next;
-        int firstTask;
-
-        MultiThreadDeepSeekV4MoeTaskQueueOp(
-            std::vector<MultiThreadBaseOp*> *tasks,
-            std::atomic<int> *next, int firstTask
-        ) : tasks(tasks), next(next), firstTask(firstTask) {}
-
-        void Run() override {
-            const int taskCount = (int)tasks->size();
-            if (firstTask < taskCount) {
-                (*tasks)[firstTask]->Run();
-            }
-            while (true) {
-                int taskId =
-                    next->fetch_add(1, std::memory_order_relaxed);
-                if (taskId >= taskCount) {
-                    break;
-                }
-                (*tasks)[taskId]->Run();
-            }
-        }
-    };
-
-    struct MultiThreadDots3NotePrefillExpertBatchOp : MultiThreadBaseOp {
-        uint16_t *input;
-        int batch;
-        int expertRouteCount;
-        Data *gateUpWeight;
-        Data *downWeight;
-        float *gateUpOutput;
-        float *swigluOutput;
-        uint16_t *downInput;
-        float *downOutput;
-
-        MultiThreadDots3NotePrefillExpertBatchOp(
-            uint16_t *input, int batch, int expertRouteCount,
-            Data *gateUpWeight, Data *downWeight,
-            float *gateUpOutput, float *swigluOutput,
-            uint16_t *downInput, float *downOutput
-        ) : input(input), batch(batch),
-            expertRouteCount(expertRouteCount), gateUpWeight(gateUpWeight),
-            downWeight(downWeight), gateUpOutput(gateUpOutput),
-            swigluOutput(swigluOutput), downInput(downInput),
-            downOutput(downOutput) {}
-
-        void Run() override {
-            const int inputColumns = gateUpWeight->dims[1];
-            const int gateUpRows = gateUpWeight->dims[0];
-            const int intermediate = gateUpRows / 2;
-            const int outputRows = downWeight->dims[0];
-
-            MultiThreadLinearBFloat16FP8E4M3Op(
-                input, gateUpWeight->cpuData, nullptr, gateUpOutput,
-                batch, inputColumns, gateUpRows, 0, gateUpRows,
-                gateUpWeight->scales.data(), gateUpWeight->blockK,
-                gateUpWeight->blockM).Run();
-            MultiThreadSwigluOp(
-                gateUpOutput, intermediate, intermediate, swigluOutput,
-                batch, gateUpRows, intermediate).Run();
-            Float32ToBFloat16(
-                swigluOutput, downInput, batch * intermediate);
-            MultiThreadLinearBFloat16FP8E4M3Op(
-                downInput, downWeight->cpuData, nullptr, downOutput,
-                batch, intermediate, outputRows, 0, outputRows,
-                downWeight->scales.data(), downWeight->blockK,
-                downWeight->blockM).Run();
-        }
-    };
-
-    static void ScheduleDeepSeekV4MoeTasks(
-        std::vector<MultiThreadBaseOp*> &tasks,
-        bool deleteTasks = true
-    ) {
-        if (tasks.empty()) {
-            return;
-        }
-
-        auto *pool = GetAlivePool();
-        const int first = pool->curActivateThreadInterval.first;
-        const int available = pool->curActivateThreadInterval.second - first;
-        int workerCount = std::min(available, (int)tasks.size());
-        std::atomic<int> next(workerCount);
-        std::vector<MultiThreadDeepSeekV4MoeTaskQueueOp> workers;
-        workers.reserve(workerCount);
-        for (int i = 0; i < workerCount; i++) {
-            workers.emplace_back(&tasks, &next, i);
-        }
-        for (int i = 0; i < workerCount; i++) {
-            pool->PushOp(first + i, &workers[i]);
-        }
-        for (int i = 0; i < workerCount; i++) {
-            pool->Wait(first + i);
-        }
-        if (deleteTasks) {
-            for (auto *task : tasks) {
-                delete task;
-            }
-        }
-    }
-
-    // Mixed expert checkpoints may keep shared weights in FP16. Do not
-    // silently omit them from the BF16-activation task queue.
-    struct MultiThreadMoeBFloat16Float16Op : MultiThreadBaseOp {
-        uint16_t *input, *weight;
-        float *output;
-        int columns, rows, start, end;
-        MultiThreadMoeBFloat16Float16Op(uint16_t *input, uint16_t *weight, float *output,
-                                      int columns, int rows, int start, int end)
-            : input(input), weight(weight), output(output), columns(columns), rows(rows), start(start), end(end) {}
-        void Run() override {
-            std::vector<float> values(columns);
-            for (int i = 0; i < columns; i++) values[i] = BFloat16BitsToFloat32(input[i]);
-            MultiThreadLinearFloat32Float16Op(values.data(), weight, nullptr, output,
-                                             1, columns, rows, start, end).Run();
-        }
-    };
-
-    struct DeepSeekV4MoeLinearTaskStorage {
-        std::vector<MultiThreadLinearBFloat16FP8E4M3Op> fp8;
-        std::vector<MultiThreadLinearBFloat16NVFP4Op> nvfp4;
-        std::vector<MultiThreadLinearBFloat16BFloat16Op> bf16;
-        std::vector<MultiThreadMoeBFloat16Float16Op> fp16;
-
-        void BuildPointers(std::vector<MultiThreadBaseOp*> &tasks) {
-            tasks.clear();
-            tasks.reserve(fp8.size() + nvfp4.size() + bf16.size() + fp16.size());
-            // FP8 rows carry roughly twice as many weight bytes as compact
-            // NVFP4 rows. Queue the heavier shared-expert work first so it
-            // cannot become a half-populated final wave.
-            for (auto &task : fp8) {
-                tasks.push_back(&task);
-            }
-            for (auto &task : nvfp4) {
-                tasks.push_back(&task);
-            }
-            for (auto &task : bf16) {
-                tasks.push_back(&task);
-            }
-            for (auto &task : fp16) {
-                tasks.push_back(&task);
-            }
-        }
-    };
-
-    static void AppendDeepSeekV4MoeLinearTasks(
-        DeepSeekV4MoeLinearTaskStorage &tasks, uint16_t *linearInput,
-        Data &weight, float *linearOutput, int inputColumns, int outputRows,
-        int rowsPerTask, int tokens = 1
-    ) {
-        for (int st = 0; st < outputRows; st += rowsPerTask) {
-            int end = std::min(st + rowsPerTask, outputRows);
-            if (weight.dataType == DataType::FP8_E4M3) {
-                tasks.fp8.emplace_back(
-                    linearInput, weight.cpuData, nullptr, linearOutput,
-                    tokens, inputColumns, outputRows, st, end,
-                    weight.scales.data(), weight.blockK, weight.blockM);
-            } else if (weight.dataType == DataType::NVFP4) {
-                float *scaleFloats =
-                    weight.scales.empty() ? nullptr : weight.scales.data();
-                tasks.nvfp4.emplace_back(
-                    linearInput, weight.cpuData, nullptr, linearOutput,
-                    tokens, inputColumns, outputRows, st, end,
-                    scaleFloats, GetNVFP4ScaleData(weight),
-                    weight.blockK, weight.blockM);
-            } else if (weight.dataType == DataType::BFLOAT16) {
-                tasks.bf16.emplace_back(
-                    linearInput, (uint16_t*)weight.cpuData, nullptr,
-                    linearOutput, 1, inputColumns, outputRows, st, end);
-            } else if (weight.dataType == DataType::FLOAT16) {
-                tasks.fp16.emplace_back(linearInput, (uint16_t*)weight.cpuData, linearOutput,
-                                        inputColumns, outputRows, st, end);
-            } else {
-                Q4Error("Unsupported weight dtype in DeepSeek CPU MoE task.\n");
-            }
-        }
-    }
-
-    static void ReserveDeepSeekV4MoeLinearTasks(
-        DeepSeekV4MoeLinearTaskStorage &tasks,
-        const std::vector<std::pair<int, float>> &experts,
-        Data **weights, int weightOffset, int rowsPerTask
-    ) {
-        size_t fp8Count = 0, nvfp4Count = 0, bf16Count = 0, fp16Count = 0;
-        for (const auto &expert : experts) {
-            Data &weight = *weights[expert.first * 2 + weightOffset];
-            size_t taskCount =
-                (weight.dims[0] + rowsPerTask - 1) / rowsPerTask;
-            if (weight.dataType == DataType::FP8_E4M3) {
-                fp8Count += taskCount;
-            } else if (weight.dataType == DataType::NVFP4) {
-                nvfp4Count += taskCount;
-            } else if (weight.dataType == DataType::BFLOAT16) {
-                bf16Count += taskCount;
-            } else if (weight.dataType == DataType::FLOAT16) {
-                fp16Count += taskCount;
-            }
-        }
-        tasks.fp8.reserve(fp8Count);
-        tasks.nvfp4.reserve(nvfp4Count);
-        tasks.bf16.reserve(bf16Count);
-        tasks.fp16.reserve(fp16Count);
-    }
-
-    struct MultiThreadV41MoePrefillInputOp : MultiThreadBaseOp {
-        uint16_t *original, *quantized;
-        int dim, start, end;
-        MultiThreadV41MoePrefillInputOp(uint16_t *original, uint16_t *quantized, int dim, int start, int end)
-            : original(original), quantized(quantized), dim(dim), start(start), end(end) {}
-        void Run() override {
-            std::vector<float> row(dim);
-            for (int token = start; token < end; ++token) {
-                BFloat16ToFloat32(original + size_t(token)*dim, row.data(), dim);
-                QuantizeDequantizeFP8E4M3Blocks(row.data(), dim, 32);
-                Float32ToBFloat16(row.data(), quantized + size_t(token)*dim, dim);
-            }
-        }
-    };
-
-    struct MultiThreadV41MoePrefillReduceOp : MultiThreadBaseOp {
-        const float *down;
-        const int *order;
-        uint16_t *output;
-        int dim, selected, start, end;
-        MultiThreadV41MoePrefillReduceOp(const float *down, const int *order, uint16_t *output,
-                                       int dim, int selected, int start, int end)
-            : down(down), order(order), output(output), dim(dim), selected(selected), start(start), end(end) {}
-        void Run() override {
-            std::vector<float> row(dim);
-            for (int token = start; token < end; ++token) {
-                std::fill(row.begin(), row.end(), 0.0f);
-                // Tokens are independent; keep each token's original expert order.
-                for (int j = 0; j < selected; ++j) {
-                    const float *result = down + size_t(order[token*selected+j])*dim;
-                    for (int d = 0; d < dim; ++d) row[d] += RoundFloat32ToBFloat16RNE(result[d]);
-                }
-                uint16_t *dst = output + size_t(token)*dim;
-                for (int d = 0; d < dim; ++d) dst[d] = Float32ToBFloat16RNEBits(row[d]);
-            }
-        }
-    };
-
-    static bool TryV41MoePrefill(Data &input, Data &output, Data **weights,
-            int expertCount, int topk, const int32_t *indices, const float *scores,
-            float swigluLimit, bool quantizeShared) {
-        const int n = input.dims[0], dim = input.dims[1];
-        if (n < 2 || n > 512 || dim%32 || output.dataType != DataType::BFLOAT16 ||
-            !cpuInstructInfo.hasAVX512BF16 || ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_MOE_FAST") ||
-            ::q4core::Environment("FASTQ4_DSV41_DISABLE_BATCHED_MOE")) return false;
-        const bool shared = weights[0] != nullptr;
-        const int selected = topk+int(shared), mid = weights[2]->dims[0]/2;
-        if (mid%32) return false;
-        for (int expert = shared ? 0 : 1; expert <= expertCount; ++expert) {
-            for (int part = 0; part < 2; ++part) {
-                Data *w = weights[expert*2+part];
-                if (!w || w->dims != (part ? std::vector<int>{dim,mid} : std::vector<int>{mid*2,dim}) ||
-                    w->blockM != 32 || (w->dataType != DataType::FP8_E4M3 && w->dataType != DataType::NVFP4)) return false;
-            }
-        }
-        // Group token/expert assignments for weight reuse, but retain an
-        // explicit inverse permutation for the original per-token reduction.
-        struct Route { int token, order; float scale; };
-        std::vector<std::vector<Route>> routes(expertCount+1);
-        for (int token = 0; token < n; ++token) {
-            std::vector<std::pair<int,float>> chosen;
-            for (int j = 0; j < topk; ++j)
-                chosen.emplace_back(std::max(0,std::min(int(indices[token*topk+j]),expertCount-1))+1,scores[token*topk+j]);
-            std::stable_sort(chosen.begin(),chosen.end(),[](const auto &a,const auto &b){return a.first<b.first;});
-            if (shared) chosen.emplace_back(0,1.0f);
-            for (int j = 0; j < selected; ++j)
-                routes[chosen[j].first].push_back({token,token*selected+j,chosen[j].second});
-        }
-        std::vector<uint16_t> original(size_t(n)*dim), quantized(original.size());
-        if (input.dataType == DataType::BFLOAT16)
-            memcpy(original.data(),input.cpuData,original.size()*sizeof(uint16_t));
-        else Float32ToBFloat16((float *)input.cpuData,original.data(),original.size());
-        // Small prompts cost less than the additional thread-pool round trips.
-        const bool parallelRows = n >= 256 && !V41ReferenceMathEnabled() &&
-            ::q4core::Environment("FASTQ4_DSV41_DISABLE_PARALLEL_MOE_ROWS") == nullptr;
-        const int rowsPerTask = parallelRows ? 8 : n;
-        std::vector<MultiThreadV41MoePrefillInputOp> inputTasks;
-        for (int first = 0; first < n; first += rowsPerTask)
-            inputTasks.emplace_back(original.data(),quantized.data(),dim,first,std::min(first+rowsPerTask,n));
-        std::vector<MultiThreadBaseOp*> tasks;
-        for (auto &task : inputTasks) tasks.push_back(&task);
-        if (parallelRows) ScheduleDeepSeekV4MoeTasks(tasks,false);
-        else inputTasks[0].Run();
-        const size_t count = size_t(n)*selected;
-        std::vector<uint16_t> packed(count*dim), downInput(count*mid);
-        std::vector<float> gate(count*mid*2), activation(count*mid), down(count*dim);
-        std::vector<int> order(count), begins(expertCount+2);
-        size_t slot = 0;
-        for (int expert = 0; expert <= expertCount; ++expert) {
-            begins[expert] = slot;
-            for (const Route &route : routes[expert]) {
-                const auto &source = expert == 0 && !quantizeShared ? original : quantized;
-                memcpy(packed.data()+slot*dim,source.data()+size_t(route.token)*dim,dim*sizeof(uint16_t));
-                order[route.order] = slot++;
-            }
-        }
-        begins[expertCount+1] = slot;
-        DeepSeekV4MoeLinearTaskStorage gateStorage, downStorage;
-        const int tokenBatch = V41ReferenceMathEnabled() ? 4 : 8;
-        for (int expert = 0; expert <= expertCount; ++expert) {
-            for (int first = begins[expert]; first < begins[expert+1]; first += tokenBatch) {
-                int batch = std::min(tokenBatch,begins[expert+1]-first);
-                AppendDeepSeekV4MoeLinearTasks(gateStorage,packed.data()+size_t(first)*dim,*weights[expert*2],
-                    gate.data()+size_t(first)*mid*2,dim,mid*2,128,batch);
-                AppendDeepSeekV4MoeLinearTasks(downStorage,downInput.data()+size_t(first)*mid,*weights[expert*2+1],
-                    down.data()+size_t(first)*dim,mid,dim,256,batch);
-            }
-        }
-        gateStorage.BuildPointers(tasks);
-        ScheduleDeepSeekV4MoeTasks(tasks,false);
-        std::vector<MultiThreadDeepSeekV4MoeDownPrepareOp> prepare;
-        prepare.reserve(count*((mid+127)/128));
-        for (int expert = 0; expert <= expertCount; ++expert) {
-            for (int j = 0; j < int(routes[expert].size()); ++j) {
-                size_t current = begins[expert]+j;
-                for (int st = 0; st < mid; st += 128)
-                    prepare.emplace_back(gate.data()+current*mid*2,activation.data()+current*mid,
-                        downInput.data()+current*mid,mid,st,std::min(st+128,mid),true,
-                        routes[expert][j].scale,swigluLimit,true,true,true,32);
-            }
-        }
-        tasks.clear();tasks.reserve(prepare.size());
-        for (auto &task : prepare) tasks.push_back(&task);
-        ScheduleDeepSeekV4MoeTasks(tasks,false);
-        downStorage.BuildPointers(tasks);
-        ScheduleDeepSeekV4MoeTasks(tasks,false);
-        std::vector<MultiThreadV41MoePrefillReduceOp> reduceTasks;
-        for (int first = 0; first < n; first += rowsPerTask)
-            reduceTasks.emplace_back(down.data(),order.data(),(uint16_t *)output.cpuData,
-                                     dim,selected,first,std::min(first+rowsPerTask,n));
-        tasks.clear();
-        for (auto &task : reduceTasks) tasks.push_back(&task);
-        if (parallelRows) ScheduleDeepSeekV4MoeTasks(tasks,false);
-        else reduceTasks[0].Run();
-        return true;
     }
 
     static uint64_t GetConvertedBufferBytes(const Data &data) {
@@ -1752,8 +1328,6 @@ namespace q4core {
     struct Q4MoeDataManager {
             std::vector <float, alignedAllocator<float, 64> > gateUpOutput, swigluOutput, downOutput, reduceOutput;
             std::vector <uint8_t, alignedAllocator<uint8_t, 64> > realInput, expandInput, downInput;
-            std::vector <float, alignedAllocator<float, 64> > dots3GateUpOutput, dots3SwigluOutput, dots3DownOutput, dots3ReduceOutput;
-            std::vector <uint16_t, alignedAllocator<uint16_t, 64> > dots3GatheredInput, dots3DownInput;
     } q4MoeDataManager;
 
     // Registration code asks this before choosing between the compact
@@ -3058,183 +2632,6 @@ namespace q4core {
         }
     }
 
-    static bool V41NVFP4RowsSupported(Data *gateWeight, Data *downWeight, int rows, int dim) {
-        return rows >= 1 && rows <= 6 && gateWeight != nullptr && downWeight != nullptr &&
-            gateWeight->dataType == DataType::NVFP4 &&
-            downWeight->dataType == DataType::NVFP4 &&
-            gateWeight->blockK == 1 && downWeight->blockK == 1 &&
-            gateWeight->blockM == 32 && downWeight->blockM == 32 &&
-            gateWeight->dims.size() == 2 && downWeight->dims.size() == 2 &&
-            gateWeight->dims[1] == dim && downWeight->dims[0] == dim &&
-            dim > 0 && dim % 32 == 0 &&
-            gateWeight->dims[0] > 0 && gateWeight->dims[0] % 64 == 0 &&
-            downWeight->dims[1] == gateWeight->dims[0] / 2;
-    }
-
-    struct MultiThreadV41RowsInputOp : MultiThreadBaseOp {
-        const uint16_t *source;
-        float *destination;
-        int dim, quantBlock;
-        MultiThreadV41RowsInputOp(const uint16_t *source, float *destination,
-                                  int dim, int quantBlock)
-            : source(source), destination(destination), dim(dim), quantBlock(quantBlock) {}
-        void Run() override {
-            BFloat16ToFloat32(const_cast<uint16_t*>(source), destination, dim);
-            QuantizeDequantizeFP8E4M3Blocks(destination, dim, quantBlock);
-        }
-    };
-
-    struct MultiThreadV41RowsOutputOp : MultiThreadBaseOp {
-        const float *source;
-        uint16_t *destination;
-        int dim;
-        MultiThreadV41RowsOutputOp(const float *source, uint16_t *destination, int dim)
-            : source(source), destination(destination), dim(dim) {}
-        void Run() override {
-            for (int i = 0; i < dim; ++i) {
-                // Match the single-expert reduction, including signed zero.
-                destination[i] = Float32ToBFloat16RNEBits(
-                    0.0f + RoundFloat32ToBFloat16RNE(source[i]));
-            }
-        }
-    };
-
-    // The disk MoE verify batch sends several positions to one routed expert.
-    // Decode every expert's packed weights once for all of its rows, then
-    // dynamically schedule all experts and column chunks together. Compared
-    // with one full-thread launch per expert, this shares the projection
-    // barriers across experts without changing the arithmetic.
-    static void ScheduleV41RowsLinear(std::vector<MultiThreadBaseOp*> &tasks,
-            std::vector<MultiThreadLinearFloat32NVFP4Op> &storage,
-            Data &weight, float *input, float *output, int rows,
-            int inputColumns, int outputColumns, int chunk) {
-        float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
-        uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
-        const int begin = (int)storage.size();
-        for (int st = 0; st < outputColumns; st += chunk) {
-            storage.emplace_back(input, weight.cpuData, nullptr, output,
-                rows, inputColumns, outputColumns, st,
-                std::min(st + chunk, outputColumns), scaleFloats, scaleBytes,
-                weight.blockK, weight.blockM);
-            storage.back().compactDecode = true;
-        }
-        for (size_t i = begin; i < storage.size(); ++i) tasks.push_back(&storage[i]);
-    }
-
-    static bool TryV41MoeNVFP4Rows(Data &input, Data &output, Data **weights,
-            int expertCount, int topk, const int32_t *indices,
-            const float *scores, float swigluLimit, int activationQuantBlock) {
-        const int rows = input.dims[0], dim = input.dims[1];
-        if (rows < 2 || cpuInstructInfo.hasAVX512BF16 ||
-            ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_MOE_FAST") ||
-            ::q4core::Environment("FASTQ4_DSV41_DISABLE_BATCHED_MOE") ||
-            topk != 1 || weights[0] != nullptr ||
-            weights[1] != nullptr || input.dataType != DataType::BFLOAT16 ||
-            output.dataType != DataType::BFLOAT16) return false;
-
-        // The disk cache groups routes by expert. Validate every contiguous
-        // group before writing output so an unsupported fallback cannot leave
-        // a partially computed row.
-        struct Group {
-            int first, rows, mid;
-            Data *gate, *down;
-            std::vector<float> x, gateOutput, activation, downOutput;
-        };
-        std::vector<Group> groups;
-        for (int first = 0; first < rows;) {
-            const int expert = indices[first];
-            if (expert < 0 || expert >= expertCount) return false;
-            int last = first + 1;
-            while (last < rows && indices[last] == expert) ++last;
-            if (!V41NVFP4RowsSupported(weights[(expert + 1) * 2],
-                    weights[(expert + 1) * 2 + 1], last - first, dim)) return false;
-            Data *gate = weights[(expert + 1) * 2];
-            groups.push_back({first, last - first,
-                              gate->dims[0] / 2, gate, weights[(expert + 1) * 2 + 1],
-                              {}, {}, {}, {}});
-            first = last;
-        }
-
-        output.Allocate(false);
-        std::vector<MultiThreadV41RowsInputOp> inputTasks;
-        std::vector<MultiThreadBaseOp*> tasks;
-        inputTasks.reserve(rows);
-        for (Group &group : groups) {
-            group.x.resize((size_t)group.rows * dim);
-            group.gateOutput.resize((size_t)group.rows * group.mid * 2);
-            group.activation.resize((size_t)group.rows * group.mid);
-            group.downOutput.resize((size_t)group.rows * dim);
-            for (int r = 0; r < group.rows; ++r) {
-                inputTasks.emplace_back((uint16_t*)input.cpuData +
-                    (size_t)(group.first + r) * dim,
-                    group.x.data() + (size_t)r * dim, dim, activationQuantBlock);
-            }
-        }
-        tasks.clear();
-        tasks.reserve(inputTasks.size());
-        for (auto &task : inputTasks) tasks.push_back(&task);
-        ScheduleDeepSeekV4MoeTasks(tasks, false);
-
-        std::vector<MultiThreadLinearFloat32NVFP4Op> gateStorage, downStorage;
-        size_t gateTaskCount = 0, downTaskCount = 0;
-        for (const Group &group : groups) {
-            gateTaskCount += (group.mid * 2 + 255) / 256;
-            downTaskCount += (dim + 255) / 256;
-        }
-        gateStorage.reserve(gateTaskCount);
-        downStorage.reserve(downTaskCount);
-        tasks.clear();
-        tasks.reserve(gateTaskCount);
-        for (Group &group : groups) {
-            ScheduleV41RowsLinear(tasks, gateStorage, *group.gate,
-                group.x.data(), group.gateOutput.data(), group.rows,
-                dim, group.mid * 2, 256);
-        }
-        ScheduleDeepSeekV4MoeTasks(tasks, false);
-
-        std::vector<MultiThreadDeepSeekV4MoeDownPrepareOp> activationTasks;
-        for (Group &group : groups) {
-            for (int r = 0; r < group.rows; ++r) {
-                for (int st = 0; st < group.mid; st += 128) {
-                    activationTasks.emplace_back(
-                        group.gateOutput.data() + (size_t)r * group.mid * 2,
-                        group.activation.data() + (size_t)r * group.mid, nullptr,
-                        group.mid, st, std::min(st + 128, group.mid), true,
-                        scores[group.first + r], swigluLimit,
-                        true, true, false, activationQuantBlock);
-                }
-            }
-        }
-        tasks.clear();
-        tasks.reserve(activationTasks.size());
-        for (auto &task : activationTasks) tasks.push_back(&task);
-        ScheduleDeepSeekV4MoeTasks(tasks, false);
-
-        tasks.clear();
-        tasks.reserve(downTaskCount);
-        for (Group &group : groups) {
-            ScheduleV41RowsLinear(tasks, downStorage, *group.down,
-                group.activation.data(), group.downOutput.data(), group.rows,
-                group.mid, dim, 256);
-        }
-        ScheduleDeepSeekV4MoeTasks(tasks, false);
-
-        std::vector<MultiThreadV41RowsOutputOp> outputTasks;
-        outputTasks.reserve(rows);
-        for (const Group &group : groups) {
-            for (int r = 0; r < group.rows; ++r) {
-                outputTasks.emplace_back(group.downOutput.data() + (size_t)r * dim,
-                    (uint16_t*)output.cpuData + (size_t)(group.first + r) * dim, dim);
-            }
-        }
-        tasks.clear();
-        tasks.reserve(outputTasks.size());
-        for (auto &task : outputTasks) tasks.push_back(&task);
-        ScheduleDeepSeekV4MoeTasks(tasks, false);
-
-        return true;
-    }
-
     void CpuMergeMOE::Run(Op opType, const q4core::DataDict &datas,
                     const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         auto **exl3Weights = reinterpret_cast<Data **>(datas.at("weights"));
@@ -3267,17 +2664,9 @@ namespace q4core {
         Data **weights = (Data**)(datas.find("weights")->second);
         Data **biass = (Data**)(datas.find("biass")->second);
         float sharedScale = floatParams.find("sharedScale") != floatParams.end() ? floatParams.find("sharedScale")->second : 1.0f;        
-        float swigluLimit = floatParams.find("swigluLimit") != floatParams.end() ?
-                            floatParams.find("swigluLimit")->second : 0.0f;
         const bool compactDecode = intParams.count("diskMoeDecode") && intParams.at("diskMoeDecode");
         const bool diskRouteOutputs = compactDecode && intParams.count("diskMoePerRoute") &&
                                       intParams.at("diskMoePerRoute");
-        bool deepSeekV4Mode = intParams.find("deepSeekV4Mode") != intParams.end() &&
-                              intParams.find("deepSeekV4Mode")->second != 0;
-        int activationQuantBlock = intParams.count("activationQuantBlock") ? intParams.at("activationQuantBlock") : 128;
-        bool quantizeSharedExpert = intParams.count("quantizeSharedExpert") && intParams.at("quantizeSharedExpert") != 0;
-        Q4Check(activationQuantBlock == 32 || activationQuantBlock == 128,
-                        "CPU MergeMOE activation block must be 32 or 128.\n");
         bool useGeglu = intParams.find("gateType") != intParams.end() &&
                         intParams.find("gateType")->second == (int)MoeGateGeglu;
         output.Allocate();
@@ -4137,212 +3526,10 @@ namespace q4core {
                  weights[2]->dataType == DataType::NVFP4 ||
                  weights[2]->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
                  weights[2]->dataType == DataType::BFLOAT16) &&
-                (input.dims[0] < 32 || (deepSeekV4Mode && activationQuantBlock == 32))) {
+                input.dims[0] < 32) {
             int outer = n;
             float *floatInput = input.dataType == DataType::FLOAT32 ? (float*)input.cpuData : nullptr;
             output.Allocate(0.0f);
-
-            if (compactDecode && deepSeekV4Mode && activationQuantBlock == 32 && !useGeglu &&
-                TryV41MoeNVFP4Rows(input, output, weights, routedExpertCount, topk,
-                    indexData, scoreData, swigluLimit, activationQuantBlock)) return;
-
-            if (deepSeekV4Mode && activationQuantBlock == 32 && !useGeglu &&
-                TryV41MoePrefill(input,output,weights,routedExpertCount,topk,indexData,scoreData,
-                    swigluLimit,quantizeSharedExpert)) return;
-
-            const char *dots3PrefillEnv = ::q4core::Environment(
-                "FASTQ4_DOTS3_NOTE_PREFILL_FUSED");
-            const bool dots3PrefillEnabled = dots3PrefillEnv != nullptr &&
-                dots3PrefillEnv[0] != '\0' &&
-                std::strcmp(dots3PrefillEnv, "0") != 0 &&
-                std::strcmp(dots3PrefillEnv, "false") != 0 &&
-                std::strcmp(dots3PrefillEnv, "off") != 0;
-            const bool useDots3PrefillFused =
-                dots3PrefillEnabled && outer > 1 && topk == 8 &&
-                input.dataType == DataType::BFLOAT16 &&
-                output.dataType == DataType::BFLOAT16 &&
-                input.dims.size() == 2 && input.dims[1] == 5120 &&
-                !deepSeekV4Mode && !useGeglu &&
-                cpuInstructInfo.hasAVX512BF16 &&
-                weights[0] == nullptr && weights[1] == nullptr &&
-                weights[2] != nullptr && weights[3] != nullptr &&
-                weights[2]->dataType == DataType::FP8_E4M3 &&
-                weights[3]->dataType == DataType::FP8_E4M3 &&
-                weights[2]->dims.size() == 2 &&
-                weights[2]->dims[0] == 3072 &&
-                weights[2]->dims[1] == 5120 &&
-                weights[3]->dims.size() == 2 &&
-                weights[3]->dims[0] == 5120 &&
-                weights[3]->dims[1] == 1536 &&
-                weights[2]->blockK == 128 &&
-                weights[2]->blockM == 128 &&
-                weights[3]->blockK == 128 &&
-                weights[3]->blockM == 128;
-            if (useDots3PrefillFused) {
-                const double fusedStart = profileDetail ? CpuProfileNowMs() : 0.0;
-                const int routeCount = outer * topk;
-                constexpr int gateUpRows = 3072;
-                constexpr int intermediate = 1536;
-                constexpr int outputRows = 5120;
-                std::vector<int> expertIds(routeCount);
-                std::vector<float> routeScores(routeCount);
-                auto &gatheredInputs =
-                    q4MoeDataManager.dots3GatheredInput;
-                auto &gateUpOutputs =
-                    q4MoeDataManager.dots3GateUpOutput;
-                auto &swigluOutputs =
-                    q4MoeDataManager.dots3SwigluOutput;
-                auto &downInputs = q4MoeDataManager.dots3DownInput;
-                auto &downOutputs =
-                    q4MoeDataManager.dots3DownOutput;
-                gatheredInputs.resize((size_t)routeCount * outputRows);
-                gateUpOutputs.resize((size_t)routeCount * gateUpRows);
-                swigluOutputs.resize((size_t)routeCount * intermediate);
-                downInputs.resize((size_t)routeCount * intermediate);
-                downOutputs.resize((size_t)routeCount * outputRows);
-
-                std::vector<MultiThreadDots3NotePrefillExpertBatchOp>
-                    taskStorage;
-                std::vector<MultiThreadBaseOp*> tasks;
-                taskStorage.reserve(routeCount);
-                tasks.reserve(routeCount);
-                uint16_t *inputData = (uint16_t*)input.cpuData;
-                for (int o = 0; o < outer; o++) {
-                    for (int j = 0; j < topk; j++) {
-                        const int route = o * topk + j;
-                        const int expertIdx = normalizeExpertIdx(
-                            indexData[route]) + 1;
-                        expertIds[route] = expertIdx;
-                        routeScores[route] = scoreData[route];
-                    }
-                }
-                std::vector<int> routeOrder(routeCount);
-                for (int route = 0; route < routeCount; route++) {
-                    routeOrder[route] = route;
-                }
-                std::stable_sort(
-                    routeOrder.begin(), routeOrder.end(),
-                    [&](int left, int right) {
-                        return expertIds[left] < expertIds[right];
-                    });
-                std::vector<int> routeToSlot(routeCount);
-                for (int slot = 0; slot < routeCount; slot++) {
-                    const int route = routeOrder[slot];
-                    const int token = route / topk;
-                    routeToSlot[route] = slot;
-                    memcpy(
-                        gatheredInputs.data() + (size_t)slot * outputRows,
-                        inputData + (size_t)token * outputRows,
-                        (size_t)outputRows * sizeof(uint16_t));
-                }
-                int maxExpertBatch = 5;
-                const char *maxExpertBatchEnv = ::q4core::Environment(
-                    "FASTQ4_DOTS3_NOTE_PREFILL_MAX_EXPERT_BATCH");
-                if (maxExpertBatchEnv != nullptr &&
-                    maxExpertBatchEnv[0] != '\0') {
-                    maxExpertBatch = std::max(
-                        1, std::min(5, std::atoi(maxExpertBatchEnv)));
-                }
-                for (int begin = 0; begin < routeCount;) {
-                    const int expertIdx = expertIds[routeOrder[begin]];
-                    int expertEnd = begin + 1;
-                    while (expertEnd < routeCount &&
-                           expertIds[routeOrder[expertEnd]] == expertIdx) {
-                        expertEnd++;
-                    }
-                    for (int batchBegin = begin; batchBegin < expertEnd;
-                         batchBegin += maxExpertBatch) {
-                        const int batch = std::min(
-                            maxExpertBatch, expertEnd - batchBegin);
-                        taskStorage.emplace_back(
-                            gatheredInputs.data() +
-                                (size_t)batchBegin * outputRows,
-                            batch,
-                            expertEnd - begin,
-                            weights[expertIdx * 2],
-                            weights[expertIdx * 2 + 1],
-                            gateUpOutputs.data() +
-                                (size_t)batchBegin * gateUpRows,
-                            swigluOutputs.data() +
-                                (size_t)batchBegin * intermediate,
-                            downInputs.data() +
-                                (size_t)batchBegin * intermediate,
-                            downOutputs.data() +
-                                (size_t)batchBegin * outputRows);
-                    }
-                    begin = expertEnd;
-                }
-                for (auto &task : taskStorage) {
-                    tasks.push_back(&task);
-                }
-                const char *scheduleEnv = ::q4core::Environment(
-                    "FASTQ4_DOTS3_NOTE_PREFILL_LPT_SCHEDULE");
-                if (scheduleEnv != nullptr && scheduleEnv[0] != '\0' &&
-                    std::strcmp(scheduleEnv, "0") != 0 &&
-                    std::strcmp(scheduleEnv, "false") != 0 &&
-                    std::strcmp(scheduleEnv, "off") != 0) {
-                    std::stable_sort(
-                        tasks.begin(), tasks.end(),
-                        [](MultiThreadBaseOp *left,
-                           MultiThreadBaseOp *right) {
-                            auto *leftTask = static_cast<
-                                MultiThreadDots3NotePrefillExpertBatchOp *>(
-                                    left);
-                            auto *rightTask = static_cast<
-                                MultiThreadDots3NotePrefillExpertBatchOp *>(
-                                    right);
-                            return leftTask->expertRouteCount >
-                                   rightTask->expertRouteCount;
-                        });
-                }
-                const double prepareEnd = profileDetail ? CpuProfileNowMs() : 0.0;
-                ScheduleDeepSeekV4MoeTasks(tasks, false);
-                const double expertsEnd = profileDetail ? CpuProfileNowMs() : 0.0;
-
-                auto &reduced = q4MoeDataManager.dots3ReduceOutput;
-                reduced.resize((size_t)outer * outputRows);
-                std::fill(reduced.begin(), reduced.end(), 0.0f);
-                for (int o = 0; o < outer; o++) {
-                    float *dst = reduced.data() + (size_t)o * outputRows;
-                    for (int j = 0; j < topk; j++) {
-                        const int route = o * topk + j;
-                        const int slot = routeToSlot[route];
-                        const float *src = downOutputs.data() +
-                            (size_t)slot * outputRows;
-                        int d = 0;
-#ifdef __AVX2__
-                        const __m256 score = _mm256_set1_ps(
-                            routeScores[route]);
-                        for (; d + 7 < outputRows; d += 8) {
-                            const __m256 value = _mm256_loadu_ps(src + d);
-                            __m256 sum = _mm256_loadu_ps(dst + d);
-                            sum = _mm256_add_ps(
-                                sum, _mm256_mul_ps(value, score));
-                            _mm256_storeu_ps(dst + d, sum);
-                        }
-#endif
-                        for (; d < outputRows; d++) {
-                            dst[d] += src[d] * routeScores[route];
-                        }
-                    }
-                    Float32ToBFloat16(
-                        dst,
-                        (uint16_t*)output.cpuData +
-                            (size_t)o * outputRows,
-                        outputRows);
-                }
-                if (profileDetail) {
-                    const double reduceEnd = CpuProfileNowMs();
-                    printf("[fastq4-profile-cpu-moe] dots3_prefill_fused outer=%d topk=%d routes=%d prepare=%.3f experts=%.3f reduce_output=%.3f total=%.3f\n",
-                           outer, topk, routeCount,
-                           prepareEnd - fusedStart,
-                           expertsEnd - prepareEnd,
-                           reduceEnd - expertsEnd,
-                           reduceEnd - fusedStart);
-                    fflush(stdout);
-                }
-                return;
-            }
 
             for (int o = 0; o < outer; o++) {
                 std::vector <std::pair <int, float> > v;
@@ -4353,14 +3540,6 @@ namespace q4core {
                 }
                 if (weights[0] != nullptr) {
                     v.push_back(std::make_pair(0, sharedScale));
-                }
-                if (deepSeekV4Mode) {
-                    std::stable_sort(v.begin(), v.end(), [](const auto &a, const auto &b) {
-                        if (a.first == 0 || b.first == 0) {
-                            return b.first == 0 && a.first != 0;
-                        }
-                        return a.first < b.first;
-                    });
                 }
                 int m = input.dims[1];
                 float *inputData = floatInput == nullptr ? nullptr : floatInput + (uint64_t)o * m;
@@ -4379,26 +3558,18 @@ namespace q4core {
                     Float32ToBFloat16(inputData, bf16Input.data(), m);
                     bf16InputData = bf16Input.data();
                 }
-                uint16_t *originalBf16Input = bf16InputData;
-                std::vector<float> originalFloatRow(m), quantizedFloatRow;
-                BFloat16ToFloat32(originalBf16Input, originalFloatRow.data(), m);
-                std::vector<uint16_t> quantizedInput;
-                if (deepSeekV4Mode && activationQuantBlock == 32) {
-                    quantizedFloatRow = originalFloatRow;
-                    QuantizeDequantizeFP8E4M3Blocks(quantizedFloatRow.data(), m, 32);
-                    quantizedInput.resize(m);
-                    Float32ToBFloat16(quantizedFloatRow.data(), quantizedInput.data(), m);
-                    bf16InputData = quantizedInput.data();
-                    inputData = quantizedFloatRow.data();
-                } else if (inputData == nullptr) {
-                    inputData = originalFloatRow.data();
-                }
-                auto expertBf16Input = [&](int index) {
-                    return index == 0 && !quantizeSharedExpert ? originalBf16Input : bf16InputData;
-                };
+                // The shared expert consumes the BF16-rounded input even for
+                // a float request. Materialize it only for float kernels.
+                std::vector<float> rounded;
                 auto expertFloatInput = [&](int index) {
-                    return index == 0 && !quantizeSharedExpert ? originalFloatRow.data() : inputData;
+                    if (index != 0 && inputData) return inputData;
+                    if (rounded.empty()) {
+                        rounded.resize(m);
+                        BFloat16ToFloat32(bf16InputData, rounded.data(), m);
+                    }
+                    return rounded.data();
                 };
+
                 auto &middles = moeFloatSingleVarManager.middles;
                 auto &swigluResults = moeFloatSingleVarManager.swigluResults;
                 auto &results = moeFloatSingleVarManager.results;
@@ -4417,22 +3588,7 @@ namespace q4core {
                 int threads = pool->curActivateThreadInterval.second -
                               pool->curActivateThreadInterval.first;
                 ops.resize(threads);
-                const bool dots3NoteDecodeShape =
-                    outer == 1 && topk == 8 && input.dims[1] == 5120 &&
-                    weights[0] == nullptr && weights[1] == nullptr &&
-                    weights[2] != nullptr && weights[3] != nullptr &&
-                    weights[2]->dims.size() == 2 &&
-                    weights[2]->dims[0] == 3072 &&
-                    weights[2]->dims[1] == 5120 &&
-                    weights[3]->dims.size() == 2 &&
-                    weights[3]->dims[0] == 5120 &&
-                    weights[3]->dims[1] == 1536 &&
-                    weights[2]->blockK == 128 &&
-                    weights[2]->blockM == 128 &&
-                    weights[3]->blockK == 128 &&
-                    weights[3]->blockM == 128;
-                int maxParallelExperts = dots3NoteDecodeShape ?
-                    std::min(4, (int)v.size()) : (int)v.size();
+                int maxParallelExperts = (int)v.size();
                 const char *parallelExpertsEnv = ::q4core::Environment(
                     "FASTQ4_CPU_MOE_PARALLEL_EXPERTS");
                 if (parallelExpertsEnv != nullptr &&
@@ -4441,102 +3597,7 @@ namespace q4core {
                         1, std::min((int)v.size(),
                                    std::atoi(parallelExpertsEnv)));
                 }
-                bool useDeepSeekV4MoeFast =
-                    deepSeekV4Mode && !useGeglu && cpuInstructInfo.hasAVX512BF16 &&
-                    ::q4core::Environment("FASTQ4_DSV4_DISABLE_CPU_MOE_FAST") == nullptr;
-                for (const auto &expert : v) {
-                    for (int part = 0; part < 2; part++) {
-                        DataType type = weights[expert.first * 2 + part]->dataType;
-                        useDeepSeekV4MoeFast = useDeepSeekV4MoeFast &&
-                            (type == DataType::FP8_E4M3 || type == DataType::NVFP4 ||
-                             type == DataType::BFLOAT16 || type == DataType::FLOAT16);
-                    }
-                }
-                if (useDeepSeekV4MoeFast) {
-                    constexpr int gateRowsPerTask = 128;
-                    constexpr int downRowsPerTask = 256;
-
-                    DeepSeekV4MoeLinearTaskStorage gateTaskStorage;
-                    ReserveDeepSeekV4MoeLinearTasks(
-                        gateTaskStorage, v, weights, 0,
-                        gateRowsPerTask);
-                    for (int l = 0; l < v.size(); l++) {
-                        int idx = v[l].first;
-                        Data &weight = *weights[idx * 2];
-                        AppendDeepSeekV4MoeLinearTasks(
-                            gateTaskStorage, expertBf16Input(idx), weight,
-                            middles[l].data(),
-                            m, weight.dims[0], gateRowsPerTask);
-                    }
-                    std::vector<MultiThreadBaseOp*> gateTasks;
-                    gateTaskStorage.BuildPointers(gateTasks);
-                    ScheduleDeepSeekV4MoeTasks(gateTasks, false);
-                    profileExpertCalls += v.size();
-                    profileLap(profileGateMs);
-
-                    // Each task owns one official FP8 activation block. This
-                    // parallelizes SwiGLU, routing, quantization and BF16
-                    // conversion without changing any dtype boundary.
-                    std::vector<MultiThreadDeepSeekV4MoeDownPrepareOp>
-                        downPrepareTaskStorage;
-                    size_t downPrepareTaskCount = 0;
-                    for (int l = 0; l < v.size(); l++) {
-                        int idx = v[l].first;
-                        int mid = weights[idx * 2]->dims[0] / 2;
-                        downPrepareTaskCount += (mid + 127) / 128;
-                    }
-                    downPrepareTaskStorage.reserve(
-                        downPrepareTaskCount);
-                    for (int l = 0; l < v.size(); l++) {
-                        int idx = v[l].first;
-                        int spatial = weights[idx * 2]->dims[0];
-                        int mid = spatial / 2;
-                        Data &weightDown = *weights[idx * 2 + 1];
-                        bool quantize = weightDown.dataType == DataType::FP8_E4M3 ||
-                                        weightDown.dataType == DataType::NVFP4 ||
-                                        (idx == 0 && quantizeSharedExpert);
-                        bool routed = idx != 0;
-                        float routeWeight = routed ? v[l].second : 1.0f;
-                        uint16_t *downInputData =
-                            (uint16_t*)(swigluResults[l].data() + mid);
-                        for (int st = 0; st < mid; st += 128) {
-                            int end = std::min(st + 128, mid);
-                            downPrepareTaskStorage.emplace_back(
-                                middles[l].data(), swigluResults[l].data(),
-                                downInputData, mid, st, end,
-                                routed || activationQuantBlock == 32, routeWeight, swigluLimit,
-                                true, quantize, true, activationQuantBlock);
-                        }
-                    }
-                    std::vector<MultiThreadBaseOp*> downPrepareTasks;
-                    downPrepareTasks.reserve(
-                        downPrepareTaskStorage.size());
-                    for (auto &task : downPrepareTaskStorage) {
-                        downPrepareTasks.push_back(&task);
-                    }
-                    ScheduleDeepSeekV4MoeTasks(
-                        downPrepareTasks, false);
-                    profileLap(profileSwigluQuantMs);
-
-                    DeepSeekV4MoeLinearTaskStorage downTaskStorage;
-                    ReserveDeepSeekV4MoeLinearTasks(
-                        downTaskStorage, v, weights, 1,
-                        downRowsPerTask);
-                    for (int l = 0; l < v.size(); l++) {
-                        int idx = v[l].first;
-                        int mid = weights[idx * 2]->dims[0] / 2;
-                        Data &weightDown = *weights[idx * 2 + 1];
-                        uint16_t *downInputData =
-                            (uint16_t*)(swigluResults[l].data() + mid);
-                        AppendDeepSeekV4MoeLinearTasks(
-                            downTaskStorage, downInputData, weightDown,
-                            results[l].data(), mid, m, downRowsPerTask);
-                    }
-                    std::vector<MultiThreadBaseOp*> downTasks;
-                    downTaskStorage.BuildPointers(downTasks);
-                    ScheduleDeepSeekV4MoeTasks(downTasks, false);
-                    profileLap(profileDownMs);
-                } else for (int st = 0; st < v.size(); st++) {
+                for (int st = 0; st < v.size(); st++) {
                     int k = weights[v[st].first * 2]->dims[0];
                     int end = st, selSum = 1; // 一共处理selSum * k个输出
 
@@ -4564,22 +3625,22 @@ namespace q4core {
                         int curThread = (curK / k) * base;
                         if (weight->dataType == DataType::FP8_E4M3) {
                             LaunchLinearBFloat16FP8E4M3(
-                                expertBf16Input(idx), *weight, outputData, biasData,
+                                bf16InputData, *weight, outputData, biasData,
                                 1, m, curK, ops, pool, threadSt, curThread);
                         } else if (weight->dataType == DataType::NVFP4 ||
                                    weight->dataType == DataType::NVFP4_BLOCK_16_E4M3) {
                             if (cpuInstructInfo.hasAVX512BF16) {
-                                LaunchLinearBFloat16NVFP4(expertBf16Input(idx), *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread);
+                                LaunchLinearBFloat16NVFP4(bf16InputData, *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread);
                             } else {
                                 LaunchLinearFloat32NVFP4(expertFloatInput(idx), *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread, compactDecode);
                             }
                         } else if (weight->dataType == DataType::BFLOAT16) {
-                            LaunchLinearBFloat16BFloat16(expertBf16Input(idx), *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread);
+                            LaunchLinearBFloat16BFloat16(bf16InputData, *weight, outputData, biasData, 1, m, curK, ops, pool, threadSt, curThread);
                         } else if (weight->dataType == DataType::FLOAT16) {
                             LaunchLinearFloat32Float16(expertFloatInput(idx), *weight, outputData, biasData,
                                                        1, m, curK, ops, pool, threadSt, curThread);
                         } else {
-                            Q4Error("Unsupported gate dtype in DeepSeek CPU MoE.\n");
+                            Q4Error("Unsupported gate dtype in CPU MoE.\n");
                         }
                         threadSt += curThread;
                     }
@@ -4591,14 +3652,7 @@ namespace q4core {
                     profileExpertCalls += end - st + 1;
                     profileLap(profileGateMs);
 
-                    // The official DeepSeek-V4 expert has observable dtype and
-                    // operation-order boundaries: w1/w3 return BF16, routed
-                    // activations are clamped, the route weight is applied
-                    // before w2, and quantized w2 receives FP8 activations.
-                    bool runActivationInline =
-                        !deepSeekV4Mode &&
-                        weights[v[st].first * 2]->dataType ==
-                            DataType::BFLOAT16;
+                    const bool runActivationInline = weights[v[st].first * 2]->dataType == DataType::BFLOAT16;
                     threadSt = 0;
                     for (int l = st; l <= end; l++) {
                         int idx = v[l].first;
@@ -4607,35 +3661,6 @@ namespace q4core {
                         float *outputData = middles[l].data();
                         float *swigluData = swigluResults[l].data();
                         int curK = weights[idx * 2]->dims[0];
-                        if (deepSeekV4Mode && !useGeglu) {
-                            const bool routed = idx != 0;
-                            const float routeWeight = routed ? v[l].second : 1.0f;
-                            for (int i = 0; i < mid; i++) {
-                                float gate = RoundFloat32ToBFloat16RNE(outputData[i]);
-                                float up = RoundFloat32ToBFloat16RNE(outputData[mid + i]);
-                                if ((routed || activationQuantBlock == 32) && swigluLimit > 0.0f) {
-                                    gate = std::min(gate, swigluLimit);
-                                    up = std::max(-swigluLimit, std::min(up, swigluLimit));
-                                }
-                                float exponent = activationQuantBlock == 32 && V41ReferenceMathEnabled() ? V41CPUMath().Exp(-gate) : std::exp(-gate);
-                                float h = (gate / (1.0f + exponent)) * up;
-                                swigluData[i] = RoundFloat32ToBFloat16RNE(routeWeight * h);
-                            }
-                            if (weightDown->dataType == DataType::FP8_E4M3 ||
-                                weightDown->dataType == DataType::NVFP4 ||
-                                weightDown->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
-                                (idx == 0 && quantizeSharedExpert)) {
-                                QuantizeDequantizeFP8E4M3Blocks(swigluData, mid, activationQuantBlock);
-                            }
-                            if (weightDown->dataType == DataType::FP8_E4M3 ||
-                                (weightDown->dataType == DataType::NVFP4 && cpuInstructInfo.hasAVX512BF16) ||
-                                (weightDown->dataType == DataType::NVFP4_BLOCK_16_E4M3 && cpuInstructInfo.hasAVX512BF16) ||
-                                weightDown->dataType == DataType::BFLOAT16) {
-                                Float32ToBFloat16(swigluData, (uint16_t*)middles[l].data(), mid);
-                            }
-                            continue;
-                        }
-
                         if (runActivationInline) {
                             if (useGeglu) {
                                 MultiThreadGegluOp(
@@ -4665,8 +3690,7 @@ namespace q4core {
                         pool->PushOp(l - st, ops[l - st]);
                     }
                     for (int l = st; l <= end; l++) {
-                        if ((deepSeekV4Mode && !useGeglu) ||
-                            runActivationInline) {
+                        if (runActivationInline) {
                             continue;
                         }
                         pool->Wait(l - st);
@@ -4699,7 +3723,7 @@ namespace q4core {
                             LaunchLinearFloat32Float16(swigluResults[l].data(), *weightDown, results[l].data(), nullptr,
                                                        1, mid, m, ops, pool, threadSt, curThread);
                         } else {
-                            Q4Error("Unsupported down dtype in DeepSeek CPU MoE.\n");
+                            Q4Error("Unsupported down dtype in CPU MoE.\n");
                         }
                         threadSt += curThread;               
                     }
@@ -4718,39 +3742,9 @@ namespace q4core {
                     tempOutput.resize(m, 0);
                     fLastOutput = tempOutput.data();
                 }
-                if (useDeepSeekV4MoeFast) {
-                    const int first = pool->curActivateThreadInterval.first;
-                    int reduceThreads = std::min(
-                        {pool->curActivateThreadInterval.second - first, 16, m});
-                    std::vector<MultiThreadDeepSeekV4MoeReduceOp> reduceOps;
-                    reduceOps.reserve(reduceThreads);
-                    int per = m / reduceThreads;
-                    int cur = 0;
-                    for (int i = 0; i < reduceThreads; i++) {
-                        int end = cur + per +
-                            (cur + per * (reduceThreads - i) < m);
-                        if (i == reduceThreads - 1) {
-                            end = m;
-                        }
-                        reduceOps.emplace_back(
-                            &results, fLastOutput, (int)v.size(),
-                            cur, end);
-                        cur = end;
-                    }
-                    for (int i = 0; i < reduceThreads; i++) {
-                        pool->PushOp(first + i, &reduceOps[i]);
-                    }
-                    for (int i = 0; i < reduceThreads; i++) {
-                        pool->Wait(first + i);
-                    }
-                } else for (int j = 0; j < v.size(); j++) {
-                    float value = deepSeekV4Mode ? 1.0f : v[j].second;
+                for (int j = 0; j < v.size(); j++) {
+                    float value = v[j].second;
                     float *curOutput = (float*)results[j].data();
-                    if (deepSeekV4Mode) {
-                        for (int d = 0; d < m; d++) {
-                            curOutput[d] = RoundFloat32ToBFloat16RNE(curOutput[d]);
-                        }
-                    }
                     int i = 0;
 #ifdef __AVX2__
                     __m256 value_vec = _mm256_set1_ps(value);
@@ -4783,13 +3777,7 @@ namespace q4core {
                     Float32ToFloat16(tempOutput.data(), ((uint16_t*)output.cpuData) + o * m, m);
                 } else if (output.dataType == DataType::BFLOAT16) {
                     uint16_t *dst = ((uint16_t*)output.cpuData) + o * m;
-                    if (deepSeekV4Mode) {
-                        for (int d = 0; d < m; d++) {
-                            dst[d] = Float32ToBFloat16RNEBits(tempOutput[d]);
-                        }
-                    } else {
-                        Float32ToBFloat16(tempOutput.data(), dst, m);
-                    }
+                    Float32ToBFloat16(tempOutput.data(), dst, m);
                 }
                 profileLap(profileOutputMs);
             }

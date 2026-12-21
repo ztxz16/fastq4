@@ -166,15 +166,6 @@ namespace q4core {
                              const uint16_t *bfloat16Data, size_t rows,
                              size_t columns);
 
-    // DeepSeek-V4 CPU preprocessing kernels.  Both routines preserve the
-    // scalar reference's operation order within a block/row while scheduling
-    // independent blocks/rows across the alive thread pool.
-    void RunCpuDeepSeekV4ActivationQuantization(
-        const uint16_t *input, uint16_t *output, uint64_t count);
-    void RunCpuDeepSeekV4RMSNormBFloat16(
-        const uint16_t *input, const float *weight, uint16_t *output,
-        int rows, int channels, float eps);
-
     struct MultiThreadConvertFromBFloat16Op : MultiThreadBaseOp {
         void *dstData;
         DataType dstDataType;

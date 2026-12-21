@@ -87,15 +87,6 @@ namespace q4core {
         return indices;
     }
 
-    // Bounded prediction from previous prefill routes. Hints only overlap I/O;
-    // selected expert IDs and output math are always determined by the router.
-    void PrefetchDiskMoeV41(const std::vector<Data *> &weights, int rows);
-
-    // Disk V4.1 single-token handoff only; unsupported layouts leave outputs
-    // unchanged and use the ordinary executor's staging.
-    bool StageDiskMoeV41Inputs(const Data &input, const Data &index, const Data &score,
-                               Data &hostInput, Data &hostIndex, Data &hostScore);
-
     // The TP owner submits one host MoE operation, sharing its RAM tier while
     // allowing resident experts on every participating CUDA device to run.
     class DiskMoeCudaDeviceScope {
@@ -122,39 +113,16 @@ namespace q4core {
                            Data &output, const std::function<void()> &sharedExpert = {});
     };
 
-    // Fixed-address V4.1 GGUF/native FP4 disk children owned by one CUDA stage.
-    // Launch leases cache records until the containing graph has retired.
-    class DiskMoeV41Graph {
-        struct Impl;
-        std::unique_ptr<Impl> impl;
-    public:
-        DiskMoeV41Graph();
-        ~DiskMoeV41Graph();
-        static bool Supports(const std::vector<Data *> &weights);
-        static bool RegisterStandardFp8(const std::vector<Data *> &weights);
-        void *Add(const Data &input, const Data &index, const Data &score, Data &output,
-                  const std::vector<Data *> &weights, float limit);
-        bool Launch(const std::function<bool()> &launch);
-    };
-
     class DiskDevice : public BaseDevice {
     public:
         DiskDevice();
-
-
     };
 
     class DiskMergeMOE : public CpuMergeMOE {
-        enum class CachedMode { Cpu, GpuPrefill, GpuDecode };
+        enum class CachedMode { Cpu, GpuDecode };
         bool RunCached(const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams,
                        CachedMode mode = CachedMode::Cpu);
     public:
-        // Leaves input/output on CUDA when the complete routed prefill fits.
-        // A false result leaves the caller free to use the ordinary executor.
-        bool RunGpuPrefill(Data &input, Data &index, Data &score, Data &output,
-                           std::vector<Data *> &weights, float swigluLimit);
-        bool RunGpuDecode(Data &input, Data &index, Data &score, Data &output,
-                          std::vector<Data *> &weights, float swigluLimit);
         // Canonical ordinary GGUF decode. Routing and activations are staged
         // together; the optional independent shared branch follows readback.
         bool RunGpuGGUFDecode(Data &input, Data &index, Data &score, Data &output,

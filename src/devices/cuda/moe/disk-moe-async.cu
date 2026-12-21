@@ -204,5 +204,3 @@ bool Q4CudaDiskMoeAsync::Run(int layer,const q4core::Data &input,const q4core::D
     q4core::Q4Check(ok,"Disk asynchronous GGUF launch failed.\n");
     return true;
 }
-
-#include "disk-v41-graph.cuh"

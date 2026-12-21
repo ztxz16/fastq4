@@ -3072,56 +3072,6 @@ namespace q4core {
 
     static bool DiskV41GGUFPair(const Data &gate, const Data &down);
 
-    void PrefetchDiskMoeV41(const std::vector<Data *> &weights, int rows) {
-        if (rows <= 32 || weights.size() < 4 || !weights[2] ||
-            !weights[2]->isDiskWeight || weights[2]->dataType != DATA_GGUF_FORMAT ||
-            !DiskMoeGpuPrefillEnabled() || rows < DiskMoeGpuPrefillMinTokens()) return;
-        auto &cache = GetDiskExpertCache();
-        auto lock = cache.Lock();
-        auto &ahead = cache.ggufReadAhead;
-        if (ahead.layer == weights[2]) return;
-        ahead.Clear();
-        std::vector<int> selected;
-        const int device = Q4CudaGetDevice();
-        for (size_t e = 2; e + 1 < weights.size(); e += 2) {
-            if (!weights[e] || !weights[e + 1] || !weights[e]->isDiskWeight || !weights[e + 1]->isDiskWeight ||
-                !DiskV41GGUFPair(*weights[e], *weights[e + 1])) return;
-            const auto it = cache.entries.find(weights[e]);
-            if (it == cache.entries.end() || it->second.cpu || it->second.Cuda(device)) continue;
-            // Prior prefill frequency predicts use by any row, never the
-            // router's selected IDs. A miss is discarded, not used for math.
-            const float p = std::clamp(it->second.prefillFrequency, 0.f, 1.f);
-            if (p > 0 && -std::expm1(rows * std::log1p(-p)) >= .9) selected.push_back(e);
-        }
-        std::stable_sort(selected.begin(), selected.end(), [&](int a, int b) {
-            return cache.entries.at(weights[a]).prefillFrequency > cache.entries.at(weights[b]).prefillFrequency;
-        });
-        if (selected.size() > 8) selected.resize(8);
-        if (selected.empty()) return;
-        size_t bytes = 0;
-        for (int e : selected) for (int part = 0; part < 2; ++part)
-            bytes += (weights[e + part]->GetBytes() + 8192 + 4095) & ~size_t(4095);
-        if (bytes > ahead.capacity) {
-            if (ahead.storage) Q4CudaHostFree(ahead.storage);
-            ahead.storage = nullptr; ahead.capacity = 0;
-            ahead.storage = static_cast<uint8_t *>(Q4CudaHostMalloc(bytes));
-            ahead.capacity = bytes;
-        }
-        ahead.layer = weights[2];
-        size_t offset = 0;
-        for (int e : selected) for (int part = 0; part < 2; ++part) {
-            const auto *weight = weights[e + part];
-            const size_t capacity = (weight->GetBytes() + 8192 + 4095) & ~size_t(4095);
-            auto *storage = ahead.storage + offset;
-            auto &ready = ahead.items[weight];
-            std::packaged_task<const uint8_t *()> job([=] { return ReadDiskGGUFPinned(*weight, storage, capacity); });
-            ready = job.get_future().share();
-            cache.streamedPrefetch.Submit(std::packaged_task<void()>([job = std::move(job)]() mutable { job(); }), 8);
-            for (const auto &p : weight->diskWeightParts) cache.stats.diskBytes += p.bytes;
-            offset += capacity;
-        }
-    }
-
     static DataType DiskCudaWeightType(const Data &source) {
         if (source.dataType == DataType::DATA_GGUF_FORMAT && !source.IsRepacked &&
             source.dims.size() == 2 &&
@@ -4179,52 +4129,6 @@ namespace q4core {
             reinterpret_cast<float *>(output.cpuData)[i] = RoundFloat32ToBFloat16RNE(result[i]);
     }
 
-    bool StageDiskMoeV41Inputs(const Data &input, const Data &index, const Data &score,
-                               Data &hostInput, Data &hostIndex, Data &hostScore) {
-        return DiskMoeHandoffWorkspace::Get(Q4CudaGetDevice()).Stage(
-            input, index, score, hostInput, hostIndex, hostScore);
-    }
-
-    bool DiskMergeMOE::RunGpuDecode(Data &input, Data &index, Data &score, Data &output,
-                                   std::vector<Data *> &weights, float swigluLimit) {
-        if (input.dataType != BFLOAT16 || input.dims.size() != 2 || input.dims[0] != 1 ||
-                input.multiDeviceData || index.multiDeviceData || score.multiDeviceData ||
-                output.isFake || output.cudaDataBorrowed || output.multiDeviceData ||
-                (index.dataType != INT32 && index.dataType != INT32PARAM) || score.dataType != FLOAT32 ||
-                index.dims != score.dims || index.dims.size() != 2 || index.dims[0] != 1 ||
-                index.dims[1] < 1 || index.dims[1] > 16 ||
-                weights.size() < 4 || weights.size() % 2 || weights[0] || weights[1]) return false;
-        const int device = Q4CudaGetDevice();
-        if (output.cudaData && !output.dataDeviceIds.empty() && output.dataDeviceIds[0] != device) return false;
-        // The adapter cannot accidentally execute resident CPU/NUMA/CUDA
-        // weights. Unselected disk formats keep their existing fallback.
-        for (size_t e = 2; e < weights.size(); e += 2)
-            if (!weights[e] || !weights[e + 1] || !weights[e]->isDiskWeight || !weights[e + 1]->isDiskWeight)
-                return false;
-        auto &handoff = DiskMoeHandoffWorkspace::Get(device);
-        Data *x = &input, *ids = &index, *scores = &score;
-        if (input.dataDevice != CPU || index.dataDevice != CPU || score.dataDevice != CPU) {
-            if (!handoff.Stage(input, index, score, handoff.cpuInput, handoff.cpuIndex, handoff.cpuScore)) return false;
-            x = &handoff.cpuInput; ids = &handoff.cpuIndex; scores = &handoff.cpuScore;
-        }
-        if (!x->cpuData || !ids->cpuData || !scores->cpuData) return false;
-        const int count = int(weights.size() / 2) - 1;
-        for (int k = 0; k < ids->dims[1]; ++k) {
-            const int e = std::clamp(reinterpret_cast<int32_t *>(ids->cpuData)[k], 0, count - 1) + 1;
-            if (!DiskV41GGUFPair(*weights[2 * e], *weights[2 * e + 1]) ||
-                    weights[2 * e]->dims[1] != x->dims[1]) return false;
-        }
-        // The exact same cache, expert kernels, stable ID-order FP32 sum and
-        // BF16 boundary as RunCached. Only the handoff/output ownership differs.
-        handoff.cpuOutput.Resize(x->dims);
-        if (!RunCached({{"input", x}, {"index", ids}, {"score", scores},
-                {"output", &handoff.cpuOutput}, {"weights", reinterpret_cast<Data *>(weights.data())}},
-                {{"swigluLimit", swigluLimit}}, {{"weights___batch", int(weights.size())},
-                {"deepSeekV4Mode", 1}, {"activationQuantBlock", 32}}, CachedMode::GpuDecode)) return false;
-        handoff.Upload(handoff.cpuOutput, output);
-        return true;
-    }
-
     bool DiskMergeMOE::RunGpuGGUFDecode(Data &input, Data &index, Data &score, Data &output,
                                         std::vector<Data *> &weights,
                                         const std::function<void()> &sharedExpert) {
@@ -4264,37 +4168,8 @@ namespace q4core {
         return true;
     }
 
-    bool DiskMergeMOE::RunGpuPrefill(Data &input, Data &index, Data &score, Data &output,
-                                     std::vector<Data *> &weights, float swigluLimit) {
-        if (input.dataType != BFLOAT16 || input.dataDevice != CUDA || !input.cudaData ||
-            input.multiDeviceData || input.dims.size() != 2 ||
-            input.dims[0] <= 32 ||
-            !DiskMoeGpuPrefillEnabled() || input.dims[0] < DiskMoeGpuPrefillMinTokens() ||
-            weights.size() < 4 || weights.size() % 2 || weights[0] || weights[1] ||
-            index.dataType != INT32 || score.dataType != FLOAT32 ||
-            index.dims.size() != 2 || index.dims != score.dims ||
-            index.dims[0] != input.dims[0] || index.dims[1] <= 0 || index.dims[1] > 32 ||
-            index.multiDeviceData || score.multiDeviceData || output.isFake || output.cudaDataBorrowed) return false;
-        for (size_t e = 2; e < weights.size(); e += 2)
-            if (!weights[e] || !weights[e + 1] || !weights[e]->isDiskWeight ||
-                !weights[e + 1]->isDiskWeight || !DiskV41GGUFPair(*weights[e], *weights[e + 1])) return false;
-        if (!Q4CudaV41GGUFStreamedSupported(weights[2]->ggmlType, weights[3]->ggmlType,
-                input.dims[0], input.dims[1], weights[3]->dims[1], weights.size() / 2 - 1,
-                index.dims[1])) return false;
-        // Only routing metadata needs host bucketing. Keep activation ownership
-        // and the resident output independent of the CPU executor's placement.
-        Data hostIndex, hostScore;
-        hostIndex.CopyFrom(index); hostIndex.ToDevice(CPU);
-        hostScore.CopyFrom(score); hostScore.ToDevice(CPU);
-        return RunCached({{"input", &input}, {"index", &hostIndex}, {"score", &hostScore},
-            {"output", &output}, {"weights", reinterpret_cast<Data *>(weights.data())}},
-            {{"swigluLimit", swigluLimit}}, {{"weights___batch", int(weights.size())},
-             {"deepSeekV4Mode", 1}, {"activationQuantBlock", 32}}, CachedMode::GpuPrefill);
-    }
-
     bool DiskMergeMOE::RunCached(const DataDict &datas, const FloatDict &floatParams,
                                   const IntDict &intParams, CachedMode mode) {
-        const bool gpuPrefillOnly = mode == CachedMode::GpuPrefill;
         auto &cache = GetDiskExpertCache();
         auto guard = cache.Lock();
         cache.Trim();
@@ -4341,7 +4216,7 @@ namespace q4core {
             }
             if (weights[0] && weights[1]) routes[0].push_back({token, sharedScale, -1});
         }
-        std::vector<float> sum(gpuPrefillOnly ? 0 : (size_t)tokens * hidden, 0.0f);
+        std::vector<float> sum((size_t)tokens * hidden, 0.0f);
         bool nativeGlm = false, nativeV41GGUF = false, nativeOrdinaryGGUF = false;
         bool routedV41GGUF = topk > 0;
         nativeOrdinaryGGUF = routes[0].empty() && topk > 0;
@@ -4664,16 +4539,12 @@ namespace q4core {
                         cache.AdmitCpu(entry, std::move(promotion));
                     }
                 }
-                if (gpuPrefillOnly) output.CopyFrom(result);
-                else {
-                    result.ToDevice(CPU); output.Allocate(false);
-                    memcpy(output.cpuData, result.cpuData, result.GetBytes());
-                }
+                result.ToDevice(CPU); output.Allocate(false);
+                memcpy(output.cpuData, result.cpuData, result.GetBytes());
                 if (cache.NeedsReclaimCpu()) cache.Defer([&cache] { cache.ReclaimCpu(); });
                 return true;
             }
         }
-        if (gpuPrefillOnly) return false;
         prefetch(1);
         std::unique_ptr<DiskV41ResidentBatch> v41Resident;
         std::vector<bool> v41Queued(count + 1, false);
@@ -5533,5 +5404,3 @@ namespace q4core {
         releaseOwnedWeights();
     }
 }
-
-#include "disk-moe-v41-graph.inc"
