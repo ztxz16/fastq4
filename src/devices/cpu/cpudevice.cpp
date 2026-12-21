@@ -22,6 +22,7 @@
 #include <cmath>
 #include <atomic>
 #include <set>
+#include <sstream>
 
 
 #ifdef __AVX2__
@@ -2552,11 +2553,13 @@ namespace q4core {
         
         // 创建任务状态数组
         using TaskState = typename WorkStealingOp::TaskState;
-        std::vector<TaskState*> taskStates(numThreads, nullptr);
+        // TaskState is alignas(64). C++17 vector storage preserves its alignment.
+        std::vector<TaskState> states(numThreads);
+        std::vector<TaskState*> taskStates(numThreads);
         
         // 为每个线程分配任务状态
         for (int i = 0; i < numThreads; i++) {
-            taskStates[i] = new (std::align_val_t{64}) TaskState();
+            taskStates[i] = &states[i];
             taskStates[i]->curr.store(0, std::memory_order_relaxed);
             taskStates[i]->end = 0;
             taskStates[i]->completed.store(false, std::memory_order_relaxed);
@@ -2608,14 +2611,6 @@ namespace q4core {
         // 清理资源
         for (int i = 0; i < numThreads; i++) {
             delete wsOps[i];
-            if (taskStates[i] != nullptr) {
-                taskStates[i]->~TaskState();
-                #if __cpp_aligned_new >= 201606
-                    operator delete(taskStates[i], std::align_val_t{64});
-                #else
-                    free_aligned(taskStates[i], sizeof(TaskState));
-                #endif
-            }
         }
         
         // 删除原始ops

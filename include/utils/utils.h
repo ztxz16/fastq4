@@ -28,7 +28,7 @@
 #endif
 #endif
 
-#if defined(_WIN32) or defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64)
 #include <Windows.h>
 #else
 #include <unistd.h>
