@@ -143,9 +143,10 @@ bool TryPrepareIndexer(const Data &packed, const Data &weight, const Data &posit
 bool TryGdnQkMask(Data &attention, const Data &mask);
 bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Data &scales, const Data &affine,
                          Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection,
-                         DataType mixedType = FLOAT32);
+                         DataType mixedType = FLOAT32, void *peer = nullptr);
 bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection, const Data &weight,
-                     int groups, float eps, Data &residual, Data &scales, Data &projection);
+                     int groups, float eps, Data &residual, Data &scales, Data &projection,
+                     const void *peerBlock = nullptr);
 bool TryFactoredMix(const Data &residual, const Data &scales, const Data &weight, const Data &lowRank,
                     Data &up, int groups, Data &mixed);
 bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &weight,

@@ -686,6 +686,7 @@ namespace q4core {
         if (canReside) qwen4::PrepareLargePeerReduction(devices);
         const bool denseTp = canReside && !tp.attentionDp2 && dataType == FLOAT16;
         tp.parallelPrefill = denseTp;
+        tp.peerHyperPrefill = denseTp && count == 2 && !tp.hybrid.hostMoe;
         tp.fusedMtp = denseTp && tp.mtpGpuExperts;
         tp.peerMtp = tp.fusedMtp;
         for (int device : devices) {
@@ -693,6 +694,7 @@ namespace q4core {
             canReduceBF16 = canReduceBF16 && qwen4::SupportsBFloat16Reduction();
             const auto policy = qwen4::DecodeFusion::Current();
             tp.parallelPrefill = tp.parallelPrefill && policy.parallelPrefill(count);
+            tp.peerHyperPrefill = tp.peerHyperPrefill && Q4CudaRuntimeArch() == 75;
             tp.fusedMtp = tp.fusedMtp && policy.fusedMtp(count);
             tp.peerMtp = tp.peerMtp && tp.fusedMtp && policy.peerMtpSampling(count);
             Q4Check(Q4CudaGraphPrepareCaptureDevice(),
@@ -1194,6 +1196,7 @@ namespace q4core {
             return;
         }
         if (qwen4SpReduceScatter) {
+            if (qwen4DeferredScatter == &data && data.dataType == FLOAT16) return;
             Q4Check(ThreadTpReduceScatterRows(data), "Qwen4 TP row reduce-scatter failed.");
             return;
         }

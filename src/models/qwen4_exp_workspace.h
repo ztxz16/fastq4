@@ -307,9 +307,27 @@ namespace q4core {
             std::swap(hiddenStates, nextHiddenStates);
         }
 
+        bool PeerHyperTile() const {
+            if (!hcSeqParallel || !model.threadTpOwner || !model.threadTpOwner->peerHyperPrefill ||
+                !hiddenStates || hiddenStates->dims.size() != 3 || inputIds.dims.size() < 2) return false;
+            const int n = inputIds.dims[1];
+            return n >= 1024 && n <= 2 * (qwen4::HyperPrefillTileRows + 32) &&
+                hiddenStates->dims.back() == 8192;
+        }
+
+        // A deferred FP16 projection still has all rows. If the consumer
+        // declines peer fusion, reduce it before invoking any local path.
+        void FinishScatter(Data &block) {
+            if (hcSeqParallel && block.dims.size() == 3 && block.dims[1] == inputIds.dims[1]) {
+                Q4Check(model.ThreadTpReduceScatterRows(block),
+                                "Qwen4 TP deferred row reduce-scatter failed.");
+            }
+        }
+
         bool TryTiledFactoredHyperRead(const Data &block, const Data &prevInjection,
                                        const std::string &prefix, Data &mixedOut,
                                        Data &injectionOut, DataType mixedType,
+                                       Data &fullMix, bool &gathered,
                                        bool preserveFp8Float = true, Data *mixedHalfOut = nullptr) {
             const int tileRowsCfg = qwen4::HyperPrefillTileRows;
             if (qwen4MtpDecodeEquivalentTarget ||
@@ -326,8 +344,11 @@ namespace q4core {
                 return false;
             }
             const int width = fullWidth / model.hcCount;
+            const int fullRows = inputIds.dims[1];
+            const bool deferred = hcSeqParallel && block.dims.size() == 3 && block.dims[1] == fullRows;
+            if (deferred && (block.dataType != FLOAT16 || prevInjection.dataType != FLOAT32)) return false;
             if (block.dataDevice != DataDevice::CUDA || prevInjection.dataDevice != DataDevice::CUDA ||
-                block.Count(0) != size_t(rows) * width ||
+                block.Count(0) != size_t(deferred ? fullRows : rows) * width ||
                 prevInjection.Count(0) != size_t(rows) * model.hcCount ||
                 hiddenStates->dataDeviceIds.size() != 1) {
                 return false;
@@ -354,7 +375,7 @@ namespace q4core {
                     d.Allocate(false);
                 }
             };
-            if (fullWidth == 8192 &&
+            if (!deferred && fullWidth == 8192 &&
                 rawDown.dataDevice == DataDevice::CUDA && rawDown.dataType == DataType::BFLOAT16 &&
                 rawUp.dataDevice == DataDevice::CUDA && rawUp.dataType == DataType::BFLOAT16 &&
                 rawInject.dataDevice == DataDevice::CUDA && rawInject.dataType == DataType::BFLOAT16 &&
@@ -376,7 +397,9 @@ namespace q4core {
             if (!consume) prepFull(dest, DataType::FLOAT32, hiddenStates->dims);
             const DataType effectiveMixType = (fusedHc && !preserveFp8Float)
                 ? mixedType : qwen4::HyperPrefillMixType(*inject, mixedType);
-            prepFull(mixedOut, effectiveMixType, {1, rows, width});
+            const bool direct = PeerHyperTile() && effectiveMixType == FLOAT16 && mixedType == FLOAT16;
+            if (deferred && !direct) return false;
+            if (!direct) prepFull(mixedOut, effectiveMixType, {1, rows, width});
             const bool wantDualHalf = (mixedHalfOut != nullptr && effectiveMixType == DataType::FLOAT32 &&
                                        inject->dataType == DataType::FP8_E4M3 && fusedHc);
             if (wantDualHalf) prepFull(*mixedHalfOut, DataType::FLOAT16, {1, rows, width});
@@ -403,7 +426,7 @@ namespace q4core {
             Data tileScales, tileProj;
             // One batch amortizes the low-rank GEMM and per-token conversions. The backend
             // declines before updating the residual if its full-size scratch cannot be reserved.
-            if (qwen4::TryPackedHyperPrefill(*hiddenStates, block, prevInjection, model.rms_norm_eps, dest, tileScales,
+            if (!direct && qwen4::TryPackedHyperPrefill(*hiddenStates, block, prevInjection, model.rms_norm_eps, dest, tileScales,
                                    normWeight, model.weight[prefix + "input_mix_weight_down.weight"],
                                    model.weight[prefix + "input_mix_weight_up.weight"], *inject, mixedOut, injectionOut)) {
                 if (!consume) std::swap(hiddenStates, nextHiddenStates);
@@ -418,7 +441,7 @@ namespace q4core {
                 if (wantDualHalf) mixedHalfOut->FreeSpace();
                 return false;
             }
-            if (fusedHc && qwen4::TryFusedHyperPrefill(*hiddenStates, &block, &prevInjection,
+            if (!direct && fusedHc && qwen4::TryFusedHyperPrefill(*hiddenStates, &block, &prevInjection,
                     normWeight, *down, *up, inject, model.hcCount, model.rms_norm_eps,
                     dest, mixedOut, &injectionOut, wantDualHalf ? mixedHalfOut : nullptr)) {
                 if (!consume) std::swap(hiddenStates, nextHiddenStates);
@@ -429,6 +452,32 @@ namespace q4core {
             if (down->dataType != FLOAT16 || up->dataType != FLOAT16 || inject->dataType != FLOAT16) {
                 if (effectiveMixType != DataType::FLOAT32) mixedOut.FreeSpace();
                 return false;
+            }
+            // Each rank writes its own rows to both destinations in the HC
+            // epilogue. Both ranks must agree on one tile using the global
+            // row count, including when the split is uneven.
+            if (direct) {
+                prepFull(fullMix, FLOAT16, {1, fullRows, width});
+                const int first = ThreadTpState::RowStart(fullRows, 2, model.threadTpRank);
+                auto produce = [&](void *peer, const void *peerBlock) {
+                    Data out, local;
+                    makeRowView(out, fullMix, first, rows, width);
+                    if (deferred) makeRowView(local, block, first, rows, width);
+                    Q4Check(qwen4::TryFactoredNorm(*hiddenStates, deferred ? local : block,
+                        prevInjection, normWeight, model.hcCount, model.rms_norm_eps,
+                        dest, tileScales, tileProj, peerBlock) &&
+                        qwen4::TryFactoredHyperMix(dest, tileProj, tileScales, normWeight,
+                        *down, *inject, *up, model.hcCount, out, injectionOut, mixedType, peer),
+                        "Qwen4 TP peer HC projection failed.");
+                };
+                if (Q4TryTP2DirectP2PWrite(fullMix.cudaData, size_t(first) * width * 2, device,
+                                                deferred ? block.cudaData : nullptr, std::ref(produce))) {
+                    gathered = true;
+                    if (!consume) std::swap(hiddenStates, nextHiddenStates);
+                    return true;
+                }
+                if (deferred) return false;
+                prepFull(mixedOut, effectiveMixType, {1, rows, width});
             }
             for (int first = 0; first < rows; ) {
                 const int rem = rows - first;

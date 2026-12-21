@@ -24,7 +24,7 @@ bool EnsureSm75HcPacked(const Data &down, const Data &up, int device, cudaStream
 void LaunchSm75HcUnpack(Sm75HcKind kind, const void *src, void *dst, cudaStream_t stream);
 void LaunchSm75HcQ8Unpack(bool up, const void *src, void *dst, bool toHalf, cudaStream_t stream);
 bool TrySm75UpMix(const Data &residual, const Data &scales, const Data &weight,
-                  const Data &lowRank, const Data &up, Data &mixed);
+                  const Data &lowRank, const Data &up, Data &mixed, void *peer);
 bool UnpackSm75HcFp16Weight(const Data &w, Data &scratch, int device, cudaStream_t stream);
 
 #if defined(__CUDACC__)

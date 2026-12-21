@@ -814,6 +814,62 @@ namespace {
         }
     }
 
+    // Fold TP2 reduce-scatter into HC. The peer slice is read only once,
+    // shared by all four channels, and rounded exactly as the FP16 collective.
+    // One CTA retains the four residual stripes and uses the ordinary
+    // 512-thread reduction tree independently for each normalization.
+    __global__ void Qwen4PeerPrefillNorm(const float4 *input, const half2 *block, const half2 *peer,
+            const float *injection, const float4 *weight, float4 *residual, float *scales,
+            ushort4 *projection, float eps) {
+        const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+        const int first = blockIdx.x * 4, offset = first * 512 + tid;
+        const int k = blockIdx.x * 512 + tid;
+        const uint2 p = reinterpret_cast<const uint2 *>(peer)[k];
+        const uint2 q = reinterpret_cast<const uint2 *>(block)[k];
+        float4 x[4], w[4];
+        float gate[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            x[g] = input[offset + g * 512];
+            w[g] = weight[tid + g * 512];
+            gate[g] = injection[first + g];
+        }
+        auto add = [](unsigned a, unsigned b) {
+            return __half22float2(__hadd2(*reinterpret_cast<const half2 *>(&a),
+                                          *reinterpret_cast<const half2 *>(&b)));
+        };
+        const float2 lo = add(q.x, p.x), hi = add(q.y, p.y);
+        __shared__ float sums[4][16], norms[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 old = x[g];
+            const float a = gate[g];
+            const float4 y = {old.x + lo.x * a, old.y + lo.y * a,
+                              old.z + hi.x * a, old.w + hi.y * a};
+            residual[offset + g * 512] = x[g] = y;
+            float s = y.x * y.x + y.y * y.y + y.z * y.z + y.w * y.w;
+#pragma unroll
+            for (int i = 16; i > 0; i /= 2) s += __shfl_down_sync(0xffffffff, s, i);
+            if (lane == 0) sums[g][warp] = s;
+        }
+        __syncthreads();
+        if (warp < 4) {
+            float s = lane < 16 ? sums[warp][lane] : 0.f;
+#pragma unroll
+            for (int i = 16; i > 0; i /= 2) s += __shfl_down_sync(0xffffffff, s, i);
+            if (lane == 0) scales[first + warp] = norms[warp] = rsqrtf(s / 2048 + eps);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 y = x[g], v = w[g];
+            const float s = norms[g];
+            projection[offset + g * 512] = make_ushort4(
+                __half_as_ushort(__float2half_rz(y.x * s * v.x)), __half_as_ushort(__float2half_rz(y.y * s * v.y)),
+                __half_as_ushort(__float2half_rz(y.z * s * v.z)), __half_as_ushort(__float2half_rz(y.w * s * v.w)));
+        }
+    }
+
     // Match the ordinary 512-thread RMS reduction. Retain the combined residual
     // until its scale is known, then write the already-rounded projection input.
     // The grouped gate reads the FP32 residual again after the HC projections.
@@ -2325,7 +2381,7 @@ bool Q4CudaQwen4HyperCombineRMSNorm(
 
 namespace q4core::qwen4 {
 bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection, const Data &weight,
-                     int groups, float eps, Data &residual, Data &scales, Data &projection) {
+                     int groups, float eps, Data &residual, Data &scales, Data &projection, const void *peerBlock) {
     constexpr int threads = 512, tiles = 2;
     if (&input == &residual && (input.isFake || input.cudaDataBorrowed || !input.cudaData ||
         input.expansionBytes < input.GetBytes())) return false;
@@ -2344,6 +2400,15 @@ bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection
     if (!PrepareOutput(residual, FLOAT32, input.dims, device) ||
         !PrepareOutput(scales, FLOAT32, {rows, groups}, device) ||
         !PrepareOutput(projection, FLOAT16, input.dims, device)) return false;
+    if (peerBlock) {
+        if (width != 2048 || block.dataType != FLOAT16 || injection.dataType != FLOAT32) return false;
+        Qwen4PeerPrefillNorm<<<rows, threads, 0, cudaStreamPerThread>>>(
+            static_cast<const float4 *>(input.cudaData), static_cast<const half2 *>(block.cudaData),
+            static_cast<const half2 *>(peerBlock), static_cast<const float *>(injection.cudaData),
+            static_cast<const float4 *>(weight.cudaData), static_cast<float4 *>(residual.cudaData),
+            static_cast<float *>(scales.cudaData), static_cast<ushort4 *>(projection.cudaData), eps);
+        return cudaGetLastError() == cudaSuccess;
+    }
     auto launch = [&](auto *values) {
         Qwen4FactoredPrefillNorm<threads, tiles><<<rows * groups, threads, 0, cudaStreamPerThread>>>(
             static_cast<const float4 *>(input.cudaData), values, injection.cudaData, int(injection.dataType),
@@ -2359,28 +2424,32 @@ bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection
 
 // Called after RunHyperMix has checked the shapes, layouts and output aliases.
 bool TrySm75UpMix(const Data &residual, const Data &scales, const Data &weight,
-                  const Data &lowRank, const Data &up, Data &mixed) {
+                  const Data &lowRank, const Data &up, Data &mixed, void *peer) {
 #if !defined(CUDA_NO_TENSOR_CORE)
     const int rows = scales.dims[0];
     if (rows < 512 || mixed.dataType != FLOAT16 ||
         lowRank.dims.back() != 256 || residual.dims.back() != 8192 ||
         (uintptr_t(residual.cudaData) | uintptr_t(weight.cudaData) | uintptr_t(lowRank.cudaData) |
          uintptr_t(up.cudaData) | uintptr_t(mixed.cudaData)) % 16 ||
-        Q4CudaRuntimeArch() != 75 ||
-        GetSm75HcKind(up.cudaData, Q4CudaGetDevice()) != Sm75HcKind::Up8192x256 ||
-        !(up.dataType == DATA_GGUF_FORMAT ? Qwen4HasKernelImage<qwen4_sm75::UpMix<true>, 75>()
-                                          : Qwen4HasKernelImage<qwen4_sm75::UpMix<false>, 75>())) return false;
+        Q4CudaRuntimeArch() != 75) return false;
+    const auto kind = GetSm75HcKind(up.cudaData, Q4CudaGetDevice());
+    const bool packed = kind == Sm75HcKind::Up8192x256;
+    if (!packed && (kind != Sm75HcKind::None || up.dataType != FLOAT16)) return false;
     bool arithmetic;
     const float *table = Qwen4PromotedSigmoidTable(&arithmetic);
     if (!table || !arithmetic) return false;
-    auto launch = [&](auto q8) {
-        qwen4_sm75::UpMix<decltype(q8)::value><<<dim3(64, ((rows + 511) / 512) * 8), 128, 0, cudaStreamPerThread>>>(
+    auto launch = [&](auto q8, auto tiled) {
+        constexpr bool quant = decltype(q8)::value, repacked = decltype(tiled)::value;
+        if (!Qwen4HasKernelImage<qwen4_sm75::UpMix<quant, repacked>, 75>()) return false;
+        qwen4_sm75::UpMix<quant, repacked><<<dim3(64, ((rows + 511) / 512) * 8), 128, 0, cudaStreamPerThread>>>(
             static_cast<const uint4 *>(lowRank.cudaData), static_cast<const uint4 *>(up.cudaData),
             static_cast<const float4 *>(residual.cudaData), static_cast<const float *>(scales.cudaData),
-            static_cast<const float4 *>(weight.cudaData), table, static_cast<ushort4 *>(mixed.cudaData), rows);
+            static_cast<const float4 *>(weight.cudaData), table, static_cast<ushort4 *>(mixed.cudaData), rows,
+            static_cast<ushort4 *>(peer));
+        return true;
     };
-    if (up.dataType == DATA_GGUF_FORMAT) launch(std::true_type{});
-    else launch(std::false_type{});
+    if (!(up.dataType == DATA_GGUF_FORMAT ? launch(std::true_type{}, std::true_type{})
+        : packed ? launch(std::false_type{}, std::true_type{}) : launch(std::false_type{}, std::false_type{}))) return false;
     Q4Check(cudaGetLastError() == cudaSuccess, "Qwen HC up projection and mix failed.");
     return true;
 #else

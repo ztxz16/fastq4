@@ -149,6 +149,9 @@ struct Q4VoltaTaggedPeerTransport {
 bool Q4GetVoltaTaggedPeerTransport(int deviceId, Q4VoltaTaggedPeerTransport &out);
 // Multi-SM TP=2 direct P2P NVLink/PCIe collectives for prefill (no staging buffer).
 // Return false without mutating buffers if P2P or shape is ineligible.
+// Each producer owns disjoint rows in both destinations until the final fence.
+bool Q4TryTP2DirectP2PWrite(void *output, size_t offset, int deviceId, const void *input,
+                                const std::function<void(void *peerRows, const void *peerInput)> &produce);
 bool Q4TryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes, size_t rank0Bytes,
                                           size_t rank1OffsetBytes, size_t rank1Bytes, int deviceId);
 bool Q4TryTP2DirectP2PReduceScatter(const void *src, void *dst, int totalCount,

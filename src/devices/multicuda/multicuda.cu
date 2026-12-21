@@ -4505,7 +4505,7 @@ void Q4NcclBroadcastFrom(void* send, void* recv, int count, int dataType, int ro
         return;
     }
     if (g_ncclWorldSize == 2 && rootRank == 0 && dataType == q4core::FLOAT32 &&
-        count <= 65536 && count % 8192 == 0 && Q4CudaGraphIsCapturingFast() &&
+        count <= 32 * 8192 && count % 8192 == 0 && Q4CudaGraphIsCapturingFast() &&
         Q4CudaCustomBroadcastFp32(send, recv, count, deviceId)) {
         return;
     }
@@ -5228,6 +5228,22 @@ bool TryDirectAllGather(const void *localSrc, void *fullDst, int localCount, int
     return true;
 }
 } // namespace
+
+bool Q4TryTP2DirectP2PWrite(void *output, size_t offset, int deviceId, const void *input,
+                                const std::function<void(void *peerRows, const void *peerInput)> &produce) {
+    auto &st = GetDirectP2PState<2>();
+    int rank = -1;
+    if (!EnsureDirectP2P(st, deviceId, rank)) return false;
+    const int slot = st.Slot(rank);
+    st.reqDst[rank] = output;
+    st.reqSrc[rank] = input;
+    if (!BeginDirectTransfer(st, rank, slot, output && produce, input ? 1 : 0)) return false;
+    auto *src = static_cast<const char *>(st.reqSrc[1 - rank]);
+    produce(static_cast<char *>(st.reqDst[1 - rank]) + offset, src ? src + offset : nullptr);
+    FinishDirectStage(st, rank, slot, st.evDone);
+    ++st.seq[rank];
+    return true;
+}
 
 bool Q4TryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes, size_t rank0Bytes,
                                           size_t rank1OffsetBytes, size_t rank1Bytes, int deviceId) {

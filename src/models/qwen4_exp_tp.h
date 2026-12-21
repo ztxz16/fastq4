@@ -8,6 +8,9 @@
 #include "devices/cuda/cuda-mtp.cuh"
 #include "devices/cuda/cuda-sampling.h"
 namespace q4core {
+    // Only the exact destination of a sequence-parallel projection may
+    // postpone its reduction to the next HC operation.
+    inline thread_local const Data *qwen4DeferredScatter = nullptr;
     struct Qwen4ExpModel::ThreadTpState {
         // The prefix snapshot can leave an odd number of prompt rows. Keep
         // consecutive shards and give the first ranks one extra row.
@@ -158,6 +161,7 @@ namespace q4core {
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
         bool parallelPrefill = false;
+        bool peerHyperPrefill = false;
         bool fusedMtp = false;
         bool peerMtp = false;
         struct VisionRank {

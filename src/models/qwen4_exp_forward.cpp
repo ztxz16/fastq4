@@ -222,7 +222,9 @@ namespace q4core {
         return result;
     }
     void Qwen4ExpModel::ForwardState::RunExperts(int layer) {
-        Qwen4ReduceScatterScope spGuard(work->hcSeqParallel);
+        const bool carry = work->PeerHyperTile() && layer + 1 < work->model.block_cnt &&
+            layer + 1 != work->model.pleLayer;
+        Qwen4ReduceScatterScope spGuard(work->hcSeqParallel, carry ? &work->mlpBlock->output : nullptr);
         const Data *mlpHalf = work->layerData->mlpHalfInput.cudaData ? &work->layerData->mlpHalfInput : nullptr;
         work->model.RunMoE(layer, work->layerData->mlpInput,
                           work->mlpBlock->output, true, work->prefill, nullptr, {}, nullptr, mlpHalf);
@@ -1051,12 +1053,14 @@ namespace q4core {
             Qwen4TensorDumpDirectory() != nullptr;
         const DataType attnMixType = (dataType == FLOAT16 || dataType == BFLOAT16) ? dataType : FLOAT32;
         Data localAttentionInput;
+        bool attentionGathered = false;
         if (f.hcSeqParallel) Qwen4PrefillTemporaries({&localAttentionInput});
         Data &attnMixDest = f.hcSeqParallel ? localAttentionInput : attentionInput;
         if (f.mlpBlock) {
             if (!f.TryTiledFactoredHyperRead(f.mlpBlock->output, f.mlpBlock->injection,
                     attentionHyperPrefix, attnMixDest, attentionInjection, attnMixType,
-                    keepAttentionFp32)) {
+                    attentionInput, attentionGathered, keepAttentionFp32)) {
+                f.FinishScatter(f.mlpBlock->output);
                 Data *projSt = f.ProjectionStorage(attentionHyperPrefix, f.carriedAttentionProjection);
                 f.AdvanceHyperResidual(f.mlpBlock->output, f.mlpBlock->injection,
                     this->weight[attentionHyperPrefix + "hc_norm.weight"],
@@ -1122,7 +1126,7 @@ namespace q4core {
             hasCarriedAttentionNorm = false;
             hasCarriedAttentionProjection = false;
         }
-        if (f.hcSeqParallel) {
+        if (f.hcSeqParallel && !attentionGathered) {
             Q4Check(ThreadTpAllGatherRows(localAttentionInput, attentionInput, inputIds.dims[1]),
                             "Qwen4 HC-SP attention AllGather failed.");
             localAttentionInput.FreeSpace();
@@ -1134,7 +1138,7 @@ namespace q4core {
         }
         const Data *layerPositionIds = &f.positionIds;
         {
-            Qwen4ReduceScatterScope spGuard(f.hcSeqParallel);
+            Qwen4ReduceScatterScope spGuard(f.hcSeqParallel, f.PeerHyperTile() ? &attentionOutput : nullptr);
             if (this->IsLinearAttentionLayer(layer)) {
                 RunLinearAttention(layer, attentionInput, pastKeyValues[layer].first,
                                    pastKeyValues[layer].second, attentionOutput,
@@ -1193,19 +1197,21 @@ namespace q4core {
             f.graphMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget)
             ? dataType : DataType::FLOAT32;
         Data localMlpInput;
+        bool mlpGathered = false;
         if (f.hcSeqParallel) Qwen4PrefillTemporaries({&localMlpInput});
         Data &mlpMixDest = f.hcSeqParallel ? localMlpInput : f.layerData->mlpInput;
         Data *mlpHalfDest = (!f.hcSeqParallel && dataType == FLOAT16 && f.graphMode == ExecutionMode::Gpu &&
                              !qwen4MtpDecodeEquivalentTarget) ? &f.layerData->mlpHalfInput : nullptr;
         if (f.TryTiledFactoredHyperRead(attentionOutput, attentionInjection,
                 mlpHyperPrefix, mlpMixDest, f.mlpBlock->injection, mlpPrefillType,
-                true, mlpHalfDest)) {
+                f.layerData->mlpInput, mlpGathered, true, mlpHalfDest)) {
             if (Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
                 ReleasePrefillTemporary(attentionInput);
                 ReleasePrefillTemporary(attentionOutput);
                 ReleasePrefillTemporary(attentionInjection);
             }
         } else {
+            f.FinishScatter(attentionOutput);
             Data *mlpProjectionStorage =
                 f.ProjectionStorage(
                     mlpHyperPrefix, mlpProjection);
@@ -1223,7 +1229,7 @@ namespace q4core {
             mlpNorm.FreeSpace();
             mlpProjection.FreeSpace();
         }
-        if (f.hcSeqParallel) {
+        if (f.hcSeqParallel && !mlpGathered) {
             Q4Check(ThreadTpAllGatherRows(localMlpInput, f.layerData->mlpInput, inputIds.dims[1]),
                             "Qwen4 HC-SP MLP AllGather failed.");
             localMlpInput.FreeSpace();
@@ -1309,6 +1315,7 @@ namespace q4core {
                     languagePrefix + "layers." +
                     std::to_string(layer + 1) +
                     ".attn_hyper_connection.";
+                f.FinishScatter(mlpOutput);
                 Data *carriedProjectionStorage =
                     f.ProjectionStorage(
                         nextAttentionHyperPrefix,
@@ -1327,6 +1334,7 @@ namespace q4core {
             // intermediates would transfer the large activation again.
             // Neither the MLP input nor the old residual is needed by PLE.
             const int rows = f.inputIds.dims[1];
+            f.FinishScatter(mlpOutput);
             const bool compact = !f.targetMultiHidden && !f.prefill && Qwen4CompactTpPrefill(rows);
             const bool recycle = !f.verificationCapture && (compact || rows >= 32768) && Qwen4ReusePrefillWorkspace(rows);
             if (compact && recycle) ReleasePrefillTemporary(f.layerData->mlpInput);

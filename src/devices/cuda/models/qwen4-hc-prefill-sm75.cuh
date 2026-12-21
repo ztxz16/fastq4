@@ -2,10 +2,10 @@
 // Each CTA multiplies 64 tokens by four 32-channel stripes of the prepacked
 // HC up projection. Keep logits in registers through normalization and mixing.
 namespace qwen4_sm75 {
-template<bool Q8>
+template<bool Q8, bool Packed = true>
 __global__ __launch_bounds__(128, 2) void UpMix(
         const uint4 *low, const uint4 *packed, const float4 *residual,
-        const float *scales, const float4 *weight, const float *table, ushort4 *output, int rows) {
+        const float *scales, const float4 *weight, const float *table, ushort4 *output, int rows, ushort4 *peer) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     // Traverse 8 x 8 CTA tiles for L2 reuse. A prefix hit or the final
@@ -13,12 +13,12 @@ __global__ __launch_bounds__(128, 2) void UpMix(
     const int base = (blockIdx.y / 8 * 8 + blockIdx.x / 8) * 64;
     if (base >= rows) return;
     const int stripe = blockIdx.y % 8 * 8 + blockIdx.x % 8;
-    __shared__ uint4 a[4][64], b[4][128];
+    __shared__ uint4 a[4][64], b[4][130];
     unsigned acc[16][2] = {};
-    #pragma unroll 1
-    for (int k = 0; k < 8; ++k) {
-        // The packed format interleaves the four gates every four columns.
-        uint4 av[2], bv[4];
+    // Prefetch the next 32 columns during MMA. Padding separates
+    // the banks accessed by adjacent subgroups in the row-major path.
+    uint4 av[2], bv[4];
+    auto fetch = [&](int k) {
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int r = base + i * 32 + tid / 4;
@@ -32,18 +32,31 @@ __global__ __launch_bounds__(128, 2) void UpMix(
                 const auto *scalesQ8 = reinterpret_cast<const half *>(packed + q4core::qwen4::HcElements / sizeof(uint4));
                 const half d = scalesQ8[group + lane];
                 bv[i] = q4core::qwen4::ExpandHcQ8(q[(warp / 2 * 32 + lane) * 2 + warp % 2], __half2half2(d));
-            } else {
+            } else if constexpr (Packed) {
                 bv[i] = packed[group * 4 + tid];
+            } else {
+                // Peer decode consumes row-major weights. Load the same
+                // four gate stripes without repacking or keeping a copy.
+                const int r = tid / 4;
+                const int row = (r / 4 % 4) * 2048 + stripe * 32 + i * 8 + r / 16 * 4 + r % 4;
+                bv[i] = packed[row * 32 + k * 4 + tid % 4];
             }
         }
+    };
+    fetch(0);
+    #pragma unroll 1
+    for (int k = 0; k < 8; ++k) {
         __syncthreads();
         #pragma unroll
         for (int i = 0; i < 2; ++i)
             a[tid % 4][(i * 32 + tid / 4) ^ (tid % 4 * 2)] = av[i];
         #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            b[warp][(i * 32 + lane) ^ ((i * 32 + lane) >> 3 & 6)] = bv[i];
+        for (int i = 0; i < 4; ++i) {
+            const int index = i * 32 + (Packed ? lane : tid / 4);
+            b[Packed ? warp : tid % 4][index ^ (index >> 3 & 6)] = bv[i];
+        }
         __syncthreads();
+        if (k < 7) fetch(k + 1);
         #pragma unroll
         for (int step = 0; step < 4; step += 2) {
             unsigned x[4];
@@ -87,9 +100,11 @@ __global__ __launch_bounds__(128, 2) void UpMix(
                 sum.z = __fmaf_rn(v.z, Qwen4GateValue<Qwen4Gate::Arithmetic>(table, y), sum.z);
                 sum.w = __fmaf_rn(v.w, Qwen4GateValue<Qwen4Gate::Arithmetic>(table, y >> 16), sum.w);
             }
-            output[row * 512 + col] = make_ushort4(
+            const ushort4 value = make_ushort4(
                 __half_as_ushort(__float2half_rz(sum.x * .25f)), __half_as_ushort(__float2half_rz(sum.y * .25f)),
                 __half_as_ushort(__float2half_rz(sum.z * .25f)), __half_as_ushort(__float2half_rz(sum.w * .25f)));
+            output[row * 512 + col] = value;
+            if (peer) peer[row * 512 + col] = value;
         }
     }
 #endif

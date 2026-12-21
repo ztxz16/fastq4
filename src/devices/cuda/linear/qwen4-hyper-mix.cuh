@@ -3,7 +3,7 @@ namespace q4core::qwen4 {
 namespace {
 static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data &down,
                  Data &inject, Data &up, int groups, DataType mixedType, Data &mixed, Data &injection,
-                 const Data *scales, const Data *affine) {
+                 const Data *scales, const Data *affine, void *peer = nullptr) {
     const int arch = Q4CudaRuntimeArch();
     const auto &devices = normalized.dataDeviceIds;
     const bool packedUp = up.dataType == DATA_GGUF_FORMAT && up.ggmlType == GGML_TYPE_Q8_0 &&
@@ -85,18 +85,21 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     const bool parallel = arch == 75 && scales && rows >= 512 && width == 8192 && rank == 256;
     HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, parallel};
     Q4Check(RunHyperProject(&operation, 3), "Qwen HC down/injection projection failed.");
-    if (arch == 75 && scales && TrySm75UpMix(normalized, *scales, *affine, lowRank, up, mixed))
+    if (arch == 75 && scales && TrySm75UpMix(normalized, *scales, *affine, lowRank, up, mixed, peer))
         return true;
+
     if (packedUp) {
         Data scratch;
         auto *u = HyperPrefillWeight(up, scratch, devices.front());
         Q4Check(u && Qwen4RunProjectedMix(scales, affine, normalized, lowRank, *u, mixed, groups),
                         "Qwen HC Q8 up projection fallback failed.");
+        if (peer) Q4Check(Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
+            peer, mixed.cudaData, mixed.GetBytes()), "Qwen HC peer copy failed.");
         return true;
     }
     // Preserve the down projection's split-K reduction. Tile only the up
     // projection and consume each FP16 tile while it is resident in L2.
-    if (arch == 89 && scales && rows == 2048 && width == 8192 && rank == 256) {
+    if (!peer && arch == 89 && scales && rows == 2048 && width == 8192 && rank == 256) {
         constexpr int tile = 512;
         for (int first = rows - tile; first >= 0; first -= tile) {
             auto view = [&](Data &dst, const Data &src, int cols) {
@@ -115,6 +118,8 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     }
     Q4Check(Qwen4RunProjectedMix(scales, affine, normalized, lowRank, up, mixed, groups),
                     "Qwen HC up projection or grouped residual mix failed.");
+    if (peer) Q4Check(Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
+        peer, mixed.cudaData, mixed.GetBytes()), "Qwen HC peer copy failed.");
     return true;
 #endif
 }
@@ -132,7 +137,7 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
 }
 
 bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Data &scales, const Data &affine,
-                         Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection, DataType mixedType) {
+                         Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection, DataType mixedType, void *peer) {
     if (down.dataType == DATA_GGUF_FORMAT && up.dataType == DATA_GGUF_FORMAT &&
         down.ggmlType == GGML_TYPE_Q8_0 && up.ggmlType == GGML_TYPE_Q8_0 &&
         inject.dataType == FLOAT16 && Q4CudaRuntimeArch() == 75) {
@@ -144,7 +149,7 @@ bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Dat
         // A factored norm contains scales, not a dense activation. Neither the
         // scales nor the repacked weights can be used by generic GGUF Linear.
         Q4Check(d && u && RunHyperMix(residual, &projection, *d, inject, *u, groups, mixedType,
-                                             mixed, injection, &scales, &affine),
+                                             mixed, injection, &scales, &affine, peer),
                         "Qwen HC Q8 factored projection failed.");
         return true;
     }
@@ -157,6 +162,6 @@ bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Dat
             dPtr = &wd;
         }
     }
-    return RunHyperMix(residual, &projection, *dPtr, inject, up, groups, mixedType, mixed, injection, &scales, &affine);
+    return RunHyperMix(residual, &projection, *dPtr, inject, up, groups, mixedType, mixed, injection, &scales, &affine, peer);
 }
 }

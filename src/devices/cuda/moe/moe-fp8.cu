@@ -4980,7 +4980,7 @@ bool Q4CudaRegisterMoeFp8ExpertTableFromPacked(q4core::Data **weights, int weigh
 
 static bool Q4GetMoeFp8ExpertTable(q4core::Data **weights, int weightsBatch, int hidden, int inter,
                                         Q4MoeFp8ExpertTable *&table,
-                                        q4core::DataType layout = q4core::FP8_E4M3) {
+                                        q4core::DataType layout = q4core::FP8_E4M3, bool packScales = false) {
     // The pointer table survives in-place packing. Raw kernels must still
     // reject Marlin bytes when the table is already in the registry.
     if (!weights || weightsBatch < 4 || (weightsBatch & 1) || !weights[2] || weights[2]->dataType != layout) {
@@ -5062,24 +5062,47 @@ static bool Q4GetMoeFp8ExpertTable(q4core::Data **weights, int weightsBatch, int
 
         exactHalf = exactHalf && fitsHalf(*gateup) && fitsHalf(*down);
         blockMarlinScales = blockMarlinScales && fitsMarlin(*gateup) && fitsMarlin(*down);
-        Q4CudaFP8E4M3EnsureScalesAndBiasOnDevice(*gateup, emptyBias, gateup->dims[0]);
-        Q4CudaFP8E4M3EnsureScalesAndBiasOnDevice(*down, emptyBias, hidden);
-        if (gateup->extraCudaData.size() == 0 || down->extraCudaData.size() == 0) {
-            return false;
-        }
+        packScales = packScales && blockMarlinScales && !gateup->isFake && !down->isFake &&
+            !gateup->cudaDataBorrowed && !down->cudaDataBorrowed &&
+            gateup->extraCudaData.empty() && down->extraCudaData.empty();
         hGateWeights[e] = (uint8_t*)gateup->cudaData;
         hDownWeights[e] = (uint8_t*)down->cudaData;
-        hGateScales[e] = (float*)gateup->extraCudaData[0];
-        hDownScales[e] = (float*)down->extraCudaData[0];
-        addresses |= uintptr_t(hGateWeights[e]) | uintptr_t(hDownWeights[e]) |
-                     uintptr_t(hGateScales[e]) | uintptr_t(hDownScales[e]);
+        addresses |= uintptr_t(hGateWeights[e]) | uintptr_t(hDownWeights[e]);
     }
 
-    size_t ptrBytes = (size_t)experts * sizeof(void*);
+    // Resident block-FP8 kernels read scales solely through these tables.
+    // Keep each FP32 bank in the tail of its pointer array. The table owns
+    // both, so no individual tensor can free an interior pointer. Existing
+    // device scales and borrowed expert-cache views keep their old owners.
+    const size_t ptrBytes = size_t(experts) * sizeof(void*);
+    auto scaleTable = [&](int first, std::vector<float *> &ptrs) {
+        if (!packScales) {
+            for (int e = 0; e < experts; ++e) {
+                auto &w = *weights[2 * e + first];
+                Q4CudaFP8E4M3EnsureScalesAndBiasOnDevice(w, emptyBias, w.dims[0]);
+                ptrs[e] = static_cast<float *>(w.extraCudaData[0]);
+                addresses |= uintptr_t(ptrs[e]);
+            }
+            return static_cast<float **>(Q4CudaMalloc(ptrBytes));
+        }
+        const size_t offset = (ptrBytes + 15) & ~size_t(15);
+        const size_t stride = (weights[first]->scales.size() + 3) & ~size_t(3);
+        std::vector<float> host(experts * stride);
+        for (int e = 0; e < experts; ++e) {
+            const auto &src = weights[2 * e + first]->scales;
+            std::copy(src.begin(), src.end(), host.data() + e * stride);
+        }
+        auto *storage = static_cast<char *>(Q4CudaMalloc(offset + host.size() * sizeof(float)));
+        auto *bank = reinterpret_cast<float *>(storage + offset);
+        for (int e = 0; e < experts; ++e) ptrs[e] = bank + e * stride;
+        checkCudaErrors("Error: CUDA error uploading FP8 scale bank!",
+                        cudaMemcpy(bank, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice));
+        return reinterpret_cast<float **>(storage);
+    };
     cached.gateWeights = (uint8_t**)Q4CudaMalloc(ptrBytes);
-    cached.gateScales = (float**)Q4CudaMalloc(ptrBytes);
+    cached.gateScales = scaleTable(2, hGateScales);
     cached.downWeights = (uint8_t**)Q4CudaMalloc(ptrBytes);
-    cached.downScales = (float**)Q4CudaMalloc(ptrBytes);
+    cached.downScales = scaleTable(3, hDownScales);
 
     cudaError_t state = cudaSuccess;
     state = cudaMemcpyAsync(cached.gateWeights, hGateWeights.data(), ptrBytes, cudaMemcpyHostToDevice);
@@ -6693,7 +6716,8 @@ static bool getIndexedSlots(Data **weights, int count, CudaIndexedMoeSlots &slot
     if (weights[2]->dataType == FP8_E4M3 ||
         (layout == IndexedMoeLayout::BlockFp8Marlin && weights[2]->dataType == FP8_E4M3_MARLIN)) {
         Q4MoeFp8ExpertTable *table = nullptr;
-        if (!Q4GetMoeFp8ExpertTable(weights, count, hidden, inter, table, weights[2]->dataType)) return false;
+        if (!Q4GetMoeFp8ExpertTable(weights, count, hidden, inter, table, weights[2]->dataType,
+                                         layout == IndexedMoeLayout::BlockFp8Marlin)) return false;
         if (layout != IndexedMoeLayout::Any && !table->aligned16) return false;
         if (layout == IndexedMoeLayout::BlockFp8Marlin && !table->blockMarlinScales) return false;
         if (exactHalfScales) *exactHalfScales = table->exactHalfScales;

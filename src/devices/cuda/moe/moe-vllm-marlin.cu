@@ -483,6 +483,90 @@ static __global__ void Sm75Nvfp4GateSwiglu256(
 #endif
 }
 
+// Eight-row routed verification. Each warp reads a packed 16x64 tile and
+// performs the two K partitions in the same order as block-scaled Marlin.
+template<bool Gate>
+__global__ void Sm75BlockFp8Decode(
+        const half *x, uint8_t **weights, half *y, float **scales,
+        const int *sorted, const int *tiles, const int *padded, int routes, int K, int Out, int fanout) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    const int N = Gate ? 2 * Out : Out;
+    constexpr auto fp16 = marlin_types::kFloat16.id();
+    using Mma = marlin_kernel::MarlinScalarType<fp16>;
+    const int base = blockIdx.y * 8;
+    if (base >= *padded) return;
+    const int tid = threadIdx.x, lane = tid % 32, side = (tid / 32) % 2, split = tid / 64;
+    const int expert = tiles[blockIdx.y];
+    const int col = Gate ? blockIdx.x * 64 + side * Out : (blockIdx.x * 2 + side) * 64;
+    const auto *w = reinterpret_cast<const uint4 *>(weights[expert]) + col + lane * 2 + split * 2 * N;
+    const auto *s = scales[expert] + (col / 128) * (K / 128);
+    const int route = sorted[base + lane / 4];
+    const int row = unsigned(route) < unsigned(routes) ? route / fanout : 0;
+    const auto *a = reinterpret_cast<const half2 *>(x + row * K) + split * 16 + lane % 4;
+    Mma::FragC accum[4] = {};
+#pragma unroll 2
+    for (int step = 0; step < K / 64; ++step) {
+        const half2 scale = __float2half2_rn(s[step / 2] * 256.f);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const auto *p = w + (step * 4 + k) * N;
+            const uint4 b[2] = {p[0], p[1]};
+            Mma::FragA ax;
+            ax[0] = a[step * 32 + k * 8];
+            ax[1] = a[step * 32 + k * 8 + 4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                Mma::FragB bw[2];
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    const int v = reinterpret_cast<const int *>(b)[2 * j + t];
+                    marlin_kernel::dequant<half2, marlin_types::kFE4M3fn.id(), true>(v, &bw[t][0]);
+                    bw[t][0] = __hmul2(bw[t][0], scale);
+                    bw[t][1] = __hmul2(bw[t][1], scale);
+                }
+                marlin_kernel::mma_trans<fp16, false>(ax, bw[0], bw[1], accum[j]);
+            }
+        }
+    }
+    __shared__ float partial[16][64];
+    __shared__ half output[8][128];
+    if (split) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i)
+            partial[i][tid - 64] = reinterpret_cast<float *>(accum)[i];
+    }
+    __syncthreads();
+    if (!split) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int r = 2 * (lane % 4) + t % 2;
+                const int c = side * 64 + 16 * j + (t / 2) * 8 + lane / 4;
+                output[r][c] = __float2half_rn(accum[j][t] + partial[j * 4 + t][tid]);
+            }
+        }
+    }
+    __syncthreads();
+    const int index = tid / 16, c = tid % 16;
+    const int dst = sorted[base + index];
+    if (unsigned(dst) >= unsigned(routes)) return;
+    constexpr int vec = Gate ? 4 : 8;
+    using V = std::conditional_t<Gate, uint2, uint4>;
+    V result = reinterpret_cast<const V *>(output[index])[c];
+    if constexpr (Gate) {
+        const V up = reinterpret_cast<const V *>(output[index])[c + 16];
+#pragma unroll
+        for (int i = 0; i < vec; ++i) {
+            half &g = reinterpret_cast<half *>(&result)[i];
+            const float f = __half2float(g), u = __half2float(reinterpret_cast<const half *>(&up)[i]);
+            g = __float2half_rn((f / (1.f + __expf(-f))) * u);
+        }
+    }
+    reinterpret_cast<V *>(y + dst * Out)[blockIdx.x * 16 + c] = result;
+#endif
+}
+
 // Read the existing packed 16x64 Marlin tiles directly into registers. Each
 // pair of warps shares the same 32 routed rows, and computes either matching
 // gate/up columns or consecutive output columns. Keep Marlin's two FP32 K
@@ -7010,6 +7094,9 @@ bool q4core::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, co
         kernel = tile == 32 ? BlockFp8Marlin<true, 32> : BlockFp8Marlin<true, 16>;
     }
     const bool fuseGate = tile == 32 && hidden == 2048 && inter == 256 && top == 8;
+    // Only the SM75 packed layout has the lane order used by this kernel.
+    // The sorted route metadata supplies at most one 8-row group per route.
+    const bool fuseDecode = packed && tile == 8 && routes <= 256 && Q4CudaRuntimeArch() == 75;
     const int capacity = routes + std::min(routes, experts) * (tile - 1);
     const int blocks = (capacity + tile - 1) / tile;
     auto scratch = [&](Data &tensor, size_t bytes) {
@@ -7047,7 +7134,7 @@ bool q4core::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, co
             LaunchAwqMoeRouteMetadata(ids, counts, starts, sorted, tiles, nullptr, padded, nr, experts, tile, tile, stream);
         const size_t offset = size_t(first) * hidden;
         const int rowTiles = (nr + std::min(nr, experts) * (tile - 1) + tile - 1) / tile;
-        half *converted = fuseGate ? proj : act;
+        half *converted = (fuseGate || fuseDecode) ? proj : act;
         const half *x = converted;
         if (input.dataType == FLOAT32) {
             Q4CudaFloat2HalfKernel<<<(batch * hidden + 255) / 256, 256, 0, stream>>>(
@@ -7062,7 +7149,12 @@ bool q4core::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, co
                 nullptr, nullptr, nullptr, reinterpret_cast<const int4 *>(scales), nullptr, nullptr, nullptr,
                 sorted, tiles, padded, mix, fanout, false, k / 128, m, n, k, nullptr, false, false, false);
         };
-        if (fuseGate) {
+        if (fuseDecode) {
+            Sm75BlockFp8Decode<true><<<dim3(inter / 64, rowTiles), 128, 0, stream>>>(
+                x, slots.gate, act, slots.gateScales, sorted, tiles, padded, nr, hidden, inter, top);
+            Sm75BlockFp8Decode<false><<<dim3(hidden / 128, rowTiles), 128, 0, stream>>>(
+                act, slots.down, proj, slots.downScales, sorted, tiles, padded, nr, inter, hidden, 1);
+        } else if (fuseGate) {
             Sm75BlockFp8Prefill<true><<<dim3(4, rowTiles), 128, 0, stream>>>(
                 x, slots.gate, act, slots.gateScales, sorted, tiles, padded, nr);
             Sm75BlockFp8Prefill<false><<<dim3(16, rowTiles), 128, 0, stream>>>(

@@ -42,10 +42,15 @@ namespace q4core {
 
     struct Qwen4ReduceScatterScope {
         bool previous;
-        explicit Qwen4ReduceScatterScope(bool enable) : previous(qwen4SpReduceScatter) {
+        const Data *previousTarget = qwen4DeferredScatter;
+        explicit Qwen4ReduceScatterScope(bool enable, const Data *target = nullptr) : previous(qwen4SpReduceScatter) {
             qwen4SpReduceScatter = enable;
+            qwen4DeferredScatter = target;
         }
-        ~Qwen4ReduceScatterScope() { qwen4SpReduceScatter = previous; }
+        ~Qwen4ReduceScatterScope() {
+            qwen4SpReduceScatter = previous;
+            qwen4DeferredScatter = previousTarget;
+        }
     };
 
     inline double Qwen4DraftClock() {
