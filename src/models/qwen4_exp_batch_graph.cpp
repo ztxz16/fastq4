@@ -302,7 +302,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         pleHistoryCurrent = ws->pleHistoryOwner == &g;
         ws->pleHistoryOwner = &g;
         const int rows = int(count) * laneRows;
-        const std::vector<int> hcDims{1, rows, hcCount * embed_dim};
+        const std::initializer_list<int> hcDims{1, rows, hcCount * embed_dim};
         const int vocab = weight["lm_head.weight"].dims.front();
         if (!TargetWorkspace::Bind(g.serialLayer.afterAttention, ws->afterAttention, FLOAT32, device, maxRows, 0, hcDims) ||
             !TargetWorkspace::Bind(g.serialLayer.residual, ws->residual, FLOAT32, device, maxRows, 0, hcDims) ||
@@ -369,7 +369,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
 
         // A single-device native verifier uses the same sequenced GDN kernel.
         // Its next launch can apply the accepted prefix before reading state.
-        const bool localNative = nativeVerify && kvMemConfig.enabled && !threadTpOwner &&
+        const bool localNative = nativeVerify && !threadTpOwner &&
             threadTpRank < 0 && deviceMap.size() == 1 && head_k_dim == 128 && head_v_dim == 128 &&
             dataType == FLOAT16 && Q4CudaRuntimeArch() == 75;
         const bool deferLinear = indirectVerify && (hasDFlash || localNative) && capture &&
@@ -392,7 +392,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                         Data &updTarget = deferLinear
                             ? state.deferredLinearUpdates[graph.verification.usedDeferredLinearSlot][layer]
                             : graph.verification.linearUpdates[layer];
-                        auto bindRecord = [&](Data &view, Data *slab, DataType type, const std::vector<int> &dims) {
+                        auto bindRecord = [&](Data &view, Data *slab, DataType type, std::initializer_list<int> dims) {
                             if (!g.reuseLayerScratch || !slab) return prepareGraphWs(view, type, dims);
                             return TargetWorkspace::Bind(view, *slab, type, device, recordRows, int(i) * a.rows, dims);
                         };
@@ -509,9 +509,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                     if (g.reuseLayerScratch && int64_t(maxBatch) * pleHistLen <= INT_MAX) {
                         auto &ws = *g.targetWorkspace;
                         if (!TargetWorkspace::Bind(a.pleConvHistoryIn, ws.pleHistoryIn, FLOAT32, device,
-                                maxBatch * pleHistLen, int(i) * pleHistLen, histDims) ||
+                                maxBatch * pleHistLen, int(i) * pleHistLen, {pleHistLen, pleChannels}) ||
                             !TargetWorkspace::Bind(a.pleConvHistoryOut, ws.pleHistoryOut, FLOAT32, device,
-                                maxBatch * pleHistLen, int(i) * pleHistLen, histDims)) return false;
+                                maxBatch * pleHistLen, int(i) * pleHistLen, {pleHistLen, pleChannels})) return false;
                     } else if (!prepareGraphWs(a.pleConvHistoryIn, FLOAT32, histDims) ||
                         !prepareGraphWs(a.pleConvHistoryOut, FLOAT32, histDims)) return false;
 
@@ -1089,6 +1089,9 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
             }
             auto copy = [&](Data &dst, const Data &src) {
                 if (src.dataDevice == CUDA && src.cudaData && !src.multiDeviceData) {
+                    if (dst.cudaDataBorrowed && dst.cudaData == src.cudaData && dst.dataType == src.dataType &&
+                        dst.dims == src.dims && dst.strides == src.strides && dst.expansionDims == src.expansionDims &&
+                        dst.expansionBytes == src.expansionBytes && dst.dataDeviceIds == src.dataDeviceIds) return;
                     dst.FreeSpace();
                     Qwen4BorrowCudaStorage(dst, src);
                 } else {

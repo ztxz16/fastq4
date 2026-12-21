@@ -1326,6 +1326,17 @@ namespace q4core {
             model.mtpDraftSubsetOffset = first;
             model.mtpDraftSubsetAttempted = true;
         };
+        auto prepareRows = [&](Data &map, const std::vector<int> &devices) {
+            // Rank zero samples in target token order. Unlisted entries have
+            // zero proposal mass. The verifier always keeps its original head.
+            map.dataType = INT32;
+            map.Resize({head.dims[0]});
+            map.Allocate(false);
+            auto *rows = reinterpret_cast<int *>(map.cpuData);
+            std::fill_n(rows, head.dims[0], -1);
+            for (int i = 0; i < int(ids.size()); ++i) rows[ids[i]] = i;
+            map.ToDevice(CUDA, devices);
+        };
         if (prepareTp) {
             auto &tp = *threadTpState;
             // Keep nonempty, 256-row-aligned shards for the TopK reduction.
@@ -1341,16 +1352,10 @@ namespace q4core {
                 auto range = qwen4_tp::VocabRange(ids.size(), tp.ranks.size(), rank);
                 prepare(*tp.ranks[rank], range.first, range.second, {tp.devices[rank]});
             }
+            tp.draftVocabSize = int(ids.size());
+            prepareRows(tp.ranks.front()->mtpDraftSubsetRows, {tp.devices.front()});
         } else {
-            // The proposal sampler runs in target token order, including the
-            // omitted tokens with zero mass. Do not compact the verifier.
-            mtpDraftSubsetRows.dataType = INT32;
-            mtpDraftSubsetRows.Resize({head.dims[0]});
-            mtpDraftSubsetRows.Allocate(false);
-            auto *rows = reinterpret_cast<int *>(mtpDraftSubsetRows.cpuData);
-            std::fill_n(rows, head.dims[0], -1);
-            for (int i = 0; i < int(ids.size()); ++i) rows[ids[i]] = i;
-            mtpDraftSubsetRows.ToDevice(CUDA, head.dataDeviceIds);
+            prepareRows(mtpDraftSubsetRows, head.dataDeviceIds);
             prepare(*this, 0, ids.size(), head.dataDeviceIds);
         }
         mtpDraftSubsetAttempted = true;

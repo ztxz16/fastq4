@@ -43,25 +43,29 @@ void FastQ4Replay::saveTail(bool save) {
 void FastQ4Replay::propose(int count) {
     pending = 0;
     ++rounds;
+    // A short draft head emits row indices. Evaluate confidence in that
+    // distribution, then feed full vocabulary IDs to both graphs.
+    const auto &ids = m.mtpDraftSubsetIds;
+    const int draftVocab = ids.empty() ? vocab : int(ids.size());
     auto *source = target.cudaData;
     for (int i = 0; i < count; ++i) {
         const auto &output = i ? runDraft(position - 1 + i, proposed+i-1, 1, source)
                                : runDraft(position-committed, shifted, committed, source);
         if (!i) saveTail(true);
         auto *logits = output.logits;
-        check(fastq4Greedy(logits, vocab, device, device+512, reinterpret_cast<const uint8_t *>(device+513), 0));
+        check(fastq4Greedy(logits, draftVocab, device, device+512, reinterpret_cast<const uint8_t *>(device+513), 0));
         check(cudaMemcpyAsync(&host->answer, device+512, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
         if (threshold > 0.f) {
-            check(fastq4Confidence(logits, vocab, device+512, reinterpret_cast<float *>(device)));
+            check(fastq4Confidence(logits, draftVocab, device+512, reinterpret_cast<float *>(device)));
             check(cudaMemcpyAsync(&verifyInput->peak, device, sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
         }
         check(cudaStreamSynchronize(cudaStreamPerThread));
-        if (host->answer < 0 || host->answer >= vocab) fail("invalid draft");
+        if (host->answer < 0 || host->answer >= draftVocab) fail("invalid draft");
         if (threshold > 0.f && verifyInput->peak < threshold) {
             if (!i && cutoff < 0) threshold = std::max(0.05f, threshold-0.025f);
             break;
         }
-        proposed[pending++] = host->answer;
+        proposed[pending++] = ids.empty() ? host->answer : ids[host->answer];
         source = output.finalHidden;
     }
     tried += pending;

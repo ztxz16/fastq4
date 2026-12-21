@@ -98,7 +98,7 @@ struct Q4MtpDraftStep {
 // Without a host token the caller orders shard reuse after the sampling stream.
 bool Q4CudaMtpSampleDraftShards(const Q4MtpDraftShard *shards, int count, const Q4MtpDraftOutput &out,
                                     float temperature, int vocab, int *hostToken,
-                                    const Q4MtpDraftStep *next = nullptr);
+                                    const Q4MtpDraftStep *next = nullptr, const int *subsetRows = nullptr);
 
 // Proposal logits are cached AFTER temperature, before normalization. All
 // outputs stay on the current CUDA stream; the caller owns their lifetime.
@@ -144,7 +144,7 @@ bool Q4CudaMtpRejectionSamplingLogits(float *targetLogits,
 
 bool Q4CudaMtpSampleDraftLogitsBatch(const float *logits,
     const Q4MtpDraftOutput *outputs, const float *temperatures,
-    int *hostTokens, int batch, int vocab);
+    int *hostTokens, int batch, int vocab, const int *subsetRows = nullptr, int subsetStride = 0);
 bool Q4CudaMtpRejectionFromProbsBatch(const float *targetProbs,
     const Q4MtpProposalView *proposals, int *output, int *accepted,
     int batch, int drafts, int vocab);
@@ -179,7 +179,7 @@ inline constexpr uint64_t Q4MtpVerifierShapeLimit(uint64_t peakElements) {
 // Enqueue borrows logits/proposals until Resolve and may replay a CUDA graph.
 // Resolve is the only host-result fence. A plan must not have overlapping calls;
 // distinct requests own distinct plans, including across scheduler workers.
-void *Q4CudaMtpCreateVerifier();
+void *Q4CudaMtpCreateVerifier(int maxRows = 0);
 void Q4CudaMtpDestroyVerifier(void *plan);
 bool Q4CudaMtpVerifierEnqueue(void *plan, float *targetLogits,
     const Q4MtpProposalView *proposals, const float *temperatures,
@@ -197,7 +197,7 @@ bool Q4CudaMtpVerifierResolve(void *plan, int *output, int *accepted);
 // Shared implementation between the normalization and rejection CUDA units.
 void *Q4CudaMtpCreateTargetDistribution(int rows, int vocab);
 // Independent graph arguments over serially reused sampling scratch.
-void *Q4CudaMtpCreateGraphDistribution(int rows, int vocab, void *reuse);
+void *Q4CudaMtpCreateGraphDistribution(int rows, int vocab, void *reuse, int maxRows = 0);
 void Q4CudaMtpDestroyTargetDistribution(void *distribution);
 bool Q4CudaMtpPrepareTargetDistribution(void *distribution,
     const float *temperatures, const int *topKs, const float *topPs, bool *changed);

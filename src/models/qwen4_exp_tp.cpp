@@ -1320,8 +1320,9 @@ namespace q4core {
 
     void Qwen4ExpModel::ThreadTpState::GatherLogits(int rank, const Data &logits,
                                                     const std::function<void()> &consume,
-                                                    const std::function<bool()> &tryConsumeShards) {
-        const auto range = qwen4_tp::VocabRange(vocabSize, devices.size(), rank);
+                                                    const std::function<bool()> &tryConsumeShards, bool draft) {
+        const int columns = draft ? DraftWidth() : vocabSize;
+        const auto range = qwen4_tp::VocabRange(columns, devices.size(), rank);
         const int width = range.second - range.first;
         Q4Check(width > 0 && logits.dataDevice == CUDA && logits.dataType == FLOAT32 &&
                         logits.cudaData && !logits.dims.empty() && logits.dims.back() == width,
@@ -1338,7 +1339,7 @@ namespace q4core {
                 return;
             }
             auto dims = logits.dims;
-            dims.back() = vocabSize;
+            dims.back() = columns;
             Q4Check(Qwen4PrepareDecodeGraphWorkspace(gatheredLogits, DataType::FLOAT32,
                                                              dims, devices[0]),
                             "Qwen4 TP could not allocate full sampling logits.");
@@ -1348,16 +1349,16 @@ namespace q4core {
                 ~FinishShardReads() { Q4CudaSyncCurrentThreadStream(); }
             } finishShardReads;
             for (int r = 0; r < (int)devices.size(); ++r) {
-                const auto part = qwen4_tp::VocabRange(vocabSize, devices.size(), r);
+                const auto part = qwen4_tp::VocabRange(columns, devices.size(), r);
                 const size_t partWidth = size_t(part.second - part.first);
                 float *src = static_cast<float *>(shardLogits[r]->cudaData);
                 float *dst = static_cast<float *>(gatheredLogits.cudaData) + part.first;
                 const size_t bytes = partWidth * sizeof(float);
-                if (!Q4CudaCopyPeerRowsAsync(devices[0], dst, size_t(vocabSize) * sizeof(float),
+                if (!Q4CudaCopyPeerRowsAsync(devices[0], dst, size_t(columns) * sizeof(float),
                         devices[r], src, bytes, bytes, rows)) {
                     Q4Check(r != 0, "Qwen4 TP local logits copy failed.");
                     for (int row = 0; row < rows; ++row)
-                        Q4CudaCopyOrderedPeer(devices[0], dst + size_t(row) * vocabSize, devices[r],
+                        Q4CudaCopyOrderedPeer(devices[0], dst + size_t(row) * columns, devices[r],
                                                    src + size_t(row) * partWidth, bytes);
                 }
             }

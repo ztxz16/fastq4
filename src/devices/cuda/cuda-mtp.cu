@@ -149,14 +149,25 @@ template<int Peers> struct DraftFeedback {
     int position;
     int length;
 };
-struct DraftSubsetRow {
-    const float *logits;
+// Apply temperature and Philox noise in target vocabulary order. Unlisted
+// tokens stay at zero probability during rejection, including for TP shards.
+template<class Source> struct DraftSubsetRow {
+    Source logits;
     const int *rows;
-    __device__ __forceinline__ float operator[](size_t id) const {
+    int stride;
+    __device__ __forceinline__ float read(int batch, int id) const {
         const int row = rows[id];
-        return row >= 0 ? logits[row] : -INFINITY;
+        return row >= 0 ? logits[size_t(batch) * stride + row] : -INFINITY;
     }
 };
+template<class Source>
+__device__ __forceinline__ float DraftScore(Source src, int row, int id, int vocab) {
+    return src[size_t(row) * vocab + id];
+}
+template<class Source>
+__device__ __forceinline__ float DraftScore(DraftSubsetRow<Source> src, int row, int id, int) {
+    return src.read(row, id);
+}
 template<int Peers> struct DraftShardRow {
     const float *shards[Peers];
     int start[Peers];
@@ -187,7 +198,7 @@ __global__ void DraftKernel(Source logits, float *saved, Partial *partials,
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         int id = tile * Tile + tid + i * Threads;
-        float x = id < vocab ? logits[(size_t)row * vocab + id] / t : -INFINITY;
+        float x = id < vocab ? DraftScore(logits, row, id, vocab) / t : -INFINITY;
         values[i] = x;
         if (id < vocab) savedRow[id] = x;
         local.max = fmaxf(local.max, x);
@@ -672,7 +683,7 @@ bool Q4CudaMtpSampleDraftSubset(const float *logits, const int *rows, int vocab,
     const int blocks = (vocab + Tile - 1) / Tile;
     if (!ws.Prepare(blocks, 0)) return false;
     DraftKernel<false><<<blocks, Threads, 0, cudaStreamPerThread>>>(
-        DraftSubsetRow{logits, rows}, out.logits, ws.partials, nullptr,
+        DraftSubsetRow<const float *>{logits, rows, 0}, out.logits, ws.partials, nullptr,
         temperature, vocab, blocks, ws.seed, ws.counter);
     FinishDraftKernel<false><<<1, Threads, 0, cudaStreamPerThread>>>(
         ws.partials, out.logsumexp, out.token, out.floatToken, blocks, ws.counter, nullptr, out.peakProbability);
@@ -697,7 +708,7 @@ bool Q4CudaMtpSampleDraftLogits(const float *logits, float *saved, float *lse,
 
 template<int Peers>
 static bool SampleDraftShards(const Q4MtpDraftShard *shards, const Q4MtpDraftOutput &out,
-                              float temperature, int vocab, int *hostToken, const Q4MtpDraftStep *next) {
+                              float temperature, int vocab, int *hostToken, const Q4MtpDraftStep *next, const int *subsetRows) {
     if (!shards || shards[0].start || !out.logits || !out.logsumexp || !out.token ||
         !(temperature > 0.f) || !std::isfinite(temperature) || vocab <= 0) return false;
     DraftShardRow<Peers> row{};
@@ -718,8 +729,12 @@ static bool SampleDraftShards(const Q4MtpDraftShard *shards, const Q4MtpDraftOut
     const int blocks = (vocab + Tile - 1) / Tile;
     if (!ws.Prepare(blocks, 1)) return false;
     // Keep the global token IDs and Philox sequence of the contiguous sampler.
-    DraftKernel<false><<<blocks, Threads, 0, cudaStreamPerThread>>>(
-        row, out.logits, ws.partials, nullptr, temperature, vocab, blocks, ws.seed, ws.counter);
+    auto sample = [&](auto source) {
+        DraftKernel<false><<<blocks, Threads, 0, cudaStreamPerThread>>>(
+            source, out.logits, ws.partials, nullptr, temperature, vocab, blocks, ws.seed, ws.counter);
+    };
+    if (subsetRows) sample(DraftSubsetRow<DraftShardRow<Peers>>{row, subsetRows, 0});
+    else sample(row);
     if (next) {
         feedback.position = next->position;
         feedback.length = next->length;
@@ -738,9 +753,9 @@ static bool SampleDraftShards(const Q4MtpDraftShard *shards, const Q4MtpDraftOut
 }
 
 bool Q4CudaMtpSampleDraftShards(const Q4MtpDraftShard *shards, int count, const Q4MtpDraftOutput &out,
-                                    float temperature, int vocab, int *hostToken, const Q4MtpDraftStep *next) {
-    if (count == 2) return SampleDraftShards<2>(shards, out, temperature, vocab, hostToken, next);
-    if (count == 4) return SampleDraftShards<4>(shards, out, temperature, vocab, hostToken, next);
+                                    float temperature, int vocab, int *hostToken, const Q4MtpDraftStep *next, const int *subsetRows) {
+    if (count == 2) return SampleDraftShards<2>(shards, out, temperature, vocab, hostToken, next, subsetRows);
+    if (count == 4) return SampleDraftShards<4>(shards, out, temperature, vocab, hostToken, next, subsetRows);
     return false;
 }
 
@@ -1044,7 +1059,8 @@ bool Q4CudaMtpSingletonRelay(const float *p, const float *q,
 
 bool Q4CudaMtpSampleDraftLogitsBatch(const float *logits,
         const Q4MtpDraftOutput *outputs, const float *temperatures,
-        int *hostTokens, int batch, int vocab) {
+        int *hostTokens, int batch, int vocab, const int *subsetRows, int subsetStride) {
+    if (subsetRows && (subsetStride <= 0 || subsetStride > vocab)) return false;
     if (!logits || !outputs || !temperatures || batch <= 0 || vocab <= 0) return false;
     for (int b = 0; b < batch; ++b)
         if (!outputs[b].logits || !outputs[b].logsumexp || !outputs[b].token) return false;
@@ -1055,9 +1071,13 @@ bool Q4CudaMtpSampleDraftLogitsBatch(const float *logits,
         !ws.SetTemperatures(temperatures, batch, uniform) ||
         !ws.SetDescriptors(outputs, (size_t)batch * sizeof(*outputs))) return false;
     auto *deviceOutputs = static_cast<const Q4MtpDraftOutput*>(ws.descriptors);
-    DraftKernel<true><<<dim3(blocks, batch), Threads, 0, cudaStreamPerThread>>>(
-        logits, nullptr, ws.partials, uniform ? nullptr : ws.temperatures,
-        temperatures[0], vocab, blocks, ws.seed, ws.counter, deviceOutputs);
+    auto sample = [&](auto source) {
+        DraftKernel<true><<<dim3(blocks, batch), Threads, 0, cudaStreamPerThread>>>(
+            source, nullptr, ws.partials, uniform ? nullptr : ws.temperatures,
+            temperatures[0], vocab, blocks, ws.seed, ws.counter, deviceOutputs);
+    };
+    if (subsetRows) sample(DraftSubsetRow<const float *>{logits, subsetRows, subsetStride});
+    else sample(logits);
     FinishDraftKernel<true><<<batch, Threads, 0, cudaStreamPerThread>>>(
         ws.partials, nullptr, hostTokens ? ws.results : nullptr, nullptr,
         blocks, ws.counter, deviceOutputs);
@@ -1107,6 +1127,9 @@ namespace {
 constexpr int FastVerifyTileSize = 4096;
 constexpr int FastVerifyMaxTiles = 256;
 constexpr int FastVerifyMaxRows = 9;
+// Keep the by-value sampling parameters below the 4 KiB kernel argument
+// limit, including on devices without large kernel parameter support.
+constexpr int FastVerifyBatchRows = 64;
 constexpr int FastVerifyCandK = 32;
 
 struct FastCand {
@@ -1119,9 +1142,9 @@ struct FastTileMeta {
     int overflow;
 };
 struct FastVerifyParams {
-    float invT[FastVerifyMaxRows];
-    int topK[FastVerifyMaxRows];
-    float topP[FastVerifyMaxRows];
+    float invT[FastVerifyBatchRows];
+    int topK[FastVerifyBatchRows];
+    float topP[FastVerifyBatchRows];
 };
 
 __device__ __forceinline__ bool FastCandBetter(const FastCand &a, const FastCand &b) {
@@ -1196,6 +1219,7 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
     __shared__ int sBad;
 
     if (tid == 0) { sCount = 0; sBad = 0; }
+    __syncthreads();
     if (bad) atomicOr(&sBad, 1);
 
     // Find top-4 thread-maxes per warp in registers (4 x 5 shuffles, 0 barriers).
@@ -1228,9 +1252,7 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
 #pragma unroll
     for (int w = 1; w < 8; ++w) {
         blockMax = fmaxf(blockMax, sWarpMax[w]);
-        if (isfinite(sWarp4[w].score) && (!isfinite(thresh.score) || FastCandBetter(thresh, sWarp4[w]))) {
-            thresh = sWarp4[w];
-        }
+        if (FastCandBetter(thresh, sWarp4[w])) thresh = sWarp4[w];
     }
 
     float tsum = 0.f;
@@ -1242,7 +1264,7 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
             const float vm = v[m];
             if (finiteMax && vm > -INFINITY) tsum += expf(vm - blockMax);
             const FastCand c{vm, idx};
-            if (FastCandBetter(c, thresh) || (c.score == thresh.score && c.token == thresh.token)) {
+            if (isfinite(vm) && !FastCandBetter(thresh, c)) {
                 const int pos = atomicAdd(&sCount, 1);
                 if (pos < 256) sCand[pos] = c;
             }
@@ -1290,7 +1312,13 @@ void MtpFastVerifyCandidatesKernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int rows = drafts + 1;
-    const Q4MtpProposalView prop = proposals[0];
+    const int request = blockIdx.x;
+    const int base = request * rows;
+    const Q4MtpProposalView prop = proposals[request];
+    tileMeta += size_t(base) * tiles;
+    tileCands += size_t(base) * tiles * FastVerifyCandK;
+    int &acceptedResult = results[gridDim.x * rows + request];
+    results += base;
     const unsigned long long round = *counter;
 
     // 8 warps process up to 8 rows completely in parallel (9th row loops on warp 0).
@@ -1357,8 +1385,8 @@ void MtpFastVerifyCandidatesKernel(
 
         const FastCand c = sTop[warp][lane];
         const float maximum = sTop[warp][0].score;
-        const int topK = params.topK[row];
-        const float topP = params.topP[row];
+        const int topK = params.topK[base + row];
+        const float topP = params.topP[base + row];
         const float weight = (c.token < vocab && isfinite(c.score)) ? expf(c.score - maximum) : 0.f;
         float prefix = weight;
 #pragma unroll
@@ -1389,7 +1417,7 @@ void MtpFastVerifyCandidatesKernel(
                     ? prop.logits[size_t(row) * vocab + c.token] : 0.f;
                 if (lane < keep && c.token == draft && draft >= 0 && draft < vocab) {
                     curandStatePhilox4_32_10_t rng;
-                    InitSmallAcceptanceRng(rng, seed, 0, drafts, round);
+                    InitSmallAcceptanceRng(rng, seed, request, drafts, round);
                     float u = 0.f;
                     for (int s = 0; s <= row; ++s) u = Uniform(curand(&rng));
                     accept = pLane > 0.f && (pLane >= qProb || (pLane == 1.f && isfinite(qProb)) ||
@@ -1402,7 +1430,7 @@ void MtpFastVerifyCandidatesKernel(
                 const float logq = (lane < keep && isfinite(qRaw)) ? (qRaw - prop.logsumexp[row]) : -INFINITY;
                 if (lane < keep && c.token == draft && draft >= 0 && draft < vocab) {
                     curandStatePhilox4_32_10_t rng;
-                    InitSmallAcceptanceRng(rng, seed, 0, drafts, round);
+                    InitSmallAcceptanceRng(rng, seed, request, drafts, round);
                     float u = 0.f;
                     for (int s = 0; s <= row; ++s) u = Uniform(curand(&rng));
                     const float logu = logf(u);
@@ -1422,7 +1450,7 @@ void MtpFastVerifyCandidatesKernel(
         }
         const bool rowAccepted = __any_sync(0xffffffffu, accept);
         curandStatePhilox4_32_10_t rng;
-        curand_init(seed ^ 0x9e3779b97f4a7c15ULL, lane + row * 32, round * 4, &rng);
+        curand_init(seed ^ 0x9e3779b97f4a7c15ULL, lane + (base + row) * 32, round * 4, &rng);
         float gScore = isfinite(resScore) ? (resScore + Gumbel(curand(&rng))) : -INFINITY;
         int gTok = c.token;
 #pragma unroll
@@ -1444,7 +1472,7 @@ void MtpFastVerifyCandidatesKernel(
     __syncthreads();
     if (tid == 0) {
         if (sFallback) {
-            results[drafts + 1] = -2;
+            acceptedResult = -2;
             return;
         }
         int accepted = 0;
@@ -1453,14 +1481,22 @@ void MtpFastVerifyCandidatesKernel(
             ++accepted;
         }
         if (sRowResidual[accepted] < 0 || sRowResidual[accepted] >= vocab) {
-            results[drafts + 1] = -2;
+            acceptedResult = -2;
             return;
         }
         results[accepted] = sRowResidual[accepted];
         for (int i = accepted + 1; i <= drafts; ++i) results[i] = -1;
-        results[drafts + 1] = accepted;
-        ++*counter;
+        acceptedResult = accepted;
+        if (gridDim.x == 1) ++*counter;
     }
+}
+
+// Commit the entire wave once, after all CTAs have read the same RNG
+// counter. Ambiguous rows trigger dense verification with the original RNG.
+__global__ void CommitFastVerify(const int *accepted, int batch, unsigned long long *counter) {
+    for (int i = 0; i < batch; ++i)
+        if (accepted[i] == -2) return;
+    ++*counter;
 }
 
 struct VerifierShape {
@@ -1509,17 +1545,18 @@ struct VerifierState {
         cudaSetDevice(previous);
     }
     static bool CanUseFastTopK(const VerifierShape &s, const int *topKs) {
-        if (s.batch != 1 || s.drafts < 1 || s.drafts > 8 || s.vocab < 64) return false;
+        if (s.drafts < 1 || s.drafts >= FastVerifyMaxRows || s.vocab < 64 ||
+            s.batch > FastVerifyBatchRows / (s.drafts + 1)) return false;
         const int tiles = (s.vocab + FastVerifyTileSize - 1) / FastVerifyTileSize;
         if (tiles < 1 || tiles > FastVerifyMaxTiles) return false;
-        const int rows = s.drafts + 1;
+        const int rows = s.batch * (s.drafts + 1);
         for (int r = 0; r < rows; ++r) {
             if (topKs[r] < 1 || topKs[r] >= FastVerifyCandK || topKs[r] >= s.vocab) return false;
         }
         return true;
     }
     bool PrepareFast() {
-        const int rows = shape.drafts + 1;
+        const int rows = shape.batch * (shape.drafts + 1);
         const int tiles = (shape.vocab + FastVerifyTileSize - 1) / FastVerifyTileSize;
         if (!fastMeta && cudaMalloc(&fastMeta, size_t(rows) * tiles * sizeof(FastTileMeta)) != cudaSuccess)
             return false;
@@ -1555,21 +1592,23 @@ struct VerifierState {
         return true;
     }
     bool RunFast(float *logits) {
-        const int drafts = shape.drafts, rows = drafts + 1, vocab = shape.vocab;
+        const int batch = shape.batch, drafts = shape.drafts, rows = batch * (drafts + 1), vocab = shape.vocab;
         auto *views = static_cast<const Q4MtpProposalView *>(ws.descriptors);
         MtpFastTopKMassKernel<<<dim3(fastTiles, rows), 256, 0, cudaStreamPerThread>>>(
             logits, fastParams, vocab, fastTiles, fastMeta, fastCands);
         if (shape.probabilities) {
-            MtpFastVerifyCandidatesKernel<true><<<1, 256, 0, cudaStreamPerThread>>>(
+            MtpFastVerifyCandidatesKernel<true><<<batch, 256, 0, cudaStreamPerThread>>>(
                 fastMeta, fastCands, views, fastParams, drafts, vocab, fastTiles,
                 ws.seed, ws.counter, ws.results);
         } else {
-            MtpFastVerifyCandidatesKernel<false><<<1, 256, 0, cudaStreamPerThread>>>(
+            MtpFastVerifyCandidatesKernel<false><<<batch, 256, 0, cudaStreamPerThread>>>(
                 fastMeta, fastCands, views, fastParams, drafts, vocab, fastTiles,
                 ws.seed, ws.counter, ws.results);
         }
+        if (batch > 1) CommitFastVerify<<<1, 1, 0, cudaStreamPerThread>>>(
+            ws.results + rows, batch, ws.counter);
         return cudaGetLastError() == cudaSuccess && cudaMemcpyAsync(ws.hostResults,
-            ws.results, size_t(drafts + 2) * sizeof(int), cudaMemcpyDeviceToHost,
+            ws.results, size_t(batch) * (drafts + 2) * sizeof(int), cudaMemcpyDeviceToHost,
             cudaStreamPerThread) == cudaSuccess;
     }
     bool RunDense(float *logits) {
@@ -1600,6 +1639,8 @@ struct VerifierState {
     }
 };
 struct VerifierPlan {
+    int maxRows;
+    explicit VerifierPlan(int rows) : maxRows(rows) {}
     std::map<VerifierShape, std::unique_ptr<VerifierState>> shapes;
     VerifierState *active = nullptr;
     uint64_t peak = 0, clock = 0;
@@ -1615,7 +1656,7 @@ struct VerifierPlan {
                 (!largest || other->shape.Weight() > largest->shape.Weight())) largest = other;
         }
         state.distribution = Q4CudaMtpCreateGraphDistribution(shape.batch * (shape.drafts + 1),
-            shape.vocab, largest ? largest->distribution : nullptr);
+            shape.vocab, largest ? largest->distribution : nullptr, maxRows);
         return state.distribution != nullptr;
     }
     void Trim(const VerifierShape &incoming) {
@@ -1641,7 +1682,7 @@ struct VerifierPlan {
 };
 }
 
-void *Q4CudaMtpCreateVerifier() { return new VerifierPlan; }
+void *Q4CudaMtpCreateVerifier(int maxRows) { return new VerifierPlan(maxRows); }
 void Q4CudaMtpDestroyVerifier(void *plan) { delete static_cast<VerifierPlan *>(plan); }
 
 static bool MtpVerifierEnqueue(void *opaque, float *logits,
@@ -1741,7 +1782,9 @@ bool Q4CudaMtpVerifierResolve(void *opaque, int *output, int *accepted) {
     cudaSetDevice(state.shape.device);
     const cudaError_t completed = cudaEventSynchronize(state.done);
     const int batch = state.shape.batch, drafts = state.shape.drafts;
-    if (completed == cudaSuccess && state.useFastTopK && state.ws.hostResults[drafts + 1] == -2) {
+    auto *counts = state.ws.hostResults + size_t(batch) * (drafts + 1);
+    if (completed == cudaSuccess && state.useFastTopK &&
+        std::find(counts, counts + batch, -2) != counts + batch) {
         bool distChanged = false;
         const bool ok = plan.PrepareDense(state) &&
             Q4CudaMtpPrepareTargetDistribution(state.distribution,

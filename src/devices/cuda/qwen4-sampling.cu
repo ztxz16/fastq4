@@ -4662,7 +4662,7 @@ struct Q4MtpSamplingWorkspace {
     Q4MtpTopPState *topPState = nullptr;
     float2 *topPCuts = nullptr;
     explicit Q4MtpSamplingWorkspace(int rows, int vocab, bool dedicated = false, bool resident = false,
-                                        const Q4MtpSamplingWorkspace *reuse = nullptr)
+                                        const Q4MtpSamplingWorkspace *reuse = nullptr, int maxRows = 0)
         : vocab(vocab), capacity(rows), rows(rows), dedicated(dedicated), resident(resident) {
         size_t need = 0;
         auto reserve = [&](size_t bytes) {
@@ -4674,7 +4674,8 @@ struct Q4MtpSamplingWorkspace {
         const size_t bo = reserve((size_t)rows * vocab * sizeof(float));
         // Serialized graph shapes may reuse the two full-vocabulary planes.
         // Their parameter uploads are cached independently across replays.
-        const size_t planeBytes = need;
+        const size_t planeBytes = maxRows > rows
+            ? 2 * Q4CudaAlignBytes(size_t(maxRows) * vocab * sizeof(float), 256) : need;
         if (resident) need = 0;
         // Keep scalar sampling parameters contiguous for a single host upload.
         size_t to = reserve(rows * (2 * sizeof(float) + sizeof(int)));
@@ -6005,10 +6006,10 @@ bool Q4CudaMtpRejectionSamplingTopKFirst(float *logits, float *proposalProbs,
 void *Q4CudaMtpCreateTargetDistribution(int rows, int vocab) {
     return Q4CudaMtpCreateGraphDistribution(rows, vocab, nullptr);
 }
-void *Q4CudaMtpCreateGraphDistribution(int rows, int vocab, void *reuse) {
+void *Q4CudaMtpCreateGraphDistribution(int rows, int vocab, void *reuse, int maxRows) {
     if (rows <= 0 || vocab <= 0) return nullptr;
     auto *ws = new Q4MtpSamplingWorkspace(rows, vocab, false, true,
-                                               static_cast<Q4MtpSamplingWorkspace *>(reuse));
+                                               static_cast<Q4MtpSamplingWorkspace *>(reuse), maxRows);
     if (!ws->scratch) { delete ws; return nullptr; }
     return ws;
 }

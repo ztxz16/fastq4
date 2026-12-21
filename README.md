@@ -78,6 +78,7 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 | NVFP4 | SM120 下识别到 NVFP4 时默认投影用 FP8、预填充用 Ordered。`--projection fp8 --precision w4a4` 启用快速路径。另有 `--precision w4a8`。 |
 | FP8 或 GGUF | FP8 直接传模型目录。GGUF 传文件或分片首文件，并给 `--tokenizer DIR`。Q4_K_M 在严格模式下可能缺少常驻图，已验证可用 `--pooled-memory` 加载并使用 DFlash2。可用 `--mtp-file FILE`、`--vision FILE` 加载配套权重。 |
 | MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 自动调节。 |
+| GGUF 草稿短词表 | 可选的 `FASTQ4_MTP_DRAFT_VOCAB` 指向无文件头的小端 `int32` token ID 数组，ID 需合法且互不重复。适用于 Q8_0 或 Q6_K 词表头，TP 在分片前选取草稿行。目标模型保留完整词表，拒绝采样时短词表外的草稿概率为零。未指定文件时使用完整词表。 |
 | DFlash2 | `--dflash DIR --block 8 --draft-min-p auto`，与 MTP 二选一。显式块长至少为 2，不能超过检查点上限，严格模式最大为 8。接受率依赖输入。 |
 | 合批、前缀、长上下文 | `--batch 8 --prefix --context 65536 --chunk 4096`。`--parallel 8` 在基准测试中同时启动八个请求。`--context` 约束输入加输出。 |
 | KV | `--kv fp16`、`bf16` 或 `fp8`。兼容调度器的设备端共享 KV 池在预热时按可用显存、`--gpu-ratio` 和工作区需求定容，最多容纳 `--batch × --context` 个 token。`--kv-mib` 可进一步限制预算。`--resident 8192` 指定分层 KV 的常驻 token 数，与 `--kv-mib` 互斥。 |

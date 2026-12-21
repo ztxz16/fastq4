@@ -890,7 +890,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     auto &multiHidden = graph ? graph->finalHidden : localMultiHidden;
     auto &logits = graph ? graph->logits : localLogits;
     if (!threadTpOwner) PrepareMtpDraftSubsetHead();
-    const bool useSubset = !threadTpOwner && !mtpDraftSubsetIds.empty();
+    const bool useSubset = !mtpDraftSubsetIds.empty();
     if (!useSubset) PrepareMtpDraftLmHeadWeight();
     HybridMoeDecodeGroup expertStep;
     if (graph && graph->complete) {
@@ -1053,27 +1053,34 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         threadTpOwner->TryDraftChain(*this, requests, *graph, engineOptions.mtp)) return {};
     // Never retain a graph across proposal windows. The first (padded)
     // step establishes the rollback checkpoint. Arm the continuation only
-    // after a real single-row step with a fixed, fully reserved KVMem index.
-    const bool localContinuation = localDraft && peaks && deviceIds && RequestBatchState::CanRebindKvMem(*this);
+    // after a real single-row step. For paged storage stay within the
+    // detached writable tail and the same short/indexed QSA branch.
+    const bool localContinuation = localDraft && peaks && deviceIds &&
+        (!kvMemConfig.enabled || RequestBatchState::CanRebindKvMem(*this));
     const bool tpContinuation = peerDraft && !requests.front()->state->mtpState->proposals.empty();
     if (rows == 1 && captureEmbedding && (localContinuation || tpContinuation) && graph->complete &&
-        graph->indirectVerify && kvMemConfig.enabled && graph->requests.front()->attention.pinnedDecodeMeta &&
+        graph->indirectVerify && graph->requests.front()->attention.pinnedDecodeMeta &&
         graph->finalHidden.dims == graph->hidden.dims && graph->finalHidden.dataType == graph->hidden.dataType &&
         graph->requests.front()->attention.decodeMeta.Count(0) == 2) {
         auto &mtp = *requests.front()->state->mtpState;
         const int64_t end = int64_t(mtp.key.dims[1]) + engineOptions.mtp - int(mtp.proposals.size()) - 1;
         const auto blocks = mtp.attentionState.indexerBlockKeyTensors.find(block_cnt);
-        if (UsesDirectKvMemIndex(mtp.attentionState) && !mtp.attentionState.UsesMediaPositions() &&
-            blocks != mtp.attentionState.indexerBlockKeyTensors.end() && blocks->second &&
-            mtp.key.kvMemCache && mtp.value.kvMemCache && end <= Qwen4AxisCapacity(mtp.key, 1) &&
-            end <= Qwen4AxisCapacity(mtp.value, 1) &&
-            end <= int64_t(Qwen4AxisCapacity(*blocks->second, 0)) * indexerCompressRatio) continuation = graph;
+        if (!mtp.attentionState.UsesMediaPositions() && blocks != mtp.attentionState.indexerBlockKeyTensors.end() &&
+            blocks->second && end <= int64_t(Qwen4AxisCapacity(*blocks->second, 0)) * indexerCompressRatio) {
+            if (UsesDirectKvMemIndex(mtp.attentionState) && mtp.key.kvMemCache && mtp.value.kvMemCache &&
+                end <= Qwen4AxisCapacity(mtp.key, 1) && end <= Qwen4AxisCapacity(mtp.value, 1)) continuation = graph;
+            if (!kvMemConfig.enabled && Qwen4IsPagedIndex(*blocks->second) &&
+                Qwen4IsPagedKV(mtp.key) && Qwen4IsPagedKV(mtp.value) &&
+                end <= int64_t(mtp.key.pageIndex.size()) * mtp.key.pageLen &&
+                end <= int64_t(mtp.value.pageIndex.size()) * mtp.value.pageLen &&
+                (mtp.key.dims[1] > indexerBudget || end <= indexerBudget)) continuation = graph;
+        }
     }
     nextHidden.resize(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
         Split(multiHidden, 1, i, i + 1, nextHidden[i]);
     }
-    if (threadTpOwner && kvMemConfig.enabled && requests.size() == 1 && !requests.front()->state->mtpState->proposals.empty() &&
+    if (threadTpOwner && requests.size() == 1 && !requests.front()->state->mtpState->proposals.empty() &&
         !ThreadTpAllTrue(continuation != nullptr)) continuation = nullptr;
     if (threadTpOwner) return sampleTp(logits);
     probabilities.assign(requests.size(), 1);
@@ -1121,7 +1128,7 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
         qwen4::QsaFitsIndexBudget(mtp.key.dims[1], 1, model.indexerBudget);
     auto &owned = pool.Select(0, RequestBatchState::IndirectKey(1, 1), model.maxBatch, nullptr, shortQsa);
     const int world = int(devices.size());
-    const auto range = qwen4_tp::VocabRange(vocabSize, world, rank);
+    const auto range = qwen4_tp::VocabRange(DraftWidth(), world, rank);
     const auto blocks = mtp.attentionState.indexerBlockKeyTensors.find(layer);
     auto eligible = [&] {
         if (!owned || !owned->complete || !owned->indirectVerify || owned->device != device ||
@@ -1184,7 +1191,7 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
         for (int i = 0; i < world; ++i) {
             auto &other = *draftGraphs[i];
             auto &attention = other.requests.front()->attention;
-            draftShards[i] = {nullptr, qwen4_tp::VocabRange(vocabSize, world, i).first,
+            draftShards[i] = {nullptr, qwen4_tp::VocabRange(DraftWidth(), world, i).first,
                 static_cast<float *>(other.tokenUpload.storage.cudaData),
                 static_cast<float *>(attention.positionIds.cudaData),
                 static_cast<int *>(attention.decodeMeta.cudaData)};
@@ -1208,7 +1215,8 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
             const auto out = mtp.PrepareDraftOutput(vocabSize, device);
             const Q4MtpDraftStep next{position + step + 1, previous + step};
             Q4Check(Q4CudaMtpSampleDraftShards(draftShards.data(), world, out,
-                mtp.proposalTemperature, vocabSize, nullptr, step + 1 < count ? &next : nullptr),
+                mtp.proposalTemperature, vocabSize, nullptr, step + 1 < count ? &next : nullptr,
+                static_cast<const int *>(model.mtpDraftSubsetRows.cudaData)),
                 "Qwen4 MTP chained sampling failed.");
             if (step + 1 < count) Q4CudaEventRecordCurrentThread(g.draftReady);
         }

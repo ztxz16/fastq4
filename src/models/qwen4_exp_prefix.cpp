@@ -1455,7 +1455,7 @@ namespace q4core {
         // an asynchronous transfer. The graph consumes the pending rank-one
         // updates, while the convolution must be committed before checkpoint.
         const bool localCommit = canDeferRecurrentCommit && !threadTpOwner && !HasDFlashDraft() &&
-            kvMemConfig.enabled && UsesNativeMtpServingGraphs();
+            UsesNativeMtpServingGraphs();
         auto recordPending = [&](int device) {
             state.deferredLinearPendingSlot = capture.usedDeferredLinearSlot;
             state.deferredLinearSlot = 1 - state.deferredLinearPendingSlot;

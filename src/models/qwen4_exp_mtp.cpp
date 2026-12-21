@@ -17,6 +17,7 @@
 #include "utils/dflash_sampling.h"
 #include "utils/adaptive_draft.h"
 #include "qwen4_exp_execution.h"
+#include "qwen4_exp_helpers.h"
 #include "qwen4_exp_graph.h"
 #include "qwen4_exp_qsa.h"
 #include "qwen4_exp_tp.h"
@@ -74,7 +75,7 @@ namespace q4core {
         // and sampled ID for rejection sampling. Every shard consumes that ID.
         if (threadTpOwner) {
             Q4Check(!deviceSampling, "Qwen4 TP sampled drafts require a shared token.");
-            threadTpOwner->GatherLogits(threadTpRank, shard);
+            threadTpOwner->GatherLogits(threadTpRank, shard, {}, {}, true);
             if (threadTpRank != 0) {
                 ++state.proposalCount;
                 return threadTpOwner->BroadcastToken(threadTpRank, -1);
@@ -88,13 +89,13 @@ namespace q4core {
                         "Qwen4-Exp sampled MTP proposals require CUDA logits.");
         const int device = logits.dataDeviceIds.empty() ? Q4CudaGetDevice() : logits.dataDeviceIds.front();
         Qwen4CudaDeviceGuard guard({device});
-        const bool subset = !threadTpOwner && mtpDraftSubsetRows.cudaData;
+        const bool subset = mtpDraftSubsetRows.cudaData != nullptr;
         const int vocab = subset ? mtpDraftSubsetRows.dims[0] : logits.dims.back();
         auto out = state.PrepareDraftOutput(vocab, device, peak);
         if (embeddingToken) out.floatToken = embeddingToken;
         const float *values = static_cast<const float *>(logits.cudaData);
         Q4Check(subset
-            ? (logits.dims.back() == int(mtpDraftSubsetIds.size()) &&
+            ? (logits.dims.back() == (threadTpOwner ? threadTpOwner->DraftWidth() : int(mtpDraftSubsetIds.size())) &&
                Q4CudaMtpSampleDraftSubset(values, static_cast<const int *>(mtpDraftSubsetRows.cudaData),
                                                vocab, state.proposalTemperature, out))
             : Q4CudaMtpSampleDraftLogits(values, out.logits, out.logsumexp, out.token, out.floatToken,
@@ -143,6 +144,7 @@ namespace q4core {
     std::vector<int> Qwen4ExpModel::SampleThreadTpMtpBatch(const std::vector<MtpRuntimeState*> &states,
                                                           const Data &shard, float *peaks) {
         auto &tp = *threadTpOwner;
+        const auto *subset = static_cast<const int *>(mtpDraftSubsetRows.cudaData);
         tp.GatherLogits(threadTpRank, shard, [&] {
             std::vector<Q4MtpDraftOutput> outputs(states.size());
             std::vector<float> temperatures(states.size());
@@ -152,23 +154,24 @@ namespace q4core {
             }
             tp.sharedProposals.resize(states.size());
             Q4Check(Q4CudaMtpSampleDraftLogitsBatch(static_cast<const float*>(tp.gatheredLogits.cudaData),
-                outputs.data(), temperatures.data(), tp.sharedProposals.data(), int(states.size()), tp.vocabSize),
+                outputs.data(), temperatures.data(), tp.sharedProposals.data(), int(states.size()), tp.vocabSize,
+                subset, tp.DraftWidth()),
                 "Qwen4 TP batched MTP proposal sampling failed.");
         }, [&] {
             if (!tp.peerMtp || states.size() != 1 || !qwen4::CanSampleMtpShards(tp.devices, 0)) return false;
             const int world = int(tp.devices.size());
             for (int r = 0; r < world; ++r) {
-                const auto range = qwen4_tp::VocabRange(tp.vocabSize, world, r);
+                const auto range = qwen4_tp::VocabRange(tp.DraftWidth(), world, r);
                 if (tp.shardLogits[r]->Count(0) != size_t(range.second - range.first)) return false;
                 tp.draftShards[r] = {static_cast<const float *>(tp.shardLogits[r]->cudaData), range.first};
             }
             const auto out = states.front()->PrepareDraftOutput(tp.vocabSize, tp.devices.front(), peaks);
             tp.sharedProposals.resize(1);
             Q4Check(Q4CudaMtpSampleDraftShards(tp.draftShards.data(), world, out,
-                states.front()->proposalTemperature, tp.vocabSize, tp.sharedProposals.data()),
+                states.front()->proposalTemperature, tp.vocabSize, tp.sharedProposals.data(), nullptr, subset),
                 "Qwen4 TP MTP peer sampling failed.");
             return true;
-        });
+        }, true);
         for (auto *state : states) ++state->proposalCount;
         auto result = tp.sharedProposals;
         tp.Barrier();
@@ -312,7 +315,7 @@ namespace q4core {
                 state.attentionState.indexerTailPositionTensors[block_cnt]->cudaData, oldTail * sizeof(float)),
                 "Qwen4 draft QSA snapshot failed");
         }
-        const bool subset = state.sampleProposal ? !threadTpOwner : !deviceSampling;
+        const bool subset = state.sampleProposal || !deviceSampling;
         if (subset) PrepareMtpDraftSubsetHead();
         const bool useSubset = subset && !mtpDraftSubsetIds.empty();
         if (!useSubset) PrepareMtpDraftLmHeadWeight();
@@ -704,33 +707,37 @@ namespace q4core {
             draftGraphSegment ? draftGraphSegment->attentionInjection : localAttentionInjection;
         const std::string layerPrefix = "mtp.layers.0.";
         const std::string attentionHyperPrefix = layerPrefix + "attn_hyper_connection.";
-        auto runPrefix = [&] {
+        auto projectRows = [&](const Data &embeds, const Data &hidden, int rows,
+                               Data &projected, Data &mixed, Data &injection) {
             Data normalizedEmbeds, projectedEmbeds, normalizedHidden;
-            RMSNorm(prefixEmbeds,
+            RMSNorm(embeds,
                     this->weight["mtp.pre_fc_norm_embedding.weight"],
                     this->rms_norm_eps, normalizedEmbeds);
             Linear(normalizedEmbeds, this->weight["mtp.fc_embedding.weight"], Data(), projectedEmbeds);
-            RMSNorm(prefixHidden,
+            RMSNorm(hidden,
                     this->weight["mtp.pre_fc_norm_hidden.weight"],
                     this->rms_norm_eps, normalizedHidden);
-            normalizedHidden.Reshape({1, sequence * this->hcCount, this->embed_dim});
-            Linear(normalizedHidden, this->weight["mtp.fc_hidden.weight"], Data(), projectedHidden);
-            projectedHidden.Reshape({1, sequence, this->hcCount, this->embed_dim});
-            projectedEmbeds.Reshape({1, sequence, 1, this->embed_dim});
-            Qwen4CastLike(projectedEmbeds, projectedHidden);
-            RepeatAddTo(projectedHidden, projectedEmbeds, 2, this->hcCount);
-            projectedHidden.Reshape({1, sequence, this->hcCount * this->embed_dim});
+            normalizedHidden.Reshape({1, rows * this->hcCount, this->embed_dim});
+            Linear(normalizedHidden, this->weight["mtp.fc_hidden.weight"], Data(), projected);
+            projected.Reshape({1, rows, this->hcCount, this->embed_dim});
+            projectedEmbeds.Reshape({1, rows, 1, this->embed_dim});
+            Qwen4CastLike(projectedEmbeds, projected);
+            RepeatAddTo(projected, projectedEmbeds, 2, this->hcCount);
+            projected.Reshape({1, rows, this->hcCount * this->embed_dim});
             // The projection has consumed normalizedHidden. Reuse the same
             // wide scratch for the draft attention norm during prompt fill.
             Data separateNorm;
             Data &attentionNorm = !sampleToken && !nextMultiHidden &&
-                normalizedHidden.dataType == projectedHidden.dataType &&
-                normalizedHidden.dataDevice == projectedHidden.dataDevice &&
-                normalizedHidden.dataDeviceIds == projectedHidden.dataDeviceIds
+                normalizedHidden.dataType == projected.dataType &&
+                normalizedHidden.dataDevice == projected.dataDevice &&
+                normalizedHidden.dataDeviceIds == projected.dataDeviceIds
                 ? normalizedHidden : separateNorm;
-            GroupedRMSNorm(projectedHidden,
+            GroupedRMSNorm(projected,
                 this->weight[attentionHyperPrefix + "hc_norm.weight"], attentionNorm);
-            HyperMixNormalized(attentionNorm, attentionHyperPrefix, attentionInput, &attentionInjection);
+            HyperMixNormalized(attentionNorm, attentionHyperPrefix, mixed, &injection);
+        };
+        auto runPrefix = [&] {
+            projectRows(prefixEmbeds, prefixHidden, sequence, projectedHidden, attentionInput, attentionInjection);
         };
         if (prefixSegment) {
             const bool wasCaptured = prefixSegment->captured;
@@ -742,6 +749,27 @@ namespace q4core {
                 // capturing it; its previous warmup could reuse the same blocks.
                 state.draftGraphState->DestroySegment(*draftGraphSegment);
             }
+        } else if (kvMemConfig.enabled && !draftGraphSegment && !sampleToken && !nextMultiHidden &&
+                   sequence > qwen4::HyperPrefillTileRows && prefixHidden.dataDevice == CUDA &&
+                   Qwen4PackedPromptRows(prefixHidden) && Qwen4PackedPromptRows(prefixEmbeds) &&
+                   prefixEmbeds.dims[1] == sequence && !FastQ4FixedPrefillCapture() &&
+                   !Q4CudaGraphIsCapturingFast()) {
+            // Only the narrow attention input survives prompt fill. Limit the
+            // lifetime of the wide MTP projection and its conversion scratch
+            // to one tile without splitting causal attention or the KV update.
+            inputEmbeds.ToDevice(CUDA, prefixHidden.dataDeviceIds);
+            constexpr int tile = qwen4::HyperPrefillTileRows;
+            std::vector<Data> mixed(1 + (sequence - 1) / tile);
+            std::vector<Data*> parts;
+            for (int first = 0; first < sequence; first += tile) {
+                int count = std::min(tile, sequence - first);
+                Data embeds, hidden, projected, injection;
+                Qwen4BatchView(embeds, inputEmbeds, first, count);
+                Qwen4BatchView(hidden, prefixHidden, first, count);
+                projectRows(embeds, hidden, count, projected, mixed[first / tile], injection);
+                parts.push_back(&mixed[first / tile]);
+            }
+            Qwen4BatchPack(parts, attentionInput);
         } else runPrefix();
 
         mtpPositionIds.ToDevice(
@@ -801,10 +829,9 @@ namespace q4core {
             layerPrefix + "mlp_hyper_connection.";
         const std::string finalPrefix = "mtp.hyper_connection_mixer.";
         const bool graphAfterMoe = hybridDraftGraph && draftGraphSegment != nullptr;
-        // The local sampler expands proposal scores back to target token ids.
-        // TP sampling and device-chained greedy top-1 still need the full head.
-        const bool subsetEligible = sampleToken && (state.sampleProposal
-            ? !threadTpOwner : (!deviceSampling && (threadTpRank < 0 || !mtpDraftSubsetIds.empty())));
+        // Device-chained greedy top-1 still needs the full head.
+        const bool subsetEligible = sampleToken && (state.sampleProposal || !deviceSampling) &&
+            (threadTpRank < 0 || !mtpDraftSubsetIds.empty());
         if (subsetEligible) PrepareMtpDraftSubsetHead();
         const bool useDraftSubset = subsetEligible && !mtpDraftSubsetIds.empty();
         auto mapDraftToken = [&](int token) {

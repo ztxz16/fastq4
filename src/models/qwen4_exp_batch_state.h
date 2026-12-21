@@ -155,11 +155,12 @@ struct Qwen4ExpModel::BatchGraph {
         }
 
         static bool Bind(Data &view, Data &owner, DataType dtype, int device,
-                         int maxRows, int start, const std::vector<int> &dims) {
+                         int maxRows, int start, std::initializer_list<int> shape) {
             // [rows, width], [1, rows, width] or [1, rows, heads, width] for GDN.
-            if (dims.size() < 2 || dims.size() > 4 || (dims.size() > 2 && dims.front() != 1)) return false;
-            const int rows = dims[dims.size() == 2 ? 0 : 1];
-            const int64_t elements = int64_t(dims.back()) * (dims.size() == 4 ? dims[2] : 1);
+            const int *dims = shape.begin();
+            if (shape.size() < 2 || shape.size() > 4 || (shape.size() > 2 && dims[0] != 1)) return false;
+            const int rows = dims[shape.size() == 2 ? 0 : 1];
+            const int64_t elements = int64_t(dims[shape.size() - 1]) * (shape.size() == 4 ? dims[2] : 1);
             if (elements <= 0 || elements > INT_MAX) return false;
             const int width = int(elements);
             if (rows <= 0 || start < 0 || rows > maxRows - start) return false;
@@ -167,11 +168,12 @@ struct Qwen4ExpModel::BatchGraph {
             // Never grow or move storage referenced by an existing graph.
             if (owner.dims[0] != maxRows || owner.dims[1] != width || owner.dataType != dtype) return false;
             auto *ptr = static_cast<uint8_t *>(owner.cudaData) + size_t(start) * width * owner.unitSize;
-            if (view.cudaDataBorrowed && view.cudaData == ptr && view.dims == dims) return true;
+            if (view.cudaDataBorrowed && view.cudaData == ptr && view.dataType == dtype &&
+                std::equal(shape.begin(), shape.end(), view.dims.begin(), view.dims.end())) return true;
             view.FreeSpace();
             Qwen4BorrowCudaStorage(view, owner);
             view.cudaData = ptr;
-            view.Resize(dims);
+            view.Resize(shape);
             view.expansionSize = view.Count(0);
             view.expansionBytes = view.GetBytes();
             return true;

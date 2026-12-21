@@ -838,7 +838,14 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
         auto &first = *lanes.front();
         auto &slot = first.mtpVerifierSlot ? *first.mtpVerifierSlot : first.requestState->mtpState->verificationSampler;
         auto verifier = std::move(slot);
-        if (!verifier) verifier.reset(Q4CudaMtpCreateVerifier(), Q4CudaMtpDestroyVerifier);
+        if (!verifier) {
+            // The first plan serves the packed batch. Other lanes only
+            // verify their own rows when a batch splits or drains.
+            const bool packed = servingCache && !servingCache->nativeMtpVerifiers.empty() &&
+                &slot == &servingCache->nativeMtpVerifiers.front();
+            const int capacity = (engineOptions.mtp + 1) * (packed ? std::max(1, maxBatch) : 1);
+            verifier.reset(Q4CudaMtpCreateVerifier(capacity), Q4CudaMtpDestroyVerifier);
+        }
         Q4Check(Q4CudaMtpVerifierEnqueue(verifier.get(), static_cast<float*>(logits.cudaData),
             views.data(), temperatures.data(), topKs.data(), topPs.data(), batch, drafts, vocab, GetBackendOptions().cudaGraph),
             "Qwen4 native MTP sampling submission failed.");

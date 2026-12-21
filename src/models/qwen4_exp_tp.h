@@ -38,6 +38,8 @@ namespace q4core {
         std::vector<std::string> loadingReplicas;
         std::vector<int> votes;
         int vocabSize = 0;
+        int draftVocabSize = 0; // zero keeps the full target vocabulary
+        int DraftWidth() const { return draftVocabSize ? draftVocabSize : vocabSize; }
         std::vector<std::vector<std::pair<int, float>>> topCandidates;
         std::vector<std::pair<float, float>> topProbabilities;
         struct DraftCandidate { int token, order; float score; };
@@ -102,7 +104,7 @@ namespace q4core {
         bool TryDraftChain(Qwen4ExpModel &model, const std::vector<BatchedRequest*> &requests,
                            BatchGraph &first, int count);
         void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {},
-                          const std::function<bool()> &tryConsumeShards = {});
+                          const std::function<bool()> &tryConsumeShards = {}, bool draft = false);
         int BroadcastToken(int rank, int token);
         void ShareVerification(int rank, std::vector<int> &tokens, std::vector<unsigned char> &accepted);
         bool TrySampleLogits(int rank, Data &logits,

@@ -276,7 +276,9 @@ void FastQ4Replay::prepareSpeculation(Model::RequestState &state) {
             b.finalHidden = g.finalHidden.cudaData;
             auto bytes = qwen4::BatchQsaPackBytes(1);
             if (g.hidden.GetBytes() != n * hiddenBytes || g.finalHidden.GetBytes() != hiddenBytes ||
-                g.logits.GetBytes() != graphs[0]->logits.GetBytes() ||
+                g.logits.dataType != FLOAT32 || g.logits.GetBytes() !=
+                    (m.mtpDraftSubsetIds.empty() ? graphs[0]->logits.GetBytes() :
+                     m.mtpDraftSubsetIds.size() * sizeof(float)) ||
                 g.tokenUpload.storage.GetBytes() != n*sizeof(float) ||
                 g.indirectSpecUpload.storage.GetBytes() < bytes) fail("draft layout");
             std::vector<unsigned char> desc(bytes);
