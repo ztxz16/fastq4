@@ -83,7 +83,7 @@ namespace q4core {
                                                               const Data &inputIds,
                                                               bool pipelinedPrefill,
                                                               bool mtpIteration, bool targetVerifier) {
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM) && defined(__linux__)
+#if defined(USE_CUDA) && !defined(USE_ROCM) && defined(__linux__)
         const bool bind =
             mtpIteration
                 ? model.threadTpRank < 0 && inputIds.dims[1] == 1 && model.engineOptions.mtp > 0

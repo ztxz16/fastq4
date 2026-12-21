@@ -19,7 +19,7 @@ namespace q4core {
         Qwen4ForwardScope qwenDispatch;
         HybridMoeDecodeStep decodeStep;
         HybridMoeDecodeGroup deviceSteps;
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM) && defined(__linux__)
+#if defined(USE_CUDA) && !defined(USE_ROCM) && defined(__linux__)
         std::unique_ptr<HybridPeerState::CallerAffinity> affinity;
 #endif
         HybridExecutionScope(Qwen4ExpModel &model, const Data &inputIds, bool pipelinedPrefill,

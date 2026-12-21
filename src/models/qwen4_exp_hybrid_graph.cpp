@@ -79,8 +79,8 @@ namespace q4core {
         const bool moeDeviceMapGraphCompatible =
             (Qwen4CudaOnlyDeviceMap(this->moeDeviceMap) &&
              Qwen4CudaOnlyDeviceMap(this->layeredMoeDeviceMap)) ||
-            (moeCudaCache && Qwen4CudaOrNumaOnlyDeviceMap(this->moeDeviceMap) &&
-             Qwen4CudaOrNumaOnlyDeviceMap(this->layeredMoeDeviceMap)) ||
+            (moeCudaCache && Qwen4CudaOrHostOnlyDeviceMap(this->moeDeviceMap) &&
+             Qwen4CudaOrHostOnlyDeviceMap(this->layeredMoeDeviceMap)) ||
             hybridDenseGraph;
         return {hybridDenseGraph, (!hybridMoe || hybridDenseGraph) && moeDeviceMapGraphCompatible};
 #endif
@@ -99,8 +99,8 @@ namespace q4core {
         policy.tp = threadTpRank >= 0 && sequence <= 4 && !mtpMoeWeights.empty() && !hybridExperts;
         policy.hybrid = sequence <= 4 && !mtpMoeWeights.empty() && (hostExperts || hybridExperts);
         policy.placementCompatible =
-            policy.device || policy.tp || (policy.hybrid ? Qwen4CudaOrNumaOnlyDeviceMap(moeDeviceMap) &&
-                                                  Qwen4CudaOrNumaOnlyDeviceMap(layeredMoeDeviceMap)
+            policy.device || policy.tp || (policy.hybrid ? Qwen4CudaOrHostOnlyDeviceMap(moeDeviceMap) &&
+                                                  Qwen4CudaOrHostOnlyDeviceMap(layeredMoeDeviceMap)
                                             : Qwen4CudaOnlyDeviceMap(moeDeviceMap) &&
                                                   Qwen4CudaOnlyDeviceMap(layeredMoeDeviceMap));
         return policy;

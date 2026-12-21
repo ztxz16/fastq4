@@ -1,15 +1,10 @@
 #include "core/runtime.h"
 #include "core/environment.h"
-#include <linux/mempolicy.h>
 #include "exl3.h"
 #include "utils/bfloat16_silu.h"
 //
 // Created by huangyuyang on 10/15/24.
 //
-
-#include <sys/mman.h>
-#include <unistd.h>
-#include <fcntl.h>
 
 #include "devices/numas/numasdevice.h"
 #include "moeexpertpartition.h"
@@ -75,7 +70,7 @@ namespace q4core {
     HostMoePlacementScope::HostMoePlacementScope(const Data *weight)
         : HostMoePlacementScope(weight && weight->hostMoeUnbound) {}
     HostMoePlacementScope::~HostMoePlacementScope() { hostMoeUnbound = previous; }
-    bool HostMoeIsUnbound() { return hostMoeUnbound; }
+    bool HostMoeIsUnbound() { return hostMoeUnbound || HostMoeShards(GetThreads()) == 1; }
 
     static std::atomic<bool> numaPoolConfigured{false};
 #ifdef __linux__
@@ -633,28 +628,19 @@ namespace q4core {
         MoePrefillCpuProbe cpuProbe;
     };
 
-    static MachineNumaInfo machineNumaInfo;
-    NumaConfig *q4NumaConfig = nullptr;
-    std::mutex numaConfigLocker;
-
     NumaConfig *GetNumaConfig() {
         if (HostMoeIsUnbound()) {
             static thread_local NumaConfig config;
             const int threads = GetHostMoePool()->curActivateThreadInterval.second;
-            if (config.threads != threads) {
-                config.threads = threads;
-                config.numaCnt = 1;
-                config.numaToCpuDict.assign(1, {});
-                config.threadIdToNumaDict.assign(threads, 0);
-                for (int i = 0; i < threads; ++i) config.numaToCpuDict[0].push_back({i, -1});
-            }
+            if (config.threads != threads) config = NumaConfig(threads, nullptr);
             return &config;
         }
+        static std::mutex numaConfigLocker;
+        static NumaConfig config;
         std::lock_guard<std::mutex> lock(numaConfigLocker);
-        static int configuredPoolThreads = -1;
         auto *pool = GetAlivePool();
         int activeThreads = pool->curActivateThreadInterval.second;
-        if (q4NumaConfig == nullptr || configuredPoolThreads != activeThreads) {
+        if (config.threads != activeThreads) {
             // NumaConfig uses worker ids from zero up to the configured
             // pool size. SetThreads() keeps allocated and active counts equal.
 #ifdef __linux__
@@ -665,14 +651,9 @@ namespace q4core {
                     sizeof(hostMoeWorkerAffinity), &hostMoeWorkerAffinity) == 0;
 #endif
             numaPoolConfigured.store(true, std::memory_order_release);
-            if (q4NumaConfig == nullptr) q4NumaConfig = new NumaConfig();
-            // Keep the config object's address stable, but refresh worker
-            // assignments after a pool resize (including newly grown workers).
-            *q4NumaConfig = NumaConfig(activeThreads, pool, &machineNumaInfo);
-            configuredPoolThreads = activeThreads;
+            config = NumaConfig(activeThreads, pool);
         }
-        
-        return q4NumaConfig;
+        return &config;
     }
 
     std::vector<std::vector<int>> GetNumasCudaWorkerCpuSets(
@@ -716,7 +697,7 @@ namespace q4core {
             // Keep one logical CPU per unused physical core. SMT siblings of
             // an expert worker must not compete with its vector kernels.
             if (occupied.insert(core).second) {
-                const int node = numa_node_of_cpu(cpu);
+                const int node = HostCpuNode(cpu);
                 if (node >= 0) available[node].push_back(cpu);
             }
         }
@@ -3043,14 +3024,21 @@ namespace q4core {
     }
 
     namespace {
-        using NumaMask = std::unique_ptr<bitmask, decltype(&numa_bitmask_free)>;
+        void *AllocateHostShard(size_t size, int node) {
+            void *ptr = AllocateHostPages(size);
+            if (ptr && !HostMoeIsUnbound() && !BindHostShard(ptr, size, node)) {
+                FreeHostPages(ptr, size);
+                return nullptr;
+            }
+            return ptr;
+        }
 
         // Each NUMA shard starts on a new page, including when the last row is partial.
         bool MoeMatrixSpan(size_t shardBytes, int count, size_t &stride, size_t &bytes) {
-            const size_t page = getpagesize();
+            const size_t page = HostPageSize();
             if (count <= 0 || !shardBytes || shardBytes > SIZE_MAX - page) return false;
             stride = (shardBytes + page - 1) / page * page;
-            if (size_t(count - 1) > (SIZE_MAX - 63 - shardBytes) / stride) return false;
+            if (size_t(count - 1) > (SIZE_MAX - shardBytes) / stride) return false;
             bytes = (count - 1) * stride + shardBytes;
             return true;
         }
@@ -3058,61 +3046,57 @@ namespace q4core {
         struct NumasMoeWeightArena {
             size_t bytes;
             size_t mappingBytes = 0;
-            NumaMask placement{nullptr, numa_bitmask_free};
             std::vector<uint8_t*> nodes;
-            std::vector<bool> pinned;
+            bool pinned = false;
 
             NumasMoeWeightArena(size_t bytes, int count)
-                : bytes(bytes), nodes(count, nullptr), pinned(count, false) {}
+                : bytes(bytes), nodes(count, nullptr) {}
 
-            ~NumasMoeWeightArena() {
-                for (size_t node = 0; node < nodes.size(); ++node) {
-                    if (nodes[node] == nullptr) continue;
-                    if (pinned[node]) Q4CudaHostUnregister(nodes[node]);
-                    // allocate_aligned_numa reserves 63 extra bytes for alignment.
-                    if (!mappingBytes) free_aligned_numa(nodes[node], bytes + 63);
+            // Consumers can use CUDA mappings only if every shard is pinned.
+            // Give back partial registrations before retrying smaller ranges.
+            bool Pin() {
+                if (pinned) return true;
+                for (size_t i = 0; i < nodes.size(); ++i) {
+                    if (Q4CudaHostRegister(nodes[i], bytes)) continue;
+                    while (i > 0) Q4CudaHostUnregister(nodes[--i]);
+                    return false;
                 }
-                if (mappingBytes) free_aligned_numa(nodes[0], mappingBytes + 63);
+                pinned = true;
+                return true;
             }
 
-            // All copy workers have joined. Changing policy without MPOL_MF_MOVE
-            // coalesces shard VMAs while leaving their resident pages in place.
+            ~NumasMoeWeightArena() {
+                if (pinned) for (auto *node : nodes) Q4CudaHostUnregister(node);
+                if (mappingBytes) FreeHostPages(nodes.front(), mappingBytes);
+                else for (auto *node : nodes) FreeHostPages(node, bytes);
+            }
+
             void FinishPlacement() {
-                if (placement) {
-                    mbind(nodes[0], mappingBytes, MPOL_BIND, placement->maskp, placement->size, 0);
-                    placement.reset(); // On failure the per-node bindings remain valid.
-                }
+                if (mappingBytes && nodes.size() > 1)
+                    FinishHostShards(nodes[0], mappingBytes, int(nodes.size()));
             }
         };
 
+        std::shared_ptr<NumasMoeWeightArena> AllocateSeparateShards(size_t shardBytes, int count) {
+            auto arena = std::make_shared<NumasMoeWeightArena>(shardBytes, count);
+            for (int i = 0; i < count; ++i) {
+                arena->nodes[i] = static_cast<uint8_t*>(AllocateHostShard(shardBytes, i));
+                if (!arena->nodes[i]) return nullptr;
+            }
+            return arena;
+        }
+
         std::shared_ptr<NumasMoeWeightArena> AllocateMoeBatchArena(size_t shardBytes, int count) {
             size_t stride, span;
-            if (count > 1 && !HostMoeIsUnbound() && MoeMatrixSpan(shardBytes, count, stride, span)) {
+            if (count > 1 && MoeMatrixSpan(shardBytes, count, stride, span)) {
                 auto arena = std::make_shared<NumasMoeWeightArena>(shardBytes, count);
-                {
-                    HostMoePlacementScope unbound(true);
-                    arena->nodes[0] = static_cast<uint8_t*>(allocate_aligned_numa(span, 0));
-                }
+                arena->nodes[0] = static_cast<uint8_t*>(AllocateHostPages(span));
                 if (arena->nodes[0]) {
                     arena->mappingBytes = span;
-                    arena->placement.reset(numa_allocate_nodemask());
-                    NumaMask single(numa_allocate_nodemask(), numa_bitmask_free);
-                    bool bound = arena->placement && single;
-#ifdef MADV_NOHUGEPAGE
-                    bound = bound && madvise(arena->nodes[0], span, MADV_NOHUGEPAGE) == 0;
-#endif
+                    bool bound = PrepareHostShards(arena->nodes[0], span);
                     for (int i = 0; bound && i < count; ++i) {
-                        const int node = GetNumasPhysicalNode(i);
-                        if (node < 0 || static_cast<unsigned>(node) >= single->size) {
-                            bound = false;
-                            break;
-                        }
                         arena->nodes[i] = arena->nodes[0] + i * stride;
-                        numa_bitmask_clearall(single.get());
-                        numa_bitmask_setbit(single.get(), node);
-                        numa_bitmask_setbit(arena->placement.get(), node);
-                        const size_t bindBytes = i == 0 ? span : shardBytes;
-                        bound = mbind(arena->nodes[i], bindBytes, MPOL_BIND, single->maskp, single->size, 0) == 0;
+                        bound = BindHostShard(arena->nodes[i], i == 0 ? span : shardBytes, i);
                         // Fault the first page on node zero before splitting policies.
                         // The split VMAs then inherit one anonymous-memory identity
                         // and can merge again after parallel workers fault their rows.
@@ -3121,12 +3105,7 @@ namespace q4core {
                     if (bound) return arena;
                 }
             }
-            auto arena = std::make_shared<NumasMoeWeightArena>(shardBytes, count);
-            for (int i = 0; i < count; ++i) {
-                arena->nodes[i] = static_cast<uint8_t*>(allocate_aligned_numa(shardBytes, i));
-                if (!arena->nodes[i]) return nullptr;
-            }
-            return arena;
+            return AllocateSeparateShards(shardBytes, count);
         }
 
         struct NumasMoeWeightArenaOwners {
@@ -3141,122 +3120,62 @@ namespace q4core {
             return *owners;
         }
 
-        class ScopedMoeThreadPolicy {
-            NumaMask saved{numa_allocate_nodemask(), numa_bitmask_free};
-            int mode = MPOL_DEFAULT;
-            bool changed = false;
-            bool available;
-        public:
-            ScopedMoeThreadPolicy()
-                : available(saved && get_mempolicy(&mode, saved->maskp, saved->size, nullptr, 0) == 0 &&
-                            (mode == MPOL_DEFAULT || mode == MPOL_BIND || mode == MPOL_PREFERRED ||
-                             mode == MPOL_LOCAL)) {}
-
-            bool bind(const bitmask &node) {
-                if (!available || set_mempolicy(MPOL_BIND, node.maskp, node.size) != 0) return false;
-                changed = true;
-                return true;
-            }
-            bool restore() {
-                if (!changed) return true;
-                const bool empty = mode == MPOL_DEFAULT || mode == MPOL_LOCAL;
-                if (set_mempolicy(mode, empty ? nullptr : saved->maskp, empty ? 0 : saved->size) != 0)
-                    return false;
-                changed = false;
-                return true;
-            }
-            ~ScopedMoeThreadPolicy() {
-                if (!restore()) perror("fastq4: cannot restore MoE loader thread memory policy");
-            }
-        };
+        void PublishMoeMatrix(Data &weight, const std::shared_ptr<NumasMoeWeightArena> &arena,
+                              std::vector<uint8_t*> shards) {
+            auto &owners = GetNumasMoeWeightArenaOwners();
+            std::lock_guard<std::mutex> lock(owners.mutex);
+            Q4Check(owners.weights.emplace(&weight, arena).second,
+                    "Host MoE matrix already owns registered storage.");
+            weight.numasData.swap(shards);
+            weight.isPinned = arena->pinned;
+        }
 
         // The CPU packer first-touches each page on its target node. A common policy
         // on the populated mapping keeps one VMA per matrix and one CUDA registration.
         template<class WriteShard>
-        bool StoreHostMoeMatrix(Data &weight, size_t shardBytes, int numaShards, bool pin,
+        bool StoreHostMoeMatrix(Data &weight, size_t shardBytes, int count, bool pin,
                                 const WriteShard &write) {
-            if (shardBytes == 0 || numaShards < 0) return false;
-            const int count = std::max(numaShards, 1);
             size_t stride, bytes;
             if (!MoeMatrixSpan(shardBytes, count, stride, bytes)) return false;
             auto arena = std::make_shared<NumasMoeWeightArena>(bytes, 1);
-            {
-                HostMoePlacementScope unbound(true);
-                arena->nodes[0] = static_cast<uint8_t*>(allocate_aligned_numa(bytes, 0));
-            }
+            arena->nodes[0] = static_cast<uint8_t*>(AllocateHostPages(bytes));
             if (!arena->nodes[0]) return false;
-#ifdef MADV_NOHUGEPAGE
-            // A transparent huge page must not take in the next node's shard
-            // on its first page fault, even on machines using THP=always.
-            if (count > 1 && madvise(arena->nodes[0], bytes, MADV_NOHUGEPAGE) != 0) return false;
-#endif
+            if (count > 1 && !PrepareHostShards(arena->nodes[0], bytes)) return false;
             std::vector<uint8_t*> shards(count);
             for (int i = 0; i < count; ++i) shards[i] = arena->nodes[0] + i * stride;
 
-            if (numaShards == 0) {
+            if (count == 1) {
                 write(0, shards[0]);
             } else {
-                NumaMask nodes(numa_allocate_nodemask(), numa_bitmask_free);
-                NumaMask single(numa_allocate_nodemask(), numa_bitmask_free);
-                if (!nodes || !single) return false;
-                ScopedMoeThreadPolicy policy;
+                HostPackingPolicy policy;
                 for (int i = 0; i < count; ++i) {
-                    int physical = GetNumasPhysicalNode(i);
-                    if (physical < 0 || static_cast<unsigned>(physical) >= nodes->size) return false;
-                    numa_bitmask_setbit(nodes.get(), physical);
-                    numa_bitmask_clearall(single.get());
-                    numa_bitmask_setbit(single.get(), physical);
-                    // Retain explicit shard binding when task policies are restricted.
-                    if (!policy.bind(*single) &&
-                        mbind(shards[i], i == 0 ? bytes : shardBytes, MPOL_BIND, single->maskp, single->size, 0) != 0)
+                    if (!policy.bind(i) && !BindHostShard(shards[i], i == 0 ? bytes : shardBytes, i))
                         return false;
                     write(i, shards[i]);
                 }
-                if (!policy.restore()) return false;
-                if (mbind(arena->nodes[0], bytes, MPOL_BIND, nodes->maskp, nodes->size, 0) != 0)
-                    return false;
+                if (!policy.restore() || !FinishHostShards(shards[0], bytes, count)) return false;
             }
-            if (pin) {
-                arena->pinned[0] = Q4CudaHostRegister(arena->nodes[0], bytes);
-                if (!arena->pinned[0] && count > 1) {
-                    // Retry in place. A registration limit must not multiply mappings
-                    // or force another copy of an already placed expert matrix.
-                    arena->pinned.resize(count, false);
-                    arena->nodes = shards;
-                    arena->mappingBytes = bytes;
-                    for (int i = 0; i < count; ++i) {
-                        if (Q4CudaHostRegister(shards[i], shardBytes)) {
-                            arena->pinned[i] = true;
-                            continue;
-                        }
-                        for (int j = 0; j < i; ++j) {
-                            Q4CudaHostUnregister(shards[j]);
-                            arena->pinned[j] = false;
-                        }
-                        break;
-                    }
-                }
+            if (pin && !arena->Pin() && count > 1) {
+                // Keep the mapping intact and retry one CUDA registration per shard.
+                arena->mappingBytes = bytes;
+                arena->bytes = shardBytes;
+                arena->nodes = shards;
+                arena->Pin();
             }
-            auto &owners = GetNumasMoeWeightArenaOwners();
-            std::lock_guard<std::mutex> lock(owners.mutex);
-            Q4Check(owners.weights.emplace(&weight, arena).second,
-                            "Host MoE matrix already owns registered storage.");
-            weight.numasData.swap(shards);
-            weight.isPinned = arena->pinned.back();
+            PublishMoeMatrix(weight, arena, std::move(shards));
             return true;
         }
     }
 
-    static void RegisterNumasImpl(q4core::Data *data,
+    static void RegisterNumasImpl(Data *data,
                                   const std::string &weightType,
                                   bool allowPinned) {
         auto *numaConfig = GetNumaConfig();
         if (data == nullptr) {
             return;
         }
-        if (data->numasData.size() == 0) {
+        if (data->numasData.empty()) {
             data->numasNVFP4AllScalesFuseMagic = false;
-            data->numasData.resize(numaConfig->numaCnt);
 
             int k = data->dims[0], m = data->dims[1];
             if (k % numaConfig->numaCnt != 0) {
@@ -3265,31 +3184,16 @@ namespace q4core {
             int kPerNuma = k / numaConfig->numaCnt;
 
             bool isCrossSwiglu = (weightType == "linearSwiglu");
-            bool usePinned = allowPinned &&
-                             MoeEnvConfig::GetInstance().GetPinnedWeight();
-
-            bool allPinned = usePinned;
-            std::vector<void *> registrations;
-            auto allocFunc = [&](size_t size, int node) -> void* {
-                void *ptr = allocate_aligned_numa(size, node);
-                Q4Check(ptr != nullptr, "NUMA weight allocation failed.\n");
-                if (usePinned) {
-                    if (Q4CudaHostRegister(ptr, size)) registrations.push_back(ptr);
-                    else allPinned = false;
-                }
-                return ptr;
-            };
-
+            const bool pin = allowPinned && MoeEnvConfig::GetInstance().GetPinnedWeight();
             auto writeShards = [&](size_t size, const auto &write) {
-                if (allowPinned && !HostMoeIsUnbound() && numaConfig->numaCnt > 1 &&
-                    StoreHostMoeMatrix(*data, size, numaConfig->numaCnt, usePinned, write)) {
-                    allPinned = data->isPinned;
-                    return;
-                }
-                for (int node = 0; node < numaConfig->numaCnt; ++node) {
-                    data->numasData[node] = static_cast<uint8_t*>(allocFunc(size, node));
-                    write(node, data->numasData[node]);
-                }
+                const int count = numaConfig->numaCnt;
+                if (StoreHostMoeMatrix(*data, size, count, pin, write)) return;
+                // A constrained host may only support separate mappings per node.
+                auto arena = AllocateSeparateShards(size, count);
+                Q4Check(arena != nullptr, "Host weight allocation failed.\n");
+                for (int i = 0; i < count; ++i) write(i, arena->nodes[i]);
+                if (pin) arena->Pin();
+                PublishMoeMatrix(*data, arena, arena->nodes);
             };
 
             if (data->dataType == DataType::DATA_GGUF_FORMAT) {
@@ -3493,10 +3397,6 @@ namespace q4core {
                 }
             }
             data->expansionBytes = data->GetBytes();
-            // A failed registration is ordinary RAM, not a mapped source.
-            // Release partial pins so small graph/transfer buffers keep room.
-            if (!allPinned) for (void *ptr : registrations) Q4CudaHostUnregister(ptr);
-            data->isPinned = allPinned;
         }
 
         if (data->dataType == DataType::INT4_GROUP32) {
@@ -3510,7 +3410,7 @@ namespace q4core {
         data->cpuData = nullptr;
     }
 
-    void RegisterNumas(q4core::Data *data, std::string weightType) {
+    static void RegisterNumas(Data *data, const std::string &weightType) {
         if (data->dataType == EXL3) {
             Q4Check(weightType == "linear" || weightType == "linearColumn" || weightType == "linearSwiglu",
                 "EXL3 NUMA registration requires a linear projection.");
@@ -3588,9 +3488,8 @@ namespace q4core {
             std::vector<uint8_t> tileScalesSafe;
             bool compact;
         };
-        // Compact CPU experts have one unbound shard. Preserve source row
-        // order until the packer interleaves gate and up directly in the
-        // destination arena. Never materialize an intermediate packed tensor.
+        // Keep checkpoint row order until the packer writes gate/up pairs
+        // directly into their final row shard.
         struct PackCompactRowsOp : MultiThreadBaseOp {
             const Entry &entry;
             uint8_t *dst;
@@ -3693,7 +3592,8 @@ namespace q4core {
             }
             // Lazy registration can present just one GGUF or EXL3 matrix. Keep
             // the single-registration shortcut for eligible individual matrices.
-            if (entries.size() == 1 && config->numaCnt > 1 && !HostMoeIsUnbound() &&
+            if (entries.size() == 1 && !entries.front().compact && !entries.front().block32Scales &&
+                config->numaCnt > 1 &&
                 (!usePinned || arenaBytes <= batchBytes / config->numaCnt)) {
                 const Entry &entry = entries.front();
                 Data &weight = *entry.weight;
@@ -3734,21 +3634,25 @@ namespace q4core {
                     for (size_t i = begin; i < end; ++i) {
                         Entry &entry = entries[i];
                         if (entry.compact || entry.block32Scales) {
-                            // Unbound host weights have one shard. Tile whole rows so that even
-                            // a single tensor can use the decode pool, without a staging buffer.
-                            const int rows = entry.weight->dims[0];
+                            // The source row is global, the destination offset
+                            // is local to the node that will execute this tile.
+                            const int rows = entry.weight->dims[0] / config->numaCnt;
                             const size_t rowBytes = entry.shardBytes / rows;
                             const int tileRows = std::max<size_t>(1, (512 * 1024) / rowBytes);
-                            if (!entry.compact) entry.tileScalesSafe.resize((rows + tileRows - 1) / tileRows);
-                            uint8_t *dst = arena->nodes[0] + entry.offset;
-                            for (int row = 0; row < rows; row += tileRows) {
-                                auto *start = dst + row * rowBytes;
-                                int count = std::min(tileRows, rows - row);
-                                if (entry.compact)
-                                    copyOps[0].push_back(new PackCompactRowsOp(entry, start, row, count));
-                                else
-                                    copyOps[0].push_back(new PackBlock32RowsOp(entry, start, row, count,
-                                        entry.tileScalesSafe[row / tileRows]));
+                            const int tiles = (rows + tileRows - 1) / tileRows;
+                            if (entry.block32Scales) entry.tileScalesSafe.resize(config->numaCnt * tiles);
+                            for (int node = 0; node < config->numaCnt; ++node) {
+                                uint8_t *dst = arena->nodes[node] + entry.offset;
+                                for (int row = 0; row < rows; row += tileRows) {
+                                    auto *start = dst + row * rowBytes;
+                                    const int first = node * rows + row;
+                                    const int count = std::min(tileRows, rows - row);
+                                    if (entry.compact)
+                                        copyOps[node].push_back(new PackCompactRowsOp(entry, start, first, count));
+                                    else
+                                        copyOps[node].push_back(new PackBlock32RowsOp(entry, start, first, count,
+                                            entry.tileScalesSafe[node * tiles + row / tileRows]));
+                                }
                             }
                             continue;
                         }
@@ -3789,21 +3693,12 @@ namespace q4core {
                 begin = end;
             }
             arena->FinishPlacement();
-            // Populate pages before pinning the complete arena, as before.
-            if (usePinned) {
-                for (int node = 0; node < config->numaCnt; ++node) {
-                    arena->pinned[node] = Q4CudaHostRegister(arena->nodes[node], arenaBytes);
-                }
-            }
-            auto allPinned = [](const std::shared_ptr<NumasMoeWeightArena> &owner) {
-                return std::all_of(owner->pinned.begin(), owner->pinned.end(),
-                                   [](bool value) { return value; });
-            };
+            if (usePinned) arena->Pin();
             std::vector<std::shared_ptr<NumasMoeWeightArena>> entryArenas(entries.size(), arena);
             std::vector<size_t> entryOffsets;
             entryOffsets.reserve(entries.size());
             for (const Entry &entry : entries) entryOffsets.push_back(entry.offset);
-            if (usePinned && !allPinned(arena)) {
+            if (usePinned && !arena->pinned) {
                 // A large registration can fail even when smaller registrations
                 // succeed. Split at tensor boundaries: an expert must remain in
                 // one CUDA mapping for its device pointer and DMA source to be
@@ -3819,10 +3714,8 @@ namespace q4core {
                         for (int node = 0; node < config->numaCnt; ++node)
                             memcpy(smaller->nodes[node], arena->nodes[node] + offset, bytes);
                         smaller->FinishPlacement();
-                        for (int node = 0; node < config->numaCnt; ++node)
-                            smaller->pinned[node] = Q4CudaHostRegister(smaller->nodes[node], bytes);
                     }
-                    if (smaller && allPinned(smaller)) {
+                    if (smaller && smaller->Pin()) {
                         for (size_t i = begin; i < end; ++i) {
                             entryArenas[i] = smaller;
                             entryOffsets[i] = entries[i].offset - offset;
@@ -3830,7 +3723,6 @@ namespace q4core {
                         recovered += end - begin;
                         return;
                     }
-                    // Retire partial registrations before trying smaller ranges.
                     // An unsplittable failure retains the original CPU fallback.
                     smaller.reset();
                     if (end - begin > 1) {
@@ -3868,7 +3760,7 @@ namespace q4core {
                         std::find(entry.tileScalesSafe.begin(), entry.tileScalesSafe.end(), 0) ==
                         entry.tileScalesSafe.end();
                     weight->expansionBytes = weight->GetBytes();
-                    weight->isPinned = allPinned(owner);
+                    weight->isPinned = owner->pinned;
                 }
             }
             registered = true;
@@ -3883,13 +3775,12 @@ namespace q4core {
             }
             const std::string &type = weights[i].second;
             uint8_t *block32Scales = nullptr;
-            if (HostMoeIsUnbound() && weight->dataType == NVFP4 && weight->blockM == 32 &&
+            if (weight->dataType == NVFP4 && weight->blockM == 32 &&
                 weight->dims.size() == 2 && weight->dims[0] > 0 && weight->dims[1] > 0 &&
                 !weight->isDiskWeight && NumasNvfp4Block32Available()) {
                 block32Scales = GetNVFP4ScaleData(*weight);
             }
-            const bool compact = HostMoeIsUnbound() && config->numaCnt == 1 &&
-                weight->dataType == NVFP4_BLOCK_16_E4M3 && weight->blockK == 1 && weight->blockM == 16 &&
+            const bool compact = weight->dataType == NVFP4_BLOCK_16_E4M3 && weight->blockK == 1 && weight->blockM == 16 &&
                 weight->dims.size() == 2 && weight->dims[0] > 0 && weight->dims[1] > 0 &&
                 !weight->isDiskWeight && weight->cpuData && !weight->scales.empty();
             if ((!compact && !block32Scales && weight->dataType != DATA_GGUF_FORMAT && weight->dataType != EXL3) ||
@@ -4025,126 +3916,6 @@ namespace q4core {
         if (!pending.empty()) RegisterHostMoeWeightBatch(pending, true);
     }
 
-    static DataType DirectHostMoeLayout(const Data &src) {
-        if (src.dims.size() != 2 || src.dims[0] <= 0 || src.dims[1] <= 0 || !src.cpuData ||
-            src.strides.size() != 2 || src.strides[0] != uint64_t(src.dims[1]) || src.strides[1] != 1 ||
-            src.dataDevice != CPU || src.isDiskWeight || src.isFake || src.mapFile ||
-            src.multiDeviceData || !src.numasData.empty()) return DATA_AUTO_SOURCE;
-        const int rows = src.dims[0], columns = src.dims[1];
-        switch (src.dataType) {
-            case NVFP4:
-                if (src.blockM == 32 && NumasNvfp4Block32Available() && GetNVFP4ScaleData(src))
-                    return NVFP4_BLOCK_32_E8M0;
-                break;
-            case NVFP4_BLOCK_16_E4M3:
-                if (src.blockM == 16 && !src.scales.empty() && GetNVFP4ScaleData(src))
-                    return NVFP4_BLOCK_16_E4M3_PACKED;
-                break;
-            case FP8_E4M3:
-                if (src.blockK > 0 && (src.blockM == 128 || src.blockM == columns) &&
-                    src.expansionBytes >= uint64_t(rows) * columns &&
-                    src.scales.size() == size_t((rows - 1) / src.blockK + 1) * ((columns - 1) / src.blockM + 1))
-                    return src.blockM == 128 ? FP8_E4M3_BLOCK_128 : FP8_E4M3_PERCHANNEL;
-                break;
-            case EXL3:
-                if (src.blockM == 1 && rows % 128 == 0 && columns % 128 == 0 &&
-                    Exl3BitRateSupported(src.blockK) && src.expansionBytes >= Exl3StorageBytes(src))
-                    return EXL3;
-                break;
-            case FLOAT32: case BFLOAT16: case FLOAT16:
-                if (src.expansionBytes >= src.GetBytes()) return src.dataType;
-                break;
-            default:
-                break;
-        }
-        return DATA_AUTO_SOURCE;
-    }
-
-    bool CanImportHostMoe(const Data &source) { return DirectHostMoeLayout(source) != DATA_AUTO_SOURCE; }
-    bool CanImportHostMoeBlock32(const Data &source) { return DirectHostMoeLayout(source) == NVFP4_BLOCK_32_E8M0; }
-
-    bool TryImportHostMoe(Data &destination, const Data &first, const Data *up, int numaShards) {
-        const auto layout = DirectHostMoeLayout(first);
-        if (layout == DATA_AUTO_SOURCE || !destination.numasData.empty() || numaShards < 0) return false;
-        const int rows = first.dims[0], columns = first.dims[1], nodes = std::max(1, numaShards);
-        if (rows % nodes) return false;
-        if (up) {
-            if (&first == up || &destination == &first || &destination == up || destination.cpuData ||
-                DirectHostMoeLayout(*up) != layout || up->dims != first.dims || up->blockK != first.blockK ||
-                up->blockM != first.blockM || up->scales.size() != first.scales.size() ||
-                rows > INT_MAX / 2 || destination.dims != std::vector<int>{2 * rows, columns}) return false;
-        } else if (&destination != &first) {
-            return false;
-        }
-
-        const int rowsPerNode = rows / nodes;
-        const bool exl = layout == EXL3;
-        if (exl && ((rowsPerNode % first.blockM) || (rowsPerNode / first.blockM) % 16 ||
-                    columns % nodes || (columns / nodes) % 16)) return false;
-        const size_t rowBytes = exl ? 0 : GetDataBytes(layout, 1, columns);
-        const size_t oneShard = exl ? Exl3StorageBytes(first) / nodes : rowsPerNode * rowBytes;
-        const uint8_t *gateScales = GetNVFP4ScaleData(first);
-        const uint8_t *upScales = up ? GetNVFP4ScaleData(*up) : nullptr;
-        uint8_t maxScale = 0;
-        const size_t rawFp4RowBytes = GetNVFP4WeightBytes(1, columns);
-        auto writeRow = [&](const Data &src, const uint8_t *scales, int row, uint8_t *dst) {
-            if (layout == NVFP4_BLOCK_32_E8M0) {
-                maxScale = std::max(maxScale, PackHostBlock32Row(columns,
-                    src.cpuData + size_t(row) * rawFp4RowBytes,
-                    scales + size_t(row / src.blockK) * ((columns - 1) / 32 + 1), dst));
-            } else if (layout == NVFP4_BLOCK_16_E4M3_PACKED) {
-                PackCompactE4M3NVFP4Block16Rows(rows, columns, src.cpuData, scales, src.scales,
-                    src.blockK, src.blockM, dst, row, 1, false, false, true);
-            } else if (src.dataType == FP8_E4M3) {
-                const size_t scaleCols = (columns - 1) / src.blockM + 1;
-                PackHostFp8Row(columns, src.blockM, src.cpuData + size_t(row) * columns,
-                    src.scales.data() + (row / src.blockK) * scaleCols, dst);
-            } else {
-                memcpy(dst, src.cpuData + row * rowBytes, rowBytes);
-            }
-        };
-        auto pack = [&](int node, uint8_t *dst) {
-            if (exl) {
-                // EXL3 concatenates complete projections, each with its own trellis and scales.
-                Exl3CopyRowShard(first, dst, node, nodes);
-                if (up) Exl3CopyRowShard(*up, dst + oneShard, node, nodes);
-                return;
-            }
-            for (int row = node * rowsPerNode; row < (node + 1) * rowsPerNode; ++row) {
-                writeRow(first, gateScales, row, dst);
-                dst += rowBytes;
-                if (up) {
-                    writeRow(*up, upScales, row, dst);
-                    dst += rowBytes;
-                }
-            }
-        };
-        std::vector<float> mergedScales;
-        if (up) {
-            mergedScales = first.scales;
-            mergedScales.insert(mergedScales.end(), up->scales.begin(), up->scales.end());
-        }
-        const size_t shardBytes = oneShard * (up ? 2 : 1);
-        if (!StoreHostMoeMatrix(destination, shardBytes, numaShards,
-                                MoeEnvConfig::GetInstance().GetPinnedWeight(), pack)) return false;
-        if (up) destination.scales.swap(mergedScales);
-        destination.hostMoeUnbound = numaShards == 0;
-        destination.numasNVFP4AllScalesFuseMagic = layout == NVFP4_BLOCK_32_E8M0 && maxScale <= 190;
-        destination.dataType = layout;
-        destination.blockK = layout == NVFP4_BLOCK_16_E4M3_PACKED ? 1 : first.blockK;
-        destination.blockM = exl && up ? first.blockM + up->blockM : first.blockM;
-        destination.expansionSize = destination.Count(0);
-        destination.UpdateUnitSize();
-        destination.expansionBytes = shardBytes * nodes;
-        delete[] destination.cpuData;
-        destination.cpuData = nullptr;
-        return true;
-    }
-
-    bool TryImportHostMoeBlock32(Data &destination, const Data &first, const Data *up, int numaShards) {
-        return CanImportHostMoeBlock32(first) && TryImportHostMoe(destination, first, up, numaShards);
-    }
-
     void RegisterHostMoeWeightBatch(const std::vector<std::pair<Data*, std::string>> &weights,
             bool unbound, const std::function<void(size_t)> &onProgress) {
         HostMoePlacementScope placement(unbound);
@@ -4155,20 +3926,6 @@ namespace q4core {
             entry.first->hostMoeUnbound = unbound;
         }
         RegisterNumasMoeWeightBatch(weights, onProgress);
-        // GGUF batch registration already owns its arenas. Give individually
-        // converted unbound native weights the same deterministic ownership.
-        if (unbound) {
-            auto &owners = GetNumasMoeWeightArenaOwners();
-            std::lock_guard<std::mutex> lock(owners.mutex);
-            for (const auto &entry : weights) {
-                auto *weight = entry.first;
-                if (!weight || weight->numasData.empty() || owners.weights.count(weight)) continue;
-                auto arena = std::make_shared<NumasMoeWeightArena>(weight->GetBytes(), 1);
-                arena->nodes = weight->numasData;
-                arena->pinned.assign(1, weight->isPinned);
-                owners.weights.emplace(weight, std::move(arena));
-            }
-        }
     }
 
     bool CanRunNumasMoeDecodeExperts(Data *const *weights, int weightsBatch) {
@@ -4673,38 +4430,8 @@ namespace q4core {
 
     int GetNumasMoeShardCount() { return GetNumaConfig()->numaCnt; }
 
-    // Keep the canonical compact byte layout for bidirectional GPU transfers.
-    // Bind only complete payload pages, never allocator headers or neighbours.
     bool PlaceMoeExchangePages(uint8_t *data, size_t bytes, int numaNode) {
-        const long page = sysconf(_SC_PAGESIZE);
-        if (!data || page <= 0) return false;
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(data);
-        const uintptr_t begin = (addr + page - 1) / page * page;
-        const uintptr_t end = (addr + bytes) / page * page;
-        if (begin >= end) return false;
-        HostMoePlacementScope bound(false);
-        NumaMask nodes(numa_allocate_nodemask(), numa_bitmask_free);
-        if (!nodes) return false;
-        const int count = GetNumasMoeShardCount();
-        if (count <= 0) return false;
-        if (numaNode >= 0) {
-            const int id = GetNumasPhysicalNode(numaNode % count);
-            if (id >= 0 && static_cast<unsigned>(id) < nodes->size) {
-                numa_bitmask_clearall(nodes.get());
-                numa_bitmask_setbit(nodes.get(), id);
-                if (mbind(reinterpret_cast<void *>(begin), end - begin, MPOL_BIND,
-                          nodes->maskp, nodes->size, MPOL_MF_MOVE | MPOL_MF_STRICT) == 0)
-                    return true;
-            }
-        }
-        numa_bitmask_clearall(nodes.get());
-        for (int i = 0; i < count; ++i) {
-            int id = GetNumasPhysicalNode(i);
-            if (id < 0 || static_cast<unsigned>(id) >= nodes->size) return false;
-            numa_bitmask_setbit(nodes.get(), id);
-        }
-        return mbind(reinterpret_cast<void *>(begin), end - begin, MPOL_INTERLEAVE,
-                     nodes->maskp, nodes->size, MPOL_MF_MOVE | MPOL_MF_STRICT) == 0;
+        return PlaceHostExchange(data, bytes, HostMoeShards(GetThreads()), numaNode);
     }
 
     std::vector<std::vector<int>> GetNumasExpertWorkerIds() {
@@ -5192,11 +4919,13 @@ namespace q4core {
         
         // 创建任务状态数组
         using TaskState = typename NumaWorkStealingOp::TaskState;
-        std::vector<TaskState*> taskStates(numaConfig->threads, nullptr);
+        // TaskState is alignas(64). C++17 vector storage preserves its alignment.
+        std::vector<TaskState> states(numaConfig->threads);
+        std::vector<TaskState*> taskStates(numaConfig->threads);
         
         // 为每个线程分配任务状态
         for (int i = 0; i < numaConfig->threads; i++) {
-            taskStates[i] = new (std::align_val_t{64}) TaskState();
+            taskStates[i] = &states[i];
             taskStates[i]->curr.store(0, std::memory_order_relaxed);
             taskStates[i]->end = 0;
             taskStates[i]->completed.store(false, std::memory_order_relaxed);
@@ -5263,14 +4992,6 @@ namespace q4core {
         // 清理资源
         for (int i = 0; i < numaConfig->threads; i++) {
             delete wsOps[i];
-            if (taskStates[i] != nullptr) {
-                taskStates[i]->~TaskState();
-                #if __cpp_aligned_new >= 201606
-                    operator delete(taskStates[i], std::align_val_t{64});
-                #else
-                    free_aligned(taskStates[i], sizeof(TaskState));
-                #endif
-            }
         }
         
         // Delete heap-backed tasks.  Small grouped decode can instead pass
@@ -5282,249 +5003,6 @@ namespace q4core {
                 }
             }
         }
-    }
-
-    namespace {
-        size_t AlignNumaArenaOffset(size_t value) {
-            return (value + 63) & ~(size_t)63;
-        }
-
-        struct NumasLinearArenaEntry {
-            Data *weight;
-            size_t shardBytes;
-            size_t offset;
-        };
-
-        DataType PredictRegisteredNumasLinearType(const Data &weight) {
-            if (weight.dataType == DataType::FP8_E4M3) {
-                return weight.blockM == 128 ?
-                    DataType::FP8_E4M3_BLOCK_128 :
-                    DataType::FP8_E4M3_PERCHANNEL;
-            }
-            if (weight.dataType == DataType::NVFP4) {
-                if (GetNVFP4ScaleData(weight) == nullptr) {
-                    return DataType::NVFP4_BLOCK_16;
-                }
-                const bool useBlock32 = weight.blockM == 32 &&
-                    NumasNvfp4Block32Available();
-                return useBlock32 ?
-                    DataType::NVFP4_BLOCK_32_E8M0 :
-                    DataType::NVFP4_BLOCK_16_E8M0;
-            }
-            if (weight.dataType == DataType::NVFP4_BLOCK_16_E4M3) {
-                return DataType::NVFP4_BLOCK_16_E4M3_PACKED;
-            }
-            if (weight.dataType == DataType::INT8) {
-                return DataType::INT8_PERCHANNEL;
-            }
-            if (weight.dataType == DataType::INT4_NOZERO) {
-                return DataType::INT4_PERCHANNEL;
-            }
-            if (weight.dataType == DataType::INT4_GROUP) {
-                return weight.groupCnt == 128 ?
-                    DataType::INT4_GROUP128 : DataType::INT4_GROUP32;
-            }
-            return weight.dataType;
-        }
-
-        struct NumasBatchRegisterAndCopyOp : MultiThreadBaseOp {
-            Data *weight;
-            std::vector<uint8_t*> *arenas;
-            size_t offset;
-            size_t shardBytes;
-            int numaCount;
-
-            NumasBatchRegisterAndCopyOp(
-                    Data *weight, std::vector<uint8_t*> *arenas,
-                    size_t offset, size_t shardBytes, int numaCount)
-                : weight(weight), arenas(arenas), offset(offset),
-                  shardBytes(shardBytes), numaCount(numaCount) {}
-
-            void Run() override {
-                // Reuse the exact conversion and format dispatch used by
-                // MergeMOE.  The short-lived shards are deliberately
-                // unpinned: they are copied into the layer arena immediately.
-                RegisterNumasImpl(weight, "linearColumn", false);
-                Q4Check(
-                    (int)weight->numasData.size() == numaCount,
-                    "RegisterNumasLinearWeightBatch produced an incomplete "
-                    "temporary shard table.");
-                int rowsPerNode = weight->dims[0] / numaCount;
-                size_t actualShardBytes = (size_t)rowsPerNode *
-                    GetDataBytes(weight->GetDataType(), 1, weight->dims[1]);
-                Q4Check(
-                    actualShardBytes == shardBytes,
-                    "RegisterNumasLinearWeightBatch predicted an invalid "
-                    "packed row size.");
-                for (int node = 0; node < numaCount; node++) {
-                    uint8_t *temporary = weight->numasData[node];
-                    uint8_t *destination = (*arenas)[node] + offset;
-                    Q4Check(
-                        temporary != nullptr,
-                        "RegisterNumasLinearWeightBatch produced a missing "
-                        "temporary NUMA shard.");
-                    memcpy(destination, temporary, shardBytes);
-                    free_aligned_numa(temporary, shardBytes);
-                    weight->numasData[node] = destination;
-                }
-                weight->isPinned = false;
-            }
-        };
-    }
-
-    void RegisterNumasLinearWeightBatch(const std::vector<Data*> &weights) {
-        auto *numaConfig = GetNumaConfig();
-        std::vector<Data*> ggufPending;
-        std::vector<Data*> genericPending;
-        std::set<Data*> seen;
-        ggufPending.reserve(weights.size());
-        genericPending.reserve(weights.size());
-        for (Data *weight : weights) {
-            if (weight == nullptr || !weight->numasData.empty() ||
-                !seen.insert(weight).second) {
-                continue;
-            }
-            Q4Check(
-                !weight->isDiskWeight && weight->cpuData != nullptr &&
-                IsNumasLinearWeightSupported(weight),
-                "RegisterNumasLinearWeightBatch received an unsupported "
-                "or non-resident linear weight.");
-            Q4Check(
-                weight->dims[0] % numaConfig->numaCnt == 0,
-                "RegisterNumasLinearWeightBatch requires rows divisible by "
-                "the NUMA node count.");
-            if (weight->dataType == DataType::DATA_GGUF_FORMAT) {
-                ggufPending.push_back(weight);
-            } else {
-                genericPending.push_back(weight);
-            }
-        }
-        if (ggufPending.empty() && genericPending.empty()) {
-            return;
-        }
-
-        AliveThreadPool *pool = GetHostMoePool();
-        if (!ggufPending.empty()) {
-            // Repack every GGUF tensor before any row shard is copied.
-            // Q*_K_R4 packs groups of rows together, so repacking a shard
-            // independently would change its layout at the node boundary.
-            int threadCount = std::min(
-                (int)ggufPending.size(), numaConfig->threads);
-            std::vector<MultiThreadRepackWeightsOp*> repackOps;
-            repackOps.reserve(threadCount);
-            for (int thread = 0; thread < threadCount; thread++) {
-                int start = (int)((int64_t)ggufPending.size() * thread /
-                                  threadCount);
-                int end = (int)((int64_t)ggufPending.size() * (thread + 1) /
-                                threadCount);
-                repackOps.push_back(new MultiThreadRepackWeightsOp(
-                    ggufPending.data(), start, end));
-                pool->PushOp(thread, repackOps.back());
-            }
-            for (int thread = 0; thread < threadCount; thread++) {
-                pool->Wait(thread);
-                delete repackOps[thread];
-            }
-
-            std::vector<NumasLinearArenaEntry> entries;
-            entries.reserve(ggufPending.size());
-            size_t arenaBytes = 0;
-            for (Data *weight : ggufPending) {
-                int rowsPerNode = weight->dims[0] / numaConfig->numaCnt;
-                size_t rowBytes = GetDataBytes(
-                    weight->GetDataType(), 1, weight->dims[1]);
-                size_t shardBytes = (size_t)rowsPerNode * rowBytes;
-                arenaBytes = AlignNumaArenaOffset(arenaBytes);
-                entries.push_back({weight, shardBytes, arenaBytes});
-                arenaBytes += shardBytes;
-            }
-            arenaBytes = AlignNumaArenaOffset(arenaBytes);
-
-            std::vector<uint8_t*> arenas(
-                numaConfig->numaCnt, nullptr);
-            for (int node = 0; node < numaConfig->numaCnt; node++) {
-                arenas[node] = (uint8_t*)allocate_aligned_numa(
-                    arenaBytes, node);
-                Q4Check(
-                    arenas[node] != nullptr,
-                    "RegisterNumasLinearWeightBatch failed to allocate a "
-                    "GGUF NUMA weight arena.");
-            }
-
-            std::vector<std::vector<MultiThreadBaseOp*>> copyOps(
-                numaConfig->numaCnt);
-            for (const NumasLinearArenaEntry &entry : entries) {
-                Data *weight = entry.weight;
-                weight->numasData.resize(numaConfig->numaCnt);
-                for (int node = 0; node < numaConfig->numaCnt; node++) {
-                    uint8_t *destination = arenas[node] + entry.offset;
-                    const uint8_t *source = weight->cpuData +
-                        (size_t)node * entry.shardBytes;
-                    weight->numasData[node] = destination;
-                    copyOps[node].push_back(new NumasBatchMemcpyOp(
-                        destination, source, entry.shardBytes));
-                }
-            }
-            DynamicScheduleTasks(copyOps);
-
-            for (Data *weight : ggufPending) {
-                weight->expansionBytes = weight->GetBytes();
-                weight->isPinned = false;
-                delete[] weight->cpuData;
-                weight->cpuData = nullptr;
-            }
-        }
-
-        if (!genericPending.empty()) {
-            // RegisterNumas owns all non-GGUF conversions used by MergeMOE.
-            // Predict only the final row size here so that one layer arena can
-            // be allocated up front; each worker converts into short-lived
-            // shards and immediately consolidates them into that arena.
-            std::vector<NumasLinearArenaEntry> entries;
-            entries.reserve(genericPending.size());
-            size_t arenaBytes = 0;
-            for (Data *weight : genericPending) {
-                DataType packedType =
-                    PredictRegisteredNumasLinearType(*weight);
-                int rowsPerNode = weight->dims[0] / numaConfig->numaCnt;
-                size_t rowBytes = GetDataBytes(
-                    packedType, 1, weight->dims[1]);
-                size_t shardBytes = (size_t)rowsPerNode * rowBytes;
-                arenaBytes = AlignNumaArenaOffset(arenaBytes);
-                entries.push_back({weight, shardBytes, arenaBytes});
-                arenaBytes += shardBytes;
-            }
-            arenaBytes = AlignNumaArenaOffset(arenaBytes);
-
-            std::vector<uint8_t*> arenas(
-                numaConfig->numaCnt, nullptr);
-            for (int node = 0; node < numaConfig->numaCnt; node++) {
-                arenas[node] = (uint8_t*)allocate_aligned_numa(
-                    arenaBytes, node);
-                Q4Check(
-                    arenas[node] != nullptr,
-                    "RegisterNumasLinearWeightBatch failed to allocate a "
-                    "generic NUMA weight arena.");
-            }
-
-            std::vector<std::vector<MultiThreadBaseOp*>> registerOps(
-                numaConfig->numaCnt);
-            for (size_t i = 0; i < entries.size(); i++) {
-                const NumasLinearArenaEntry &entry = entries[i];
-                registerOps[i % numaConfig->numaCnt].push_back(
-                    new NumasBatchRegisterAndCopyOp(
-                        entry.weight, &arenas, entry.offset,
-                        entry.shardBytes, numaConfig->numaCnt));
-            }
-            DynamicScheduleTasks(registerOps);
-        }
-#if defined(__linux__) && defined(__GLIBC__)
-        // Safetensors may place hundreds of gigabytes of small expert
-        // allocations in glibc arenas.  Returning the just-freed source
-        // pages after every layer keeps warmup RSS close to the final NUMA
-        // shard size instead of retaining both complete copies.
-        malloc_trim(0);
-#endif
     }
 
     extern void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 

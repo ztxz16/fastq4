@@ -1,4 +1,25 @@
 cmake_minimum_required(VERSION 3.24)
+# The CLI and strict allocator currently require Linux. On Windows build
+# the portable expert computation and verify it with the local CUDA runtime.
+if(WIN32)
+    project(fastq4 LANGUAGES CXX)
+    find_package(CUDAToolkit REQUIRED)
+    add_library(fastq4_host STATIC src/devices/cpu/threadpool.cpp
+        src/devices/numas/host_memory.cpp src/devices/numas/numas.cpp
+        src/utils/host_nvfp4_packed.cpp)
+    target_compile_features(fastq4_host PUBLIC cxx_std_17)
+    target_compile_definitions(fastq4_host PUBLIC NOMINMAX)
+    target_include_directories(fastq4_host PUBLIC include PRIVATE include/devices/numas)
+    add_executable(test_host_placement tests/host-placement.cpp)
+    target_link_libraries(test_host_placement PRIVATE fastq4_host CUDA::cudart)
+    if(MSVC)
+        target_compile_options(fastq4_host PRIVATE /utf-8 /arch:AVX2)
+        target_compile_options(test_host_placement PRIVATE /utf-8)
+    endif()
+    enable_testing()
+    add_test(NAME host-placement COMMAND test_host_placement)
+    return()
+endif()
 project(fastq4 LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 20)
@@ -47,11 +68,11 @@ target_include_directories(fastq4core PUBLIC include include/utils include/model
     third_party/json11 third_party/gguf
     PRIVATE third_party third_party/cutlass/include third_party/cutlass/tools/util/include
     third_party/turbomind third_party/flashinfer src/devices/cuda/linear/marlin_dense_fp8)
-target_compile_definitions(fastq4core PUBLIC USE_CUDA USE_NUMAS PRIVATE NDEBUG)
+target_compile_definitions(fastq4core PUBLIC USE_CUDA PRIVATE NDEBUG)
 target_compile_options(fastq4core PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3;-march=native;-pthread;-ffunction-sections;-fdata-sections>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3;--generate-code=arch=compute_${arch},code=sm_${arch};--default-stream=per-thread;--expt-relaxed-constexpr;--expt-extended-lambda;-Xfatbin=-compress-all>)
-target_link_libraries(fastq4core PUBLIC CUDA::cudart Threads::Threads PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver nccl numa dl)
+target_link_libraries(fastq4core PUBLIC CUDA::cudart Threads::Threads PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver nccl dl)
 target_link_options(fastq4core PRIVATE -Wl,--no-undefined,--gc-sections,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/app/exports.map)
 set_property(TARGET fastq4core APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/app/exports.map")
 function(feature name)
@@ -98,7 +119,7 @@ file(GLOB_RECURSE tm_cuda third_party/turbomind/*.cc)
 set_source_files_properties(${tm_cuda} PROPERTIES LANGUAGE CUDA)
 
 function(fastq4_guard target)
-    foreach(symbol malloc calloc realloc aligned_alloc posix_memalign memalign valloc pvalloc reallocarray mmap mmap64 numa_alloc_onnode
+    foreach(symbol malloc calloc realloc aligned_alloc posix_memalign memalign valloc pvalloc reallocarray mmap mmap64
             cudaMalloc cudaMallocManaged cudaMallocHost cudaHostAlloc cudaHostRegister
             cudaMallocPitch cudaMalloc3D cudaMallocArray cudaMalloc3DArray cudaMallocMipmappedArray cudaMemPoolCreate
             cuMemAlloc_v2 cuMemAllocPitch_v2 cuMemAllocHost_v2 cuMemHostAlloc cuMemHostRegister_v2 cuMemAllocManaged
@@ -194,7 +215,7 @@ if(FASTQ4_TESTS)
             # Warmup sees a full block. Short proposals and the final partial
             # block must not allocate per-layer mapped mailboxes after sealing.
             add_test(NAME hybrid-dflash COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --dflash "${FASTQ4_TEST_DRAFT}"
-                --moe numa --expert-mib 2048 --ngram cpu --threads 8
+                --moe cpu --expert-mib 2048 --ngram cpu --threads 8
                 --block 8 --draft-min-p auto --pooled-memory --context 9216 --chunk 4096
                 --temperature 0.7 --top-k 20 --top-p 0.95 --raw --prompt "${draft_prompt}" --bench 48 --runs 2)
             set_tests_properties(hybrid-dflash PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" TIMEOUT 300 RUN_SERIAL TRUE)
@@ -214,13 +235,17 @@ if(FASTQ4_TESTS)
         set_tests_properties(inference PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0" TIMEOUT 300)
     endif()
     add_executable(test_host tests/host.cpp $<TARGET_OBJECTS:fastq4core>)
-    target_compile_options(test_host PRIVATE -UNDEBUG -fno-builtin)
-    target_compile_definitions(test_host PRIVATE USE_CUDA USE_NUMAS)
-    target_include_directories(test_host PRIVATE $<TARGET_PROPERTY:fastq4core,INCLUDE_DIRECTORIES>)
-    target_link_libraries(test_host PRIVATE CUDA::cudart CUDA::cublasLt CUDA::cublas
-                          CUDA::cuda_driver Threads::Threads nccl numa dl)
-    target_link_options(test_host PRIVATE -Wl,--gc-sections)
-    fastq4_guard(test_host)
+    add_executable(test_host_placement tests/host-placement.cpp $<TARGET_OBJECTS:fastq4core>)
+    foreach(target test_host test_host_placement)
+        target_compile_options(${target} PRIVATE -UNDEBUG -fno-builtin)
+        target_compile_definitions(${target} PRIVATE USE_CUDA)
+        target_include_directories(${target} PRIVATE $<TARGET_PROPERTY:fastq4core,INCLUDE_DIRECTORIES>)
+        target_link_libraries(${target} PRIVATE CUDA::cudart CUDA::cublasLt CUDA::cublas
+            CUDA::cuda_driver Threads::Threads nccl dl)
+        target_link_options(${target} PRIVATE -Wl,--gc-sections)
+        fastq4_guard(${target})
+    endforeach()
+    add_test(NAME host-placement COMMAND test_host_placement)
     add_test(NAME host COMMAND test_host)
     set_tests_properties(host PROPERTIES ENVIRONMENT "FT_PINNED_WEIGHT=0")
 
@@ -285,7 +310,7 @@ if(FASTQ4_SM EQUAL 120)
         $<TARGET_PROPERTY:fastq4core,INCLUDE_DIRECTORIES>)
     target_compile_options(gate_record PRIVATE $<TARGET_PROPERTY:fastq4core,COMPILE_OPTIONS>)
     target_link_libraries(gate_record PRIVATE CUDA::cudart CUDA::cublasLt CUDA::cublas
-        CUDA::cuda_driver Threads::Threads nccl numa dl)
+        CUDA::cuda_driver Threads::Threads nccl dl)
     target_link_options(gate_record PRIVATE -Wl,--gc-sections)
     fastq4_guard(gate_record)
 endif()

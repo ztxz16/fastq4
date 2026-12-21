@@ -12,7 +12,7 @@ struct HybridCudaDeviceGuard {
     ~HybridCudaDeviceGuard() { Q4CudaSetDevice(previous); }
 };
 }
-#if defined(USE_NUMAS) && defined(__linux__)
+#if defined(__linux__)
 HybridMoePeerRuntime::CallerAffinity::CallerAffinity(HybridMoePeerRuntime *state) {
     // Create the peer before narrowing the caller mask, so it does not inherit
     // only the caller's cores. Restore the serving thread after this request.

@@ -59,7 +59,8 @@ void help() {
     --activation TYPE      fp16 | bf16
     --kv TYPE              fp16 | bf16 | fp8
     --ngram DEVICE         disk | cpu | cuda:0
-    --moe DEVICE           auto | cuda:0 | cpu | numa | disk (single GPU defaults to auto)
+    --moe DEVICE           auto | cuda:0 | cpu | disk (single GPU defaults to auto)
+                           cpu automatically shards across usable NUMA nodes
     --auto                 estimate expert placement from available GPU memory
     --gpu-mib N            estimated GPU 0 budget, strict mode maps overflow to host
     --expert-peer N        back overflow with CUDA peer N instead of host (strict)
@@ -198,9 +199,9 @@ Options parse(int argc, char **argv) {
     if (p.ngram == "cuda:0") p.ngram = "cuda";
     if (p.ngram != "cuda" && p.ngram != "cpu" && p.ngram != "disk")
         throw std::invalid_argument("invalid --ngram device");
-    if (p.moe == "numas") p.moe = "numa";
+    if (p.moe == "numa" || p.moe == "numas") p.moe = "cpu";
     if (p.moe == "auto") { p.moe = "cuda:0"; p.automatic = true; }
-    if (p.moe != "cuda:0" && p.moe != "cpu" && p.moe != "numa" && p.moe != "disk")
+    if (p.moe != "cuda:0" && p.moe != "cpu" && p.moe != "disk")
         throw std::invalid_argument("invalid --moe device");
     if (p.moe == "cuda:0" && (p.experts || p.layers >= 0))
         throw std::invalid_argument("--layers and --expert-mib require host or disk experts");

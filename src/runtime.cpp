@@ -21,6 +21,8 @@
 #include "contextconfig.h"
 #include "moe_cache_config.h"
 #include "devices/disk/diskdevice.h"
+#include "devices/numas/host_memory.h"
+#include "utils/hybrid_moe.h"
 
 #include "executor.h"
 
@@ -323,9 +325,6 @@ namespace q4core {
     Executor defaultExecutor;
     thread_local Executor *curExecutor = &defaultExecutor;
 
-    static std::mutex globalLocker;
-    static int threads = 4;
-    static AliveThreadPool *q4AliveThreadPool = nullptr;
     static bool lowMemMode = false;
     static bool kvCacheInCPU = false;
     static bool historyCacheInCPU = false;
@@ -356,18 +355,6 @@ namespace q4core {
     };
 
     BackendOptions::BackendOptions() {
-        const char *activateNumaEnv = ::q4core::Environment("FASTQ4_ACTIVATE_NUMA");
-        std::string activateNumaValue = activateNumaEnv ? activateNumaEnv : "";
-        this->activateNuma = !activateNumaValue.empty() && activateNumaValue != "OFF";
-
-        const char *numaThreadsEnv = ::q4core::Environment("FASTQ4_NUMA_THREADS");
-        if (numaThreadsEnv != nullptr) {
-            int value = atoi(numaThreadsEnv);
-            if (value > 0) {
-                this->numaThreads = value;
-            }
-        }
-
         const char *cudaSyncEnv = ::q4core::Environment("FASTQ4_CUDA_SYNC");
         this->cudaSync = cudaSyncEnv != nullptr && std::strcmp(cudaSyncEnv, "1") == 0;
 
@@ -512,21 +499,6 @@ namespace q4core {
         historyCacheInCPU = v;
     }
 
-    void SetAliveThreads(int t) {
-        std::lock_guard<std::mutex> lock(globalLocker);
-        t = std::max(1, t);
-        if (q4AliveThreadPool != nullptr) {
-            q4AliveThreadPool->ResizeThreads(t);
-        }
-        // NUMA discovery also sets a default during library initialization.
-        // Record it without creating workers, so explicit/auto configuration
-        // can replace it before the first CPU operation needs the pool.
-        threads = t;
-    }
-    void SetThreads(int t) {
-        SetAliveThreads(t);
-    }
-
     void SetLowMemMode(bool m) {
     	lowMemMode = m;
     }
@@ -541,10 +513,6 @@ namespace q4core {
 
     bool GetLowMemMode() {
         return lowMemMode;
-    }
-
-    int GetThreads() {
-        return threads;
     }
 
     extern CPUInstructInfo cpuInstructInfo;
@@ -582,14 +550,6 @@ namespace q4core {
 
     float GetGpuMemRatio() {
         return gpuMemRatio;
-    }
-
-    AliveThreadPool *GetAlivePool() {
-        std::lock_guard<std::mutex> lock(globalLocker);
-        if (q4AliveThreadPool == nullptr) {
-            q4AliveThreadPool = new AliveThreadPool(threads);
-        }
-        return q4AliveThreadPool;
     }
 
     std::map <DataType, std::vector <std::string> > dataTypeNames = {
@@ -4853,8 +4813,28 @@ namespace q4core {
         return defaultDeviceMap;
     }
 
+    // Resolve once before importing any experts. Only expert maps use this
+    // policy. CPU embeddings, n-grams and general CPU operators stay on CPU.
+    static std::map<std::string, int> ResolveExpertMap(const std::map<std::string, int> &requested) {
+        std::map<std::string, int> result;
+        for (const auto &[device, weight] : requested) {
+            if (IsSharedHostMoeDevice(device)) {
+                const int threads = GetThreads();
+                const int shards = HostMoeShards(threads);
+                const char *placement = shards > 1 ? "numa" : "cpu";
+                result[placement] += weight;
+                if (weight > 0)
+                    std::fprintf(stderr, "fastq4 host experts placement=%s shards=%d threads=%d\n",
+                                 placement, shards, threads);
+            } else {
+                result[device] += weight;
+            }
+        }
+        return result;
+    }
+
     void SetMoeDeviceMap(const std::map <std::string, int> &deviceMap) {
-        defaultMoeDeviceMap = deviceMap;
+        defaultMoeDeviceMap = ResolveExpertMap(deviceMap);
     }
 
     std::map <std::string, int> GetMoeDeviceMap() {
@@ -4862,7 +4842,7 @@ namespace q4core {
     }
 
     void SetLayeredMoeDeviceMap(const std::map <std::string, int> &deviceMap) {
-        defaultLayeredMoeDeviceMap = deviceMap;
+        defaultLayeredMoeDeviceMap = ResolveExpertMap(deviceMap);
     }
 
     std::map <std::string, int> GetLayeredMoeDeviceMap() {

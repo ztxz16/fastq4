@@ -16,6 +16,7 @@
 #include "weights/row_concat.h"
 #include "executor.h"
 #include "devices/numas/numasdevice.h"
+#include "utils/hybrid_moe.h"
 #include <sstream>
 #include <fstream>
 #include <future>
@@ -54,7 +55,6 @@
 #include "devices/multicuda/multicuda.cuh"
 
 namespace q4core {
-    void RegisterNumas(q4core::Data *data, std::string weightType);
     extern BF16ToFP16Manager bf16tofp16;
 
     std::string ReadAllFile(const std::string &fileName) {
@@ -519,34 +519,6 @@ namespace q4core {
 #endif
         printf("\n[fastq4] AutoWarmup NUMA MoE: all expert weights registered.\n");
         fflush(stdout);
-    }
-
-    bool ModelRuntime::ShouldRegisterSpecialWeightForDeviceType(const std::string &weightName, const std::string &deviceType) const {
-        return this->ShouldRegisterSpecialWeightForDeviceTypes(weightName, {deviceType});
-    }
-
-    bool ModelRuntime::ShouldRegisterSpecialWeightForDeviceTypes(const std::string &weightName, const std::vector<std::string> &deviceTypes) const {
-        if (!GetBackendOptions().activateNuma || this->specialWeights.find(weightName) == this->specialWeights.end()) {
-            return false;
-        }
-        if (this->ShouldDelaySpecialWeightNumaRegistration(weightName)) {
-            for (const std::string &deviceType : deviceTypes) {
-                if (deviceType == "numa" ||
-                    deviceType.compare(0, 5, "numa:") == 0) {
-                    return false;
-                }
-            }
-        }
-        std::string selectedDevice = GetSpecialWeightSelectedDevice(this, weightName);
-        if (selectedDevice.empty()) {
-            return true;
-        }
-        for (auto &deviceType : deviceTypes) {
-            if (DeviceNameMatchesType(selectedDevice, deviceType)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     bool ModelRuntime::MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const {
@@ -2407,63 +2379,6 @@ namespace q4core {
                data.blockM > 0 && data.dims.size() == 2;
     }
 
-    static bool HostMoeServingImport(const ModelRuntime &model) {
-        return model.SupportsDirectHostMoeImport(false) || model.SupportsDirectHostMoeImport(true);
-    }
-
-    static std::string DirectHostMoeDevice(const ModelRuntime &model, const std::string &name) {
-        if (name.find(".experts.") == std::string::npos) return {};
-        const auto device = GetSpecialWeightSelectedDevice(&model, name);
-        if (device == "cpu" && model.SupportsDirectHostMoeImport(true)) return device;
-        if (DeviceNameMatchesType(device, "numa") && model.SupportsDirectHostMoeImport(false) &&
-            !model.ShouldDelaySpecialWeightNumaRegistration(name)) return device;
-        return {};
-    }
-
-    // The caller has verified that these are single-writer, exclusive leaf inputs.
-    static bool TryImportHostGateUp(WeightMap &weights, const WeightMergeRuleSingle &rule,
-                                    std::unique_lock<std::mutex> &publicationLock, int numaShards) {
-        auto &map = weights.weight;
-        const Data &gate = map.at(rule.inputs[0]), &up = map.at(rule.inputs[1]);
-        if (!CanImportHostMoe(gate) || !CanImportHostMoe(up) || gate.dataType != up.dataType ||
-            gate.dims != up.dims || gate.blockK != up.blockK || gate.blockM != up.blockM ||
-            (gate.dataType != EXL3 && gate.blockK > 0 && gate.dims[0] % gate.blockK) ||
-            gate.dims[0] > INT_MAX / 2 || map.count(rule.output)) return false;
-
-        // unordered_map node transfer preserves Data addresses used by the arena registry.
-        decltype(weights.weight) result;
-        const std::vector<int> mergedDims{2 * gate.dims[0], gate.dims[1]};
-        Data &out = result.try_emplace(rule.output, gate.dataType, mergedDims).first->second;
-        out.name = rule.output;
-        out.isModelWeight = true;
-        out.perChannelAxis = gate.perChannelAxis;
-        out.group = gate.group;
-        out.groupCnt = gate.groupCnt;
-        auto gateOwner = map.extract(rule.inputs[0]);
-        auto upOwner = map.extract(rule.inputs[1]);
-        publicationLock.unlock();
-        bool imported;
-        try {
-            imported = TryImportHostMoe(out, gateOwner.mapped(), &upOwner.mapped(), numaShards);
-        } catch (...) {
-            publicationLock.lock();
-            map.insert(std::move(gateOwner));
-            map.insert(std::move(upOwner));
-            throw;
-        }
-        if (!imported) {
-            publicationLock.lock();
-            map.insert(std::move(gateOwner));
-            map.insert(std::move(upOwner));
-            return false;
-        }
-        gateOwner = {};
-        upOwner = {};
-        publicationLock.lock();
-        map.insert(result.extract(rule.output));
-        return true;
-    }
-
     static void AppendCompactNVFP4Weight(Data &dst, const Data &src,
                                          uint64_t &weightOffset, uint64_t &scaleOffset) {
         Q4Check(IsCompactNVFP4Weight(dst) && IsCompactNVFP4Weight(src) &&
@@ -3240,13 +3155,6 @@ namespace q4core {
         // Publication and callbacks keep their existing ordering under locker.
         auto finishMergedWeight = [&](const WeightMergeRuleSingle &rule, Data &mergeData) {
             if (mergeData.dims.size() == 2) {
-                try {
-                    if (mergeData.numasData.empty() && model->ShouldRegisterSpecialWeightForDeviceType(rule.output, "numa")) {
-                        mergeData.weightSum.resize(1);
-                        RegisterNumas(&mergeData, rule.type);
-                    }
-                } catch (...) {
-                }
                 model->MoveSpecialWeightToCudaIfNeeded(rule.output, mergeData);
             }
 #ifdef FASTQ4_ENABLE_BASALT_I8_SM120
@@ -3272,14 +3180,6 @@ namespace q4core {
         std::unordered_map<std::string, size_t> mergeOutputUses;
         for (const auto &group : model->weightMergeRules)
             for (const auto &rule : group.rules) ++mergeOutputUses[rule.output];
-        const bool planHostImport = HostMoeServingImport(*model);
-        auto prepareGgufHostWeight = [](Data &weight, const std::string &type) {
-            if (!weight.cpuData || weight.isFake || weight.isDiskWeight || weight.mapFile ||
-                weight.dims.size() != 2 || weight.dims[0] % GetNumasMoeShardCount() != 0 ||
-                weight.dataType != DATA_GGUF_FORMAT) return;
-            weight.weightSum.resize(1);
-            RegisterNumas(&weight, type);
-        };
         auto loadGGUFWeights = [&](const std::vector<std::string> &loadTensors) {
             if (loadTensors.empty()) {
                 return;
@@ -3295,7 +3195,6 @@ namespace q4core {
                 std::vector<const ReadGGUFTask*> inputs;
                 std::vector<int> dims;
                 uint64_t bytes = 0;
-                bool registerHost = false;
             };
             std::unordered_map<std::string, size_t> positions;
             for (size_t i = 0; i < loadTensors.size(); ++i) positions.emplace(loadTensors[i], i);
@@ -3350,18 +3249,6 @@ namespace q4core {
                     }
                 }
                 if (job.merge == nullptr) job.inputs.clear();
-                if (planHostImport) {
-                    const std::string &name = job.merge ? job.merge->output : loadTensors[i];
-                    const auto special = model->specialWeights.find(name);
-                    const bool routed = job.merge ? job.merge->type == "linearSwiglu" &&
-                        job.merge->inputs.size() == 2 && model->moeLinears.count(job.merge->inputs[0]) &&
-                        model->moeLinears.count(job.merge->inputs[1]) :
-                        matches.empty() && !mergeOutputUses.count(name) && model->moeLinears.count(name);
-                    job.registerHost = routed && special != model->specialWeights.end() &&
-                        (job.merge || special->second == "linearColumn") &&
-                        DeviceNameMatchesType(DirectHostMoeDevice(*model, name), "numa") &&
-                        model->ShouldRegisterSpecialWeightForDeviceType(name, "numa");
-                }
                 claimed[i] = true;
                 jobs.push_back(std::move(job));
             }
@@ -3441,7 +3328,6 @@ namespace q4core {
                             merged.expansionBytes = job.bytes;
                             merged.cpuData = mergedBuffer.release();
                             if (merged.dims.size() == 2) merged.CalcWeightSum();
-                            if (job.registerHost) prepareGgufHostWeight(merged, job.merge->type);
                             std::lock_guard<std::mutex> weightGuard(locker);
                             auto inserted = model->weight.weight.insert(ready.extract(job.merge->output));
                             Q4Check(inserted.inserted, "Duplicate exclusive GGUF merge output.");
@@ -3452,7 +3338,6 @@ namespace q4core {
                             }
                             finishMergedWeight(*job.merge, inserted.position->second);
                         } else {
-                            if (job.registerHost) prepareGgufHostWeight(*loadWeights[i], "linearColumn");
                             std::lock_guard<std::mutex> weightGuard(locker);
                             allFinishNames.insert(weightName);
                             // 检查是否需要合并权重
@@ -3580,16 +3465,6 @@ namespace q4core {
 
                                     finishMergedWeight(it, model->weight[it.output]);
                                 }
-                            }
-                            try {
-                                if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceType(weightName, "numa")) {
-                                    auto weightIt = model->weight.weight.find(weightName);
-                                    if (weightIt != model->weight.weight.end() && weightIt->second.numasData.empty()) {
-                                        weightIt->second.weightSum.resize(1);
-                                        RegisterNumas(&weightIt->second, model->specialWeights[weightName]);
-                                    }
-                                }
-                            } catch (...) {
                             }
                             if (!needMerge) {
                                 auto weightIt = model->weight.weight.find(weightName);
@@ -3941,45 +3816,6 @@ namespace q4core {
             ret.back().second = rangeEnd;
             return ret;
         };
-        // Only an inference server may retire checkpoint buffers eagerly. Other HF
-        // consumers (including exporters) keep their canonical CPU tensors.
-        std::map<std::string, int> directHostGateUps, directHostDown;
-        if (HostMoeServingImport(*model)) {
-            std::unordered_map<std::string, int> writers, mergeWriters;
-            for (const auto &group : model->weightMergeRules)
-                for (const auto &rule : group.rules) ++mergeWriters[rule.output];
-            for (const auto &source : tensorMap)
-                for (const auto &target : source.second) ++writers[target.first];
-            int numaShards = 0;
-            auto planHost = [&](const std::string &name, std::map<std::string, int> &destinations) {
-                const auto placement = DirectHostMoeDevice(*model, name);
-                if (placement == "cpu") {
-                    destinations.emplace(name, 0);
-                } else if (!placement.empty()) {
-                    if (!numaShards) {
-                        HostMoePlacementScope bound(false);
-                        numaShards = GetNumasMoeShardCount();
-                    }
-                    destinations.emplace(name, numaShards);
-                }
-            };
-            for (const auto &special : model->specialWeights)
-                if (special.second == "linearColumn" && writers[special.first] == 1 && !mergeWriters.count(special.first) &&
-                    model->moeLinears.count(special.first) && mergeIndex.Find(special.first).empty())
-                    planHost(special.first, directHostDown);
-            for (const auto &group : model->weightMergeRules) {
-                if (group.rules.size() != 1) continue;
-                const auto &rule = group.rules.front();
-                if (rule.type == "linearSwiglu" && rule.inputs.size() == 2 &&
-                    group.allInputs.size() == 2 && rule.inputs[0] != rule.inputs[1] && writers[rule.output] == 0 &&
-                    mergeWriters.at(rule.output) == 1 && !mergeWriters.count(rule.inputs[0]) && !mergeWriters.count(rule.inputs[1]) &&
-                    model->moeLinears.count(rule.inputs[0]) && model->moeLinears.count(rule.inputs[1]) &&
-                    writers[rule.inputs[0]] == 1 && writers[rule.inputs[1]] == 1 &&
-                    mergeIndex.Find(rule.inputs[0]).size() == 1 && mergeIndex.Find(rule.inputs[1]).size() == 1 &&
-                    mergeIndex.Find(rule.output).empty())
-                    planHost(rule.output, directHostGateUps);
-            }
-        }
         auto loadSafeTensorRange = [&](int st, int end) {
                     for (int i = st; i < end; i++) {
                         auto &tensorName = (*activeTensors)[i];
@@ -4268,12 +4104,7 @@ namespace q4core {
                             }
                             tensor.ClearBuffer();
 
-                            auto down = directHostDown.find(weightName);
-                            if (down != directHostDown.end())
-                                TryImportHostMoe(*destinationWeight, *destinationWeight, nullptr, down->second);
-                            // Publish only complete tensors. Exclusive host gate/up pairs transfer
-                            // both source nodes to the winning worker while it owns this lock.
-                            std::unique_lock<std::mutex> weightGuard(locker);
+                            std::lock_guard<std::mutex> weightGuard(locker);
                             allFinishNames.insert(weightName);
                             model->OnWeightLoaded(weightName, allFinishNames);
                             if (model->IsWeightConsumedAfterLoad(weightName)) {
@@ -4310,13 +4141,6 @@ namespace q4core {
 
                                 for (auto &it : rule.rules) {
                                     if (allWeightNames.find(it.inputs[0]) == allWeightNames.end()) {
-                                        continue;
-                                    }
-                                    auto gateUp = directHostGateUps.find(it.output);
-                                    if (gateUp != directHostGateUps.end() && TryImportHostGateUp(
-                                            model->weight, it, weightGuard, gateUp->second)) {
-                                        allFinishNames.insert(it.output);
-                                        model->OnWeightLoaded(it.output, allFinishNames);
                                         continue;
                                     }
                                     std::string mergedWeightName = it.output;
@@ -4388,13 +4212,6 @@ namespace q4core {
                                             }
 
                                             mergeData.CalcWeightSum();
-                                            try {
-                                                if (model->ShouldRegisterSpecialWeightForDeviceType(mergeName, "numa")) {
-                                                    mergeData.weightSum.resize(1);
-                                                    RegisterNumas(&mergeData, it.type);
-                                                }
-                                            } catch (...) {
-                                            }
                                             model->MoveSpecialWeightToCudaIfNeeded(mergeName, mergeData);
                                         }
                                     }
@@ -4405,16 +4222,6 @@ namespace q4core {
                                         model->weight.weight.erase(input);
                                     }
                                 }
-                            }
-                            try {
-                                if (!needMerge && model->ShouldRegisterSpecialWeightForDeviceType(weightName, "numa")) {
-                                    auto weightIt = model->weight.weight.find(weightName);
-                                    if (weightIt != model->weight.weight.end() && weightIt->second.numasData.empty()) {
-                                        weightIt->second.weightSum.resize(1);
-                                        RegisterNumas(&weightIt->second, model->specialWeights[weightName]);
-                                    }
-                                }
-                            } catch (...) {
                             }
                             if (!needMerge) {
                                 auto weightIt = model->weight.weight.find(weightName);

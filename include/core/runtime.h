@@ -14,8 +14,6 @@ namespace q4core {
     public:
         BackendOptions();
 
-        bool activateNuma = false;
-        int numaThreads = -1;
         bool cudaSync = false;
         bool printProfile = false;
         bool skipWarmup = false;

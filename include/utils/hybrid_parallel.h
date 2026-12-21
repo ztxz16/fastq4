@@ -76,7 +76,7 @@ public:
              Data &output, Data **weights, int count,
              const std::function<void()> &sharedExpert, Data **deferredPeer = nullptr,
              bool preparedReadback = false);
-#if defined(USE_NUMAS) && defined(__linux__)
+#if defined(__linux__)
     struct CallerAffinity {
         cpu_set_t original;
         bool restore = false;

@@ -413,19 +413,6 @@ namespace q4core {
                           SelectMoeDeviceForLayer(layer));
     }
 
-    bool
-    Qwen4ExpModel::ShouldDelaySpecialWeightNumaRegistration(const std::string &weightName) const {
-        if (!MoeCudaCacheRequested()) {
-            return false;
-        }
-        const std::string mainLayerPrefix = languagePrefix + "layers.";
-        return (weightName.rfind(mainLayerPrefix, 0) == 0 ||
-                weightName.rfind("mtp.layers.0.mlp.experts.", 0) == 0) &&
-               weightName.find(".mlp.experts.") != std::string::npos &&
-               (Qwen4EndsWith(weightName, ".gateup_proj.weight") ||
-                Qwen4EndsWith(weightName, ".down_proj.weight"));
-    }
-
     std::vector<std::string> Qwen4ExpModel::HybridNVFP4Placements() const {
         if (threadTpState || threadTpRank >= 0 || engineOptions.mtp != 0 ||
             deviceMap.size() != 1 || !Qwen4CudaOnlyDeviceMap(deviceMap)) return {};

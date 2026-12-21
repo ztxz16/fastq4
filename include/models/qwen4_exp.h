@@ -95,8 +95,6 @@ namespace q4core {
                 const std::vector<std::pair<std::string, DataType>> &mappedWeights) const override;
         void OnWeightLoadGroupStarted(const std::set<std::string> &weightNames) override;
         void OnWeightLoadGroupFinished() override;
-        bool ShouldDelaySpecialWeightNumaRegistration(
-                const std::string &weightName) const override;
         bool ShouldDelaySpecialWeightCudaMove(
                 const std::string &weightName) const override;
         std::string SelectSpecialWeightDevice(const std::string &weightName,

@@ -21,6 +21,7 @@
 #include "qwen4_exp_qsa.h"
 #include "qwen4_exp_tp.h"
 #include "qwen4_exp_hybrid.h"
+#include "utils/hybrid_moe.h"
 #include "models/qwen4_paged_cache.h"
 
 #include "devices/cpu/alivethreadpool.h"
@@ -89,7 +90,6 @@
 #include "qwen4_exp_slot.h"
 
 namespace q4core {
-    void RegisterNumas(q4core::Data *data, std::string weightType);
 
     const std::string Qwen4ExpModel::languagePrefix = "model.language_model.";
     const std::string Qwen4ExpModel::visualPrefix = "model.visual.";
@@ -501,14 +501,12 @@ namespace q4core {
         return true;
     }
 
-    bool Qwen4CudaOrNumaOnlyDeviceMap(const std::map<std::string, int> &deviceMap) {
+    bool Qwen4CudaOrHostOnlyDeviceMap(const std::map<std::string, int> &deviceMap) {
         for (const auto &item : deviceMap) {
             const std::string &name = item.first;
             const bool cuda = name == "cuda" ||
                 (name.size() > 5 && name.compare(0, 5, "cuda:") == 0);
-            const bool numa = name == "numa" ||
-                (name.size() > 5 && name.compare(0, 5, "numa:") == 0);
-            if (item.second > 0 && !cuda && !numa) {
+            if (item.second > 0 && !cuda && !IsSharedHostMoeDevice(name)) {
                 return false;
             }
         }
@@ -977,8 +975,8 @@ namespace q4core {
             // ResolveExecutionMode only selects ExecutionMode::Gpu when every
             // layer's main and MoE placement resolves to a GPU device.
             (executionMode == ExecutionMode::Gpu ||
-             (Qwen4CudaOrNumaOnlyDeviceMap(this->moeDeviceMap) &&
-              Qwen4CudaOrNumaOnlyDeviceMap(this->layeredMoeDeviceMap)));
+             (Qwen4CudaOrHostOnlyDeviceMap(this->moeDeviceMap) &&
+              Qwen4CudaOrHostOnlyDeviceMap(this->layeredMoeDeviceMap)));
     }
 
     bool Qwen4ExpModel::TryRunThreadTpPrefixCudaGraph(
@@ -1789,7 +1787,7 @@ namespace q4core {
             return {token};
         }
 
-#if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM) && defined(__linux__)
+#if defined(USE_CUDA) && !defined(USE_ROCM) && defined(__linux__)
         // Keep the whole MTP iteration on the same spare cores as ordinary
         // PP decode, including draft generation and recurrent-state replay.
         std::optional<HybridExecutionScope> hybridScope;

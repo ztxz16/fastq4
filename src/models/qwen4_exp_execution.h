@@ -42,7 +42,7 @@ namespace q4core {
     bool Qwen4ParsePackedExpertName(const std::string &name, const std::string &languagePrefix,
                                     int blockCnt, int &layer, bool &isGate);
     bool Qwen4CudaOnlyDeviceMap(const std::map<std::string, int> &deviceMap);
-    bool Qwen4CudaOrNumaOnlyDeviceMap(const std::map<std::string, int> &deviceMap);
+    bool Qwen4CudaOrHostOnlyDeviceMap(const std::map<std::string, int> &deviceMap);
     void Qwen4EnsureAppendCapacity(Data &cache, const Data &append, int axis, int quantum,
                                    int maxGrowth, bool geometricGrowth, int reserveTokens = 0);
     int Qwen4AxisCapacity(const Data &data, int axis);

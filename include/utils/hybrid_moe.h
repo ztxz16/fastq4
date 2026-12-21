@@ -51,7 +51,7 @@ void RunRemoteHybridMoe(HybridMoeRemoteWorkspace &workspace,
     const Data &input, const Data &index, const Data &score, Data &output, int device,
     const std::function<void(HybridMoeRemoteWorkspace &)> &compute);
 
-// Both placements use the same kernels and cache policy in NUMA-enabled builds.
+// CPU experts use the same kernels and cache policy with or without NUMA.
 bool IsSharedHostMoeDevice(const std::string &device);
 
 // The model supplies its activation semantics; the weight backend supplies

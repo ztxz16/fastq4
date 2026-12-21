@@ -335,10 +335,6 @@ struct Q4CudaMoeExpertParallelStats {
     // gpuRoutes includes temporary uploads; the difference is streamed work.
     std::vector<uint64_t> residentRoutes;
 };
-std::shared_ptr<Q4CudaMoeExpertParallel> Q4CudaCreateMoeExpertParallel(int ranks);
-// Read only between calls, after all ranks have finished expert dispatch.
-Q4CudaMoeExpertParallelStats Q4CudaGetMoeExpertParallelStats(
-        const Q4CudaMoeExpertParallel &state);
 // Capture the single-row routing readback after an established EP warmup.
 // Buffers remain owned by state; callers must retain it for the graph lifetime.
 bool Q4CudaMoeExpertParallelReadback(Q4CudaMoeExpertParallel &state, int rank,
@@ -387,6 +383,11 @@ bool Q4CudaMoeFP8CacheComputeStaged(
         const Q4CudaMoeStageEvents &events);
 bool Q4CudaNVFP4E4M3GroupedMoeSupported(int device);
 }
+
+std::shared_ptr<Q4CudaMoeExpertParallel> Q4CudaCreateMoeExpertParallel(int ranks);
+// Read only between calls, after all ranks have finished expert dispatch.
+Q4CudaMoeExpertParallelStats Q4CudaGetMoeExpertParallelStats(
+        const Q4CudaMoeExpertParallel &state);
 
 // Exact small-batch FP32 activation / FP16 weight shared expert fusion.
 bool Q4CudaQwen4SharedExpert(

@@ -7,11 +7,13 @@
 #include "qwen4_exp.h"
 #include "../app/engine.h"
 #include "devices/numas/numasdevice.h"
+#include "devices/numas/host_memory.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <sys/mman.h>
 
 using namespace q4core;
 namespace fastq4 {
@@ -35,24 +37,64 @@ static void testDraftThreshold() {
     }
 }
 static void testPlacement() {
+    assert(HostShardCount(0, 8) == 1 && HostShardCount(1, 8) == 1);
+    assert(HostShardCount(2, 1) == 1 && HostShardCount(2, 8) == 2);
+    assert(HostShardCount(3, 8) == 2 && HostShardCount(8, 4) == 4);
+    SetThreads(1);
+    SetMoeDeviceMap({{"numa", 1}});
+    assert(GetMoeDeviceMap().begin()->first == "cpu");
+    SetThreads(8);
+    const auto device = HostMoeShards(GetThreads()) > 1 ? "numa" : "cpu";
+    for (auto name : {"cpu", "numa", "numas"}) {
+        SetMoeDeviceMap({{name, 2}});
+        assert(GetMoeDeviceMap().at(device) == 2);
+    }
+    SetMoeDeviceMap({{"disk", 1}});
+    assert(GetMoeDeviceMap().at("disk") == 1);
     fastq4::Plan plan;
     const std::map<std::string,int> pipeline{{"cuda:0",1}};
     for (auto tp : {std::string(), std::string("cuda:0,1")}) {
         for (int tail : {36, 0, 4, 40, -1}) {
             plan.layers = tail;
-            plan.moe = "numa";
+            plan.moe = "cpu";
             fastq4::configureExpertPlacement(plan, pipeline, tp);
             Qwen4ExpModel model;
             model.ModelRuntime::InitParams();
             model.block_cnt = 40;
             for (int i = 0; i < 40; ++i) {
                 const bool host = tail < 0 || i >= 40 - tail;
-                assert(model.SelectMoeDeviceForLayer(i) == (host ? "numa" : tp.empty() ? "cuda:0" : tp));
+                assert(model.SelectMoeDeviceForLayer(i) == (host ? device : tp.empty() ? "cuda:0" : tp));
             }
         }
     }
     fastq4::configureExpertPlacement(fastq4::Plan(), pipeline, "");
 }
+// A native (non-batched) weight must own its mapping even on the fallback path.
+// Reuse the same Data address to catch stale entries in the arena registry.
+static void testNativeWeight(bool unbound) {
+    const int shards = unbound ? 1 : HostMoeShards(GetThreads());
+    std::vector<uint8_t> expected(32 * 96 * sizeof(uint16_t));
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = uint8_t(i * 17);
+    for (int run = 0; run < 2; ++run) {
+        std::vector<uint8_t *> pages;
+        {
+            Data weight(FLOAT16, {32, 96});
+            weight.Allocate(false);
+            std::memcpy(weight.cpuData, expected.data(), expected.size());
+            RegisterHostMoeWeightBatch({{&weight, "linearColumn"}}, unbound);
+            assert(!weight.cpuData && int(weight.numasData.size()) == shards);
+            pages = weight.numasData;
+            const size_t bytes = expected.size() / shards;
+            for (int i = 0; i < shards; ++i)
+                assert(!std::memcmp(pages[i], expected.data() + i * bytes, bytes));
+        }
+        for (auto *page : pages) {
+            unsigned char state;
+            assert(mincore(page, 1, &state) == -1 && errno == ENOMEM);
+        }
+    }
+}
+static void testPack(bool unbound);
 int main() {
     const char *key = "FASTQ4_TEST_BACKEND_KEY";
     unsetenv(key);
@@ -79,9 +121,18 @@ int main() {
     alignas(CudaWorkspace) static unsigned char storage[sizeof(CudaWorkspace)];
     static auto *workspace = new (storage) CudaWorkspace(0, {{backing,sizeof(backing)}}, []{});
     dies("CUDA workspace", []{sink = workspace->Allocate(128);});
+    dies("mmap", []{sink = AllocateHostPages(128);});
     testDraftThreshold();
     testPlacement();
-    SetThreads(8);
+    testPack(true);
+    testNativeWeight(true);
+    if (HostMoeShards(GetThreads()) > 1) {
+        testPack(false);
+        testNativeWeight(false);
+    }
+}
+
+static void testPack(bool unbound) {
     std::vector<std::unique_ptr<Data>> buffers;
     std::vector<std::vector<uint8_t>> expected;
     std::vector<std::pair<Data *,std::string>> jobs;
@@ -111,13 +162,18 @@ int main() {
         add(1280,2560,true);
         add(2560,640,false);
     }
-    RegisterHostMoeWeightBatch(jobs,true);
+    const int shards = unbound ? 1 : HostMoeShards(GetThreads());
+    RegisterHostMoeWeightBatch(jobs, unbound);
     for (size_t i=0; i<jobs.size(); ++i) {
         auto &w = *jobs[i].first;
-        assert(!w.cpuData && w.numasData.size()==1 && w.numasData[0]);
+        assert(!w.cpuData && int(w.numasData.size()) == shards && w.hostMoeUnbound == unbound);
         assert(w.dataType==NVFP4_BLOCK_16_E4M3_PACKED);
         assert(w.GetBytes()==expected[i].size());
-        assert(!std::memcmp(w.numasData[0],expected[i].data(),w.GetBytes()));
+        const size_t bytes = w.GetBytes() / shards;
+        for (int node = 0; node < shards; ++node) {
+            assert(w.numasData[node]);
+            assert(!std::memcmp(w.numasData[node], expected[i].data() + node * bytes, bytes));
+        }
     }
-    puts("All 16 host expert buffers match the original row packer byte for byte");
+    std::printf("16 expert buffers match the reference packer with %d shard(s)\n", shards);
 }

@@ -377,15 +377,6 @@ namespace q4core {
         // 模型可延迟部分 special weight 的 CUDA 加载，例如先在 CPU 上合成 fused 权重。
         virtual bool ShouldDelaySpecialWeightCudaMove(const std::string &weightName) const { return false; }
 
-        // Models that need the original host representation for finalization
-        // may defer eager NUMA packing performed by the weight loader. The
-        // ordinary AutoWarmup/lazy NUMA paths remain available afterwards.
-        virtual bool ShouldDelaySpecialWeightNumaRegistration(
-                const std::string &weightName) const {
-            (void)weightName;
-            return false;
-        }
-
         // special weight 默认跟随 MoE 设备映射；同时包含非 MoE TP 权重的模型可覆盖此选择。
         virtual std::string SelectSpecialWeightDevice(const std::string &weightName,
                                                       int layerId) const;
@@ -839,8 +830,6 @@ namespace q4core {
         bool MoeCudaCacheAvailable(std::vector<Data *> &weights) const;
         void ReleaseMoeCudaCache(
                 std::vector<std::vector<Data *>> &layerWeights) const;
-        bool ShouldRegisterSpecialWeightForDeviceType(const std::string &weightName, const std::string &deviceType) const;
-        bool ShouldRegisterSpecialWeightForDeviceTypes(const std::string &weightName, const std::vector<std::string> &deviceTypes) const;
         virtual bool MoveSpecialWeightToCudaIfNeeded(const std::string &weightName, Data &data) const;
 
         std::string adapterName;
@@ -886,10 +875,6 @@ namespace q4core {
 
         // Paged models may try resident pages before restoring a host archive.
         virtual bool DeferHistoryCacheRestore() const { return false; }
-
-        // Opt in only if routed gate/up/down sources can retire before a load
-        // callback, and execution consumes the registered host layout.
-        virtual bool SupportsDirectHostMoeImport(bool /*unbound*/) const { return false; }
 
         // A model may normalize a generated text position and join ordinary decode batching.
         virtual bool PrepareMediaDecode(ResponseContext &, Data &) { return false; }

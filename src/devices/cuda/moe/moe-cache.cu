@@ -19,7 +19,7 @@
 #include "devices/cuda/cuda-launch.cuh"
 #endif
 #include "cuda-v41-gguf.h"
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
 #include "devices/cuda/moe-graph-timing.cuh"
 #endif
 #include "devices/cuda/cuda-moe-cache-stats.h"
@@ -6001,7 +6001,7 @@ namespace { void WaitMailboxMoe(OffloadGroup &group); }
 
 void Q4CudaWarmupElasticMoe(std::vector<std::vector<q4core::Data *>> &layers,
                                int count, int topk, int maxRows) {
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
     if (!q4core::kernels::Enabled() || topk < 1 || topk > kMaxTopK || maxRows < 1 ||
         Q4CudaGraphIsCapturing() || Q4CudaGraphMemoryPoolActive()) return;
     auto *group = FirstHostGroup(layers, count);
@@ -6194,7 +6194,7 @@ static bool RunPureV41Batch(OffloadGroup &group, DeviceCache &cache, int table,
     return true;
 }
 
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
 NativeMoeMailbox::Layer *NativeMoeMailbox::CreatePureFull(int table, const q4core::Data &input,
         const q4core::Data &index, const q4core::Data &score, q4core::Data &output, int layer,
         cudaGraph_t sharedGraph) {
@@ -7254,7 +7254,7 @@ void Q4CudaLocalizeExpertRoutes(q4core::Data &indices, q4core::Data &scores, int
 }
 
 void *Q4CudaNativeMoeGraphOwner(q4core::Data **weights, int weightsBatch, int rows) {
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
     if (rows < 1 || rows > std::numeric_limits<int>::max() / kMaxTopK ||
         Q4CudaGraphIsCapturingFast()) return nullptr;
     int table = -1;
@@ -7301,7 +7301,7 @@ void *Q4CudaNativeMoeGraphOwner(q4core::Data **weights, int weightsBatch, int ro
 }
 
 void Q4CudaReleaseNativeMoeFullGraph(void *handle) {
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
     if (!handle) return;
     auto *layer = static_cast<NativeMoeMailbox::Layer *>(handle);
     layer->owner->ReleaseFull(layer);
@@ -7312,7 +7312,7 @@ void Q4CudaReleaseNativeMoeFullGraph(void *handle) {
 void *Q4CudaCreateNativeMoeFullGraph(const q4core::Data &input, const q4core::Data &index,
         const q4core::Data &score, q4core::Data &output, q4core::Data **weights, int weightsBatch,
         int layer, const void *sharedGraph, void **graph) {
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
     if (!graph) return nullptr;
     *graph = nullptr;
     const std::vector<int> device{Q4CudaGetDevice()};
@@ -7350,7 +7350,7 @@ void *Q4CudaCreateNativeMoeFullGraph(const q4core::Data &input, const q4core::Da
 }
 
 bool Q4CudaLaunchNativeMoeFullGraph(void *exec, void *const *handles, int count, bool timed) {
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
     if (!handles || count <= 0 || !handles[0]) return false;
     auto *first = static_cast<NativeMoeMailbox::Layer *>(handles[0]);
     return first->owner->LaunchFull(exec, handles, count, timed);
@@ -7360,7 +7360,7 @@ bool Q4CudaLaunchNativeMoeFullGraph(void *exec, void *const *handles, int count,
 }
 
 bool Q4CudaCreateNativeMoeReplayGraph(void *graph, void *const *handles, int count, void **exec) {
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
     if (!graph || !exec || !handles || count <= 0 || !handles[0]) return false;
     *exec = nullptr;
     auto *first = static_cast<NativeMoeMailbox::Layer *>(handles[0]);

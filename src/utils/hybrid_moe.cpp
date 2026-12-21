@@ -115,8 +115,7 @@ void RunRemoteHybridMoe(HybridMoeRemoteWorkspace &remote,
 }
 
 bool IsSharedHostMoeDevice(const std::string &device) {
-    if (device == "numa" || device.rfind("numa:", 0) == 0) return true;
-    return device == "cpu";
+    return device == "cpu" || device == "numa" || device == "numas" || device.rfind("numa:", 0) == 0;
 }
 bool MoeHasNativeFp32Output(const Data *weight, HybridMoeMath math) {
     return weight && weight->dataType == EXL3 && math == HybridMoeMath::DeepSeekV41;

@@ -9,7 +9,7 @@
 #include <deque>
 
 namespace {
-#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11070
 struct NativeMoeControl {
     alignas(64) unsigned published = 0;
     alignas(64) unsigned computed = 0;

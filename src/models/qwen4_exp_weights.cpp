@@ -59,7 +59,6 @@
 #include "qwen4_exp_helpers.h"
 
 namespace q4core {
-    void RegisterNumas(q4core::Data *data, std::string weightType);
 
     namespace {
         constexpr uint64_t kSplitMixGamma = 0x9E3779B97F4A7C15ULL;
@@ -722,10 +721,6 @@ namespace q4core {
                 target.weightType = WeightType::LINEAR;
                 target.isModelWeight = true;
                 target.CalcWeightSum();
-                const std::string kind = isGate ? "linearSwiglu" : "linearColumn";
-                if (ShouldRegisterSpecialWeightForDeviceType(name, "numa")) {
-                    RegisterNumas(&target, kind);
-                }
                 MoveSpecialWeightToCudaIfNeeded(name, target);
             }
         }

@@ -218,7 +218,6 @@ FASTQ4_GUARD(void *, memalign, (size_t a, size_t n), (a,n), n)
 FASTQ4_GUARD(void *, valloc, (size_t n), (n), n)
 FASTQ4_GUARD(void *, pvalloc, (size_t n), (n), n)
 FASTQ4_GUARD(void *, mmap, (void *p, size_t n, int r, int f, int d, off_t o), (p,n,r,f,d,o), n)
-FASTQ4_GUARD(void *, numa_alloc_onnode, (size_t n, int node), (n,node), n)
 #include "cuda_alloc.inc"
 #undef FASTQ4_GUARD
 

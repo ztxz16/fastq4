@@ -25,11 +25,6 @@ namespace q4core {
     bool HostMoeIsUnbound();
     bool CanRunHostMoe(const DataDict &datas, const IntDict &params);
     void RegisterUnboundHostMoe(Data *const *weights, int count);
-    bool CanImportHostMoe(const Data &source);
-    bool TryImportHostMoe(Data &destination, const Data &first, const Data *up, int numaShards);
-    bool CanImportHostMoeBlock32(const Data &source);
-    // A zero shard count selects unbound CPU placement. A positive count uses NUMA row shards.
-    bool TryImportHostMoeBlock32(Data &destination, const Data &first, const Data *up, int numaShards);
     void RegisterHostMoeWeightBatch(const std::vector<std::pair<Data*, std::string>> &weights,
         bool unbound, const std::function<void(size_t)> &onProgress = {});
     int GetNumasMoeShardCount();
@@ -81,14 +76,6 @@ namespace q4core {
         void Run(Op opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams);
     };
 
-    // Register a large set of ordinary row-major linear weights in a small
-    // number of per-node arenas.  GGUF weights are repacked in place; the
-    // other formats supported by MergeMOE reuse RegisterNumas' conversion
-    // path before their NUMA shards are consolidated into the arenas.  This
-    // is intended for checkpoints that keep every routed expert as an
-    // individual tensor: allocating one NUMA mmap per tensor would otherwise
-    // exhaust vm.max_map_count.
-    void RegisterNumasLinearWeightBatch(const std::vector<Data*> &weights);
     bool IsNumasLinearWeightSupported(const Data *weight);
     bool IsNumasLinearWeightRegistered(const Data *weight);
     // CUDA can borrow expert shards only when NUMA registration pins them.

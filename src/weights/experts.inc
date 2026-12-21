@@ -1,6 +1,6 @@
 // Included beside the checkpoint metadata and placement policy in model.cpp.
 // Each source must be a unique writer, already in the requested on-device type.
-// Other formats, TP and NUMA experts keep their original import path.
+// Other formats and TP experts keep their original import path.
 template<class Mapping>
 static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &files, const Mapping &mapping,
                                 std::vector<std::string> &names, int workers, fastq4::Placement *plan) {
@@ -60,7 +60,7 @@ static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &f
         const std::string base = name.substr(0, name.size() - strlen("gate_proj.weight"));
         const std::string output = merge ? base + "gateup_proj.weight" : name;
         auto destination = GetSpecialWeightSelectedDevice(&model, output);
-        const bool host = destination == "cpu" && single;
+        const bool host = single && IsSharedHostMoeDevice(destination);
         if (!host && ((destination != "cuda:0" && destination != "cuda") ||
                       model.ShouldDelaySpecialWeightCudaMove(output))) continue;
         if (merge && (weights.count(output) || mapping.count(output))) continue;
