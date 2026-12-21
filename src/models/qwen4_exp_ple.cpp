@@ -113,15 +113,16 @@ namespace q4core {
             std::vector<int32_t> rows;
             rows.reserve(size_t(seq) * ngramHeads);
             for (int i = 0; i < seq; ++i) AppendPLEDiskRows((*tokens)[i], p1, p2, rows);
-            if (prefetched && prefetched->values.valid() && prefetched->rows == rows)
+            if (prefetched && CoversPleRows(*prefetched, rows))
                 lookup = *prefetched;
-            else if (state.pleHint.read.values.valid() && state.pleHint.read.rows == rows)
+            else if (CoversPleRows(state.pleHint.read, rows))
                 lookup = std::move(state.pleHint.read);
             else
                 lookup = pleDiskReader->ReadAsync(rows);
 
             const auto &data = lookup.values.get();
-            Q4Check(data.size() == bytes, "Qwen4 prefill FP8 PLE byte count mismatch.");
+            Q4Check(data.size() >= bytes && data.size() == lookup.rows.size() * size_t(ngramHeadDim),
+                            "Qwen4 prefill FP8 PLE byte count mismatch.");
             raw = data.data();
             if (!state.pleHint.tokens.empty()) {
                 const size_t end = state.pleHint.cursor + seq;
@@ -758,14 +759,14 @@ namespace q4core {
 
         if (diskEmbedding && pleDiskReader) {
             DiskEmbeddingRowReader::Ticket lookup;
-            if (prefetched && prefetched->values.valid() && prefetched->rows == diskRows) {
+            if (prefetched && CoversPleRows(*prefetched, diskRows)) {
                 lookup = *prefetched;
             } else {
                 lookup = pleDiskReader->ReadAsync(diskRows);
             }
             const auto &raw = lookup.values.get();
             const size_t rowBytes = pleDiskReader->RowBytes();
-            Q4Check(raw.size() == diskRows.size() * rowBytes,
+            Q4Check(raw.size() == lookup.rows.size() * rowBytes,
                             "Qwen4 PLE prefetched row size mismatch.\n");
             const auto toFloat = ggufEmbedding
                 ? ggml_type_to_float((ggml_type)firstShard.ggmlType) : nullptr;

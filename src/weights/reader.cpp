@@ -80,7 +80,10 @@ void read(std::vector<Slice> &parts, int workers, int device) {
         // Advise only fully contained, aligned regions, once per original
         // CPU table, before the first parallel read faults in the pages.
         constexpr uintptr_t page = 2u << 20;
-        if (i < original && !p.device && p.size >= 2 * page) {
+        // Keep the system THP policy for multi-GiB tables. Forcing huge
+        // pages on those can synchronously compact most of host RAM while
+        // other loader threads are reading weights.
+        if (i < original && !p.device && p.size >= 2 * page && p.size <= (size_t(1) << 30)) {
             auto base = reinterpret_cast<uintptr_t>(p.destination);
             auto start = (base + page - 1) & ~(page - 1);
             auto end = (base + p.size) & ~(page - 1);

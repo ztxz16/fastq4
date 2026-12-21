@@ -417,8 +417,7 @@ namespace q4core {
                         : half_to_float(reinterpret_cast<const uint16_t *>(inputIds.cpuData)[s])) + 0.01f);
                 AppendPLEDiskRows(tok, p1, p2, rows);
             }
-            if (requestState->pleHint.read.values.valid() &&
-                requestState->pleHint.read.rows == rows) {
+            if (CoversPleRows(requestState->pleHint.read, rows)) {
                 plePrefetch = std::move(requestState->pleHint.read);
             } else {
                 requestState->pleHint.read = DiskEmbeddingRowReader::Ticket{};

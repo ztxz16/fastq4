@@ -1,9 +1,19 @@
+// Only file offsets and immutable destination addresses cross the asynchronous
+// boundary. Metadata changes and model callbacks stay on the loader thread.
+struct TpReadGroup {
+    const std::set<std::string> &names;
+    std::future<void> ready;
+    std::vector<std::string> staged;
+};
+
 // Included beside the checkpoint metadata and placement policy in model.cpp.
 // Each source must be a unique writer, already in the requested on-device type.
-// Other formats and TP experts keep their original import path.
+// Streaming TP reads one group into its final merged host layout. The usual
+// group callback still owns splitting and publishing all rank-local shards.
 template<class Mapping>
 static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &files, const Mapping &mapping,
-                                std::vector<std::string> &names, int workers, fastq4::Placement *plan) {
+                                std::vector<std::string> &names, int workers, fastq4::Placement *plan,
+                                TpReadGroup *tpGroup = nullptr) {
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
     auto &weights = model.weight.weight;
@@ -35,32 +45,18 @@ static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &f
     };
     auto find = [&](const std::string &key) -> const SafeTensorItem * {
         auto it = files.items.find(key);
-        return it == files.items.end() ? nullptr : &it->second;
+        // The direct reader only understands physical file offsets, including for scales.
+        return it == files.items.end() || it->second.source ? nullptr : &it->second;
     };
     for (const auto &name : names) {
-        if (model.ngramDevice != "disk" && model.ngramWeights.count(name)) {
-            const auto *src = find(name);
-            const auto it = mapping.find(name);
-            if (!src || !weights.count(name) || it == mapping.end() ||
-                it->second.size() != 1 || it->second.front().first != name) continue;
-            auto &w = weights.at(name);
-            if (w.dataDevice != DataDevice::CPU || w.dims != src->intShape ||
-                w.GetBytes() != src->bytes ||
-                !((src->dtype == "F8_E4M3" && w.dataType == FP8_E4M3) ||
-                  (src->dtype == "BF16" && w.dataType == BFLOAT16))) continue;
-            w.Allocate(false);
-            push(*src, w.cpuData, false);
-            consumed.insert(name);
-            continue;
-        }
-        if (name.find(".mlp.experts.") == std::string::npos || name.rfind("mtp.", 0) == 0)
+        if (name.find(".mlp.experts.") == std::string::npos || (!tpGroup && name.rfind("mtp.", 0) == 0))
             continue;
         const bool merge = StringEndWith(name, ".gate_proj.weight");
         if (!merge && !StringEndWith(name, ".down_proj.weight")) continue;
         const std::string base = name.substr(0, name.size() - strlen("gate_proj.weight"));
         const std::string output = merge ? base + "gateup_proj.weight" : name;
-        auto destination = GetSpecialWeightSelectedDevice(&model, output);
-        const bool host = single && IsSharedHostMoeDevice(destination);
+        auto destination = tpGroup ? "cpu" : GetSpecialWeightSelectedDevice(&model, output);
+        const bool host = tpGroup || (single && IsSharedHostMoeDevice(destination));
         if (!host && ((destination != "cuda:0" && destination != "cuda") ||
                       model.ShouldDelaySpecialWeightCudaMove(output))) continue;
         if (merge && (weights.count(output) || mapping.count(output))) continue;
@@ -69,6 +65,8 @@ static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &f
         const auto type = w.dataType;
         const bool fp4 = type == NVFP4_BLOCK_16_E4M3 && (host || (compact && tiled));
         const bool fp8 = type == FP8_E4M3;
+        if (tpGroup && (!model.ShouldDelaySpecialWeightCudaMove(output) ||
+            (merge && !tpGroup->names.count(base + "up_proj.weight")))) continue;
         if (!fp4 && !fp8 && type != BFLOAT16 && type != FLOAT16) continue;
         if (w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] <= 0) continue;
         const int rows = w.dims[0], cols = w.dims[1], count = merge ? 2 : 1;
@@ -155,12 +153,19 @@ static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &f
         }
         // Bound temporary host residency when the exchange cache consumes
         // and retires matrices. Keep the single-GPU path in one sorted plan.
-        if (host && pendingBytes >= (size_t(4) << 30)) publish();
+        if (host && !tpGroup && pendingBytes >= (size_t(4) << 30)) publish();
     }
     if (!total) return {};
     names.erase(std::remove_if(names.begin(), names.end(), [&](const auto &n) {
         return consumed.count(n) || IsSafeTensorQuantAuxTensorName(files, n);
     }), names.end());
+
+    if (tpGroup) {
+        tpGroup->staged = std::move(staged);
+        return std::async(std::launch::async, [slices = std::move(slices), workers]() mutable {
+            fastq4::io::read(slices, workers, -1);
+        });
+    }
 
     // No other worker may consume or erase a destination while DMA is in
     // flight. Only overlap a fully resident, single-device import once all

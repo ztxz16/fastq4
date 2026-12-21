@@ -2886,6 +2886,38 @@ namespace q4core {
         model->weight.AddDict("dflash.model_path", path);
     }
 
+    // Keep PLE in ordinary, CUDA-registerable host memory. The lookup tables
+    // have no merge dependencies. Read disjoint windows straight into their
+    // final storage while the main loader converts and uploads the backbone.
+    template<class Describe>
+    static std::future<void> ReadHostTables(ModelRuntime &model, std::vector<std::string> &names,
+                                            const WeightMergeIndex &merges, int workers, Describe describe) {
+        if (model.ngramDevice != "cpu" || model.ngramWeights.empty()) return {};
+        std::vector<fastq4::io::Slice> tables;
+        std::unordered_set<std::string> direct;
+        for (const auto &name : model.ngramWeights) {
+            auto it = model.weight.weight.find(name);
+            if (it == model.weight.weight.end() || !merges.Find(name).empty()) continue;
+            Data &w = it->second;
+            if (w.dataDevice != CPU || w.cpuData || w.isFake || w.isDiskWeight) continue;
+            fastq4::io::Slice slice{};
+            if (!describe(name, w, slice)) continue;
+            if (!slice.size || w.GetBytes() != slice.size)
+                throw std::runtime_error("invalid lookup table size: " + name);
+            w.Allocate(false);
+            slice.destination = w.cpuData;
+            tables.push_back(std::move(slice));
+            direct.insert(name);
+        }
+        if (tables.empty()) return {};
+        names.erase(std::remove_if(names.begin(), names.end(),
+                    [&](const auto &name) { return direct.count(name); }), names.end());
+        // The future joins before model teardown, including on loader failure.
+        return std::async(std::launch::async, [tables = std::move(tables), workers]() mutable {
+            fastq4::io::read(tables, std::max(1, workers / 2), -1);
+        });
+    }
+
     std::unique_ptr<ModelRuntime> CreateLLMModelFromGGUFFile(
             const std::string &fileName, const std::string &originalPath,
             const std::string &externalMtpPath, const std::string &mmprojPath,
@@ -3148,6 +3180,22 @@ namespace q4core {
                          });
 
         int threadNum = std::min(16, std::max(4, (int)GetAlivePool()->threads.size()));
+        auto tables = ReadHostTables(*model, tensors, mergeIndex, threadNum,
+            [&](const std::string &name, Data &w, fastq4::io::Slice &slice) {
+                auto it = readGGUFTaskDict.find(name);
+                if (it == readGGUFTaskDict.end()) return false;
+                auto &task = *it->second;
+                if (task.replaceType != GGUFWeightReplaceRule::GGUFWeightReplaceDirect ||
+                    task.tensor.dims.size() != 2 || task.tensor.type == GGML_TYPE_MXFP4 ||
+                    task.tensor.type == GGML_TYPE_NVFP4 || task.tensor.type == GGML_TYPE_F16 ||
+                    task.tensor.type == GGML_TYPE_F32) return false;
+                w.isGGUFData = true;
+                w.dataType = DATA_GGUF_FORMAT;
+                w.ggmlType = task.tensor.type;
+                w.Resize(task.tensor.dims);
+                slice = {task.fileName, task.offset, ggml_nbytes(&task.tensor), nullptr, false};
+                return true;
+            });
         std::mutex locker;
         // A serial group is one model-defined unit (for example, a decoder
         // layer). Read its tensors in parallel, then let the model upload and
@@ -3529,6 +3577,7 @@ namespace q4core {
                 }
             }
         }
+        if (tables.valid()) tables.get();
         model->OnModelWeightsLoaded();
 
         printf("\n");
@@ -3755,6 +3804,19 @@ namespace q4core {
         model->OnWeightsCreated(allWeightNames);
         const WeightMergeIndex mergeIndex(model->weightMergeRules);
         int threadNum = std::min(16, std::max(4, (int)GetAlivePool()->threads.size()));
+        auto tables = ReadHostTables(*model, tensors, mergeIndex, threadNum,
+            [&](const std::string &name, Data &w, fastq4::io::Slice &slice) {
+                auto it = tensorMap.find(name);
+                auto src = safeTensors.items.find(name);
+                if (isAwqModel || src == safeTensors.items.end() || it == tensorMap.end() ||
+                    it->second.size() != 1 || it->second.front().first != name) return false;
+                const auto &t = src->second;
+                if (t.source || w.dims != t.intShape || t.data_offsets.empty() ||
+                    !((t.dtype == "F8_E4M3" && w.dataType == FP8_E4M3) ||
+                      (t.dtype == "BF16" && w.dataType == BFLOAT16))) return false;
+                slice = {t.fileName, t.data_offsets.front(), t.bytes, nullptr, false};
+                return true;
+            });
         std::mutex locker;
 
         std::vector <std::string> serialTensors, parallelTensors;
@@ -4243,6 +4305,8 @@ namespace q4core {
         };
         activeTensors = &serialTensors;
         int serialStart = 0;
+        const bool streamTp = !isAwqModel && placement && placement->options.tp > 1;
+        bool pendingUpload = false;
         while (serialStart < (int)serialTensors.size()) {
             int priority = model->GetWeightLoadPriority(serialTensors[serialStart],
                                                         tensorMap[serialTensors[serialStart]]);
@@ -4258,14 +4322,27 @@ namespace q4core {
                     groupWeightNames.insert(mapped.first);
                 }
             }
+            std::vector<std::string> group(serialTensors.begin() + serialStart, serialTensors.begin() + serialEnd);
+            TpReadGroup next{groupWeightNames};
+            if (streamTp)
+                next.ready = LoadResidentWeights(*model, safeTensors, tensorMap, group, threadNum, placement, &next);
+            // Overlap one read with the preceding upload. The worker cannot
+            // touch model state and joins on unwind before its tensors die.
+            if (pendingUpload) model->OnWeightLoadGroupFinished();
             model->OnWeightLoadGroupStarted(groupWeightNames);
-            int groupThreadNum = std::min(threadNum, std::max(1, serialEnd - serialStart));
-            if (groupThreadNum <= 1) {
-                loadSafeTensorRange(serialStart, serialEnd);
-            } else {
-                loadParts(buildSafeTensorParts(serialTensors, serialStart, serialEnd, groupThreadNum));
+            if (next.ready.valid()) {
+                next.ready.get();
+                for (const auto &name : next.staged) model->OnWeightLoaded(name, {});
             }
-            model->OnWeightLoadGroupFinished();
+            activeTensors = &group;
+            int groupThreadNum = std::min(threadNum, std::max(1, int(group.size())));
+            if (groupThreadNum <= 1) {
+                loadSafeTensorRange(0, group.size());
+            } else {
+                loadParts(buildSafeTensorParts(group, 0, group.size(), groupThreadNum));
+            }
+            pendingUpload = streamTp && !next.staged.empty() && serialEnd < int(serialTensors.size());
+            if (!pendingUpload) model->OnWeightLoadGroupFinished();
             serialStart = serialEnd;
         }
         activeTensors = &tensors;
@@ -4288,6 +4365,7 @@ namespace q4core {
         for (auto &reader : readers) reader.get();
         if (resident.valid()) resident.get();
         model->OnWeightLoadGroupFinished();
+        if (tables.valid()) tables.get();
         model->OnModelWeightsLoaded();
 
         printf("\n");

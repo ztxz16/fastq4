@@ -1030,9 +1030,91 @@ DivisionScheme BuildMultiCudaColumnSplitScheme(q4core::Data &weight, std::vector
     return divisionScheme;
 }
 
+namespace {
+// Split a layer's host weights into bounded ping-pong staging buffers.
+// A matrix can be released as soon as its rows have been copied here.
+// No destination is published until both streams on each rank have drained.
+struct UploadSlot {
+    static constexpr size_t bytes = 1u << 20;
+    cudaStream_t stream = nullptr;
+    char *buffer = nullptr;
+    bool pending = false;
+    ~UploadSlot() {
+        if (stream) {
+            if (pending) cudaStreamSynchronize(stream);
+            cudaStreamDestroy(stream);
+        }
+        if (buffer) cudaFreeHost(buffer);
+    }
+
+    void wait() {
+        if (pending) checkCudaErrors("TP expert upload failed", cudaStreamSynchronize(stream));
+        pending = false;
+    }
+
+    bool copy(void *dst, const void *src, size_t pitch, size_t width, size_t rows) {
+        if (!buffer) {
+            auto rc = cudaMallocHost(&buffer, bytes);
+            if (rc == cudaErrorMemoryAllocation) { cudaGetLastError(); return false; }
+            checkCudaErrors("TP weight staging failed", rc);
+            checkCudaErrors("TP upload stream creation failed", cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        }
+        wait();
+        if (width == pitch || rows == 1) {
+            std::memcpy(buffer, src, width * rows);
+        } else {
+            for (size_t i = 0; i < rows; ++i)
+                std::memcpy(buffer + width * i, static_cast<const char *>(src) + pitch * i, width);
+        }
+        checkCudaErrors("TP weight upload failed", cudaMemcpyAsync(
+            dst, buffer, width * rows, cudaMemcpyHostToDevice, stream));
+        pending = true;
+        return true;
+    }
+};
+}
+
+struct Q4WeightUpload {
+    struct Device {
+        unsigned next = 0;
+        bool disabled = false;
+        UploadSlot slots[2];
+    };
+    std::map<int, Device> ranks;
+
+    int previous = 0;
+    Q4WeightUpload() {
+        checkCudaErrors("TP upload device query failed", cudaGetDevice(&previous));
+    }
+    ~Q4WeightUpload() {
+        while (!ranks.empty()) {
+            cudaSetDevice(ranks.begin()->first);
+            ranks.erase(ranks.begin());
+        }
+        cudaSetDevice(previous);
+    }
+    bool copy(int device, void *dst, const void *source, size_t pitch, size_t width, size_t rows) {
+        if (!width || !rows || width > UploadSlot::bytes / rows) return false;
+        auto &r = ranks[device];
+        if (r.disabled) return false;
+        r.disabled = !r.slots[r.next++ & 1].copy(dst, source, pitch, width, rows);
+        return !r.disabled;
+    }
+};
+
+// No transfer or pinned allocation outlives the caller's group.
+void Q4BatchSplitWeights(const std::function<void(Q4WeightUpload &)> &split) {
+    Q4WeightUpload batch;
+    split(batch);
+    for (auto &[device, rank] : batch.ranks) {
+        checkCudaErrors("TP upload device selection failed", cudaSetDevice(device));
+        for (auto &slot : rank.slots) slot.wait();
+    }
+}
+
 bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
                     std::vector <int> &multiCudaCurrentDevices, DivisionScheme &divisionScheme, int splitAxis,
-                    bool explicitDeviceRatios, bool directLocalMemory) {
+                    bool explicitDeviceRatios, bool directLocalMemory, Q4WeightUpload *batch) {
     int deviceNum = multiCudaCurrentDevices.size();
     int rootDevice = deviceNum > 0 ? multiCudaCurrentDevices[0] : 0;
     BalanceDivisionSchemeByLayer(weight, multiCudaCurrentDevices, divisionScheme, explicitDeviceRatios);
@@ -1151,6 +1233,21 @@ bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
             len += it.second - it.first;
         }
 
+        // Only unconverted, fully overwritten host shards can use the
+        // upload streams. Repacked sources keep their original ordering.
+        const bool plain = weight.dataType == q4core::FP8_E4M3 || IsGGUFTensor(weight) ||
+                           weight.dataType == q4core::FLOAT16 || weight.dataType == q4core::BFLOAT16;
+        auto *upload = plain && useCpuWeightSource && !hasBias && mallocType != 0 ? batch : nullptr;
+        auto copyRows = [&](void *dst, const void *src, size_t len, cudaMemcpyKind kind) {
+            if (upload && upload->copy(deviceId, dst, src, len, len, 1)) return cudaSuccess;
+            return cudaMemcpy(dst, src, len, kind);
+        };
+        auto copyCols = [&](void *dst, size_t dstPitch, const void *src, size_t srcPitch,
+                            size_t width, size_t rows, cudaMemcpyKind kind, int dev, int root) {
+            if (upload && width == dstPitch && upload->copy(deviceId, dst, src, srcPitch, width, rows))
+                return cudaSuccess;
+            return Q4CudaMemcpy2D(dst, dstPitch, src, srcPitch, width, rows, kind, dev, root);
+        };
         void *deviceWeightData;
         float *deviceBiasData;
         cudaError_t state = cudaSuccess;
@@ -1165,7 +1262,7 @@ bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
             bias.multiDeviceDatas[deviceId]->dataDevice = dataDevice;
             bias.multiDeviceDatas[deviceId]->dataDeviceIds = {deviceId};
             SetLocalQKVPackMeta(weight.multiDeviceDatas[deviceId], weight, div);
-            weight.multiDeviceDatas[deviceId]->Allocate();
+            weight.multiDeviceDatas[deviceId]->Allocate(!upload);
             if (hasBias) {
                 bias.multiDeviceDatas[deviceId]->Allocate();
             }
@@ -1277,7 +1374,7 @@ bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
-                    state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
+                    state = copyRows((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
                                        (uint8_t*)sourceWeightData + (size_t)it.first * rowBytes,
                                        (size_t)copyLen * rowBytes,
                                        GetCudaMemcpyType(mallocType, sourceWeightType));
@@ -1409,7 +1506,7 @@ bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
                     size_t dstOffsetBytes = packedByteCount(static_cast<size_t>(curLen), mSize);
                     size_t srcOffsetBytes = packedByteCount(static_cast<size_t>(it.first), mSize);
                     size_t copyBytes = packedByteCount(static_cast<size_t>(it.second - it.first), mSize);
-                    state = cudaMemcpy((uint8_t*)deviceWeightData + dstOffsetBytes,
+                    state = copyRows((uint8_t*)deviceWeightData + dstOffsetBytes,
                                        (uint8_t*)sourceWeightData + srcOffsetBytes,
                                        copyBytes, GetCudaMemcpyType(mallocType, sourceWeightType));
                     if (state != cudaSuccess) {
@@ -1436,7 +1533,7 @@ bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
             bias.multiDeviceDatas[deviceId] = CreateMultiCudaLocalTensor(bias, hasBias ? std::vector<int>{k} : std::vector<int>{});
             bias.multiDeviceDatas[deviceId]->dataDevice = dataDevice;
             bias.multiDeviceDatas[deviceId]->dataDeviceIds = {deviceId};
-            weight.multiDeviceDatas[deviceId]->Allocate();
+            weight.multiDeviceDatas[deviceId]->Allocate(!upload);
             if (hasBias) {
                 bias.multiDeviceDatas[deviceId]->Allocate();
             }
@@ -1511,7 +1608,7 @@ bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
                     int copyLen = it.second - it.first;
                     size_t srcOffsetBytes = GetGGUFRowBytes(weight, it.first);
                     size_t copyBytes = GetGGUFRowBytes(weight, copyLen);
-                    state = Q4CudaMemcpy2D((uint8_t*)deviceWeightData + dstOffsetBytes,
+                    state = copyCols((uint8_t*)deviceWeightData + dstOffsetBytes,
                                                 dstRowBytes,
                                                 (uint8_t*)sourceWeightData + srcOffsetBytes,
                                                 srcRowBytes,
@@ -1674,7 +1771,7 @@ bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
                     size_t dstRowBytes = packedByteCount(1, copyLen);
                     size_t srcOffsetBytes = packedByteCount(1, static_cast<size_t>(it.first));
                     size_t srcRowBytes = packedByteCount(1, mSize);
-                    state = Q4CudaMemcpy2D((uint8_t*)deviceWeightData + dstOffsetBytes,
+                    state = copyCols((uint8_t*)deviceWeightData + dstOffsetBytes,
                                                 dstRowBytes,
                                                 (uint8_t*)sourceWeightData + srcOffsetBytes,
                                                 srcRowBytes,

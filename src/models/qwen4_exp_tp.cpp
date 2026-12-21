@@ -158,13 +158,13 @@ namespace q4core {
 
     static void Qwen4SplitTpExpert(const std::string &name, Data &source, const Data &down,
                                    std::vector<int> &devices, int axis, int layer, bool directMemory,
-                                   int expert, bool useEp2) {
+                                   int expert, bool useEp2, Q4WeightUpload *uploads = nullptr) {
         qwen4::PrepareTpExpert(source, name, devices, useEp2, directMemory);
         auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis, layer, expert, useEp2);
         Data bias;
         if (source.dims.size() != 2)
             source.Reshape({source.dims[0], (int)source.Count(1)});
-        Q4Check(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, directMemory),
+        Q4Check(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, directMemory, uploads),
                         "Qwen4 TP failed to split " + name);
     }
 
@@ -385,9 +385,9 @@ namespace q4core {
         auto &devices = threadTpState->devices;
         Qwen4CudaDeviceGuard deviceGuard;
         // The loader has joined all readers and finished gate/up merging.
-        // Upload one layer before reading the next; the parent owns the shards
-        // until PrepareThreadTp transfers them to rank models. Splitting again
-        // there reuses these shards without retaining or rereading CPU payloads.
+        // The parent owns the completed shards until PrepareThreadTp
+        // transfers them to rank models. The loader can already be reading
+        // the next, disjoint group into host buffers.
         bool handledPackedLayer = false;
         if (layer >= 0) {
             const std::string layerPrefix =
@@ -406,29 +406,33 @@ namespace q4core {
                 handledPackedLayer = true;
             }
         }
-        for (int expert = 0; layer >= 0 && !handledPackedLayer && expert < num_experts; ++expert) {
-            const std::string prefix =
-                (layer == block_cnt
-                     ? kQwen4MtpExpertPrefix
-                     : languagePrefix + "layers." + std::to_string(layer) + ".mlp.experts.") +
-                std::to_string(expert) + ".";
-            Data &gate = weight.weight.at(prefix + "gateup_proj.weight");
-            Data &down = weight.weight.at(prefix + "down_proj.weight");
-            Q4Check(gate.dims.size() == 2 && down.dims.size() == 2,
-                            "Qwen4 TP streaming expert has an invalid shape.");
-            for (int axis : {0, 1}) {
-                Data &source = axis == 0 ? gate : down;
-                Qwen4SplitTpExpert(prefix + (axis == 0 ? "gateup_proj.weight" : "down_proj.weight"),
-                                   source, down, devices, axis, std::min(layer, block_cnt - 1), false, expert,
-                                   layer < block_cnt && threadTpState->routedExpertEp2);
+        if (layer >= 0 && !handledPackedLayer) Q4BatchSplitWeights([&](Q4WeightUpload &uploads) {
+            for (int expert = 0; expert < num_experts; ++expert) {
+                const std::string prefix =
+                    (layer == block_cnt
+                         ? kQwen4MtpExpertPrefix
+                         : languagePrefix + "layers." + std::to_string(layer) + ".mlp.experts.") +
+                    std::to_string(expert) + ".";
+                Data &gate = weight.weight.at(prefix + "gateup_proj.weight");
+                Data &down = weight.weight.at(prefix + "down_proj.weight");
+                Q4Check(gate.dims.size() == 2 && down.dims.size() == 2,
+                                "Qwen4 TP streaming expert has an invalid shape.");
+                for (int axis : {0, 1}) {
+                    Data &source = axis == 0 ? gate : down;
+                    Qwen4SplitTpExpert(prefix + (axis == 0 ? "gateup_proj.weight" : "down_proj.weight"),
+                                       source, down, devices, axis, std::min(layer, block_cnt - 1), false, expert,
+                                       layer < block_cnt && threadTpState->routedExpertEp2, &uploads);
+                }
             }
-        }
+        });
         for (const std::string &name : replicas) {
             Data &source = weight.weight.at(name);
             Qwen4StreamTpReplica(source, devices);
         }
 #if defined(__GLIBC__)
-        malloc_trim(0);
+        // Reuse the freed host pages for the following layers. Return them
+        // before loading the remaining backbone and reserving pinned KV.
+        if (layer >= block_cnt - 1 || handledPackedLayer) malloc_trim(0);
 #endif
     }
 

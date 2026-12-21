@@ -177,9 +177,11 @@ void BalanceMultiCudaDivisionSchemeByLayer(const std::string &weightName,
 void BalanceMultiCudaPairedHalfDivisionSchemeSizesByLayer(const std::string &weightName,
     const std::vector <int> &multiCudaCurrentDevices, DivisionScheme &divisionScheme,
     int mid, bool explicitDeviceRatios = false);
+struct Q4WeightUpload;
+void Q4BatchSplitWeights(const std::function<void(Q4WeightUpload &)> &split);
 bool SplitMultiCudaWeight(q4core::Data &weight, q4core::Data &bias,
     std::vector <int> &multiCudaCurrentDevices, DivisionScheme &divisionScheme, int splitAxis,
-    bool explicitDeviceRatios = false, bool directLocalMemory = false);
+    bool explicitDeviceRatios = false, bool directLocalMemory = false, Q4WeightUpload *batch = nullptr);
 bool SplitMultiCudaWeight1D(q4core::Data &bias, std::vector <int> &multiCudaCurrentDevices, DivisionScheme divisionScheme); // 1维的多卡切分
 bool PlaceMultiCudaWeightOnDevice(q4core::Data &weight, std::vector <int> &multiCudaCurrentDevices, int targetDevice);
 void CopyToMultiDevices(q4core::Data &data, std::vector <int> devices, bool copyData);

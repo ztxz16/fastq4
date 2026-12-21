@@ -1706,11 +1706,19 @@ namespace q4core {
                 return ticket;
             }
         }
+        // Do not wake every I/O worker for a handful of n-gram misses.
+        // Workers claim further rows themselves. Large prefill jobs still
+        // use the entire pool. Decide before publishing the mutable batch.
+        const size_t misses = batch->prepared ? batch->missIndices.size() : rows.size();
         {
             std::lock_guard<std::mutex> lock(impl->mutex);
             impl->batchQueue.push_back(batch);
         }
-        impl->ready.notify_all();
+        if (misses <= 2 * impl->workers.size()) {
+            for (size_t i = 0; i < std::min(size_t(8), misses); ++i) impl->ready.notify_one();
+        } else {
+            impl->ready.notify_all();
+        }
         return ticket;
     }
 

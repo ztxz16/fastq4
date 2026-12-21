@@ -1,5 +1,7 @@
 #pragma once
 #include "qwen4_exp.h"
+#include "devices/disk/diskdevice.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "qwen4_exp_execution.h"
 #include "models/qwen4_paged_cache.h"
 #include "executor.h"
@@ -78,6 +80,14 @@ namespace q4core {
         cache.isKVCache = true;
         cache.isLinearAttention = linear;
     }
+    // The scheduler may prefetch a full chunk before the prefix cache
+    // splits off the final token. Consume the exact leading rows of the
+    // existing read instead of submitting a second (nearly identical) one.
+    inline bool CoversPleRows(const DiskEmbeddingRowReader::Ticket &ticket, const std::vector<int32_t> &rows) {
+        return ticket.values.valid() && ticket.rows.size() >= rows.size() &&
+               std::equal(rows.begin(), rows.end(), ticket.rows.begin());
+    }
+
     inline bool Qwen4PackedPromptRows(const Data &x) {
         return !x.multiDeviceData && x.dims.size() == 3 && x.dims[0] == 1 &&
                x.strides.size() == 3 && x.strides[1] == size_t(x.dims[2]) && x.strides[2] == 1;

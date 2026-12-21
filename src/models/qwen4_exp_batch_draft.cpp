@@ -703,17 +703,18 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     // PrepareForward consumes a per-request ticket before the verifier is
     // batched. Reuse that path so shortened proposals and reordered lanes
     // are checked against the actual hashed rows before use.
-    if (batchDraft && threadTpOwner && threadTpRank == 0 && kvMemConfig.enabled && pleDiskReader && pleLayer > 0) {
+    if (batchDraft && threadTpRank <= 0 && pleDiskReader && pleLayer > 0) {
         for (auto *r : drafts) {
             auto &state = *r->state;
             const auto &ids = state.mtpState->proposals;
-            if (r->outputEnd || r->output.empty() || ids.empty() || !state.pleHint.tokens.empty()) continue;
+            if (r->outputEnd || r->output.empty() || ids.empty()) continue;
             int p1 = state.previousToken1 < 0 ? eosToken : state.previousToken1;
             int p2 = state.previousToken2 < 0 ? eosToken : state.previousToken2;
             std::vector<int32_t> rows;
             rows.reserve((1 + ids.size()) * ngramHeads);
             AppendPLEDiskRows(r->output.back(), p1, p2, rows);
             for (int token : ids) AppendPLEDiskRows(token, p1, p2, rows);
+            state.pleHint = {};
             state.pleHint.read = pleDiskReader->ReadAsync(rows);
         }
     }
@@ -1313,6 +1314,11 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
     }
     if (window && threadTpRank <= 0) window->BeginSequence(int(active.size()), Qwen4DraftClock());
     BatchGraph *continuation = nullptr;
+    // Warm only the new n-gram rows for host-visible candidates, overlapping
+    // the next proposal. The verifier still validates the complete row list.
+    const bool warmRows = threadTpRank <= 0 && pleDiskReader && pleLayer > 0 &&
+        !deviceTokens && count > 1 && pleDiskReader->GetStats().cacheBytes;
+    std::vector<int32_t> newRows;
     for (int step = 0; step < count && !active.empty(); ++step) {
         std::vector<Data> next;
         std::vector<float> probabilities;
@@ -1378,9 +1384,27 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
                 if (step == 0) mtp.targetCheckpointPrepared = false;
                 continue;
             }
+            if (warmRows && !stop && step + 1 < count && !r->outputEnd &&
+                !r->output.empty() && tokens[i] >= 0) {
+                const auto &state = *r->state;
+                int p1 = state.previousToken1 < 0 ? eosToken : state.previousToken1;
+                int p2 = state.previousToken2 < 0 ? eosToken : state.previousToken2;
+                if (!step) AppendPLEDiskRows(r->output.back(), p1, p2, newRows);
+                else {
+                    AdvancePLEHistory(r->output.back(), eosToken, p1, p2);
+                    const size_t n = mtp.proposals.size();
+                    if (n > 1) AdvancePLEHistory(mtp.proposals[n - 2], eosToken, p1, p2);
+                    AdvancePLEHistory(mtp.proposals.back(), eosToken, p1, p2);
+                }
+                AppendPLEDiskRows(tokens[i], p1, p2, newRows);
+            }
             mtp.proposals.push_back(tokens[i]);
             r->tokens = {tokens[i]}; r->positions = {r->positions.back() + 1};
             remaining.push_back(r); hidden.push_back(&next[i]);
+        }
+        if (!newRows.empty()) {
+            pleDiskReader->ReadAsync(newRows);
+            newRows.clear();
         }
         // Moving the vector preserves each Data object's address; views in
         // hidden remain valid until the next complete draft call has consumed it.
