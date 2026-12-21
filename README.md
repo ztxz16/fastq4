@@ -8,7 +8,7 @@
 
 ## 快速开始
 
-目标环境为 Linux x86-64、glibc、GCC 和 GNU ld、CMake 3.24+、Ninja、CUDA Toolkit、cuBLAS / cuBLASLt、NCCL、libnuma、libpcre2-8、GNU libunistring。实测 CUDA 13.5。需要 NVIDIA 驱动以及对应的开发头文件和库。当前用 `-march=native`，在目标机上构建。
+目标环境为 Linux x86-64、glibc、GCC 和 GNU ld、CMake 3.24+、Ninja、CUDA Toolkit、cuBLAS / cuBLASLt、NCCL、libpcre2-8、GNU libunistring。实测 CUDA 13.5。需要 NVIDIA 驱动以及对应的开发头文件和库。当前用 `-march=native`，在目标机上构建。
 
 ```bash
 # 在本项目根目录
@@ -81,7 +81,7 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 | DFlash2 | `--dflash DIR --block 8 --draft-min-p auto`，与 MTP 二选一。显式块长至少为 2，不能超过检查点上限，严格模式最大为 8。接受率依赖输入。 |
 | 合批、前缀、长上下文 | `--batch 8 --prefix --context 65536 --chunk 4096`。`--parallel 8` 在基准测试中同时启动八个请求。`--context` 约束输入加输出。 |
 | KV | `--kv fp16`、`bf16` 或 `fp8`。兼容调度器的设备端共享 KV 池在预热时按可用显存、`--gpu-ratio` 和工作区需求定容，最多容纳 `--batch × --context` 个 token。`--kv-mib` 可进一步限制预算。`--resident 8192` 指定分层 KV 的常驻 token 数，与 `--kv-mib` 互斥。 |
-| CPU 混推 | `--moe cpu --layers 36 --expert-mib 2048` 将最后 36 层的专家放在主机，并给 GPU 专家缓存 2048 MiB。另有 `numa` 和 `disk` 后端。 |
+| CPU 混推 | `--moe cpu --layers 36 --expert-mib 2048` 将最后 36 层的专家放在主机，并给 GPU 专家缓存 2048 MiB。磁盘专家用 `--moe disk`。 |
 | PLE 大表 | `--ngram disk` 默认按需读，`cpu` 常驻内存，`cuda:0` 走 GPU 可访问的表路径。 |
 | 双卡 | 先设置 `CUDA_VISIBLE_DEVICES=0,1`。`--tp 2`、`--tp 2 --ep 2`、`--tp 2 --dp 2` 或 `--pp 2`。TP 与 PP 互斥。DP2 限文本、GPU 专家、本地 KV，支持普通或 DFlash 解码，禁用前缀。 |
 | 调试 | `--no-graph` 关闭 CUDA Graph，`--kernel-tune quick --kernel-profile profile.json` 测量并写出配置，`--kernel-tune cache --kernel-profile profile.json` 复用。 |
@@ -92,6 +92,16 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 
 - 启用动态专家缓存时，`--draft-min-p auto` 的拒绝采样路径根据每行条件分布估计多验一行的收益。草稿温度取用户温度的 0.8 倍，目标温度、top-k、top-p 和全词表验证保持不变。日志中的 `window=adaptive` 表示该策略生效。采样结果和消耗的随机数可能变化。
 - 其他严格 DFlash2 拒绝采样路径在 `auto` 下按近期接受量调节。运行至少 6 轮后，平均每轮接受不足 1.6 个草稿时，会把验证窗口暂时缩到最多 6 行。固定阈值使用用户指定的截断规则。
+
+### CPU 专家自动分配
+
+使用 `--pooled-memory --moe cpu`。单卡 `--pooled-memory --auto` 根据显存预算选用主机专家时也走同一条路径。`--layers`、TP 和 PP 的层分配规则保持不变。旧参数 `--moe numa` 和 `--moe numas` 等同于 `--moe cpu`。
+
+迁移旧启动脚本时，用 `--threads` 配置工作线程数。需要限制可用节点时，可在启动进程前用 `taskset` 限定 CPU，或用 `numactl --membind` 指定内存节点。后端不再读取 `FT_THREADS`、`FASTQ4_NUMA_THREADS`、`FT_NUMAS`、`FASTQ4_ACTIVATE_NUMA` 和 `FASTQ4_NUMAS_DISABLE_LLC_SPREAD`。
+
+Linux 在首次加载主机专家前检查 CPU 亲和性、允许使用的内存节点、当前内存绑定策略和实际绑页权限。推理核心不依赖 libnuma。至少有两个可用节点和两个工作线程时，按节点分片并绑定工作线程。为保证矩阵能等分，分片数为不超过可用节点数和线程数的最大 2 的幂。其余情况使用一片主存，沿用进程原有的亲和性与内存策略。启动日志中的 `fastq4 host experts placement=numa shards=2` 表示双节点，`placement=cpu shards=1` 表示单片。严格模式下的 GPU 主存映射路径独立于这项设置。
+
+可选的 FFmpeg 可能通过 x265 间接依赖 libnuma。系统未安装该库且不需要本地视频解码时，可在配置 CMake 时加 `-DFASTQ4_AV_INCLUDE:PATH=OFF`。
 
 ### 16 GiB 严格混推
 
@@ -108,7 +118,17 @@ fastq4 "$MODEL" --prompt "请说明归并排序的稳定性。" --context 9216 -
 
 混推把完整的紧凑专家副本存于映射的页锁定主存。长提示按层预取冷专家，路由结果决定哪些专家留下。解码共用预填充专用缓冲区，下一次预填充前撤销所有临时地址。预热日志 `fastq4 mapped expert cache` 中 `slots` 是常驻槽数，`borrowed` 是解码阶段额外可用的槽数。它们已在封存前分配，实际命中取决于路由。主存需容纳约 17 GiB 专家及 PLE、嵌入、草稿与加载缓冲区。PCIe 带宽、实际空闲显存、上下文、分块大小和前缀快照都会影响速度。
 
-兼容模式的自动 CPU 专家放置会使推测解码回退。若使用兼容调度器并需要 DFlash2，可用 `--pooled-memory --moe numa --expert-mib 7552 --ngram cpu --projection fp8 --dflash DIR --block 8 --draft-min-p auto`。具体缓存大小需要按显存预算设置。
+兼容模式的 CPU 专家可配合推测解码使用。DFlash2 示例为 `--pooled-memory --moe cpu --expert-mib 7552 --ngram cpu --projection fp8 --dflash DIR --block 8 --draft-min-p auto`。具体缓存大小需要按显存预算设置。
+
+### Windows 主机专家后端
+
+Windows x64 可用 MSVC、Ninja、CMake 和 CUDA Toolkit 构建 `fastq4_host` 静态库及其测试。这里使用单片主存和普通线程池。测试执行 NVFP4 专家预填充，有可用 GPU 时还会验证 CUDA 主存注册与双向传输，日志显示 `cuda=1`。完整模型推理、HTTP 服务和严格内存保护仍需 Linux。
+
+```powershell
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-host
+ctest --test-dir build-host -V
+```
 
 ## 迭代与测试
 
@@ -178,7 +198,7 @@ safetensors 的多个分片头最多用 8 个线程并行解析，按固定顺�
 
 封存对推理进程内全部线程生效。受保护的分配请求会立即打印 `fastq4 FATAL allocation after seal`、接口名和大小，再执行 `_exit(86)`。不重试、不借池、不运行清理回调。禁止第二次封存。封存前分配的内存仍可释放。
 
-- [memory.cpp](app/memory.cpp) 通过链接器保护直接调用的 C、NUMA 和 CUDA 接口，覆盖常规、数组、对齐及 nothrow 形式的 C++ new。页锁定临时区、后端 CUDA 分配器及工作区的借用入口也会拒绝请求。
+- [memory.cpp](app/memory.cpp) 通过链接器保护直接调用的 C、mmap 和 CUDA 接口，覆盖常规、数组、对齐及 nothrow 形式的 C++ new。页锁定临时区、后端 CUDA 分配器及工作区的借用入口也会拒绝请求。
 - [indirect.cpp](app/indirect.cpp) 拦截经 ELF 公开符号调用的 malloc 家族、mmap、mmap64、mremap，以及 [cuda_alloc.inc](app/cuda_alloc.inc) 中的 CUDA Runtime 和 Driver 分配接口。直接调用者落在加载的 CUDA 驱动可执行段时，允许驱动自身的内部分配，单独统计为 `driver`。应用调用 cuMemAlloc 等驱动接口仍会被拦截。没有整线程或整个 CUDA 调用期间的豁免。
 - 成功运行检查 `sealed=1 arena_peak=0 arena_cursor=0 pool_requests=0 external=0 denied=0 strict=1`。其中 `driver` 只记录可见且获准的驱动调用。保护依赖 Linux x86-64、glibc、GNU ld 与当前链接方式。不可用替代分配器或 LD_PRELOAD 替换这些符号。私有入口、原始系统调用、显式符号查找和闭源库内部行为不在可证范围，计数也不代表物理驻留量恒定。
 
