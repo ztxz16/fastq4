@@ -2687,7 +2687,7 @@ __global__ void Sm75Bf16Finish(const float *product, const int *redo, const half
 
 bool TrySm75Bf16Prefill(const half *input, const __nv_bfloat16 *weight, half *output,
                         int rows, int width, int cols) {
-    if (rows < 256 || rows > 8192 || width != 2048 || cols != 512 ||
+    if (rows < 256 || rows > 8192 || width != 2048 || (cols != 256 && cols != 512) ||
         Q4CudaRuntimeArch() != 75 || Q4CudaGraphIsCapturingFast()) return false;
     auto handle = getQ4CublasHandle();
     cudaStream_t stream;
@@ -2752,7 +2752,7 @@ bool Q4CudaHalfMatMulBFloat16(const q4core::Data &input, q4core::Data &weight, c
         // Tiny output projections otherwise select a severely underfilled
         // BF16 GEMM at verification widths. Retain the GEMM path's BF16
         // input/output rounding and post-conversion bias semantics.
-        if (k <= 1024 && (n == 8 || (n > 8 && n <= 16 && m == 2048 && Q4CudaRuntimeArch() == 75))) {
+        if (k <= 1024 && (n == 8 || (n > 8 && n <= 32 && m == 2048 && Q4CudaRuntimeArch() == 75))) {
             for (int row = 0; row < n; row += 8)
                 LaunchQ4GemmBf16Bf16(cudaBF16Input + row * m, weightPtr, cudaBF16Output + row * k,
                                          nullptr, std::min(8, n - row), m, k);

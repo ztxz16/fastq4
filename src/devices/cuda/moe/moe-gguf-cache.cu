@@ -423,6 +423,41 @@ __global__ void Q8Reduce(const float *partial, T *output, const float *scores,
     output[dst] = DequantizeCast<T>::cast(sum);
 }
 
+// Unpack two 128-column halves together. Each lane still accumulates exactly
+// the same eight elements in the same order as Q4GgufGemvBlock.
+template<ggml_type Type, class Block>
+__device__ __forceinline__ float SmallKDotBlock(const Block &b, int lane, const float *x, float sum) {
+    if constexpr (Type == GGML_TYPE_Q3_K) {
+        const int group = lane >> 2, j = group >> 1, off = (lane & 7) * 4;
+        const int low = b.scales[group], high = b.scales[8 + (group & 3)] >> (group & 4 ? 2 : 0);
+        const float d = __half2float(b.d);
+        const uint32_t mask = gguf_cache_q8::get_int_b2(b.hmask, off / 4) >> j;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const float scale = d * (((low >> (4 * n)) & 15) + ((high >> (4 * n)) & 3) * 16 - 32);
+            const uint32_t q = gguf_cache_q8::get_int_b2(b.qs + n * 32, off / 4) >> (2 * j);
+            const uint32_t v = (q & 0x03030303u) | (((mask >> (4 * n)) & 0x01010101u) << 2);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int code = int((v >> (i * 8)) & 7) - 4;
+                sum = fmaf(scale * code, x[n * 4+i], sum);
+            }
+        }
+    } else {
+        const float d = __low2float(b.dm), m = __high2float(b.dm);
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int q = b.qs[n * 32 + lane];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int sc = b.scales[n * 8 + 2 * j + lane / 16];
+                sum = fmaf((d * (sc & 15)) * ((q >> (2 * j)) & 3) - m * (sc >> 4), x[4 * n + j], sum);
+            }
+        }
+    }
+    return sum;
+}
+
 template<ggml_type type, typename T>
 __device__ __forceinline__ float Dot(const void *weight, const T *input,
                                       int columns, int warp, int warps) {
@@ -461,6 +496,29 @@ __device__ __forceinline__ float Dot(const void *weight, const T *input,
             const int b = (warp + (j / 8) * warps) * 8 + j % 8;
             const float w = __half2float(blocks[b].d) * blocks[b].qs[lane];
             sum = fmaf(float(DequantizeCast<T>::cast(w)), float(input[b * 32 + lane]), sum);
+        }
+    } else if constexpr (std::is_same_v<T, float> && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K)) {
+        if (columns % QK_K || reinterpret_cast<uintptr_t>(input) % alignof(float4)) {
+            Q4GgufGemvDotOutput<T> dot{input, &sum, 0};
+            for (int b = warp; b < (columns + 255) / 256; b += warps)
+                Q4GgufGemvBlock<type>(weight, dot, b, lane, columns);
+        } else {
+            using Block = std::conditional_t<type == GGML_TYPE_Q3_K, block_q3_K, block_q2_K>;
+#pragma unroll 2
+            for (int k = warp; k < columns / QK_K; k += warps) {
+                const float *base = input + k * QK_K;
+                float x[8];
+                if constexpr (type == GGML_TYPE_Q3_K) {
+                    const float4 *a = reinterpret_cast<const float4 *>(base) + lane;
+                    const float4 lo = a[0], hi = a[32];
+                    x[0] = lo.x; x[1] = lo.y; x[2] = lo.z; x[3] = lo.w;
+                    x[4] = hi.x; x[5] = hi.y; x[6] = hi.z; x[7] = hi.w;
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) x[i] = base[lane + 32 * i];
+                }
+                sum = SmallKDotBlock<type>(static_cast<const Block *>(weight)[k], lane, x, sum);
+            }
         }
     } else {
         Q4GgufGemvDotOutput<T> dot{input, &sum, 0};
@@ -1756,13 +1814,15 @@ static bool RunSoaResidentChunks(const q4core::Data &input, q4core::Data &output
     if (topk != 8 || layer.hidden != 2048 || layer.inter != 512 ||
         layer.hostPointers.size() != 2 * q4_moe_soa_sm75::kMaxExperts) return false;
     const int rows = input.dims[0];
-    const int maxChunk = std::min(rows, 8);
+    // Single- and multi-token expert tiles apply their scales in a different
+    // order. Keep the original grouping for deterministic sampling.
+    const bool ordered = q4core::qwen4::Sm75ReductionScope::Ordered();
+    const int maxChunk = std::min(rows, ordered ? 8 : q4_moe_soa_sm75::kGroupRows);
     const size_t qBytes = Align16(Q8Bytes(maxChunk, 2048));
     const size_t grpBytes = Align16(sizeof(q4_moe_soa_sm75::MoeSoaLptGroups));
     const bool needTmpOut = (input.dataType != q4core::FLOAT32);
     const size_t outTmpBytes = needTmpOut ? Align16(size_t(maxChunk) * 2048u * sizeof(float)) : 0u;
     const size_t partialOffset = qBytes + grpBytes + outTmpBytes;
-    const bool ordered = q4core::qwen4::Sm75ReductionScope::Ordered();
     const size_t totalBytes = partialOffset + (ordered ? q4_moe_soa_sm75::SlicePartialBytes(maxChunk) : 0);
     if (totalBytes > size_t(INT32_MAX)) return false;
 
@@ -1783,8 +1843,8 @@ static bool RunSoaResidentChunks(const q4core::Data &input, q4core::Data &output
     if (shared && region >= 0 && !deferJoin) Q4CudaGraphMarkParallelJoin(region);
 
     const size_t elemBytes = input.dataType == q4core::FLOAT32 ? sizeof(float) : sizeof(half);
-    for (int first = 0; first < rows; first += 8) {
-        const int count = std::min(8, rows - first);
+    for (int first = 0; first < rows; first += maxChunk) {
+        const int count = std::min(maxChunk, rows - first);
         const int qBase = (count > 1) ? 1 : 0;
         const int prepGrid = qBase + count * 16;
         const int32_t *idxChunk = indices + size_t(first) * 8;
@@ -2004,7 +2064,7 @@ static bool TryResidentBatch(const q4core::Data &input, q4core::Data &output, q4
 
 bool q4core::TryGgufRoutedMoe(const Data &input, const Data &router, const Data &up, const Data &down,
                       const Data &gate, Data **weights, int count, float scale,
-                      Data &ids, Data &scores, Data &output, Data &workspace, Data &shared) {
+                      Data &ids, Data &scores, Data &output, Data &workspace, Data &shared, bool halfShard) {
     using q4_gguf_moe::AllocateTensor;
     const int rows = input.dims.size() == 2 ? input.dims[0] : 0;
     if (rows != 8 && (rows < 1 || rows > 8 || Q4CudaRuntimeArch() != 75)) return false;
@@ -2022,8 +2082,8 @@ bool q4core::TryGgufRoutedMoe(const Data &input, const Data &router, const Data 
             d->dataDeviceIds.front() != device || (uintptr_t(d->cudaData) & 15)) return false;
     }
     auto layer = GetResidentLayer(weights, count, device);
-    if (!layer || layer->hidden != 2048 || layer->inter != 512 || layer->experts != 256) return false;
-    if (TryEnsureResidentSoa(*layer, 8, cudaStreamPerThread)) {
+    if (!layer || layer->hidden != 2048 || layer->inter != (halfShard ? 256 : 512) || layer->experts != 256) return false;
+    if (!halfShard && TryEnsureResidentSoa(*layer, 8, cudaStreamPerThread)) {
         const size_t qBytes = Align16(Q8Bytes(rows, 2048));
         const size_t partialOffset = qBytes + Align16(sizeof(q4_moe_soa_sm75::MoeSoaLptGroups));
         const bool ordered = q4core::qwen4::Sm75ReductionScope::Ordered();
@@ -2081,11 +2141,11 @@ bool q4core::TryGgufRoutedMoe(const Data &input, const Data &router, const Data 
             outF32, rows, stream) &&
             cudaGetLastError() == cudaSuccess;
     }
-    if (rows == 1) return false;
+    if (rows == 1 && !halfShard) return false;
     const bool paired = gguf_cache_q8::IsIQ2(layer->gateType) && Q4CudaRuntimeArch() == 120 &&
                         IsResidentIQ(layer->downType);
     if (!paired && !kbatch_moe::IsKBatchSupported(layer->gateType, layer->downType, 2048, layer->inter,
-                                                  Q4CudaRuntimeArch() == 75)) return false;
+                                                  rows > 1 && Q4CudaRuntimeArch() == 75)) return false;
     if (Q4CudaRuntimeArch() == 75 &&
         !Qwen4HasKernelImage<kbatch_moe::KBatchPrepare<float, true>, 75>()) return false;
     const size_t bytes = kbatch_moe::KBatchWorkspaceBytes(rows, 2048, layer->inter, 8, true);
@@ -2095,7 +2155,7 @@ bool q4core::TryGgufRoutedMoe(const Data &input, const Data &router, const Data 
     AllocateTensor(gates, FLOAT32, {rows}, device);
     AllocateTensor(ids, INT32, {rows, 8}, device);
     AllocateTensor(scores, FLOAT32, {rows, 8}, device);
-    AllocateTensor(output, FLOAT32, input.dims, device);
+    AllocateTensor(output, halfShard ? FLOAT16 : FLOAT32, input.dims, device);
     AllocateTensor(shared, FLOAT32, input.dims, device);
     AllocateTensor(workspace, INT8, {int(bytes)}, device);
     const void *w2 = nullptr;
@@ -2108,6 +2168,58 @@ bool q4core::TryGgufRoutedMoe(const Data &input, const Data &router, const Data 
         return RunResidentIQ(input, output, view, static_cast<const float *>(scores.cudaData), paired, branch.output, -1, branch);
     return kbatch_moe::TryRunKBatch<float>(input, output, view, static_cast<const float *>(scores.cudaData),
                                             rows, 8, true, nullptr, -1, branch);
+}
+
+// The attention scratch is idle on this stream. Borrow it only outside
+// capture and only if the entire grouped projection fits.
+static void *GroupedScratch(q4core::Data &workspace, size_t bytes, int device) {
+    size_t available = 0;
+    void *scratch = Q4CudaGraphIsCapturingFast() ? nullptr :
+                    Q4CudaTryGetFlashInferFloatWorkspace(&available);
+    if (scratch && available >= bytes) return scratch;
+    q4_gguf_moe::AllocateTensor(workspace, q4core::INT8, {int(bytes)}, device);
+    return workspace.cudaData;
+}
+
+bool q4core::TryGgufPrefillWithShared(const Data &input, const Data &index, const Data &score,
+                                      const Data &down, const Data &gate, Data &output,
+                                      Data &workspace, Data **weights, int count) {
+    using namespace q4_moe_soa_sm75;
+    if (input.dims.size() != 2 || input.dims[0] < 256 || input.dims[1] != kDModel ||
+        down.dims != input.dims || gate.dims.empty() ||
+        index.dims.size() != 2 || index.dims[0] != input.dims[0] ||
+        index.dims[1] != 8 || score.dims != index.dims ||
+        count < 4 || count % 2 || !weights || weights[0] || weights[1] || !weights[2] ||
+        Q4CudaRuntimeArch() != 75) return false;
+    const int device = Q4CudaGetDevice();
+    // The fused kernel walks flat arrays, so views with padded rows must fall back.
+    auto local = [&](const Data &d, DataType type) {
+        if (d.dataType != type || d.dataDevice != CUDA || !d.cudaData || d.multiDeviceData ||
+            d.dataDeviceIds.size() != 1 || d.dataDeviceIds.front() != device ||
+            d.strides.size() != d.dims.size()) return false;
+        uint64_t stride = 1;
+        for (size_t i = d.dims.size(); i-- > 0;) {
+            if (d.strides[i] != stride) return false;
+            stride *= d.dims[i];
+        }
+        return true;
+    };
+    if (!local(input, FLOAT16) || !local(down, FLOAT16) || !local(gate, FLOAT16) ||
+        !local(index, INT32) || !local(score, FLOAT32) || gate.Count(0) != input.dims[0] ||
+        ((uintptr_t(input.cudaData) | uintptr_t(down.cudaData)) & 15)) return false;
+    auto layer = GetResidentLayer(weights, count, device);
+    if (!layer || layer->hidden != kDModel ||
+        (layer->inter != 256 && layer->inter != kDFf)) return false;
+    const bool packed = layer->soaRepacked.load(std::memory_order_acquire);
+    if (!SupportsGated(layer->gateType, layer->downType, packed)) return false;
+    const size_t bytes = Q4CudaMoeGGUFGroupedWorkspaceBytes(layer->gateType, layer->downType,
+        input.dims[0], kDModel, layer->inter, layer->experts, 8);
+    if (!bytes || bytes > size_t(INT32_MAX)) return false;
+    q4_gguf_moe::AllocateTensor(output, FLOAT16, input.dims, device);
+    if (uintptr_t(output.cudaData) & 15) return false;
+    return RunGated(input, output, layer->table, static_cast<const int *>(index.cudaData),
+        static_cast<const float *>(score.cudaData), GroupedScratch(workspace, bytes, device),
+        layer->gateType, layer->downType, layer->inter, layer->experts, down, gate);
 }
 
 bool q4core::TryGgufExpertsWithShared(const Data &input, const Data &index, const Data &score,
@@ -2166,15 +2278,7 @@ bool Q4CudaMergeMOEGGUFResidentIndexed(
                 layer->gateType, layer->downType, rows, layer->hidden, layer->inter, kMaxExperts, topk);
             if (bytes && bytes <= size_t(INT32_MAX)) {
                 AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);
-                // Attention has finished on this stream. Reuse its idle arena instead of
-                // growing the CUDA pool by another full set of grouped products.
-                size_t available = 0;
-                void *scratch = Q4CudaGraphIsCapturingFast() ? nullptr :
-                                Q4CudaTryGetFlashInferFloatWorkspace(&available);
-                if (!scratch || available < bytes) {
-                    AllocateTensor(workspace, q4core::INT8, {int(bytes)}, device);
-                    scratch = workspace.cudaData;
-                }
+                void *scratch = GroupedScratch(workspace, bytes, device);
                 return RunGrouped(input, gate, output, layer->table, indices, scores, scratch,
                                   bytes, layer->gateType, layer->downType);
             }

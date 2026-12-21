@@ -196,6 +196,7 @@ bool Q4CudaUnpackWeight(const q4core::Data &weight, void *destination) {
         if (layout == Layout::Dense) {
             const dim3 grid(len / tileBytes, blocks);
             switch (type) {
+                case dense::kTypeQ8: dense::TransposeQ8<true><<<grid, 256, 0, stream>>>(src, dst, blocks); break;
                 case dense::kTypeQ4K: dense::RestoreDense<dense::kTypeQ4K><<<grid, 32, 0, stream>>>(src, dst, blocks); break;
                 case dense::kTypeQ5K: dense::RestoreDense<dense::kTypeQ5K><<<grid, 32, 0, stream>>>(src, dst, blocks); break;
                 case dense::kTypeQ6K: dense::RestoreDense<dense::kTypeQ6K><<<grid, 32, 0, stream>>>(src, dst, blocks); break;

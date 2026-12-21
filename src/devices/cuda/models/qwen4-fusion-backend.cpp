@@ -245,7 +245,10 @@ bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &rout
     const bool blockFp8 = prefill && input.dataType == FLOAT16 && input.dims.front() >= 128 &&
                           topK == 8 && experts.size() >= 4 && experts[2] &&
                           experts[2]->dataType == FP8_E4M3_MARLIN;
-    const bool deferGate = (reuse || sm70 || blockFp8) &&
+    const bool gguf = prefill && input.dataType == FLOAT16 && input.dims.front() >= 256 &&
+                      topK == 8 && experts.size() >= 4 && experts[2] &&
+                      experts[2]->dataType == DATA_GGUF_FORMAT && Q4CudaRuntimeArch() == 75;
+    const bool deferGate = (reuse || sm70 || blockFp8 || gguf) &&
         ((experts.size() > 2 && experts[2] && experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0) ||
          (experts.size() >= 6 && experts[4] && experts[4]->dims.size() == 2 && experts[4]->dims[0] > 0));
     // The FP8 shared branch has a local W8A16 input. Routed A4 quantization still uses the FP32 residual.
@@ -275,6 +278,10 @@ bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const
     }
     const Data &sh = terms.gate.cudaData ? terms.down : shared;
     const Data *sg = terms.gate.cudaData ? &terms.gate : nullptr;
+    if (sg && outputType != BFLOAT16 && experts.size() >= 4 && experts[2] &&
+        experts[2]->dataType == DATA_GGUF_FORMAT &&
+        TryGgufPrefillWithShared(input, index, score, sh, *sg, output, middle,
+                                 experts.data(), int(experts.size()))) return true;
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (sg && outputType != BFLOAT16 && experts.size() >= 4 && experts[2] &&
         experts[2]->dataType == FP8_E4M3_MARLIN) {
@@ -704,7 +711,7 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
          (down.isGGUFData && (down.dataType == FLOAT16 ||
           (down.dataType == DATA_GGUF_FORMAT && down.ggmlType == GGML_TYPE_Q8_0)) && Q4CudaRuntimeArch() == 75 &&
           input.Count(0) >= 8192 && (input.Count(0) <= 8 * 8192 ||
-          (down.dataType == DATA_GGUF_FORMAT && input.Count(0) <= 16 * 8192 && GgufVerifyScope::Active()))))) {
+          (down.dataType == DATA_GGUF_FORMAT && input.Count(0) <= 32 * 8192 && GgufVerifyScope::Active()))))) {
         CudaDeviceScope guard(input.dataDeviceIds);
         DirectVerifyWeights direct(true);
         if (TryFusedDecodeHyperMix(input, block, nullptr, previousInjection, norm, down, up, inject,

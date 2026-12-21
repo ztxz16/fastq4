@@ -1,3 +1,4 @@
+#include "devices/cuda/linear_policy.cuh"
 #include "core/environment.h"
 #include "utils/qwen4_forward_scope.h"
 #include "cuda-gguf-projections.h"
@@ -34,6 +35,7 @@
 #include "gguf-dequant.cuh"
 #include "gguf-iq3-gemv.cuh"
 #include "gguf-soa-sm75.cuh"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "sm75-weight-layout.cuh"
 #include "sm75-weight-transfer.cuh"
 #include "models/qwen4-kernel-image.cuh"
@@ -431,6 +433,12 @@ static bool TryEnsureDenseSoa32Weight(q4core::Data &weight, int n, int m, int k,
         return false;
     }
     if (weight.name.find("embed_tokens") != std::string::npos) return false;
+    // Keep HC, embeddings and other specialized readers in their native layout.
+    // Only ordinary dense layers use the reversible Q8 projection tiles.
+    if (weight.ggmlType == GGML_TYPE_Q8_0 &&
+        (m < 1024 || m > 4096 || k < 1024 || k > 16384 ||
+         weight.forceGGUFFp32Dequant || q4core::Q4CudaGetLinearExactBatchThreshold() != 0))
+        return false;
     // Single-row target warmup precedes the MTP vocabulary gather. Let the
     // first verification batch repack this head, independently for each model.
     if (n == 1 && weight.name == "lm_head.weight") {
@@ -464,6 +472,34 @@ static void DenseSoa32DequantGemm(
     int n, int m, int k, cudaStream_t stream, bool prefillFp32Accum = false) {
     const ggml_type type = static_cast<ggml_type>(weight.ggmlType);
     const size_t srcRowBytes = ggml_row_size(type, m);
+    if constexpr (std::is_same_v<T, float>) {
+        if (type == GGML_TYPE_Q6_K && n > 16 && n <= 32 && k >= 4096 && k % 128 == 0 &&
+            q4core::GgufVerifyScope::Active() && !q4core::qwen4::Sm75ReductionScope::Ordered()) {
+            using namespace q4_gguf_soa_sm75;
+            const auto *tiles = static_cast<const Q6KSoATile32 *>(weight.cudaData);
+            if (n <= 24) FloatQ6Projection<24, 4><<<k / 128, 128, 0, stream>>>(tiles, input, output, k, m / 32, n);
+            else FloatQ6Projection<32, 4><<<k / 128, 128, 0, stream>>>(tiles, input, output, k, m / 32, n);
+            return;
+        }
+    }
+    if constexpr (std::is_same_v<T, half>) {
+        if (n > 16 && n <= 32 && q4core::GgufVerifyScope::Active() && !q4core::qwen4::Sm75ReductionScope::Ordered()) {
+            using namespace q4_gguf_soa_sm75;
+            auto run = [&](auto kind) {
+                HalfKProject<decltype(kind)::value><<<k / 16, 128, 0, stream>>>(
+                    weight.cudaData, input, output, k, m / 32, n);
+            };
+            switch (type) {
+                case GGML_TYPE_Q4_K: return run(std::integral_constant<int, kTypeQ4K>{});
+                case GGML_TYPE_Q5_K: return run(std::integral_constant<int, kTypeQ5K>{});
+                case GGML_TYPE_Q6_K: return run(std::integral_constant<int, kTypeQ6K>{});
+                case GGML_TYPE_IQ4_XS: return run(std::integral_constant<int, kTypeIQ4XS>{});
+                case GGML_TYPE_Q8_0: return run(std::integral_constant<int, kTypeQ8>{});
+                default: break;
+            }
+        }
+    }
+    if (type == GGML_TYPE_Q8_0) prefillFp32Accum = true;
     auto dequant = q4_gguf_soa_sm75::GetDequantFn<T>(weight.ggmlType);
     const size_t limitBytes = (std::is_same<T, half>::value && prefillFp32Accum) ? kGgufPrefillArenaBytes : 0;
     const char *ctx = std::is_same<T, float>::value ? "SoA32 FP32 SGEMM" :
@@ -504,6 +540,17 @@ static void DenseSoa32DequantGemm(
     }
 }
 
+// Use the fixed DP4A reduction tree for deterministic decoding. The IMMA
+// path consumes the same Q8 activation bytes, with a different split-K order.
+static bool UseKPanels(int rows, int type, int columns, int width) {
+    // Small grids need additional parallelism even with two verification
+    // rows. Long reductions retain the DP4A path until more rows are live.
+    const int minimum = columns <= 1024 || (columns <= 2048 && width <= 1024) ? 2 :
+                        columns <= 2048 ? 4 : 6;
+    return type != GGML_TYPE_Q8_0 && rows >= minimum && rows <= 16 &&
+           !q4core::qwen4::Sm75ReductionScope::Ordered();
+}
+
 static bool SoaDecodeRows(int rows) {
     return rows > 0 && (rows <= MMVQ_MAX_BATCH_SIZE ||
            (rows <= 2 * MMVQ_MAX_BATCH_SIZE && q4core::GgufVerifyScope::Active()));
@@ -516,13 +563,18 @@ static bool TryDenseSoa32Project(
     int keyHeads = 0, int groups = 0, int headDim = 0) {
     if (!SoaDecodeRows(n)) return false;
     if (!TryEnsureDenseSoa32Weight(weight, n, m, k, stream)) return false;
+    const bool panels = UseKPanels(n, weight.ggmlType, m, k);
     void *qBuf = nullptr;
-    if (Q4CudaTryMalloc(&qBuf, q4_gguf_soa_sm75::SoaQ8Bytes(n, m)) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS) {
+    if (Q4CudaTryMalloc(&qBuf, q4_gguf_soa_sm75::ProjectionBytes(n, m, weight.ggmlType, panels)) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS) {
         return false;
     }
     auto *soaQ8 = static_cast<q4_gguf_soa_sm75::SoaQ8Block *>(qBuf);
-    q4_gguf_soa_sm75::QuantizeToSoaQ8<InT, Permuted>(input, soaQ8, m, n, stream, keyHeads, groups, headDim);
-    const bool ok = q4_gguf_soa_sm75::LaunchSingleQ8<OutT, StoreMode>(
+    q4_gguf_soa_sm75::QuantizeToSoaQ8<InT, Permuted>(input, soaQ8, m, n, stream, keyHeads, groups, headDim,
+        weight.ggmlType == GGML_TYPE_Q8_0, panels);
+    bool ok = true;
+    if (panels) q4_gguf_soa_sm75::LaunchKProject<OutT, StoreMode>(
+        weight.ggmlType, weight.cudaData, soaQ8, output, m, k, n, stream);
+    else ok = q4_gguf_soa_sm75::LaunchSingleQ8<OutT, StoreMode>(
         weight.ggmlType, weight.cudaData, soaQ8, output, m, k, n, stream);
     Q4CudaFree(qBuf);
     return ok;
@@ -1408,14 +1460,15 @@ static bool GgufTryProjectionPair(const q4core::Data &input,
 template<typename T>
 static void ProjectDenseSoaGroup(const q4core::Data &input,
         q4core::Data *const *weights, q4core::Data *const *outputs, int count,
-        int rows, int columns, q4_gguf_soa_sm75::SoaQ8Block *q8,
+        int rows, int columns, q4_gguf_soa_sm75::SoaQ8Block *q8, bool panels,
         const Q4CudaGGUFProjectionHooks &hooks) {
     using namespace q4_gguf_soa_sm75;
     const auto stream = cudaStreamPerThread;
     if (hooks.preparing) hooks.preparing();
-    QuantizeToSoaQ8<T, false>(static_cast<const T *>(input.cudaData), q8, columns, rows, stream);
+    QuantizeToSoaQ8<T, false>(static_cast<const T *>(input.cudaData), q8, columns, rows, stream,
+        0, 0, 0, weights[0]->ggmlType == GGML_TYPE_Q8_0, panels);
     if (hooks.prepared) hooks.prepared();
-    if (count == 2 && weights[0]->ggmlType == weights[1]->ggmlType &&
+    if (!panels && count == 2 && weights[0]->ggmlType == weights[1]->ggmlType &&
         LaunchPairQ8<T>(weights[0]->ggmlType, weights[0]->cudaData, weights[1]->cudaData, q8,
                         static_cast<T *>(outputs[0]->cudaData), static_cast<T *>(outputs[1]->cudaData),
                         columns, weights[0]->dims[0], weights[1]->dims[0], rows, stream)) {
@@ -1423,7 +1476,9 @@ static void ProjectDenseSoaGroup(const q4core::Data &input,
         return;
     }
     for (int i = 0; i < count; ++i) {
-        if (!LaunchSingleQ8<T>(weights[i]->ggmlType, weights[i]->cudaData, q8,
+        if (panels) LaunchKProject<T, 0>(weights[i]->ggmlType, weights[i]->cudaData, q8,
+            static_cast<T *>(outputs[i]->cudaData), columns, weights[i]->dims[0], rows, stream);
+        else if (!LaunchSingleQ8<T>(weights[i]->ggmlType, weights[i]->cudaData, q8,
                                static_cast<T *>(outputs[i]->cudaData), columns, weights[i]->dims[0], rows, stream))
             throw std::runtime_error("Unsupported packed GGUF projection shape");
         if (hooks.projected) hooks.projected(i);
@@ -1441,19 +1496,21 @@ static bool TryDenseSoaGroup(const q4core::Data &input, q4core::Data *const *wei
         const bool packed = decode ? TryEnsureDenseSoa32Weight(w, rows, columns, w.dims[0], cudaStreamPerThread)
                                    : IsDenseSoa32Weight(w, columns, w.dims[0]);
         anyPacked |= packed;
-        allPacked &= packed;
+        // Q8 retains MMVQ rounding. Mixed quantizers cannot share an activation buffer.
+        allPacked &= packed && ((w.ggmlType == GGML_TYPE_Q8_0) == (weights[0]->ggmlType == GGML_TYPE_Q8_0));
     }
     if (!anyPacked) return false;
     if (decode && allPacked) {
         void *buffer = nullptr;
-        if (Q4CudaTryMalloc(&buffer, q4_gguf_soa_sm75::SoaQ8Bytes(rows, columns)) ==
-                FASTQ4_CUDA_TRY_MALLOC_SUCCESS) {
+        const bool panels = UseKPanels(rows, weights[0]->ggmlType, columns, weights[0]->dims[0]);
+        const auto bytes = q4_gguf_soa_sm75::ProjectionBytes(rows, columns, weights[0]->ggmlType, panels);
+        if (Q4CudaTryMalloc(&buffer, bytes) == FASTQ4_CUDA_TRY_MALLOC_SUCCESS) {
             std::unique_ptr<void, decltype(&Q4CudaFree)> scratch(buffer, &Q4CudaFree);
             auto *q8 = static_cast<q4_gguf_soa_sm75::SoaQ8Block *>(buffer);
             if (input.dataType == q4core::BFLOAT16)
-                ProjectDenseSoaGroup<__nv_bfloat16>(input, weights, outputs, count, rows, columns, q8, hooks);
+                ProjectDenseSoaGroup<__nv_bfloat16>(input, weights, outputs, count, rows, columns, q8, panels, hooks);
             else
-                ProjectDenseSoaGroup<half>(input, weights, outputs, count, rows, columns, q8, hooks);
+                ProjectDenseSoaGroup<half>(input, weights, outputs, count, rows, columns, q8, panels, hooks);
             return true;
         }
     }

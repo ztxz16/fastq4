@@ -3624,11 +3624,12 @@ bool TryFusedDecodeMoe(
     gSm70W2PrepushedRows = 0;
     const int arch = Q4CudaRuntimeArch();
     if (!DecodeFusion::Current().hasLocalKernels()) return false;
-    if ((arch == 120 || arch == 75) && !wantDirectPush && normalize && topK == 8 && expertWeightCount == 514 &&
+    if ((arch == 120 || arch == 75) && (!wantDirectPush || (arch == 75 && fp16Output)) &&
+        normalize && topK == 8 && expertWeightCount == 514 &&
         expertWeights && expertWeights[2] && expertWeights[2]->dataType == DATA_GGUF_FORMAT) {
         return TryGgufRoutedMoe(input, routerWeight, sharedGateUpWeight, sharedDownWeight, sharedGateWeight,
                                 expertWeights, expertWeightCount, routeScale, indexOut, scoreOut,
-                                output, activationWorkspace, metaWorkspace);
+                                output, activationWorkspace, metaWorkspace, wantDirectPush && fp16Output);
     }
     if (!normalize || topK != 8 || !expertWeights || expertWeightCount < 4 ||
         expertWeights[0] != nullptr || !expertWeights[2] || !expertWeights[3] ||
@@ -7412,7 +7413,8 @@ bool TryFusedDecodeHyperMix(
     const uint64_t rows64 = hyperInput.Count(0) / 8192;
     const bool q8Mix = downWeight.dataType == DATA_GGUF_FORMAT && upWeight.dataType == DATA_GGUF_FORMAT &&
         injectWeight && !allowPeerShard && !outProjWeight && !arPrepushed && Q4CudaRuntimeArch() == 75;
-    const bool splitQ8 = q8Mix && rows64 > 8 && rows64 <= 16 && GgufVerifyScope::Active();
+    const bool splitQ8 = q8Mix && rows64 > 8 && rows64 <= 32 && GgufVerifyScope::Active() &&
+                         (rows64 <= 16 || !Sm75ReductionScope::Ordered());
     if (rows64 < 1 || (rows64 > 8 && !splitQ8 && (allowPeerShard || Q4CudaRuntimeArch() != 120))) return false;
     const int rows = int(rows64);
 
@@ -7728,16 +7730,17 @@ bool TryFusedDecodeHyperMix(
                 }
                 auto run = [&](auto packedTag, auto q8Tag) {
                     auto launch = [&](auto *out, auto tile) {
-                        // Packed verification may combine two eight-row tiles.
+                        // Packed verification may combine several eight-row tiles.
                         // Stream order lets them share the HC reduction scratch.
                         auto kernel = Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, std::remove_pointer_t<decltype(out)>,
                             Ordered, Block, decltype(packedTag)::value, decltype(q8Tag)::value, decltype(tile)::value>;
                         kernel<<<64, 512, 0, stream>>>(hIn, block, opP, pInj, nW, wdP, wuP, iW,
                             rOut, out, iOut, ws, splitQ8 ? 8 : rows, outProjK, eps, opScales);
                         if constexpr (decltype(q8Tag)::value) {
-                            if (splitQ8) kernel<<<64, 512, 0, stream>>>(hIn + 8 * 8192, HB ? block + 8 * 2048 : nullptr,
-                                opP, HB ? pInj + 8 * 4 : nullptr, nW, wdP, wuP, iW, HB ? rOut + 8 * 8192 : nullptr,
-                                out + 8 * 2048, iOut + 8 * 4, ws, rows - 8, outProjK, eps, opScales);
+                            for (int off = 8; off < rows; off += 8)
+                                kernel<<<64, 512, 0, stream>>>(hIn + off * 8192, HB ? block + off * 2048 : nullptr,
+                                    opP, HB ? pInj + off * 4 : nullptr, nW, wdP, wuP, iW, HB ? rOut + off * 8192 : nullptr,
+                                    out + off * 2048, iOut + off * 4, ws, std::min(8, rows - off), outProjK, eps, opScales);
                         }
                     };
                     if constexpr (HO && HI) {

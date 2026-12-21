@@ -506,7 +506,8 @@ static bool MatrixType(int type, int columns) {
     return columns%256 == 0 && (type == GGML_TYPE_IQ2_XXS ||
         type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
         type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
-        type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q4_K ||
+        type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q2_K ||
+        type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
         type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
 }
 static bool NeedsDs4(int type) {
@@ -745,15 +746,20 @@ __global__ void Reduce(const ProdT *products, T *output, const int *routeGroups,
 
 // Vectorized 128-bit coalesced reduction over T-typed grouped products (half/bf16).
 // One block per token row caches topk routeGroups & scores once in shared memory.
-template<class T>
+template<class T, bool Gated = false>
 __global__ void ReduceVec8(const T * __restrict__ products, T * __restrict__ output,
                            const int * __restrict__ routeGroups, const float * __restrict__ scores,
-                           int rows, int hidden, int topk) {
+                           int rows, int hidden, int topk,
+                           const half *down = nullptr, const half *gate = nullptr) {
     static_assert(sizeof(T) == 2, "ReduceVec8 requires 16-bit elements");
     const int row = blockIdx.x;
     if (row >= rows) return;
     __shared__ int sGroups[32];
     __shared__ float sScores[32];
+    __shared__ float probability;
+    if constexpr (Gated) {
+        if (threadIdx.x == 0) probability = 1.0 / (1.0 + expf(-__half2float(gate[row])));
+    }
     if (threadIdx.x < topk && threadIdx.x < 32) {
         const int route = row * topk + threadIdx.x;
         sGroups[threadIdx.x] = routeGroups[route];
@@ -776,6 +782,17 @@ __global__ void ReduceVec8(const T * __restrict__ products, T * __restrict__ out
         T *outVals = reinterpret_cast<T *>(&outRaw);
         #pragma unroll
         for (int u = 0; u < 8; ++u) outVals[u] = mmq_io<T>::from_float(acc[u]);
+        if constexpr (Gated) {
+            // Match SharedGateToFloat -> Float2Half (round toward zero) ->
+            // AddToHalf. In particular the routed sum has already rounded.
+            static_assert(std::is_same_v<T, half>);
+            const uint4 v = __ldg(reinterpret_cast<const uint4 *>(down + size_t(row) * hidden) + col8);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const float x = __half2float(reinterpret_cast<const half *>(&v)[u]);
+                outVals[u] = __hadd(outVals[u], __float2half_rz(__fmul_rn(x, probability)));
+            }
+        }
         reinterpret_cast<uint4 *>(output + size_t(row) * hidden)[col8] = outRaw;
     }
 }
@@ -1660,6 +1677,15 @@ static void Matrix(int type, const uint8_t *const *weights, int part, Workspace 
         }
 #undef HYBRID_MATRIX
     }
+    // The grouped Q8 activations carry one D4 scale per 32 elements.
+    // Q2_K needs the block-32 dot product, not the single Q8_K scale.
+    if (standardMmq && type == GGML_TYPE_Q2_K) {
+        if (compactTuring) LaunchMatrix<GGML_TYPE_Q2_K, 32, false, true>(weights, part, w, experts, columns, width, stream);
+        else if (w.inputRows >= Q4CudaGGUFExpertGroups::wideBatchRows)
+            LaunchMatrix<GGML_TYPE_Q2_K, 64, false, true>(weights, part, w, experts, columns, width, stream);
+        else LaunchMatrix<GGML_TYPE_Q2_K, kTile, false, true>(weights, part, w, experts, columns, width, stream);
+        return;
+    }
     if (standardMmq && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)) {
         switch (type) {
 #define STD_GROUPED_CASE(T) case GGML_TYPE_##T: \
@@ -1746,8 +1772,13 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
         }
     }
     if constexpr (std::is_same<T, half>::value) {
-        if (soa) {
-            soa_prefill::Run(input, output, weights, scores, w, gt, dt, stream);
+        // Canonical K-quants use the same tensor-core tiles as the packed
+        // experts. Fetch Q8 inputs by route, without a fan-out copy per expert.
+        const bool directK = soa_prefill::CanonicalPair(gt, dt) && !deepSeekV41 && !downWeightsReady &&
+            swigluLimit <= 0 && rows >= 256 && hidden == 2048 && inter % 256 == 0 &&
+            topk == 8 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == CC_TURING;
+        if (soa || directK) {
+            soa_prefill::Run(input, output, weights, scores, w, gt, dt, stream, inter, experts);
             return cudaGetLastError() == cudaSuccess;
         }
         if (!deepSeekV41 && RunPrefillFusedHmma(input, output, weights, scores, w,

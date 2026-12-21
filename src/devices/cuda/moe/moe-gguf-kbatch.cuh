@@ -392,6 +392,9 @@ __global__ void KBatchPrepare(const T *input, block_q8_1 *qInput, ResidentView v
         return;
     }
 
+    if constexpr (WithShared) {
+        if (routes == 8) return; // Single-row route kernels read the original table.
+    }
     using Scan = cub::BlockScan<int, Threads>;
     __shared__ typename Scan::TempStorage scan;
     __shared__ int offsets[Threads];
@@ -470,7 +473,12 @@ __global__ void BindKBatchGroups(View view, float *partial, uint64_t *keys, int 
 // Uses direct L1/L2 __ldg on Q8_1 inputs (<=72 KB across all 32 tokens), KBlockLane
 // coalesced loads, dedicated nTok==1 fast path, and zero stack frame (REG<=52, STK=0).
 template<ggml_type Type, typename T, typename View, int Tile>
-__global__ void KBatchGroupedGateQuant(
+__global__
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Two 512-thread blocks hide the Q4_K weight load latency on Turing.
+__launch_bounds__(512, (Type == GGML_TYPE_Q4_K ? 2 : 1))
+#endif
+void KBatchGroupedGateQuant(
         const block_q8_1 *__restrict__ input,
         block_q8_1 *__restrict__ qGate,
         View view, int topk, q4core::moe_routes::Plan plan,
@@ -650,9 +658,9 @@ __global__ void KBatchGroupedDown(
 // One warp per expert and four output columns. Each lane group keeps
 // the grouped down dot order; lane 0 of each group publishes the partial.
 // Avoid a global partial matrix and preserve the exact top-8 sum order.
-template<ggml_type Type, bool ExactWarp = false>
+template<ggml_type Type, bool ExactWarp = false, int Blocks = 2, typename Output = float>
 __global__ void KBatchDownTop8(const block_q8_1 *__restrict__ input, ResidentView view,
-                               const float *scores, const float *shared, float *output, size_t rowBytes,
+                               const float *scores, const float *shared, Output *output, size_t rowBytes,
                                const uint64_t *down = nullptr) {
     const int route = threadIdx.x >> 5;
     const int lane = threadIdx.x & 7;
@@ -685,9 +693,9 @@ __global__ void KBatchDownTop8(const block_q8_1 *__restrict__ input, ResidentVie
                                                -1, input + id * 16, 512, exactGrid);
     } else if (weight) {
         const auto *w = weight + size_t(strip * 4 + col) * rowBytes;
-        const auto *x = input + id * 16;
+        const auto *x = input + id * (8 * Blocks);
 #pragma unroll
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < Blocks; ++b) {
             GroupedLane<Type> block(w, b, lane, grid);
             dot += block.Dot(x + b * 8);
         }
@@ -702,7 +710,7 @@ __global__ void KBatchDownTop8(const block_q8_1 *__restrict__ input, ResidentVie
 #pragma unroll
         for (int k = 0; k < 8; ++k) sum += partial[k][threadIdx.x] * scores[token * 8 + k];
         const int dst = token * view.hidden + strip * 4 + threadIdx.x;
-        output[dst] = sum + shared[dst];
+        output[dst] = DequantizeCast<Output>::cast(sum + shared[dst]);
     }
 }
 
@@ -884,9 +892,12 @@ bool TryRunKBatch(const q4core::Data &input, q4core::Data &output,
 
     constexpr int threads = q4core::moe_routes::GroupThreads;
     const bool compact = rows > 1 && routes <= threads && view.experts <= threads;
-    if (direct && ((!compact && rows != 1) || topk != 8 || view.inter != 512 ||
+    const bool halfShard = branch.output && view.inter == 256 && output.dataType == q4core::FLOAT16;
+    if (direct && ((!compact && rows != 1) || topk != 8 || (view.inter != 512 && !halfShard) ||
                    !std::is_same_v<T, float> || !(shared || branch.output))) return false;
-    if (!compact) {
+    if (!compact && branch.output) {
+        PrepareCompact(static_cast<const T *>(input.cudaData), qInput, view, nullptr, {nullptr, routes, 0}, rows, routes, 0, branch);
+    } else if (!compact) {
         QuantizeQ8<<<dim3((view.hidden + 255) / 256, rows), 256, 0, stream>>>(
             static_cast<const T *>(input.cudaData), qInput, view.hidden);
     }
@@ -903,6 +914,13 @@ bool TryRunKBatch(const q4core::Data &input, q4core::Data &output,
     auto finishTop8 = [&](const uint64_t *down) {
         if (shared) Q4CudaGraphMarkParallelJoin(region);
         auto launch = [&](auto type) {
+            // A 256-wide TP shard has one K block per expert. Preserve the
+            // route reduction order and round only after adding shared output.
+            if (halfShard) {
+                KBatchDownTop8<decltype(type)::value, false, 1, half><<<dim3(view.hidden / 4, rows), 256, 0, stream>>>(
+                    qGate, view, scores, branch.output, static_cast<half *>(output.cudaData), downRowBytes, down);
+                return;
+            }
             KBatchDownTop8<decltype(type)::value><<<dim3(view.hidden / 4, rows), 256, 0, stream>>>(
                 qGate, view, scores, shared ? shared : branch.output, static_cast<float *>(output.cudaData), downRowBytes, down);
         };

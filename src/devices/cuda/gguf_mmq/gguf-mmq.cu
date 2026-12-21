@@ -1394,21 +1394,28 @@ static bool matmul_shared(
             }
         }
 #endif
-        bool allCublasHalf = (!MatchQ8Projection && cc >= 1200 && rows >= 512 &&
+        // Amortize a single transient Q8 expansion over a large prefill.
+        // Keep Q8_0 on disk and in VRAM, with full FP32 reductions on Turing.
+        const bool turing = cc == CC_TURING;
+        bool allCublasHalf = (!MatchQ8Projection && (cc >= 1200 || turing) && rows >= 512 &&
             cols >= 128 && (cols % 128) == 0 && !Q4CudaGraphIsCapturing() &&
             static_cast<size_t>(output_cols) * cols * sizeof(half) <= kMmqBufferBytes);
         for (int j = 0; j < jobs && allCublasHalf; ++j) {
             const bool okQ8 = (types[j] == GGML_TYPE_Q8_0);
-            const bool okQ5 = (types[j] == GGML_TYPE_Q5_K && (cols % 256) == 0);
+            const bool okQ5 = (!turing && types[j] == GGML_TYPE_Q5_K && (cols % 256) == 0);
             if ((!okQ8 && !okQ5) || (reinterpret_cast<uintptr_t>(weights[j]) & 3u) != 0u)
                 allCublasHalf = false;
         }
         if (allCublasHalf) {
             half *wScratch = nullptr;
             if (Q4CudaTryMalloc(reinterpret_cast<void **>(&wScratch),
-                                     static_cast<size_t>(output_cols) * cols * sizeof(half)) ==
+                                    static_cast<size_t>(output_cols) * cols * sizeof(half)) ==
                 FASTQ4_CUDA_TRY_MALLOC_SUCCESS) {
-                cublasHandle_t handle = getQ4CublasHandle();
+                cublasHandle_t handle = turing ? getQ4CublasFp32ReductionHandle() : getQ4CublasHandle();
+                if (!handle) {
+                    Q4CudaFree(wScratch);
+                    return false;
+                }
                 cudaStream_t prevStream = nullptr;
                 const bool savedStream = (cublasGetStream(handle, &prevStream) == CUBLAS_STATUS_SUCCESS);
                 if (savedStream && prevStream != stream) cublasSetStream(handle, stream);

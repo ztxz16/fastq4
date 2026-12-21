@@ -169,6 +169,26 @@ bool q4_gguf_mmq::RunGrouped(const q4core::Data &input, q4core::Data &gate,
     }
 }
 
+bool q4_moe_soa_sm75::SupportsGated(int gateType, int downType, bool packed) {
+    using namespace q4_gguf_mmq::grouped_moe;
+    return packed ? IsSoaMoeDownType(downType) : soa_prefill::CanonicalPair(gateType, downType);
+}
+
+bool q4_moe_soa_sm75::RunGated(const q4core::Data &input, q4core::Data &output,
+        const void *table, const int32_t *indices, const float *scores, void *workspace,
+        int gateType, int downType, int inter, int experts,
+        const q4core::Data &shared, const q4core::Data &gate) {
+    using namespace q4_gguf_mmq::grouped_moe;
+    const int rows = input.dims[0];
+    const auto *weights = static_cast<const uint8_t *const *>(table);
+    Workspace w(workspace, rows, kDModel, inter, experts, 8);
+    PrepareRoutes(weights, indices, w, rows * 8, experts, cudaStreamPerThread);
+    soa_prefill::Run(static_cast<const half *>(input.cudaData), static_cast<half *>(output.cudaData),
+        weights, scores, w, gateType, downType, cudaStreamPerThread, inter, experts,
+        static_cast<const half *>(shared.cudaData), static_cast<const half *>(gate.cudaData));
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool q4_moe_soa_sm75::RunGrouped(const q4core::Data &input, q4core::Data &gate,
         q4core::Data &output, const void *table, const int32_t *indices, const float *scores,
         void *workspace, size_t bytes, int gateType, int downType) {

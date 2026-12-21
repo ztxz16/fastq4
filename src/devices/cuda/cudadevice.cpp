@@ -4354,6 +4354,10 @@ namespace q4core {
 
     static void RunCudaExpertLinear(Data &input, Data &weight, Data &output) {
         DoCudaLinearReshape(input, weight, output);
+        // A fallback linear can see just a few rows of a large prefill. Its
+        // weights are also read through the indexed expert pointer table.
+        // Only the layer-wide packing path may change that layout.
+        if (weight.dataType == DATA_GGUF_FORMAT) weight.disableGGUFRepack = true;
         if (input.dataType == FLOAT16 && weight.dataType == NVFP4_BLOCK_16 && !weight.IsRepacked) {
             // Decode and prefill share these weights. An in-place dense GEMM
             // repack would invalidate the indexed gate and down kernels.

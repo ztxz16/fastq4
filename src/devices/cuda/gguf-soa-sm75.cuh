@@ -85,18 +85,20 @@ struct RawIQ4XSBlock {
 };
 static_assert(sizeof(RawIQ4XSBlock) == 136, "RawIQ4XSBlock size");
 
+constexpr int kTypeQ8 = 8;
 constexpr int kTypeQ4K = 12;
 constexpr int kTypeQ5K = 13;
 constexpr int kTypeQ6K = 14;
 constexpr int kTypeIQ4XS = 23;
 
 inline constexpr bool IsSupportedType(int ggmlType) {
-    return ggmlType == kTypeQ4K || ggmlType == kTypeQ5K ||
+    return ggmlType == kTypeQ8 || ggmlType == kTypeQ4K || ggmlType == kTypeQ5K ||
            ggmlType == kTypeQ6K || ggmlType == kTypeIQ4XS;
 }
 
 inline constexpr size_t BlockBytes(int ggmlType) {
-    return ggmlType == kTypeQ4K ? 144u :
+    return ggmlType == kTypeQ8 ? 272u :
+           ggmlType == kTypeQ4K ? 144u :
            ggmlType == kTypeQ5K ? 176u :
            ggmlType == kTypeQ6K ? 210u :
            ggmlType == kTypeIQ4XS ? 136u : 0u;
@@ -360,6 +362,150 @@ __global__ void __launch_bounds__(32) RepackIQ4XSToSoa32Kernel(
     }
 }
 
+// One warp processes eight outputs at a time. Each 16-byte vector
+// contains the weight bytes for one m8n8k16 integer MMA instruction.
+// Keep the FP16 scales and all original signed bytes, with no padding.
+struct alignas(16) Q8Tile {
+    int4 q[2][4][8];
+    half d[4][8];
+};
+struct RawQ8Block {
+    half d;
+    int8_t q[32];
+};
+static_assert(sizeof(Q8Tile) == 32 * 34 && sizeof(RawQ8Block) == 34);
+
+template<bool Restore>
+__global__ void TransposeQ8(const void *__restrict__ src, void *__restrict__ dst, int blocks) {
+    const int col = threadIdx.x % 8, group = (threadIdx.x / 8) % 4;
+    const int panel = threadIdx.x / 32;
+    const int row = blockIdx.x * 32 + panel / 2 * 8 + col;
+    const int k = blockIdx.y * 2 + panel % 2;
+    const int tile = (row / 8) * (blocks * 2) + k;
+    const int raw = row * blocks * 8 + k * 4 + group;
+    if constexpr (Restore) {
+        const auto &in = static_cast<const Q8Tile *>(src)[tile];
+        auto &out = static_cast<RawQ8Block *>(dst)[raw];
+        out.d = in.d[group][col];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int4 v = in.q[h][group][col];
+            memcpy(out.q + h * 16, &v, 16);
+        }
+    } else {
+        const auto &in = static_cast<const RawQ8Block *>(src)[raw];
+        auto &out = static_cast<Q8Tile *>(dst)[tile];
+        out.d[group][col] = in.d;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int4 v;
+            memcpy(&v, in.q + h * 16, 16);
+            out.q[h][group][col] = v;
+        }
+    }
+}
+
+template<class T>
+__global__ void DequantQ8(const Q8Tile *__restrict__ tiles, T *__restrict__ dst, int blocks) {
+    // Each warp converts one plane of 8 x 16 bytes into 8 contiguous rows.
+    const int id = blockIdx.x, h = threadIdx.x / 128, group = threadIdx.x / 32 % 4;
+    const int col = threadIdx.x / 4 % 8, quad = threadIdx.x % 4;
+    const int row = id / blocks * 8 + col;
+    const int start = (row * blocks + id % blocks) * 128 + group * 32 + h * 16 + quad * 4;
+    const Q8Tile &tile = tiles[id];
+    const uint32_t q = reinterpret_cast<const uint32_t *>(&tile.q[h][group][col])[quad];
+    const float d = __half2float(tile.d[group][col]);
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        v[j] = float(int(q << (24 - 8 * j)) >> 24) * d;
+    if constexpr (std::is_same<T, half>::value) {
+        const __half2 l = __floats2half2_rn(v[0], v[1]), r = __floats2half2_rn(v[2], v[3]);
+        *reinterpret_cast<uint2 *>(dst + start) = make_uint2(
+            __half_as_ushort(l.x) | (__half_as_ushort(l.y) << 16),
+            __half_as_ushort(r.x) | (__half_as_ushort(r.y) << 16));
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            StoreOutVal<T, 0>(dst + start + j, v[j]);
+    }
+}
+
+template<class T>
+static void DequantQ8Fn(const void *src, T *out, int64_t rows, int64_t columns, cudaStream_t st) {
+    DequantQ8<<<rows * (columns / 128) / 8, 256, 0, st>>>(
+        static_cast<const Q8Tile *>(src), out, columns / 128);
+}
+
+// Activation panels match the warp's 8x8 IMMA operand layout. Only Q8_0
+// uses these panels. K-quants also need precomputed sub-block sums.
+struct alignas(16) Q8Panel {
+    int4 lo[8], hi[8];
+    float d[8];
+};
+
+struct alignas(16) KPanel {
+    int4 q[8][2];
+    float d[8];
+    int sum[8];
+};
+
+inline size_t ProjectionBytes(int rows, int cols, int type, bool kPanel) {
+    if (kPanel) return size_t((rows + 7) / 8) * (cols / 32) * sizeof(KPanel);
+    if (type == kTypeQ8) return size_t((rows + 7) / 8) * (cols / 32) * sizeof(Q8Panel);
+    return SoaQ8Bytes(rows, cols);
+}
+
+template<class T, int Mode, int Tiles>
+__global__ void __launch_bounds__(256) Q8Project(const Q8Tile *__restrict__ weight,
+        const SoaQ8Block *__restrict__ input, T *__restrict__ output, int width, int blocks, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int col = lane / 4, j = lane % 4;
+    const auto *panels = reinterpret_cast<const Q8Panel *>(input);
+    weight += blockIdx.x * (blocks / 4);
+    float x[Tiles] = {}, y[Tiles] = {};
+#pragma unroll 4
+    for (int b = warp; b < blocks; b += 8) {
+        const auto &tile = weight[b/4];
+        const int a0 = reinterpret_cast<const int *>(&tile.q[0][b%4][col])[j];
+        const int a1 = reinterpret_cast<const int *>(&tile.q[1][b%4][col])[j];
+        const float scale = __half2float(tile.d[b%4][col]);
+#pragma unroll
+        for (int i = 0; i < Tiles; ++i) {
+            const auto &panel = panels[i * blocks + b];
+            const int row = (i == Tiles - 1 && i * 8 + col >= rows) ? 0 : col;
+            const int v0 = reinterpret_cast<const int *>(&panel.lo[row])[j];
+            const int v1 = reinterpret_cast<const int *>(&panel.hi[row])[j];
+            int u = 0, v = 0;
+            asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1},{%2},{%3},{%0,%1};"
+                : "+r"(u), "+r"(v) : "r"(a0), "r"(v0));
+            asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1},{%2},{%3},{%0,%1};"
+                : "+r"(u), "+r"(v) : "r"(a1), "r"(v1));
+            const float d = panel.d[row];
+            x[i] = fmaf(float(u), __shfl_sync(0xffffffff, d, 8*j) * scale, x[i]);
+            y[i] = fmaf(float(v), __shfl_sync(0xffffffff, d, 8*j + 4) * scale, y[i]);
+        }
+    }
+    __shared__ float2 acc[Tiles][8][32];
+#pragma unroll
+    for (int i = 0; i < Tiles; ++i) acc[i][warp][lane] = make_float2(x[i], y[i]);
+    __syncthreads();
+    if (warp < Tiles) {
+        float lo = 0, hi = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            lo += acc[warp][i][lane].x;
+            hi += acc[warp][i][lane].y;
+        }
+        T *p = output + blockIdx.x * 8 + col;
+        const int row = warp * 8 + 2 * j;
+        if (row < rows) StoreOutVal<T, Mode>(p + row * width, lo);
+        if (row + 1 < rows) StoreOutVal<T, Mode>(p + (row + 1) * width, hi);
+    }
+#endif
+}
+
 inline bool RepackInplace(int ty, void *d_weights, int n_in, int n_out, cudaStream_t st) {
     if (!IsSupportedShape(ty, n_in, n_out) || !d_weights || (reinterpret_cast<uintptr_t>(d_weights) & 15)) {
         return false;
@@ -388,6 +534,9 @@ inline bool RepackInplace(int ty, void *d_weights, int n_in, int n_out, cudaStre
         const size_t len = size_t(nt) * tile_bytes;
         const dim3 grid(unsigned(nt), unsigned(n_sb), 1u);
         switch (ty) {
+            case kTypeQ8:
+                TransposeQ8<false><<<grid, 256, 0, st>>>(base + off, d_scratch, n_sb);
+                break;
             case kTypeQ6K:
                 RepackQ6KToSoa32Kernel<<<grid, 32, 0, st>>>(
                     reinterpret_cast<const RawQ6KBlock *>(base + off),
@@ -430,7 +579,7 @@ inline bool RepackInplace(int ty, void *d_weights, int n_in, int n_out, cudaStre
 template <typename InT, bool Permuted = false>
 __global__ void __launch_bounds__(256) QuantizeToSoaQ8Kernel(
     const InT *__restrict__ x, SoaQ8Block *__restrict__ dst,
-    int n_in, int ncols, int keyHeads, int groups, int headDim) {
+    int n_in, int ncols, int keyHeads, int groups, int headDim, bool canonical, bool kPanel) {
     const int n_q8 = n_in >> 5;
     const int warp_global = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) >> 5;
     const int lane = int(threadIdx.x) & 31;
@@ -451,16 +600,26 @@ __global__ void __launch_bounds__(256) QuantizeToSoaQ8Kernel(
     for (int mask = 16; mask > 0; mask >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
     }
-    const float d_raw = amax * (1.0f / 127.0f);
+    const float d_raw = canonical ? amax / 127.f : amax * (1.0f / 127.0f);
     const float d = __half2float(__float2half(d_raw));
     const float inv_d = (amax == 0.0f) ? 0.0f : (127.0f / amax);
-    const int qi = __float2int_rn(xi * inv_d);
+    const int qi = canonical ? (amax == 0 ? 0 : int(roundf(xi / d_raw))) : __float2int_rn(xi * inv_d);
 
     const uint32_t qb8 = uint32_t(qi) & 0xFFu;
     const uint32_t q1 = __shfl_down_sync(0xffffffffu, qb8, 1);
     const uint32_t q2 = __shfl_down_sync(0xffffffffu, qb8, 2);
     const uint32_t q3 = __shfl_down_sync(0xffffffffu, qb8, 3);
     const int packed4 = int(qb8 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+
+    if (canonical) {
+        auto &panel = reinterpret_cast<Q8Panel *>(dst)[(m / 8) * n_q8 + qb];
+        if ((lane & 3) == 0) {
+            int4 &out = lane < 16 ? panel.lo[m & 7] : panel.hi[m & 7];
+            reinterpret_cast<int *>(&out)[(lane & 15) >> 2] = packed4;
+        }
+        if (lane == 0) panel.d[m & 7] = d;
+        return;
+    }
 
     int s = qi;
 #pragma unroll
@@ -470,6 +629,16 @@ __global__ void __launch_bounds__(256) QuantizeToSoaQ8Kernel(
     const int s0 = __shfl_sync(0xffffffffu, s, 0);
     const int s1 = __shfl_sync(0xffffffffu, s, 16);
 
+    if (kPanel) {
+        auto &panel = reinterpret_cast<KPanel *>(dst)[(m / 8) * n_q8 + qb];
+        if ((lane & 3) == 0)
+            reinterpret_cast<int *>(panel.q[m % 8])[lane / 4] = packed4;
+        if (lane == 0) {
+            panel.d[m % 8] = d;
+            panel.sum[m % 8] = s0 + s1;
+        }
+        return;
+    }
     SoaQ8Block *out = dst + warp_global;
     if ((lane & 3) == 0) {
         reinterpret_cast<int *>(out)[lane >> 2] = packed4;
@@ -484,11 +653,11 @@ __global__ void __launch_bounds__(256) QuantizeToSoaQ8Kernel(
 
 template <typename InT, bool Permuted = false>
 inline void QuantizeToSoaQ8(const InT *x, SoaQ8Block *dst, int n_in, int ncols, cudaStream_t st,
-                            int keyHeads = 0, int groups = 0, int headDim = 0) {
+                            int keyHeads = 0, int groups = 0, int headDim = 0, bool canonical = false, bool kPanel = false) {
     const int total_warps = ncols * (n_in >> 5);
     const int warps_per_cta = 8;
     const unsigned grid = unsigned((total_warps + warps_per_cta - 1) / warps_per_cta);
-    QuantizeToSoaQ8Kernel<InT, Permuted><<<grid, 256, 0, st>>>(x, dst, n_in, ncols, keyHeads, groups, headDim);
+    QuantizeToSoaQ8Kernel<InT, Permuted><<<grid, 256, 0, st>>>(x, dst, n_in, ncols, keyHeads, groups, headDim, canonical, kPanel);
 }
 
 // Fast 128-bit SMEM loader from SoaQ8Block (3x LDG.128 per block, 0 DP4A overhead!)
@@ -1139,6 +1308,157 @@ __global__ void DenseSoaDp4aStagedKernel(
 // ============================================================================
 // PREFILL / FALLBACK DEQUANT FROM TILE32 SoA (FP16 / FP32 / BF16)
 // ============================================================================
+// For wider verification panels keep the original FP16 weights and
+// activations. Dequantize directly into the four MMA fragments. The input
+// permutation follows the nibble packing and is identical on both operands.
+template<int G, int N = 4, int W = 4>
+__global__ void __launch_bounds__(W * 32) HalfKProject(
+        const void *__restrict__ packed, const half *__restrict__ input,
+        half *__restrict__ output, int width, int blocks, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr bool six = G == kTypeQ6K, iq = G == kTypeIQ4XS;
+    static_assert(N <= W);
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int col = lane / 4, j = lane % 4;
+    const int y = (blockIdx.x % 2) * 16 + col;
+    constexpr bool q8 = G == kTypeQ8;
+    float4 acc[N] = {};
+    for (int k = warp; k < blocks; k += W) {
+        int sub = k & 7;
+        uint32_t a[2][4];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int id = y + 8 * r;
+            uint32_t lo, hi;
+            float ds0, ds1, off = 0;
+            if constexpr (q8) {
+                const auto &w = static_cast<const Q8Tile *>(packed)[(blockIdx.x * 2 + r) * (blocks / 4) + k / 4];
+                lo = reinterpret_cast<const uint32_t *>(&w.q[0][k % 4][col])[j];
+                hi = reinterpret_cast<const uint32_t *>(&w.q[1][k % 4][col])[j];
+                ds0 = ds1 = __half2float(w.d[k % 4][col]);
+            } else {
+                const auto &w = static_cast<const typename SoaTileOf<G>::Type *>(packed)[(blockIdx.x / 2) * (blocks / 8) + k / 8];
+                if constexpr (six) {
+                    const uint32_t *l = reinterpret_cast<const uint32_t *>(&w.ql[sub][id]);
+                    const uint2 h = w.qh[sub][id];
+                    auto unpack = [&](uint32_t l4, uint32_t h2) {
+                        const unsigned q = ((l4 >> ((j & 1) * 4)) & 0x0f0f0f0fu) | (((h2 >> (2 * j)) & 0x03030303u) << 4);
+                        return (q + 0x60606060u) ^ 0x80808080u;
+                    };
+                    lo = unpack(l[j / 2], h.x);
+                    hi = unpack(l[j / 2 + 2], h.y);
+                    const unsigned sc = reinterpret_cast<const uint16_t *>(&w.sc[id])[sub];
+                    const float d = __half2float(__ushort_as_half(w.d[id]));
+                    ds0 = d * float(int8_t(sc)); ds1 = d * float(int8_t(sc >> 8));
+                } else if constexpr (iq) {
+                    const uint32_t q = reinterpret_cast<const uint32_t *>(&w.qs[sub][id])[j];
+                    Iq4nlTable16(q, lo, hi);
+                    const uint2 scale = w.d_sc[id];
+                    int sc = int(((scale.y >> (4 * sub)) & 15) | (((scale.x >> (16 + 2 * sub)) & 3) << 4)) - 32;
+                    ds0 = ds1 = __half2float(__ushort_as_half(scale.x)) * float(sc);
+                } else {
+                    const uint32_t q = reinterpret_cast<const uint32_t *>(&w.qs[sub][id])[j];
+                    int sc, mn;
+                    const auto dm = w.dm_sc[id];
+                    K4ScaleMin(dm, sub, sc, mn);
+                    const float2 d = __half22float2(*reinterpret_cast<const half2 *>(&dm.x));
+                    ds0 = ds1 = d.x * float(sc); off = -d.y * float(mn);
+                    lo = q & 0x0f0f0f0fu;
+                    hi = (q >> 4) & 0x0f0f0f0fu;
+                    if constexpr (G == kTypeQ5K) {
+                        const unsigned h = w.qh[sub][id] >> (2 * j);
+                        lo |= (h & 0x01010101u) << 4;
+                        hi |= (h & 0x02020202u) << 3;
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                uint32_t q = (t < 2 ? lo : hi) >> (16 * (t & 1));
+                float ds = t < 2 ? ds0 : ds1;
+                half2 v = __floats2half2_rn(ds * float(int8_t(q)) + off, ds * float(int8_t(q >> 8)) + off);
+                a[r][t] = *reinterpret_cast<uint32_t *>(&v);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const int row = (i * 8 + col < rows) ? i * 8 + col : 0;
+            const auto *z = input + (row * blocks + k) * 32;
+            uint4 v;
+            if constexpr (iq || six || q8) {
+                uint2 v0 = reinterpret_cast<const uint2 *>(z)[j];
+                uint2 v1 = reinterpret_cast<const uint2 *>(z)[j + 4];
+                v = make_uint4(v0.x, v0.y, v1.x, v1.y);
+            } else v = reinterpret_cast<const uint4 *>(z)[j];
+            auto &p = acc[i];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                    : "+f"(p.x), "+f"(p.y), "+f"(p.z), "+f"(p.w)
+                    : "r"(a[0][t]), "r"(a[1][t]), "r"(reinterpret_cast<uint32_t *>(&v)[t]));
+            }
+        }
+    }
+    __shared__ float4 red[N][W][32];
+#pragma unroll
+    for (int i = 0; i < N; ++i) red[i][warp][lane] = acc[i];
+    __syncthreads();
+    if (warp < N) {
+        float4 p = red[warp][0][lane];
+#pragma unroll
+        for (int i = 1; i < W; ++i) {
+            const float4 v = red[warp][i][lane];
+            p.x += v.x; p.y += v.y; p.z += v.z; p.w += v.w;
+        }
+        const int row = warp * 8 + 2 * j;
+        auto *out = output + blockIdx.x * 16 + col;
+        if (row < rows) { out[row * width] = __float2half(p.x); out[row * width + 8] = __float2half(p.z); }
+        if (row + 1 < rows) { out[(row + 1) * width] = __float2half(p.y); out[(row + 1) * width + 8] = __float2half(p.w); }
+    }
+#endif
+}
+
+// Fuse Q6_K dequantization with tall, narrow SGEMMs. Every warp owns 32
+// output channels and broadcasts the same activation to all its lanes.
+// Keep FP32 values throughout, including per-channel dequantization.
+template<int Rows, int Warps>
+__global__ void __launch_bounds__(Warps * 32) FloatQ6Projection(
+        const Q6KSoATile32 *__restrict__ weight, const float *__restrict__ input,
+        float *__restrict__ output, int width, int blocks, int rows) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int tile = blockIdx.x * Warps + warp;
+    __shared__ float x[Rows][32];
+    float sum[Rows] = {};
+    for (int k = 0; k < blocks; ++k) {
+        for (int r = warp; r < Rows; r += Warps) {
+            x[r][lane] = r < rows ? input[(r * blocks + k) * 32 + lane] : 0.0f;
+        }
+        const auto &w = weight[tile * (blocks / 8) + k / 8];
+        const uint4 l = w.ql[k % 8][lane];
+        const uint2 h = w.qh[k % 8][lane];
+        const uint4 sc = w.sc[lane];
+        const float d = __half2float(__ushort_as_half(w.d[lane]));
+        const unsigned sw = ((k & 4) ? ((k & 2) ? sc.w : sc.z) : ((k & 2) ? sc.y : sc.x)) >> ((k & 1) * 16);
+        const float ds0 = d * float(int8_t(sw)), ds1 = d * float(int8_t(sw >> 8));
+        __syncthreads();
+#pragma unroll 4
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t low = reinterpret_cast<const uint32_t *>(&l)[j / 2] >> ((j % 2) * 4);
+            const uint32_t high = (j < 4 ? h.x : h.y) >> ((j % 4) * 2);
+            const uint32_t q = (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4);
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const float val = (j < 4 ? ds0 : ds1) * float(int((q >> (8 * t)) & 63) - 32);
+#pragma unroll
+                for (int i = 0; i < Rows; ++i) sum[i] = fmaf(val, x[i][j * 4 + t], sum[i]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < Rows; ++i) if (i < rows) output[i * width + tile * 32 + lane] = sum[i];
+}
+
 template <int TY, typename DstT>
 __global__ void __launch_bounds__(256) DequantSoa32Kernel(
     const typename SoaTileOf<TY>::Type *__restrict__ tiles,
@@ -1253,6 +1573,7 @@ using DequantFnT = void (*)(const void *__restrict__, DstT *__restrict__, int64_
 template <typename DstT>
 inline DequantFnT<DstT> GetDequantFn(int ty) {
     switch (ty) {
+        case kTypeQ8: return &DequantQ8Fn<DstT>;
         case kTypeQ4K: return &DequantSoa32Fn<kTypeQ4K, DstT>;
         case kTypeQ5K: return &DequantSoa32Fn<kTypeQ5K, DstT>;
         case kTypeQ6K: return &DequantSoa32Fn<kTypeQ6K, DstT>;
@@ -1391,11 +1712,160 @@ inline void LaunchPairQ8TypedM(
     k<<<unsigned((total_tiles + 3) / 4), 128, 0, st>>>(t0, t1, x, y0, y1, n_in, n_out0, n_out1);
 }
 
+// Keep the exact integer dot products and per-block FP32 scaling of the
+// scalar DP4A path. A tile covers eight output channels and up to 16 rows.
+template<int Type, class T, int Mode, int Tiles, int Warps>
+__global__ void __launch_bounds__(Warps * 32) KProject(
+        const typename SoaTileOf<Type>::Type *__restrict__ weight,
+        const KPanel *__restrict__ input, T *__restrict__ output, int width, int blocks, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr bool iq = Type == kTypeIQ4XS, six = Type == kTypeQ6K;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int col = lane / 4, j = lane % 4;
+    const int rt = blockIdx.x / 4, id = blockIdx.x % 4 * 8 + col;
+    weight += rt * (blocks / 8);
+    float x[Tiles] = {}, y[Tiles] = {};
+    for (int sb = warp; sb < blocks / 8; sb += Warps) {
+        const auto &w = weight[sb];
+        uint2 iqscale = {};
+        uint4 dm = {};
+        if constexpr (iq) iqscale = w.d_sc[id];
+        else if constexpr (six) { dm = w.sc[id]; iqscale.x = w.d[id]; }
+        else dm = w.dm_sc[id];
+        float2 dot[Tiles] = {}, mn[Tiles] = {};
+#pragma unroll 8
+        for (int k = 0; k < 8; ++k) {
+            uint32_t lo, hi;
+            int sc, bias = 0;
+            if constexpr (six) {
+                const uint32_t *l = reinterpret_cast<const uint32_t *>(&w.ql[k][id]);
+                const uint2 h = w.qh[k][id];
+                auto unpack = [&](uint32_t l4, uint32_t h2) {
+                    // Subtract 32 in each byte without carries (unsigned codes are <= 63).
+                    const unsigned q = ((l4 >> ((j & 1) * 4)) & 0x0f0f0f0fu) | (((h2 >> (2 * j)) & 0x03030303u) << 4);
+                    return (q + 0x60606060u) ^ 0x80808080u;
+                };
+                lo = unpack(l[j / 2], h.x);
+                hi = unpack(l[j / 2 + 2], h.y);
+                const unsigned z = (k < 2 ? dm.x : k < 4 ? dm.y : k < 6 ? dm.z : dm.w) >> (16 * (k % 2));
+                sc = int(int8_t(z));
+                bias = int(int8_t(z >> 8));
+            } else if constexpr (iq) {
+                const uint32_t q = reinterpret_cast<const uint32_t *>(&w.qs[k][id])[j];
+                Iq4nlTable16(q, lo, hi);
+                sc = int(((iqscale.y >> (4 * k)) & 15) | (((iqscale.x >> (16 + 2 * k)) & 3) << 4)) - 32;
+            } else {
+                const uint32_t q = reinterpret_cast<const uint32_t *>(&w.qs[k][id])[j];
+                K4ScaleMin(dm, k, sc, bias);
+                lo = q & 0x0f0f0f0fu;
+                hi = (q >> 4) & 0x0f0f0f0fu;
+                if constexpr (Type == kTypeQ5K) {
+                    const unsigned h = w.qh[k][id] >> (2 * j);
+                    lo |= (h & 0x01010101u) << 4;
+                    hi |= (h & 0x02020202u) << 3;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < Tiles; ++i) {
+                const auto &z = input[i * blocks + sb * 8 + k];
+                const int r = i == Tiles - 1 && 8 * i + col >= rows ? 0 : col;
+                const int v0 = reinterpret_cast<const int *>(z.q[r])[iq || six ? j : 2 * j];
+                const int v1 = reinterpret_cast<const int *>(z.q[r])[iq || six ? j + 4 : 2 * j + 1];
+                int a = 0, b = 0, c = 0, e = 0;
+                asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1},{%2},{%3},{%0,%1};"
+                    : "+r"(a), "+r"(b) : "r"(lo), "r"(v0));
+                if constexpr (!six) { c = a; e = b; }
+                asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1},{%2},{%3},{%0,%1};"
+                    : "+r"(c), "+r"(e) : "r"(hi), "r"(v1));
+                const int r0 = 2 * j + 8 * i < rows ? 2 * j : 0;
+                const int r1 = 2 * j + 8 * i + 1 < rows ? 2 * j + 1 : 0;
+                float d0 = z.d[r0], d1 = z.d[r1];
+                if constexpr (six) {
+                    dot[i].x = fmaf(d0, float(sc * a + bias * c), dot[i].x);
+                    dot[i].y = fmaf(d1, float(sc * b + bias * e), dot[i].y);
+                } else {
+                    dot[i].x = fmaf(d0, float(sc * c), dot[i].x);
+                    dot[i].y = fmaf(d1, float(sc * e), dot[i].y);
+                }
+                if constexpr (!iq && !six) {
+                    mn[i].x = fmaf(d0, float(bias * z.sum[r0]), mn[i].x);
+                    mn[i].y = fmaf(d1, float(bias * z.sum[r1]), mn[i].y);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < Tiles; ++i) {
+            if constexpr (iq || six) {
+                const float d = __half2float(__ushort_as_half(iqscale.x));
+                x[i] = fmaf(d, dot[i].x, x[i]);
+                y[i] = fmaf(d, dot[i].y, y[i]);
+            } else {
+                const float2 d = __half22float2(*reinterpret_cast<const half2 *>(&dm.x));
+                x[i] += fmaf(d.x, dot[i].x, -d.y * mn[i].x);
+                y[i] += fmaf(d.x, dot[i].y, -d.y * mn[i].y);
+            }
+        }
+    }
+    __shared__ float2 acc[Tiles][Warps][32];
+#pragma unroll
+    for (int i = 0; i < Tiles; ++i) acc[i][warp][lane] = make_float2(x[i], y[i]);
+    __syncthreads();
+    if (warp < Tiles) {
+        float lo = 0, hi = 0;
+#pragma unroll
+        for (int i = 0; i < Warps; ++i) {
+            lo += acc[warp][i][lane].x;
+            hi += acc[warp][i][lane].y;
+        }
+        T *p = output + blockIdx.x * 8 + col;
+        const int row = warp * 8 + 2 * j;
+        if (row < rows) StoreOutVal<T, Mode>(p + row * width, lo);
+        if (row + 1 < rows) StoreOutVal<T, Mode>(p + (row + 1) * width, hi);
+    }
+#endif
+}
+
+// Keep one packed activation panel for all K-quants in a projection group.
+// Two 8-token IMMA tiles reuse the same weight loads, scales and zero points.
+template<class T, int Mode>
+inline void LaunchKProject(int type, const void *weight, const SoaQ8Block *x, T *y,
+                           int cols, int width, int rows, cudaStream_t stream) {
+    auto run = [&](auto kind, auto tiles, auto warps) {
+        constexpr int G = decltype(kind)::value, N = decltype(tiles)::value, W = decltype(warps)::value;
+        using Weight = typename SoaTileOf<G>::Type;
+        KProject<G, T, Mode, N, W><<<width / 8, W * 32, 0, stream>>>(
+            static_cast<const Weight *>(weight), reinterpret_cast<const KPanel *>(x), y, width, cols / 32, rows);
+    };
+    auto dispatch = [&](auto kind, auto tiles) {
+        if (cols <= 2048 && width >= 4096) run(kind, tiles, std::integral_constant<int, 4>{});
+        else run(kind, tiles, std::integral_constant<int, 8>{});
+    };
+    auto select = [&](auto tiles) {
+        switch (type) {
+            case kTypeIQ4XS: dispatch(std::integral_constant<int, kTypeIQ4XS>{}, tiles); break;
+            case kTypeQ4K: dispatch(std::integral_constant<int, kTypeQ4K>{}, tiles); break;
+            case kTypeQ5K: dispatch(std::integral_constant<int, kTypeQ5K>{}, tiles); break;
+            case kTypeQ6K: dispatch(std::integral_constant<int, kTypeQ6K>{}, tiles); break;
+            default: throw std::runtime_error("Unsupported GGUF projection panel type");
+        }
+    };
+    if (rows <= 8) select(std::integral_constant<int, 1>{});
+    else select(std::integral_constant<int, 2>{});
+}
+
 template <typename OutT, int StoreMode = 0>
 inline bool LaunchSingleQ8(
     int ty, const void *w_soa, const SoaQ8Block *x, OutT *y,
     int n_in, int n_out, int ncols, cudaStream_t st) {
     if (!IsSupportedShape(ty, n_in, n_out) || ncols < 1 || ncols > 16 || !w_soa || !x || !y) return false;
+    if (ty == kTypeQ8) {
+        const auto *w = static_cast<const Q8Tile *>(w_soa);
+        if (ncols <= 8)
+            Q8Project<OutT, StoreMode, 1><<<n_out / 8, 256, 0, st>>>(w, x, y, n_out, n_in / 32, ncols);
+        else
+            Q8Project<OutT, StoreMode, 2><<<n_out / 8, 256, 0, st>>>(w, x, y, n_out, n_in / 32, ncols);
+        return true;
+    }
     if (ncols > 8) {
         if (!LaunchSingleQ8<OutT, StoreMode>(ty, w_soa, x, y, n_in, n_out, 8, st)) return false;
         x += 8 * (n_in >> 5);
@@ -1429,7 +1899,7 @@ inline bool LaunchPairQ8(
     int ty, const void *w0_soa, const void *w1_soa, const SoaQ8Block *x, OutT *y0, OutT *y1,
     int n_in, int n_out0, int n_out1, int ncols, cudaStream_t st) {
     if (!IsSupportedShape(ty, n_in, n_out0) || !IsSupportedShape(ty, n_in, n_out1) ||
-        n_in > 2048 || ncols < 1 || ncols > 16 || !w0_soa || !w1_soa || !x || !y0 || !y1) return false;
+        ty == kTypeQ8 || n_in > 2048 || ncols < 1 || ncols > 16 || !w0_soa || !w1_soa || !x || !y0 || !y1) return false;
     if (ncols > 8) {
         if (!LaunchPairQ8<OutT>(ty, w0_soa, w1_soa, x, y0, y1, n_in, n_out0, n_out1, 8, st)) return false;
         x += 8 * (n_in >> 5);

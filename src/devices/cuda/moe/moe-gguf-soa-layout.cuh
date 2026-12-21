@@ -181,6 +181,12 @@ template <> struct ExpertTiles<kTypeQ4K> {
     using DnTile = DnTileQ4K;
 };
 
+bool SupportsGated(int gateType, int downType, bool packed);
+bool RunGated(const q4core::Data &input, q4core::Data &output, const void *table,
+              const int32_t *indices, const float *scores, void *workspace, int gateType,
+              int downType, int inter, int experts,
+              const q4core::Data &shared, const q4core::Data &gate);
+
 bool RunGrouped(const q4core::Data &input, q4core::Data &gate, q4core::Data &output,
                 const void *table, const int32_t *indices, const float *scores,
                 void *workspace, size_t bytes, int gateType, int downType);

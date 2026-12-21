@@ -5,12 +5,16 @@
 
 namespace q4_moe_soa_sm75 {
 
-// LPT-sorted deduplicated expert group descriptor (all 1..8 tokens per expert in one group)
+// At most eight distinct top-k routes per token. A byte covers all slots
+// in a 32-row verification batch. Reuse a group's weight tiles across rows.
+constexpr int kGroupRows = 32;
+constexpr int kGroupRoutes = kGroupRows * 8;
+static_assert(kGroupRoutes <= 256);
 struct alignas(16) MoeSoaLptGroups {
-    int32_t count;        // U <= 64 unique active experts
-    int32_t expert[64];   // expert IDs sorted descending by n[g]
-    uint8_t n[64];        // token count in [1..8]
-    uint8_t slot[64][8];  // route index in [0..rows*8-1]
+    int32_t count;
+    int32_t expert[kGroupRoutes];  // longest groups first
+    uint8_t n[kGroupRoutes];
+    uint8_t slot[kGroupRoutes][kGroupRows];
     int32_t work_ctr;     // persistent work-stealing atomic counter (zeroed by prepare)
 };
 
@@ -1240,76 +1244,61 @@ inline bool RepackLayerInplace(int gateType, int downType, uint8_t *const *hostP
     return true;
 }
 
-// LPT ROUTE GROUP BUILDER (fused into Prepare CTA 0, descending n=8..1)
+// LPT ROUTE GROUP BUILDER (fused into Prepare CTA 0, descending by number of routed tokens)
 __device__ __forceinline__ void BuildMoeSoaLptGroups(
     const uint8_t *const *__restrict__ table,
     const int32_t *__restrict__ indices,
     int experts, int routes,
     MoeSoaLptGroups *__restrict__ grp) {
     const int tid = int(threadIdx.x); // 0..255
-    // Two masks cover eight tokens with eight distinct top-k routes each.
-    // Keep each expert's tail tile independent of warp arrival order.
-    __shared__ unsigned sRoutes[2][256];
-    __shared__ int sRouteExp[64];
-    __shared__ int sPosInBucket[256];
-    __shared__ int sExpToGroup[256];
-    __shared__ int sBucketCount[9];
-    __shared__ int sBucketOff[9];
+    // One thread per expert and one bit per token. The top-k selector never
+    // repeats an expert for the same row. Numbering slots in row order keeps
+    // the tail tile independent of warp arrival order.
+    __shared__ unsigned rowMask[256];
+    __shared__ int group[256];
+    __shared__ int bucket[kGroupRows + 1];
 
-    sRoutes[0][tid] = sRoutes[1][tid] = 0;
-    if (tid < 9) sBucketCount[tid] = 0;
-    if (tid < 64) {
-        int e = -1;
-        if (tid < routes) {
-            const int raw = indices[tid];
-            if (raw >= 0 && raw < experts && table[2 * raw] != nullptr && table[2 * raw + 1] != nullptr) {
-                e = raw;
-            }
+    rowMask[tid] = 0;
+    if (tid <= kGroupRows) bucket[tid] = 0;
+    int expert = tid < routes ? indices[tid] : -1;
+    if (expert < 0 || expert >= experts || !table[2 * expert] || !table[2 * expert + 1]) expert = -1;
+    __syncthreads();
+
+    if (expert >= 0) atomicOr(&rowMask[expert], 1u << (tid >> 3));
+    __syncthreads();
+
+    const int count = __popc(rowMask[tid]);
+    const int pos = count ? atomicAdd(&bucket[count], 1) : 0;
+    __syncthreads();
+
+    if (tid < 32) {
+        const int size = kGroupRows - tid;
+        const int n = bucket[size];
+        int end = n;
+#pragma unroll
+        for (int step = 1; step < 32; step *= 2) {
+            const int prev = __shfl_up_sync(0xffffffff, end, step);
+            if (tid >= step) end += prev;
         }
-        sRouteExp[tid] = e;
-    }
-    __syncthreads();
-
-    if (tid < routes) {
-        const int e = sRouteExp[tid];
-        if (e >= 0) atomicOr(&sRoutes[tid >> 5][e], 1u << (tid & 31));
-    }
-    __syncthreads();
-
-    const int c = __popc(sRoutes[0][tid]) + __popc(sRoutes[1][tid]);
-    if (c >= 1 && c <= 8) {
-        sPosInBucket[tid] = atomicAdd(&sBucketCount[c], 1);
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        int off = 0;
-        for (int b = 8; b >= 1; --b) {
-            sBucketOff[b] = off;
-            off += sBucketCount[b];
+        bucket[size] = end - n;
+        if (tid == 31) {
+            grp->count = end;
+            grp->work_ctr = 0;
         }
-        grp->count = off;
-        grp->work_ctr = 0;
     }
     __syncthreads();
 
-    if (c >= 1 && c <= 8) {
-        const int g = sBucketOff[c] + sPosInBucket[tid];
-        grp->expert[g] = tid;
-        grp->n[g] = uint8_t(c);
-        sExpToGroup[tid] = g;
+    if (count) {
+        const int index = bucket[count] + pos;
+        grp->expert[index] = tid;
+        grp->n[index] = uint8_t(count);
+        group[tid] = index;
     }
     __syncthreads();
 
-    if (tid < routes) {
-        const int e = sRouteExp[tid];
-        if (e >= 0) {
-            const int g = sExpToGroup[e];
-            const unsigned earlier = (1u << (tid & 31)) - 1;
-            const int k = __popc(sRoutes[tid >> 5][e] & earlier) +
-                          (tid >= 32 ? __popc(sRoutes[0][e]) : 0);
-            if (k < 8) grp->slot[g][k] = uint8_t(tid);
-        }
+    if (expert >= 0) {
+        const int rank = __popc(rowMask[expert] & ((1u << (tid >> 3)) - 1));
+        grp->slot[group[expert]][rank] = uint8_t(tid);
     }
 }
 
@@ -1464,7 +1453,7 @@ __global__ void __launch_bounds__(512, 1) Sm75SingleRowSliceMoeKernel(
     }
 }
 
-// Persistent MoE uses 16 warps for two rows and 8 warps for 3..8 rows.
+// Persistent MoE uses 16 warps for two rows and 8 for larger groups.
 template <int GU_T, int DN_T, int WARPS, int MAX_M, bool Ordered = true>
 __global__ void __launch_bounds__(WARPS * 32, (WARPS == 8 ? 2 : 1))
 Sm75PersistentSliceMoeNWKernel(
