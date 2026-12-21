@@ -1,4 +1,5 @@
-// BatchGraph and the serving cache are private to qwen4_exp.cpp.
+#include "qwen4_exp_batch_state.h"
+
 #include "qwen4_replay_internal.h"
 
 namespace q4core {

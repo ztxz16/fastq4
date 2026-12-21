@@ -140,7 +140,7 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 
 ### 调试严格回放
 
-修改 [DFlash2 采样和提案](src/models/qwen4_replay_flash.cpp)、[MTP 和多行验证](src/models/qwen4_replay_spec.cpp)、[调度和预填充回放](src/models/qwen4_replay.cpp) 时，运行 `ninja -C build fastq4` 即可。图绑定和捕获仍依赖模型私有状态，修改 [捕获实现](src/models/qwen4_replay_capture.inc) 或回放内部头文件会重编模型主文件。
+修改 [DFlash2 采样和提案](src/models/qwen4_replay_flash.cpp)、[MTP 和多行验证](src/models/qwen4_replay_spec.cpp)、[调度和预填充回放](src/models/qwen4_replay.cpp) 时，运行 `ninja -C build fastq4` 即可。[图绑定和捕获](src/models/qwen4_replay_capture.cpp)、[批量图准备](src/models/qwen4_exp_batch_graph.cpp)、[目标验证](src/models/qwen4_exp_batch_target.cpp) 和 [批量草稿](src/models/qwen4_exp_batch_draft.cpp) 分开编译。它们共享私有的批处理状态定义。
 
 ### 独立测量 NVFP4 专家门控
 
