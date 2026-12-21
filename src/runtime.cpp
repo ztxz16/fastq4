@@ -2064,9 +2064,8 @@ namespace q4core {
     void Data::Resize(const std::vector<int> &dims) {
         if ((cudaHeadStorage || IsRepacked) && this->dims != dims) RestoreCudaWeight(*this);
         if (this->cudaNativeNvfp4Layout && this->dims != dims) Q4CudaRestoreNativeNvfp4(*this);
-        std::vector <int> oldDims = this->dims;
         uint64_t oldCount = 1, newCount = 1;
-        for (int v : oldDims) {
+        for (int v : this->dims) {
             oldCount *= v;
         }
         for (int v : dims) {

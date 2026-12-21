@@ -297,8 +297,11 @@ namespace q4core {
         const uint64_t index = tokens / indexerCompressRatio * layers * indexerHeadDim * sizeof(float);
         const uint64_t padding = 4096 * layers * maxBatch; // per-layer alignment and pool headers
         KvMemServingBudget bytes;
-        bytes.pinned = backing + index + padding;
-        bytes.device = backing / tokens * pool.hotTokens + layers * pool.mapBytes + padding;
+        // CheckKvMemBudget counts all KV heads, including TP replication.
+        // Page maps and the compressed index, in contrast, are rank-local.
+        const size_t world = threadTpState ? std::max<size_t>(1, threadTpState->devices.size()) : 1;
+        bytes.pinned = backing + (index + padding) * world;
+        bytes.device = (backing / tokens / world) * pool.hotTokens + layers * pool.mapBytes + padding;
         if (PrefixCacheEnabled()) {
             // Shared lanes copy prefixes to pageable memory. A new snapshot
             // is built before eviction and the host pool uses power-of-two bins.

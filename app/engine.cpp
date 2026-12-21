@@ -18,7 +18,7 @@
 
 // Defined beside the paged attention workspace so no FlashInfer headers
 // enter the frontend build.
-void FastQ4PreparePagedWorkspace();
+void FastQ4PreparePagedWorkspace(bool ggufGraphs);
 void FastQ4PrepareHyperMix();
 
 namespace fastq4 {
@@ -26,7 +26,7 @@ using namespace q4core;
 struct Engine::State {
     int chunk, devices, prefillRows, slots;
     std::string profileOut;
-    size_t reserve = 0;
+    size_t reserve = 0, optionalIndexBytes = 0;
     size_t hostBytes = 512ull << 20;
     bool diskExperts = false;
     std::vector<std::unique_ptr<CudaMemoryReservation>> budgets;
@@ -133,6 +133,10 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     if (budget > INT_MAX - 65536) throw std::invalid_argument("KV token budget overflow");
     if (p.patches) state->hostBytes += (1ull << 30) * std::min(p.batch, 8);
     state->devices = std::max(p.tp,p.pp);
+    // Graph metadata lives on the host for each rank and verification shape.
+    // Reserve address space before sealing. Physical pages are faulted on use.
+    if (!p.strictMemory && p.graph && p.mtp)
+        state->hostBytes += size_t(p.batch) * state->devices * (p.mtp + 1) * (24ull << 20);
     state->diskExperts = p.moe == "disk";
     // Larger verification batches may need a half-precision output head.
     // KVMem indices grow as a request crosses compressed-page boundaries.
@@ -141,10 +145,23 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
         // Per-shape sampling state and the two dense FP32 vocabulary planes.
         size_t rows = size_t(p.batch) * (p.mtp ? p.mtp + 1 : p.block ? p.block : 16);
         state->reserve += (32ull << 20) + rows * 248320 * 2 * sizeof(float);
+        if (p.mtp && p.batch > 1 && !p.resident) {
+            // Each retained MTP batch has draft logits and a graph output.
+            // Include drain batches, attention scratch and a second set
+            // of buffers for the next graph preparation.
+            state->reserve += 8 * rows * 248320 * sizeof(float) + (size_t(p.batch) << 25);
+        }
     }
     if (p.pp > 1 || p.dp > 1) state->reserve += 512ull << 20;
     if (p.patches) state->reserve += std::max<size_t>(384ull << 20, size_t(p.chunk) * 131072);
-    if (p.resident) state->reserve += std::max<size_t>(128ull << 20, size_t(p.context) * 1024);
+    if (p.resident) {
+        // The logical context is backed by host memory. Device indices can
+        // grow into spare space or fall back to mapped host storage. Reserve
+        // the mandatory hot KV, maps and scratch separately from that growth.
+        constexpr size_t scratch = 128ull << 20;
+        state->reserve += scratch;
+        state->optionalIndexBytes = std::max(scratch, size_t(p.context) * 1024) - scratch;
+    }
 
     size_t pinned = std::max<size_t>(64ull << 20, (size_t(p.chunk) * 8192 + 4096) * (p.tp + 1));
     std::string tp;
@@ -228,6 +245,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     if (p.resident) {
         KvMemConfig kv;
         kv.enabled = true;
+        kv.hostBytes = UINT64_MAX; // The explicit logical context sets the backing budget.
         kv.maxTokens = p.context;
         kv.residentTokens = p.resident;
         kv.prefillTokens = p.chunk;
@@ -236,6 +254,9 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
         pinned += bytes.pinned;
         state->reserve += bytes.device;
         state->hostBytes += bytes.snapshots;
+        // KVMem already uses mapped host storage. On TP, map the immutable
+        // input table once rather than replicating it next to the hot KV.
+        if (p.tp > 1 && p.graph) SetCudaEmbedding(false);
     }
     memory::pin((pinned + 255) & ~size_t(255));
 }
@@ -244,20 +265,23 @@ int Engine::replayedPrefillRows() const noexcept {
     return state->replay ? state->replay->replayedPrefillRows : 0;
 }
 void Engine::warm() {
+    const auto &layout = state->layout;
+    const auto &cfg = layout.options;
+    const bool ggufGraphs = !layout.direct && !cfg.strict && GetBackendOptions().cudaGraph &&
+        (cfg.mtp || !layout.draftPath.empty()) && state->slots > 1;
     // Short hybrid requests may select paged attention even if the long
     // warmup prompt used a sparse kernel. Prime its per-device host page.
     for (int device = 0; device < state->devices; ++device) {
         Q4CudaSetDevice(device);
-        FastQ4PreparePagedWorkspace();
+        FastQ4PreparePagedWorkspace(ggufGraphs);
         // A full warmup chunk can take a fused path. A shorter tail may
         // still use the FP16 sigmoid lookup in the projected HyperMix.
-        if (!state->layout.options.strict) FastQ4PrepareHyperMix();
+        if (!cfg.strict) FastQ4PrepareHyperMix();
     }
     Q4CudaSetDevice(0);
     if (state->layout.routeCache)
         state->experts = std::make_unique<MappedExperts>(state->layout.keepFree);
     state->model->AutoWarmup();
-    const auto &cfg = state->layout.options;
     if (cfg.strict) {
         state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()),
             state->prefillRows, state->chunk, state->slots, cfg.prefix,
@@ -297,8 +321,17 @@ void Engine::warm() {
             state->reserve += size_t(2) * maxSm * groups * tile * (model.head_dim + 1) * sizeof(float);
         }
         for (int device = 0; state->reserve && device < state->devices; ++device) {
-            if (!HasCudaReservation(device))
-                state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, state->reserve));
+            if (HasCudaReservation(device)) continue;
+            size_t bytes = state->reserve;
+            if (state->optionalIndexBytes) {
+                uint64_t free = 0, total = 0;
+                if (Q4CudaGetMemoryInfo(device, free, total)) {
+                    const size_t leave = size_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
+                    if (free > leave + bytes)
+                        bytes += std::min<size_t>(state->optionalIndexBytes, free - leave - bytes);
+                }
+            }
+            state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, bytes));
         }
     }
     if (state->experts) {

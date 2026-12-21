@@ -88,6 +88,11 @@ namespace q4core {
         throw std::runtime_error(error);
     }
 
+    // Literal diagnostics should not allocate on the successful path.
+    static void Q4Check(bool condition, const char *error) {
+        if (!condition) Q4Error(error);
+    }
+
     static void Q4Check(bool condition, const std::string &error) {
         if (!condition) {
             Q4Error(error);

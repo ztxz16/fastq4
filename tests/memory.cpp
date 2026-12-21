@@ -77,13 +77,25 @@ int main() {
             ::operator delete(p, a);
         }
     });
-    fastq4::memory::seal(1u<<20);
+    fastq4::memory::seal(2u<<20);
+    // Three power-of-two requests must fit in one MiB, with reusable bins.
+    for (int pass = 0; pass < 2; ++pass) {
+        void *large[3];
+        for (auto &p : large) p = ::operator new(256u<<10);
+        assert(fastq4::memory::stats().committed <= (1u<<20));
+        for (auto p : large) ::operator delete(p);
+    }
     ::operator delete(before);
-    // Power-of-two scale buffers cross a bin boundary due to the header.
+    // Small bins include the header. Large bins round the payload alone.
+    using namespace fastq4::memory::detail;
+    assert(blockBytes(256) == 512);
+    assert(blockBytes(payloadBin - 1) == blockBytes(payloadBin));
+    assert(blockBytes(payloadBin) == payloadBin + sizeof(Header));
+    assert(blockBytes(payloadBin + 1) == 2 * payloadBin + sizeof(Header));
     for (size_t bytes : {size_t(256) - 16, size_t(256), size_t(128) << 10}) {
         const auto previous = fastq4::memory::stats().used;
         auto *buffer = ::operator new(bytes);
-        assert(fastq4::memory::stats().used - previous == fastq4::memory::detail::blockBytes(bytes));
+        assert(fastq4::memory::stats().used - previous == blockBytes(bytes));
         ::operator delete(buffer);
     }
     ready = true;

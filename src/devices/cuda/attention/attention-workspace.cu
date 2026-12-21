@@ -66,6 +66,7 @@ FlashInferWorkSpaceManager::~FlashInferWorkSpaceManager() {
 struct FlashInferWorkSpaceEntry {
     std::mutex mutex;
     std::unique_ptr<FlashInferWorkSpaceManager> workspace;
+    std::unique_ptr<Q4CudaTempDeviceBuffer> gguf;
 };
 static std::map<int, std::unique_ptr<FlashInferWorkSpaceEntry>> s_q4FlashInferWorkSpaceMap;
 static std::mutex s_q4FlashInferWorkSpaceMapLock;
@@ -96,8 +97,29 @@ FlashInferWorkSpaceManager& getQ4FlashInferWorkSpace(bool allocateFloat) {
     return *workspace;
 }
 
-void FastQ4PreparePagedWorkspace() {
+void FastQ4PreparePagedWorkspace(bool ggufGraphs) {
     getQ4FlashInferWorkSpace(false);
+    if (!ggufGraphs) return;
+    // The compatibility worker serializes target and draft on each rank.
+    // Replay bypasses the eager GGUF arena lease, so dedicate a fixed
+    // address to these graphs before sizing the KV pool.
+    const int device = Q4CudaGetDevice();
+    auto *entry = FindFlashInferWorkSpace(device, false);
+    std::lock_guard<std::mutex> guard(entry->mutex);
+    if (entry->gguf || entry->workspace->d_float_workspace) return;
+    auto buffer = std::make_unique<Q4CudaTempDeviceBuffer>(device);
+    buffer->size = 32ull << 20;
+    buffer->data = Q4CudaDirectMalloc(buffer->size);
+    entry->gguf = std::move(buffer);
+}
+
+void *FastQ4GgufGraphWorkspace(size_t &capacity) {
+    auto *entry = FindFlashInferWorkSpace(Q4CudaGetDevice(), false);
+    if (!entry) return nullptr;
+    std::lock_guard<std::mutex> guard(entry->mutex);
+    if (!entry->gguf) return nullptr;
+    capacity = entry->gguf->size;
+    return entry->gguf->data;
 }
 
 static void *TryGetFlashInferFloatWorkspace(int id, size_t *outSize) {

@@ -377,6 +377,21 @@ namespace q4core {
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
         if (maxBs < 1 || verifyRows > (nativeDrafts ? 9 : 8)) return;
+        auto hasFreeHeadroom = [&]() {
+            const auto freeSizes = Q4CudaGetFreeSizes();
+            if (isTp) {
+                for (int dev : threadTpState->devices) {
+                    if (dev >= 0 && dev < int(freeSizes.size()) &&
+                        size_t(std::max<long long>(0, freeSizes[dev])) < minFreeBytes) return false;
+                }
+            } else {
+                const int dev = Q4CudaGetDevice();
+                if (dev >= 0 && dev < int(freeSizes.size()) &&
+                    size_t(std::max<long long>(0, freeSizes[dev])) < minFreeBytes) return false;
+            }
+            return true;
+        };
+
         const auto &cache = nativeOwner->servingCache;
         const int stride = hasDraft ? cache->graphBatchStride : 0;
         if (stride) maxBs = limit;
@@ -396,6 +411,9 @@ namespace q4core {
         } else {
             ClearServingBatchGraphs();
         }
+        // A warmup prompt for every lane is only useful if at least one
+        // verification graph fits after reserving the paged cache.
+        if (nativeDrafts && !hasFreeHeadroom()) return;
 
         const auto t0 = std::chrono::steady_clock::now();
         struct ClearWarmupScope {
@@ -495,21 +513,6 @@ namespace q4core {
                     (!nativeDrafts || (HasCapturedIndirectGraph(bs, verifyRows, true) &&
                         (nativeDrafts == 1 || HasCapturedIndirectGraph(bs, 1, true))));
             };
-            auto hasFreeHeadroom = [&]() {
-                const auto freeSizes = Q4CudaGetFreeSizes();
-                if (isTp) {
-                    for (int dev : threadTpState->devices) {
-                        if (dev >= 0 && dev < int(freeSizes.size()) &&
-                            size_t(std::max<long long>(0, freeSizes[dev])) < minFreeBytes) return false;
-                    }
-                } else {
-                    const int dev = Q4CudaGetDevice();
-                    if (dev >= 0 && dev < int(freeSizes.size()) &&
-                        size_t(std::max<long long>(0, freeSizes[dev])) < minFreeBytes) return false;
-                }
-                return true;
-            };
-
             auto captureShape = [&](int bs) {
                 int realRounds = 0;
                 while (realRounds < 2 || (!allRanksCaptured(bs) && realRounds < 4)) {
@@ -1428,9 +1431,9 @@ namespace q4core {
             GenerationConfig config;
             config.input_token_length = length;
             config.output_token_limit = decodeSteps + 1;
-            // Throwaway tuning runs never serve another request. Pin the
-            // full logical backing only once, for the final retained cache.
-            if (kvMemConfig.enabled && pass != WarmupPass::Retain && !threadTpState) {
+            // Only a retained single-request cache can reuse the full backing.
+            // Concurrent slots acquire their own storage on admission.
+            if (kvMemConfig.enabled && (pass != WarmupPass::Retain || maxBatch > 1)) {
                 // An accepted suffix can leave KV ahead of the token returned
                 // by Forward. The draft needs its own lookahead on top of that.
                 const int64_t end = int64_t(length) + decodeSteps + (decodeSteps ? KvMemLookahead() : 0);

@@ -509,31 +509,31 @@ namespace q4core {
                    (data.dataDeviceIds.empty() || data.dataDeviceIds[0] == device);
         };
         auto prepareFixedTail = [&](std::shared_ptr<Data> &cache,
-                                    const std::vector<int> &logicalDims,
-                                    const std::vector<int> &capacityDims) {
+                                    std::initializer_list<int> logicalDims,
+                                    std::initializer_list<int> capacityDims) {
             if (cache == nullptr) {
-                cache = std::make_shared<Data>(DataType::FLOAT32, logicalDims);
+                cache = std::make_shared<Data>(DataType::FLOAT32, std::vector<int>(logicalDims));
                 cache->ToDevice(DataDevice::CUDA, std::vector<int>({device}));
             }
             const bool cudaMetadataMatches =
                 cache->dataDevice == DataDevice::CUDA &&
                 (cache->dataDeviceIds.empty() || cache->dataDeviceIds[0] == device);
             if (!cudaMetadataMatches || cache->dataType != DataType::FLOAT32 ||
-                cache->dims != logicalDims) {
+                !std::equal(logicalDims.begin(), logicalDims.end(), cache->dims.begin(), cache->dims.end())) {
                 return false;
             }
             bool needsGrowth =
                 cache->cudaData == nullptr || cache->expansionDims.size() != capacityDims.size();
             if (!needsGrowth) {
                 for (int axis = 0; axis < (int)capacityDims.size(); axis++) {
-                    if (cache->expansionDims[axis] < capacityDims[axis]) {
+                    if (cache->expansionDims[axis] < capacityDims.begin()[axis]) {
                         needsGrowth = true;
                         break;
                     }
                 }
             }
             if (needsGrowth) {
-                if (logicalDims[0] == 0) {
+                if (*logicalDims.begin() == 0) {
                     // A restored empty tail may own compact storage. There
                     // are no rows to preserve; avoid the strided copy used
                     // when growing a nonempty cache.
@@ -580,7 +580,8 @@ namespace q4core {
             !prepareFixedTail(tailPositions, {oldTailCount}, {ratio}) ||
             blockCache == nullptr || !sameCudaDevice(*blockCache) ||
             blockCache->dataType != DataType::FLOAT32 ||
-            blockCache->dims != std::vector<int>({oldBlocks, this->indexerHeadDim})) {
+            blockCache->dims.size() != 2 || blockCache->dims[0] != oldBlocks ||
+            blockCache->dims[1] != this->indexerHeadDim) {
             return false;
         }
 

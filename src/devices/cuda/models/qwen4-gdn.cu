@@ -2828,7 +2828,7 @@ namespace {
 namespace {
 bool Qwen4DenseCudaTensor(const q4core::Data &data, int device) {
     if (data.dataDevice != q4core::CUDA || !data.cudaData || data.multiDeviceData ||
-        (!data.dataDeviceIds.empty() && data.dataDeviceIds != std::vector<int>{device}) ||
+        (!data.dataDeviceIds.empty() && (data.dataDeviceIds.size() != 1 || data.dataDeviceIds[0] != device)) ||
         data.dims.empty() || data.strides.size() != data.dims.size()) return false;
     uint64_t stride = 1;
     for (int i = int(data.dims.size()) - 1; i >= 0; --i) {

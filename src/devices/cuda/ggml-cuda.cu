@@ -24,6 +24,7 @@
 #include "cuda_common.cuh"
 #include "devices/cuda/linear_api.cuh"
 #include "devices/cuda/tensor_ops.cuh"
+#include "devices/cuda/cuda-graph-workspace.h"
 #include "linear/linear-bias.cuh"
 #include "core/tensor.h"
 #include <cuda_bf16.h>
@@ -342,6 +343,8 @@ static std::unique_ptr<GgufPrefillArenaLease> AcquireGgufPrefillArena() {
 }
 } // namespace
 
+void *FastQ4GgufGraphWorkspace(size_t &capacity);
+
 // Reuse an existing arena or borrow the required bytes from the pool,
 // preserving the original 256 MiB chunk policy and workspace override.
 struct Q4GGUFDequantWorkspace {
@@ -360,6 +363,8 @@ struct Q4GGUFDequantWorkspace {
         }
         if (!prefillLease) {
             data = Q4CudaTryGetFlashInferFloatWorkspace(&bytes);
+            if (!data && (Q4CudaGraphPreparationActive() || Q4CudaGraphIsCapturingFast()))
+                data = FastQ4GgufGraphWorkspace(bytes);
             if (!data && ::q4core::Environment("FT_FLOAT_WORKSPACE_SIZE") != nullptr)
                 data = Q4CudaGetFlashInferFloatWorkspace(&bytes);
             // SoA prefill dequantizes successive projections on the same stream.
@@ -370,6 +375,7 @@ struct Q4GGUFDequantWorkspace {
             data = prefillLease->arena.data;
             bytes = kGgufPrefillArenaBytes;
         }
+        if (data && !prefillLease) Q4CudaGraphRecordSharedResource(data);
         if (data == nullptr) {
             const int rows = Q4GGUFCalcChunkRows(
                 limitBytes ? limitBytes : size_t(256) * 1024 * 1024, m, k,

@@ -10,11 +10,19 @@ struct alignas(16) Header {
 
 // The loader's estimate and sealed host allocator must round identically.
 // The caller bounds the payload by the maximum pool capacity before sizing.
+// Account for the header separately on large bins so a power-of-two
+// buffer requested during graph creation fits without doubling the block.
+constexpr size_t payloadBin = 1u << 14;
+inline size_t binBytes(unsigned index) noexcept {
+    const size_t bytes = size_t(1) << index;
+    return bytes >= payloadBin ? bytes + sizeof(Header) : bytes;
+}
 inline unsigned binIndex(size_t payload) noexcept {
-    const size_t need = payload + sizeof(Header);
+    size_t need = payload + sizeof(Header);
+    if (need > payloadBin) need = payload > payloadBin ? payload : payloadBin;
     return 64 - __builtin_clzll(need <= 32 ? 31 : need - 1);
 }
 inline size_t blockBytes(size_t payload) noexcept {
-    return size_t(1) << binIndex(payload);
+    return binBytes(binIndex(payload));
 }
 }

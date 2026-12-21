@@ -59,7 +59,7 @@ void *borrow(size_t n, size_t alignment) noexcept {
         denied("host request", n);
     const unsigned index = detail::binIndex(n + (alignment - 16));
     if (index >= 40) denied("host size", n);
-    size_t size = size_t(1) << index;
+    size_t size = detail::binBytes(index);
     auto &bin = storage.bins[index];
     Header *raw;
     {
@@ -92,7 +92,7 @@ void release(void *p) noexcept {
     auto h = static_cast<Header *>(p) - 1;
     auto index = h->index;
     auto *raw = reinterpret_cast<Header *>(uintptr_t(h) - h->extra);
-    storage.used.fetch_sub(size_t(1) << index, std::memory_order_relaxed);
+    storage.used.fetch_sub(detail::binBytes(index), std::memory_order_relaxed);
     auto &bin = storage.bins[index];
     std::lock_guard<std::mutex> lock(bin.lock);
     raw->next = bin.head;
@@ -113,7 +113,7 @@ namespace fastq4::memory {
 size_t pooledSize(void *p) noexcept {
     if (!owned(p)) return 0;
     const auto *h = static_cast<Header *>(p) - 1;
-    return (size_t(1)<<h->index) - h->extra - sizeof(Header);
+    return detail::binBytes(h->index) - h->extra - sizeof(Header);
 }
 void sealStrict() {
     if (sealed()) denied("duplicate seal", 0);
