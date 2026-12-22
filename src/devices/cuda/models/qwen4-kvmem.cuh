@@ -184,10 +184,16 @@ namespace q4core {
             const size_t bytes = size_t(std::max(blocks, slotBlocks)) * dim * sizeof(float);
             view.cudaData = AllocateCudaWorkspace(indexArena, bytes, false);
         }
-        if (preferDevice && !view.cudaData && Q4CudaGetMemoryInfo(device, free, total)) {
-            const uint64_t reserve = uint64_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
+        if (preferDevice && !view.cudaData) {
+            // After startup allocations draw from the serving reservation.
+            // Its capacity already excludes the configured driver reserve.
+            size_t available = 0;
+            if (!GetCudaReservationFreeBytes(device, available) && Q4CudaGetMemoryInfo(device, free, total)) {
+                const uint64_t reserve = uint64_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
+                available = free > reserve ? free - reserve : 0;
+            }
             const uint64_t headroom = std::max<uint64_t>(128ULL << 20, view.expansionBytes);
-            if (free > reserve + headroom + view.expansionBytes) {
+            if (available > headroom + view.expansionBytes) {
                 // Persistent indices may borrow only through the capped
                 // workspace path below, not through the eager allocator.
                 CudaPrefillReservationScope noImplicitBorrow(nullptr);

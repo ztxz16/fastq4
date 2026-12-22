@@ -88,6 +88,8 @@ private:
     std::shared_ptr<CudaWorkspace> workspace;
 };
 bool HasCudaReservation(int device);
+// A sealed serving arena is already charged to the driver's free-memory counter.
+bool GetCudaReservationFreeBytes(int device, size_t &bytes);
 bool TryAllocateCudaReservation(int device, size_t bytes, void **pointer);
 bool IsCudaReservationPointer(void *pointer);
 // Caller provides cudaFree-equivalent completion ordering before release.

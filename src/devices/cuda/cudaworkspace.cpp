@@ -98,21 +98,26 @@ void *TryAllocatePrefillTemporary(int device, size_t bytes) {
     return AllocateCudaWorkspace(*prefillReservation, bytes, false);
 }
 
-bool HasCudaReservation(int device) {
+static std::shared_ptr<CudaWorkspace> FindCudaReservation(int device) {
     auto &state = Reserved();
     std::lock_guard<std::mutex> guard(state.mutex);
     auto it = state.devices.find(device);
-    return it != state.devices.end() && !it->second.expired();
+    return it == state.devices.end() ? nullptr : it->second.lock();
+}
+
+bool HasCudaReservation(int device) {
+    return bool(FindCudaReservation(device));
+}
+
+bool GetCudaReservationFreeBytes(int device, size_t &bytes) {
+    const auto owner = FindCudaReservation(device);
+    if (!owner) return false;
+    bytes = owner->Capacity() - owner->LiveBytes();
+    return true;
 }
 
 bool TryAllocateCudaReservation(int device, size_t bytes, void **pointer) {
-    auto &state = Reserved();
-    std::shared_ptr<CudaWorkspace> owner;
-    {
-        std::lock_guard<std::mutex> guard(state.mutex);
-        auto it = state.devices.find(device);
-        if (it != state.devices.end()) owner = it->second.lock();
-    }
+    auto owner = FindCudaReservation(device);
     const bool required = bool(owner);
     if (!owner && prefillReservation && *prefillReservation &&
             (*prefillReservation)->Device() == device)
@@ -120,6 +125,7 @@ bool TryAllocateCudaReservation(int device, size_t bytes, void **pointer) {
     if (!owner) return false;
     *pointer = owner->Allocate(bytes);
     if (*pointer) {
+        auto &state = Reserved();
         std::lock_guard<std::mutex> guard(state.mutex);
         state.allocations.emplace(*pointer, std::move(owner));
         state.count.fetch_add(1, std::memory_order_release);

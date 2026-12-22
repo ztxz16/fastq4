@@ -168,6 +168,19 @@ int main() {
     alignas(CudaWorkspace) static unsigned char storage[sizeof(CudaWorkspace)];
     static auto *workspace = new (storage) CudaWorkspace(0, {{backing,sizeof(backing)}}, []{});
     dies("CUDA workspace", []{sink = workspace->Allocate(128);});
+    // Use the static backing above to check the sealed budget without a GPU.
+    size_t freeBytes = 0;
+    assert(!GetCudaReservationFreeBytes(0, freeBytes));
+    {
+        CudaMemoryReservation reservation(std::shared_ptr<CudaWorkspace>(workspace, [](CudaWorkspace *) {}));
+        assert(GetCudaReservationFreeBytes(0, freeBytes) && freeBytes == sizeof(backing));
+        void *slice = nullptr;
+        assert(TryAllocateCudaReservation(0, 257, &slice) && slice);
+        assert(GetCudaReservationFreeBytes(0, freeBytes) && freeBytes == sizeof(backing) - 512);
+        assert(TryFreeCudaReservation(slice));
+        assert(GetCudaReservationFreeBytes(0, freeBytes) && freeBytes == sizeof(backing));
+    }
+    assert(!GetCudaReservationFreeBytes(0, freeBytes));
     dies("mmap", []{sink = AllocateHostPages(128);});
     testHybridExpertOrder();
     testDraftThreshold();
