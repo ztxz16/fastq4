@@ -1009,14 +1009,22 @@ int GGUFCacheType(const q4core::Data *weight) {
     return -1;
 }
 
+// A preloaded CPU shard already carries its execution type. Cache sizes and
+// restoration are still described in the original checkpoint format.
+int GGUFRecordType(const q4core::Data *w) {
+    const int type = GGUFCacheType(w);
+    return w && !w->numasData.empty() && w->dataType == q4core::DATA_GGUF_FORMAT
+        ? q4_gguf_restore::Ordinary(type) : type;
+}
+
 bool CanShareGGUFWeights(const Q4CudaMoeCacheLayer *layers, int count) {
     for (int layer = 0; layer < count; ++layer) {
         for (int index = 2; index < layers[layer].weightsBatch; ++index) {
             const auto &weight = *layers[layer].weights[index];
-            const int original = GGUFCacheType(&weight);
+            const int original = GGUFRecordType(&weight);
             if (original < 0) return false;
             if (weight.dataType != q4core::DATA_GGUF_FORMAT) continue;
-            int type = original;
+            int type = weight.ggmlType;
             if (!weight.IsRepacked && !weight.disableGGUFRepack &&
                 !q4core::GetEnableAMX()) {
                 if (auto *repack = get_repack_info(static_cast<ggml_type>(type))) type = repack->new_type;
@@ -1162,7 +1170,7 @@ bool ValidateV41CanonicalGGUFPair(q4core::Data *gate, q4core::Data *down,
 
 bool ValidateWeightPair(q4core::Data *gate, q4core::Data *down,
                         const OffloadLayout *expected,
-                        OffloadLayout &observed, bool exchangeValidated = false, bool shareNative16 = false) {
+                        OffloadLayout &observed, bool exchangeValidated = false, bool shareRegistered = false) {
     if (gate && gate->dataType==q4core::EXL3) {
         if (!down || down->dataType!=q4core::EXL3 || gate->isDiskWeight || down->isDiskWeight ||
             (!gate->cpuData && gate->numasData.empty()) || (!down->cpuData && down->numasData.empty()) ||
@@ -1187,17 +1195,20 @@ bool ValidateWeightPair(q4core::Data *gate, q4core::Data *down,
         return w && !w->isGGUFData && (w->dataType == q4core::FLOAT16 || w->dataType == q4core::BFLOAT16);
     };
     const bool native16 = isNative16(gate) || isNative16(down);
-    if (native16 && (!shareNative16 || !gate || !down ||
+    if (native16 && (!shareRegistered || !gate || !down ||
         gate->dataType != down->dataType || (exchangeValidated && gate->dataType != q4core::FLOAT16))) return false;
-    const int gateType = GGUFCacheType(gate), downType = GGUFCacheType(down);
+    const int gateType = GGUFRecordType(gate), downType = GGUFRecordType(down);
     if (gateType >= 0 && downType >= 0) {
+        auto ready = [&](const q4core::Data &w) {
+            if (w.cpuData) return !w.IsRepacked;
+            return !w.numasData.empty() && (native16 ||
+                (shareRegistered && !exchangeValidated && w.dataType == q4core::DATA_GGUF_FORMAT));
+        };
         if (gate->dataDevice != q4core::DataDevice::CPU ||
             down->dataDevice != q4core::DataDevice::CPU ||
-            (!gate->cpuData && !(native16 && !gate->numasData.empty())) ||
-            (!down->cpuData && !(native16 && !down->numasData.empty())) ||
+            !ready(*gate) || !ready(*down) ||
             (gate->dataType == q4core::DataType::DATA_GGUF_FORMAT && !gate->ggmlTensor) ||
             (down->dataType == q4core::DataType::DATA_GGUF_FORMAT && !down->ggmlTensor) ||
-            gate->IsRepacked || down->IsRepacked ||
             gate->dims.size() != 2 || down->dims.size() != 2 ||
             down->dims[0] <= 0 || down->dims[1] <= 0 || down->dims[1] > INT_MAX / 2 ||
             gate->dims[0] != 2 * down->dims[1] || gate->dims[1] != down->dims[0] ||
@@ -2596,6 +2607,11 @@ void Q4CudaGrowMoeCache(const std::vector<std::vector<q4core::Data *>> &weights,
     }
 }
 
+bool Q4CudaCanLoadPackedGGUF(int original, int packed, int columns) {
+    return q4_gguf_restore::Ordinary(packed) == original &&
+        Q4CudaMoeGGUFCacheSupported(original, columns);
+}
+
 bool Q4CudaMoeCacheRequested() {
     return q4core::GetMoeCudaCacheBytes() > 0;
 }
@@ -2925,6 +2941,7 @@ static bool PrepareMoeCacheImpl(
                 expertWeights.push_back(down);
                 if (shareNuma) storage->snapshot(layout, *gate, *down, record);
             } else {
+                if (!gate->cpuData || !down->cpuData) return false;
                 if (!group->layerLayouts.empty()) memset(record, 0, recordLayout.recordStride);
                 memcpy(record, gate->cpuData, recordLayout.gateBytes);
                 memcpy(record + recordLayout.downOffset, down->cpuData, recordLayout.downBytes);
@@ -3015,7 +3032,7 @@ static bool TryPrepareMoeExchange(const std::vector<std::vector<Data *>> &tables
                         const std::vector<std::string> &placements, int device, int topk, MoeExchangeLoad *load,
                         uint64_t groupBudget = 0, int exclusiveLimit = INT_MAX,
                         const std::shared_ptr<const MoeCacheFamily> &family = {}) {
-    const int limit = ExchangeLimit();
+    const int limit = MoeExchangeLimit();
     if (!limit || tables.empty() ||
         tables.size() != placements.size() || device < 0 || topk < 1 || topk > kMaxTopK ||
         !Q4CudaMoeCacheRequested() || Q4CudaGraphIsCapturingFast()) return false;
@@ -3091,7 +3108,8 @@ bool PrepareMoeExchange(const std::vector<std::vector<Data *>> &tables,
     // An exclusive eviction reuses the incoming expert's physical host home.
     // Only records with identical gate/down sizes and scale layouts can trade places.
     if (!load || !load->records) {
-        if (!ExchangeLimit() || tables.size() != placements.size() || device < 0) return false;
+        const int exchangeLimit = MoeExchangeLimit();
+        if (!exchangeLimit || tables.size() != placements.size() || device < 0) return false;
         struct Pool { std::vector<std::vector<Data *>> tables; std::vector<std::string> placements; size_t bytes = 0; };
         using Key = std::tuple<int, int, int, int, int, int, int, int, int>;
         std::map<Key, Pool> pools;
@@ -3120,7 +3138,7 @@ bool PrepareMoeExchange(const std::vector<std::vector<Data *>> &tables,
                 auto &pool = entry.second;
                 const double fraction = double(pool.bytes) / total;
                 const auto bytes = uint64_t(budget * fraction);
-                const int limit = int(ExchangeLimit() * fraction);
+                const int limit = int(exchangeLimit * fraction);
                 if (!bytes || !limit || !TryPrepareMoeExchange(pool.tables, pool.placements, device, topk,
                                                                nullptr, bytes, limit, family)) {
                     for (auto *p : completed) Q4CudaReleaseMoeCache(p->tables.front().data(), int(p->tables.front().size()));

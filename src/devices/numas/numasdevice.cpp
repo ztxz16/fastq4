@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <thread>
+#include <future>
 #include <mutex>
 #include <memory>
 #include <unordered_map>
@@ -49,7 +50,10 @@
 #include "numas.h"
 #include "mxfp4gemv.h"
 #include "gguf.h"
+#include "ggml-iq32.h"
 #include "ggml-iq-batch.h"
+#include "../../weights/gguf_experts.h"
+#include "ggufdirectmerge.h"
 
 #include "devices/cuda/cuda_common.cuh"
 #include "devices/cuda/linear_api.cuh"
@@ -2269,9 +2273,8 @@ namespace q4core {
         }
     };
 
-    // Small GGUF decode batches need finer slices than the fused Q8 writer's
-    // 64 columns. Workers claim slices within their NUMA shard; the submitting
-    // thread quantizes the completed intermediate rows once between phases.
+    // Use complete quantization groups for fused writes. Smaller batches
+    // can split a group across workers and quantize after the gate phase.
     struct NumasMoeHybridDecodeQueue {
         std::atomic<int> next {0};
         Data **weights = nullptr;
@@ -2284,14 +2287,18 @@ namespace q4core {
         size_t inputBytes = 0, downBytes = 0;
         int hidden = 0, inter = 0, node = 0, nodes = 1;
         int phase = 0, units = 0, tasks = 0;
-        bool scoredExact = false, canonical = false, rotated = false;
+        bool scoredExact = false, canonical = false, rotated = false, fuseDownInput = false;
         float *rotatedInput = nullptr;
         int topk = 0;
+
+        int BatchUnit() const {
+            return rotated ? 16 : (phase == 0 && fuseDownInput ? 64 : 4);
+        }
 
         void RunBatch(int task) const {
             const int columns = phase == 0 ? inter * 2 : hidden;
             const int perNode = columns / nodes, base = node * perNode;
-            const int unit = rotated ? 16 : 4;
+            const int unit = BatchUnit();
             int start = unit * (int)((int64_t)units * task / tasks);
             const int end = unit * (int)((int64_t)units * (task + 1) / tasks);
             while (start < end) {
@@ -2416,7 +2423,8 @@ namespace q4core {
                         weight.numasData[node], weight.GetDataType(),
                         reinterpret_cast<uint8_t *>(gateUp + (size_t)group.rowOffset * columns + base),
                         FLOAT32, swiglu + (size_t)group.rowOffset * inter,
-                        group.rows, hidden, columns, column, column + width, base);
+                        group.rows, hidden, columns, column, column + width, base,
+                        fuseDownInput ? downInput + group.rowOffset * downBytes : nullptr, downType);
                     op.Run();
                 } else {
                     MultiThreadGemmOp op(downInput + group.rowOffset * downBytes, downType,
@@ -3462,9 +3470,64 @@ namespace q4core {
         // own slices of this arena, so never free an individual slice.
     }
 
-    void RegisterNumasMoeWeightBatch(
+    namespace {
+    // Read only the rows consumed by this shard. Use worker-local scratch for
+    // the checkpoint layout and write the final interleaved/R4 layout once.
+    struct ReadExpertOp : MultiThreadBaseOp {
+        const GGUFExpertSource &source;
+        uint8_t *dst;
+        int begin, rows;
+        std::exception_ptr error;
+        ReadExpertOp(const GGUFExpertSource &s, uint8_t *dst, int first, int rows)
+            : source(s), dst(dst), begin(first), rows(rows) {}
+        void Read() {
+            const int columns = source.weight->dims[1];
+            const auto type = source.first->tensor.type;
+            const size_t pitch = ggml_row_size(type, columns);
+            const Repack *pack = get_repack_info(type);
+            auto read = [&](const ReadGGUFTask &task, uint8_t *out, int first, int count) {
+                if (first < 0 || count <= 0 || first > task.tensor.dims[0] - count ||
+                    task.offset > UINT64_MAX - size_t(first + count) * pitch)
+                    throw std::runtime_error("Invalid GGUF expert offsets: " + task.name);
+                ReadGGUFTensorBytes(task.fileName, task.offset + first * pitch, out, count * pitch);
+            };
+            if (!source.second && !pack) {
+                read(*source.first, dst, begin, rows);
+                return;
+            }
+            std::unique_ptr<uint8_t[]> raw(new uint8_t[rows * pitch]);
+            if (!source.second) {
+                read(*source.first, raw.get(), begin, rows);
+                pack->repack(rows, columns, (const char *)raw.get(), (char *)dst, false);
+                return;
+            }
+            auto *up = raw.get() + rows / 2 * pitch;
+            read(*source.first, raw.get(), begin / 2, rows / 2);
+            read(*source.second, up, begin / 2, rows / 2);
+            const int tile = pack ? pack->num_rows : 2;
+            std::vector<uint8_t> block(pack ? tile * pitch : 0);
+            for (int row = 0; row < rows; row += tile) {
+                uint8_t *out = dst + row * pitch;
+                uint8_t *pair = pack ? block.data() : out;
+                for (int k = 0; k < tile; k += 2) {
+                    const size_t offset = (row + k) / 2 * pitch;
+                    memcpy(pair + k * pitch, raw.get() + offset, pitch);
+                    memcpy(pair + (k + 1) * pitch, up + offset, pitch);
+                }
+                if (pack) pack->repack(tile, columns, (const char *)pair, (char *)out, false);
+            }
+        }
+        void Run() override {
+            try { Read(); }
+            catch (...) { error = std::current_exception(); }
+        }
+    };
+    }
+
+    static void RegisterMoeBatch(
             const std::vector<std::pair<Data*, std::string>> &weights,
-            const std::function<void(size_t)> &onProgress) {
+            const std::function<void(size_t)> &onProgress,
+            const std::vector<GGUFExpertSource> *sources) {
         auto *config = GetNumaConfig();
         const bool usePinned = MoeEnvConfig::GetInstance().GetPinnedWeight();
         bool registered = false;
@@ -3487,6 +3550,7 @@ namespace q4core {
             uint8_t *block32Scales;
             std::vector<uint8_t> tileScalesSafe;
             bool compact;
+            const GGUFExpertSource *source;
         };
         // Keep checkpoint row order until the packer writes gate/up pairs
         // directly into their final row shard.
@@ -3561,139 +3625,7 @@ namespace q4core {
         // can fail on a fragmented, nearly full node. Keep ordinary batches
         // at 64 MiB; a single larger tensor still gets its own arena.
         constexpr size_t batchBytes = 64ULL * 1024 * 1024;
-        auto flush = [&]() {
-            if (entries.empty()) return;
-            // Each task owns a distinct tensor. Keep the interleave -> repack
-            // ordering, while preparing independent experts on NUMA workers.
-            auto prepare = [&](bool interleave) {
-                std::vector<PrepareWeightOp> storage;
-                storage.reserve(entries.size());
-                std::vector<std::vector<MultiThreadBaseOp*>> ops(config->numaCnt);
-                size_t task = 0;
-                for (const Entry &entry : entries) {
-                    if (entry.compact || entry.block32Scales || (interleave && !entry.interleave)) continue;
-                    storage.emplace_back(entry.weight, interleave);
-                    ops[task++ % config->numaCnt].push_back(&storage.back());
-                }
-                if (task != 0) DynamicScheduleTasks(ops, false);
-            };
-            prepare(true);
-            prepare(false);
-            // Recompute the shard layout after repack, as in RegisterNumas.
-            arenaBytes = 0;
-            for (Entry &entry : entries) {
-                arenaBytes = (arenaBytes + 63) & ~(size_t)63;
-                entry.offset = arenaBytes;
-                entry.shardBytes = entry.weight->dataType == EXL3 ? entry.weight->GetBytes() / config->numaCnt :
-                    (entry.weight->dims[0] / config->numaCnt) * GetDataBytes(
-                        entry.compact ? NVFP4_BLOCK_16_E4M3_PACKED :
-                        entry.block32Scales ? NVFP4_BLOCK_32_E8M0 : entry.weight->GetDataType(), 1, entry.weight->dims[1]);
-                arenaBytes += entry.shardBytes;
-            }
-            // Lazy registration can present just one GGUF or EXL3 matrix. Keep
-            // the single-registration shortcut for eligible individual matrices.
-            if (entries.size() == 1 && !entries.front().compact && !entries.front().block32Scales &&
-                config->numaCnt > 1 &&
-                (!usePinned || arenaBytes <= batchBytes / config->numaCnt)) {
-                const Entry &entry = entries.front();
-                Data &weight = *entry.weight;
-                auto write = [&](int node, uint8_t *dst) {
-                    if (weight.dataType == EXL3)
-                        Exl3CopyRowShard(weight, dst, node, config->numaCnt);
-                    else
-                        memcpy(dst, weight.cpuData + node * entry.shardBytes, entry.shardBytes);
-                };
-                if (StoreHostMoeMatrix(weight, entry.shardBytes, config->numaCnt, usePinned, write)) {
-                    ReleaseSourceOp release(entries, 0, 1);
-                    release.Run();
-                    retainedReleaseBytes += release.retainedBytes;
-                    trimReleasedBuffers(false);
-                    weight.expansionBytes = weight.GetBytes();
-                    registered = true;
-                    entries.clear();
-                    arenaBytes = 0;
-                    return;
-                }
-            }
-            auto arena = AllocateMoeBatchArena(arenaBytes, config->numaCnt);
-            Q4Check(arena != nullptr, "NUMA MoE weight arena allocation failed.\n");
-            // Copy and retire sources in smaller waves. An entire arena still
-            // gets one CUDA registration, but no longer needs to coexist with
-            // all of its source pages. This leaves headroom for unreleased edge
-            // pages without exceeding the arena duplication budget.
-            constexpr size_t copyWaveBytes = 32ULL * 1024 * 1024;
-            for (size_t begin = 0; begin < entries.size();) {
-                size_t end = begin, waveBytes = 0;
-                do {
-                    waveBytes += entries[end].shardBytes * config->numaCnt;
-                    ++end;
-                } while (end < entries.size() && waveBytes < copyWaveBytes &&
-                         entries[end].shardBytes * config->numaCnt <= copyWaveBytes - waveBytes);
-                {
-                    std::vector<std::vector<MultiThreadBaseOp*>> copyOps(config->numaCnt);
-                    for (size_t i = begin; i < end; ++i) {
-                        Entry &entry = entries[i];
-                        if (entry.compact || entry.block32Scales) {
-                            // The source row is global, the destination offset
-                            // is local to the node that will execute this tile.
-                            const int rows = entry.weight->dims[0] / config->numaCnt;
-                            const size_t rowBytes = entry.shardBytes / rows;
-                            const int tileRows = std::max<size_t>(1, (512 * 1024) / rowBytes);
-                            const int tiles = (rows + tileRows - 1) / tileRows;
-                            if (entry.block32Scales) entry.tileScalesSafe.resize(config->numaCnt * tiles);
-                            for (int node = 0; node < config->numaCnt; ++node) {
-                                uint8_t *dst = arena->nodes[node] + entry.offset;
-                                for (int row = 0; row < rows; row += tileRows) {
-                                    auto *start = dst + row * rowBytes;
-                                    const int first = node * rows + row;
-                                    const int count = std::min(tileRows, rows - row);
-                                    if (entry.compact)
-                                        copyOps[node].push_back(new PackCompactRowsOp(entry, start, first, count));
-                                    else
-                                        copyOps[node].push_back(new PackBlock32RowsOp(entry, start, first, count,
-                                            entry.tileScalesSafe[node * tiles + row / tileRows]));
-                                }
-                            }
-                            continue;
-                        }
-                        for (int node = 0; node < config->numaCnt; ++node) {
-                            if (entry.weight->dataType == EXL3)
-                                copyOps[node].push_back(new NumasBatchRowShardOp(entry.weight,
-                                    arena->nodes[node] + entry.offset, node, config->numaCnt));
-                            else copyOps[node].push_back(new NumasBatchMemcpyOp(
-                                arena->nodes[node] + entry.offset,
-                                entry.weight->cpuData + node * entry.shardBytes,
-                                entry.shardBytes));
-                        }
-                    }
-                    DynamicScheduleTasks(copyOps, true);
-                }
-                {
-                    // All node copies have joined before any source is touched.
-                    // Independent source allocations can return their pages in
-                    // parallel using the existing workers (no new thread pool).
-                    // A few coarse tasks amortize scheduling and limit the
-                    // number of concurrent kernel page-reclamation operations.
-                    const size_t maxTasks = 4 * config->numaCnt;
-                    const size_t perTask = (end - begin + maxTasks - 1) / maxTasks;
-                    std::vector<ReleaseSourceOp> storage;
-                    storage.reserve(maxTasks);
-                    std::vector<std::vector<MultiThreadBaseOp*>> releaseOps(config->numaCnt);
-                    size_t task = 0;
-                    for (size_t i = begin; i < end; i += perTask) {
-                        storage.emplace_back(entries, i, std::min(end, i + perTask));
-                        releaseOps[task++ % config->numaCnt].push_back(&storage.back());
-                    }
-                    DynamicScheduleTasks(releaseOps, false);
-                    for (const ReleaseSourceOp &op : storage) {
-                        retainedReleaseBytes += op.retainedBytes;
-                    }
-                    trimReleasedBuffers(false);
-                }
-                begin = end;
-            }
-            arena->FinishPlacement();
-            if (usePinned) arena->Pin();
+        auto publish = [&](const std::vector<Entry> &entries, const std::shared_ptr<NumasMoeWeightArena> &arena) {
             std::vector<std::shared_ptr<NumasMoeWeightArena>> entryArenas(entries.size(), arena);
             std::vector<size_t> entryOffsets;
             entryOffsets.reserve(entries.size());
@@ -3764,6 +3696,183 @@ namespace q4core {
                 }
             }
             registered = true;
+        };
+        // Overlap registration with just the next batch. Only the caller
+        // publishes pointers and runs split retries. The future owns the
+        // completed arena even if a subsequent read throws.
+        std::vector<Entry> previous;
+        std::future<std::shared_ptr<NumasMoeWeightArena>> pin;
+        auto publishPinned = [&] {
+            if (pin.valid()) publish(previous, pin.get());
+        };
+        const int pinDevice = sources && usePinned ? Q4CudaGetDevice() : -1;
+        auto flush = [&]() {
+            if (entries.empty()) return;
+            // Each task owns a distinct tensor. Keep the interleave -> repack
+            // ordering, while preparing independent experts on NUMA workers.
+            auto prepare = [&](bool interleave) {
+                std::vector<PrepareWeightOp> storage;
+                storage.reserve(entries.size());
+                std::vector<std::vector<MultiThreadBaseOp*>> ops(config->numaCnt);
+                size_t task = 0;
+                for (const Entry &entry : entries) {
+                    if (entry.compact || entry.block32Scales || (interleave && !entry.interleave)) continue;
+                    storage.emplace_back(entry.weight, interleave);
+                    ops[task++ % config->numaCnt].push_back(&storage.back());
+                }
+                if (task != 0) DynamicScheduleTasks(ops, false);
+            };
+            if (!sources) {
+                prepare(true);
+                prepare(false);
+            }
+            // Recompute the shard layout after repack, as in RegisterNumas.
+            arenaBytes = 0;
+            for (Entry &entry : entries) {
+                arenaBytes = (arenaBytes + 63) & ~(size_t)63;
+                entry.offset = arenaBytes;
+                entry.shardBytes = entry.weight->dataType == EXL3 ? entry.weight->GetBytes() / config->numaCnt :
+                    (entry.weight->dims[0] / config->numaCnt) * GetDataBytes(
+                        entry.compact ? NVFP4_BLOCK_16_E4M3_PACKED :
+                        entry.block32Scales ? NVFP4_BLOCK_32_E8M0 : entry.weight->GetDataType(), 1, entry.weight->dims[1]);
+                arenaBytes += entry.shardBytes;
+            }
+            // Lazy registration can present just one GGUF or EXL3 matrix. Keep
+            // the single-registration shortcut for eligible individual matrices.
+            if (!sources && entries.size() == 1 && !entries.front().compact && !entries.front().block32Scales &&
+                config->numaCnt > 1 &&
+                (!usePinned || arenaBytes <= batchBytes / config->numaCnt)) {
+                const Entry &entry = entries.front();
+                Data &weight = *entry.weight;
+                auto write = [&](int node, uint8_t *dst) {
+                    if (weight.dataType == EXL3)
+                        Exl3CopyRowShard(weight, dst, node, config->numaCnt);
+                    else
+                        memcpy(dst, weight.cpuData + node * entry.shardBytes, entry.shardBytes);
+                };
+                if (StoreHostMoeMatrix(weight, entry.shardBytes, config->numaCnt, usePinned, write)) {
+                    ReleaseSourceOp release(entries, 0, 1);
+                    release.Run();
+                    retainedReleaseBytes += release.retainedBytes;
+                    trimReleasedBuffers(false);
+                    weight.expansionBytes = weight.GetBytes();
+                    registered = true;
+                    entries.clear();
+                    arenaBytes = 0;
+                    return;
+                }
+            }
+            auto arena = AllocateMoeBatchArena(arenaBytes, config->numaCnt);
+            Q4Check(arena != nullptr, "NUMA MoE weight arena allocation failed.\n");
+            if (sources) {
+                std::vector<ReadExpertOp> tasks;
+                tasks.reserve(entries.size() * config->numaCnt);
+                std::vector<std::vector<MultiThreadBaseOp*>> ops(config->numaCnt);
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    const Entry &e = entries[i];
+                    const int rows = e.weight->dims[0] / config->numaCnt;
+                    for (int node = 0; node < config->numaCnt; ++node) {
+                        tasks.emplace_back(*e.source, arena->nodes[node] + e.offset, node * rows, rows);
+                        ops[node].push_back(&tasks.back());
+                    }
+                }
+                DynamicScheduleTasks(ops, false);
+                for (const auto &task : tasks) if (task.error) std::rethrow_exception(task.error);
+                for (const auto &entry : entries) {
+                    auto &w = *entry.weight;
+                    auto *t = static_cast<ggml_tensor *>(w.ggmlTensor);
+                    if (auto *pack = get_repack_info(t->type)) w.ggmlType = t->type = pack->new_type;
+                    w.IsRepacked = true;
+                }
+            }
+            // Copy and retire sources in smaller waves. An entire arena still
+            // gets one CUDA registration, but no longer needs to coexist with
+            // all of its source pages. This leaves headroom for unreleased edge
+            // pages without exceeding the arena duplication budget.
+            constexpr size_t copyWaveBytes = 32ULL * 1024 * 1024;
+            for (size_t begin = 0; !sources && begin < entries.size();) {
+                size_t end = begin, waveBytes = 0;
+                do {
+                    waveBytes += entries[end].shardBytes * config->numaCnt;
+                    ++end;
+                } while (end < entries.size() && waveBytes < copyWaveBytes &&
+                         entries[end].shardBytes * config->numaCnt <= copyWaveBytes - waveBytes);
+                {
+                    std::vector<std::vector<MultiThreadBaseOp*>> copyOps(config->numaCnt);
+                    for (size_t i = begin; i < end; ++i) {
+                        Entry &entry = entries[i];
+                        if (entry.compact || entry.block32Scales) {
+                            // The source row is global, the destination offset
+                            // is local to the node that will execute this tile.
+                            const int rows = entry.weight->dims[0] / config->numaCnt;
+                            const size_t rowBytes = entry.shardBytes / rows;
+                            const int tileRows = std::max<size_t>(1, (512 * 1024) / rowBytes);
+                            const int tiles = (rows + tileRows - 1) / tileRows;
+                            if (entry.block32Scales) entry.tileScalesSafe.resize(config->numaCnt * tiles);
+                            for (int node = 0; node < config->numaCnt; ++node) {
+                                uint8_t *dst = arena->nodes[node] + entry.offset;
+                                for (int row = 0; row < rows; row += tileRows) {
+                                    auto *start = dst + row * rowBytes;
+                                    const int first = node * rows + row;
+                                    const int count = std::min(tileRows, rows - row);
+                                    if (entry.compact)
+                                        copyOps[node].push_back(new PackCompactRowsOp(entry, start, first, count));
+                                    else
+                                        copyOps[node].push_back(new PackBlock32RowsOp(entry, start, first, count,
+                                            entry.tileScalesSafe[node * tiles + row / tileRows]));
+                                }
+                            }
+                            continue;
+                        }
+                        for (int node = 0; node < config->numaCnt; ++node) {
+                            if (entry.weight->dataType == EXL3)
+                                copyOps[node].push_back(new NumasBatchRowShardOp(entry.weight,
+                                    arena->nodes[node] + entry.offset, node, config->numaCnt));
+                            else copyOps[node].push_back(new NumasBatchMemcpyOp(
+                                arena->nodes[node] + entry.offset,
+                                entry.weight->cpuData + node * entry.shardBytes,
+                                entry.shardBytes));
+                        }
+                    }
+                    DynamicScheduleTasks(copyOps, true);
+                }
+                {
+                    // All node copies have joined before any source is touched.
+                    // Independent source allocations can return their pages in
+                    // parallel using the existing workers (no new thread pool).
+                    // A few coarse tasks amortize scheduling and limit the
+                    // number of concurrent kernel page-reclamation operations.
+                    const size_t maxTasks = 4 * config->numaCnt;
+                    const size_t perTask = (end - begin + maxTasks - 1) / maxTasks;
+                    std::vector<ReleaseSourceOp> storage;
+                    storage.reserve(maxTasks);
+                    std::vector<std::vector<MultiThreadBaseOp*>> releaseOps(config->numaCnt);
+                    size_t task = 0;
+                    for (size_t i = begin; i < end; i += perTask) {
+                        storage.emplace_back(entries, i, std::min(end, i + perTask));
+                        releaseOps[task++ % config->numaCnt].push_back(&storage.back());
+                    }
+                    DynamicScheduleTasks(releaseOps, false);
+                    for (const ReleaseSourceOp &op : storage) {
+                        retainedReleaseBytes += op.retainedBytes;
+                    }
+                    trimReleasedBuffers(false);
+                }
+                begin = end;
+            }
+            arena->FinishPlacement();
+            if (pinDevice >= 0) {
+                publishPinned();
+                previous.swap(entries);
+                pin = std::async(std::launch::async | std::launch::deferred, [pinDevice, arena] {
+                    Q4CudaSetDevice(pinDevice);
+                    arena->Pin();
+                    return arena;
+                });
+            } else {
+                if (usePinned) arena->Pin();
+                publish(entries, arena);
+            }
             entries.clear();
             arenaBytes = 0;
         };
@@ -3793,7 +3902,7 @@ namespace q4core {
                 if (onProgress) onProgress(i + 1);
                 continue;
             }
-            Q4Check(!weight->isDiskWeight && weight->cpuData != nullptr &&
+            Q4Check(!weight->isDiskWeight && (sources || weight->cpuData != nullptr) &&
                            weight->dims.size() == 2 && weight->dims[0] % config->numaCnt == 0,
                            "NUMA MoE batch requires resident, evenly shardable weights.\n");
             if (weight->dataType == EXL3) {
@@ -3810,12 +3919,30 @@ namespace q4core {
                 if (onProgress) onProgress(i);
             }
             arenaBytes = (arenaBytes + 63) & ~(size_t)63;
-            entries.push_back({weight, 0, 0, type == "linearSwiglu" && weight->dataType != EXL3, block32Scales, {}, compact});
+            entries.push_back({weight, 0, 0, type == "linearSwiglu" && weight->dataType != EXL3,
+                               block32Scales, {}, compact, sources ? &(*sources)[i] : nullptr});
             arenaBytes += entryBytes / config->numaCnt;
         }
         flush();
-        if (registered) trimReleasedBuffers(true);
+        publishPinned();
+        if (registered && !sources) trimReleasedBuffers(true);
         if (onProgress) onProgress(weights.size());
+    }
+
+    void RegisterNumasMoeWeightBatch(const std::vector<std::pair<Data*, std::string>> &weights,
+            const std::function<void(size_t)> &onProgress) {
+        RegisterMoeBatch(weights, onProgress, nullptr);
+    }
+
+    void LoadGGUFExperts(const std::vector<GGUFExpertSource> &sources, bool unbound) {
+        HostMoePlacementScope placement(unbound);
+        std::vector<std::pair<Data*, std::string>> weights;
+        weights.reserve(sources.size());
+        for (const auto &s : sources) {
+            s.weight->hostMoeUnbound = unbound;
+            weights.emplace_back(s.weight, s.second ? "linearSwiglu" : "linearColumn");
+        }
+        RegisterMoeBatch(weights, {}, &sources);
     }
 
     bool NumasMoeWeightsArePinned() {
@@ -3876,6 +4003,21 @@ namespace q4core {
             return DataType::BFLOAT16;
         }
         return weight->GetLinearActDataType(batchSize);
+    }
+
+    // A route can move between the cache and the host at every step. Use
+    // the CUDA activation group size when the host has a matching kernel.
+    static DataType HybridExpertActType(Data *weight, int rows) {
+        auto type = GetNumasLinearActDataType(weight, rows);
+        if (type != static_cast<DataType>(DATA_GGUF_FORMAT + GGML_TYPE_Q8_K) ||
+            weight->dataType != DATA_GGUF_FORMAT) return type;
+        auto format = static_cast<ggml_type>(weight->ggmlType);
+        if (!weight->IsRepacked && !weight->disableGGUFRepack &&
+            !(GetEnableAMX() && GetCPUInstructInfo()->hasAMX)) {
+            if (auto repack = get_repack_info(format)) format = repack->new_type;
+        }
+        return GetIQ32Function(format, 1)
+            ? static_cast<DataType>(DATA_GGUF_FORMAT + GGML_TYPE_Q8_1) : type;
     }
 
     bool CanRunHostMoe(const DataDict &datas, const IntDict &params) {
@@ -4011,8 +4153,9 @@ namespace q4core {
                         ((activationQuantBlock == 32 || activationQuantBlock == 128) &&
                          (scoredGguf || rotatedFormat || inter % (config->numaCnt * activationQuantBlock) == 0)),
                         "Scored MoE decode requires complete activation blocks in each NUMA shard.\n");
-        const DataType gateAct = canonical ? weights[2]->GetLinearActDataType(1) : GetNumasLinearActDataType(weights[2], 1);
-        const DataType downAct = canonical ? weights[3]->GetLinearActDataType(1) : GetNumasLinearActDataType(weights[3], 1);
+        auto hostActType = scoredBfloat ? GetNumasLinearActDataType : HybridExpertActType;
+        const DataType gateAct = canonical ? weights[2]->GetLinearActDataType(1) : hostActType(weights[2], 1);
+        const DataType downAct = canonical ? weights[3]->GetLinearActDataType(1) : hostActType(weights[3], 1);
         const bool q8Down = downAct == static_cast<DataType>(
             int(DataType::DATA_GGUF_FORMAT) + GGML_TYPE_Q8_0);
         const bool quantizeDownRows = downAct >= DataType::DATA_GGUF_FORMAT &&
@@ -5024,7 +5167,8 @@ namespace q4core {
         float swigluLimit = 0.0f,
         bool deepSeekV4Mode = false, int activationQuantBlock = 128, bool quantizeSharedExpert = false,
         float *perRouteOutput = nullptr, bool fp8EagerMode = false,
-        const std::function<void()> *submitGpu = nullptr, bool bf16ExpertMode = false
+        const std::function<void()> *submitGpu = nullptr, bool bf16ExpertMode = false,
+        bool hybridPrefill = false
     );
 
     struct MoeBenchmarkShapeKey {
@@ -5438,7 +5582,7 @@ namespace q4core {
         float swigluLimit,
         bool deepSeekV4Mode, int activationQuantBlock, bool quantizeSharedExpert,
         float *perRouteOutput, bool fp8EagerMode,
-        const std::function<void()> *submitGpu, bool bf16ExpertMode
+        const std::function<void()> *submitGpu, bool bf16ExpertMode, bool hybridPrefill
     ) {
         LockNumasMoePipelineCpu();
         int bs = input.dims[0];
@@ -5496,13 +5640,15 @@ namespace q4core {
         // those experts.  Split active CPU experts by both required activation
         // formats and accumulate the partial outputs.
         std::map<std::pair<int, int>, std::unordered_set<int> > expertTypeGroups;
+        auto hostActType = !deepSeekV4Mode && (perRouteOutput || hybridPrefill)
+            ? HybridExpertActType : GetNumasLinearActDataType;
         for (int e : cpuExperts) {
             if (e < 0 || e >= (int)expertTasks.size() || expertTasks[e].empty() ||
                 weights[e * 2] == nullptr || weights[e * 2 + 1] == nullptr) {
                 continue;
             }
-            DataType gateActType = GetNumasLinearActDataType(weights[e * 2], activationRows);
-            DataType downActType = GetNumasLinearActDataType(weights[e * 2 + 1], activationRows);
+            DataType gateActType = hostActType(weights[e * 2], activationRows);
+            DataType downActType = hostActType(weights[e * 2 + 1], activationRows);
             expertTypeGroups[std::make_pair((int)gateActType, (int)downActType)].insert(e);
         }
         if (expertTypeGroups.empty()) {
@@ -5522,7 +5668,8 @@ namespace q4core {
                         input, output, index, score, weights, biass,
                         sharedScale, weightsBatch, topk, group.second,
                         q4MoeDataManagerNumas, nullptr,
-                        swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert
+                        swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert,
+                        nullptr, false, nullptr, false, hybridPrefill
                     );
                     firstGroup = false;
                 } else {
@@ -5532,7 +5679,8 @@ namespace q4core {
                         input, partialOutput, index, score, weights, biass,
                         sharedScale, weightsBatch, topk, group.second,
                         q4MoeDataManagerNumas, nullptr,
-                        swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert
+                        swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert,
+                        nullptr, false, nullptr, false, hybridPrefill
                     );
                     AddTo(output, partialOutput);
                 }
@@ -5560,8 +5708,8 @@ namespace q4core {
         }
         Q4Check(representativeExpert >= 0,
                         "NumasMergeMOE has no active CPU expert.\n");
-        DataType startDataType = GetNumasLinearActDataType(weights[representativeExpert * 2], activationRows);
-        DataType downInputDataType = GetNumasLinearActDataType(weights[representativeExpert * 2 + 1], activationRows);
+        DataType startDataType = hostActType(weights[representativeExpert * 2], activationRows);
+        DataType downInputDataType = hostActType(weights[representativeExpert * 2 + 1], activationRows);
 
         if (fp8EagerMode) {
             Q4Check(input.dataType == DataType::BFLOAT16 && !weights[0],
@@ -5723,7 +5871,8 @@ namespace q4core {
         const int gateCols = interDim * 2;
         const int gateColsPerNuma = gateCols / numaConfig->numaCnt;
         const bool canFuseGroup32 =
-            downInputDataType == DataType::INF_INT8_GROUP32 &&
+            (downInputDataType == DataType::INF_INT8_GROUP32 ||
+             (hybridPrefill && downInputDataType == static_cast<DataType>(DATA_GGUF_FORMAT + GGML_TYPE_Q8_0))) &&
             interDim % 32 == 0 && gateColsPerNuma % 64 == 0;
         const bool canFuseDstConvert = !fp8EagerMode && !bf16ExpertMode && (
             downInputDataType == DataType::FLOAT32 ||
@@ -6438,10 +6587,13 @@ namespace q4core {
         }
         const int hidden = weights[2]->dims[1], inter = weights[3]->dims[1];
         const int count = routes.size();
-        const DataType gateAct = GetNumasLinearActDataType(weights[2], 1);
-        const DataType downAct = GetNumasLinearActDataType(weights[3], 1);
+        const DataType gateAct = HybridExpertActType(weights[2], 1);
+        const DataType downAct = HybridExpertActType(weights[3], 1);
         const size_t inputBytes = GetDataBytes(gateAct, 1, hidden);
         const size_t downBytes = GetDataBytes(downAct, 1, inter);
+        // Keep full groups on the gate worker so its SwiGLU values can be
+        // quantized in L1. Retain finer tiles when there is too little work.
+        const bool q8Down = downAct == static_cast<DataType>(DATA_GGUF_FORMAT + GGML_TYPE_Q8_0);
         work.realInput.resize(rows * inputBytes);
         work.expandInput.resize(count * inputBytes);
         work.gateUpOutput.resize((size_t)count * inter * 2);
@@ -6454,6 +6606,8 @@ namespace q4core {
         const int workers = interval.first == 0 && interval.second >= config->threads ? config->threads : 0;
         // Retain the single-token activation encoding. Group only the rows
         // owned by the CPU, including repeated experts and sparse GPU masks.
+        const bool fuse = q8Down && inter % (32 * config->numaCnt) == 0 &&
+            int(groups.size()) * (inter / 32) >= workers;
         RunMultiThreadConvertFromFloat32(work.realInput.data(), gateAct, input, rows, hidden, pool);
         for (int i = 0; i < count; ++i)
             std::memcpy(work.expandInput.data() + i * inputBytes,
@@ -6465,7 +6619,7 @@ namespace q4core {
             if (!owned) owned = std::make_unique<NumasMoeHybridDecodeQueue>();
             auto &q = *owned;
             q.weights = weights; q.groups = &groups;
-            q.scoredExact = false; q.rotated = false;
+            q.scoredExact = false; q.rotated = false; q.fuseDownInput = fuse;
             q.input = work.expandInput.data(); q.inputType = gateAct; q.inputBytes = inputBytes;
             q.downInput = work.downInput.data(); q.downType = downAct; q.downBytes = downBytes;
             q.gateUp = work.gateUpOutput.data(); q.swiglu = work.swigluOutput.data();
@@ -6478,7 +6632,7 @@ namespace q4core {
             for (int node = 0; node < config->numaCnt; ++node) {
                 auto &q = *work.hybridDecodeQueues[node];
                 q.phase = phase;
-                q.units = groups.size() * (phase == 0 ? 2 * inter : hidden) / config->numaCnt / 4;
+                q.units = groups.size() * (phase == 0 ? 2 * inter : hidden) / config->numaCnt / q.BatchUnit();
                 q.tasks = workers ? std::min(q.units, 3 * (int)config->numaToCpuDict[node].size()) : 1;
                 q.next.store(0, std::memory_order_relaxed);
             }
@@ -6511,7 +6665,7 @@ namespace q4core {
                 cpuWorkUs += completed - start;
                 cpuHostStart = NumasProfileNowMs() * 1000;
             }
-            if (phase == 0)
+            if (phase == 0 && !fuse)
                 ConvertFromFloat32(work.downInput.data(), downAct, work.swigluOutput.data(), count, inter);
         }
         for (int i = 0; i < count; ++i)
@@ -6686,7 +6840,7 @@ namespace q4core {
             auto &owned = work.hybridDecodeQueues[node];
             if (!owned) owned = std::make_unique<NumasMoeHybridDecodeQueue>();
             auto &q = *owned;
-            q.weights = weights; q.groups = &groups; q.routes = &routes; q.scoredExact = true; q.topk = topk;
+            q.weights = weights; q.groups = &groups; q.routes = &routes; q.fuseDownInput = false; q.scoredExact = true; q.topk = topk;
             q.canonical = canonical; q.rotated = rotated;
             q.rotatedInput = reinterpret_cast<float *>(work.expandInput.data());
             q.input = work.realInput.data(); q.inputType = gateAct; q.inputBytes = inputBytes;
@@ -6733,7 +6887,7 @@ namespace q4core {
         for (int phase = 0; phase < 2; ++phase) {
             for (auto &owned : work.hybridDecodeQueues) {
                 auto &q = *owned; q.phase = phase;
-                q.units = groups.size() * (phase == 0 ? 2 * inter : hidden) / config->numaCnt / (rotated ? 16 : 4);
+                q.units = groups.size() * (phase == 0 ? 2 * inter : hidden) / config->numaCnt / q.BatchUnit();
                 q.tasks = std::min(q.units, 3 * (int)config->numaToCpuDict[q.node].size());
                 q.next.store(0, std::memory_order_relaxed);
             }

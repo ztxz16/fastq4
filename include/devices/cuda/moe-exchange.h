@@ -3,6 +3,8 @@
 #include "core/tensor.h"
 
 namespace q4core {
+// The loader and the cache must agree on whether exchange is active.
+int MoeExchangeLimit();
 // Optional load-time handoff. Stage only final, independently owned matrices
 // from a serialized loader callback. Their Data objects must remain stable.
 struct MoeExchangeLoad;

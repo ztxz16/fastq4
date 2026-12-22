@@ -51,7 +51,7 @@ static std::vector<bool> CheckHostGraphLayers(const std::vector<std::vector<Data
 
 std::vector<bool> HostNVFP4Graph::PrepareExchange(const std::vector<std::vector<Data *>> &layers,
         const std::vector<std::string> &placements, int device, int topk, MoeExchangeLoad *load) {
-    auto mask = ExchangeLimit() ? CheckHostGraphLayers(layers, placements, device, load, true) : std::vector<bool>{};
+    auto mask = MoeExchangeLimit() ? CheckHostGraphLayers(layers, placements, device, load, true) : std::vector<bool>{};
     if (mask.empty()) {
         if (load) CancelMoeExchangeLoad(*load);
         return {};

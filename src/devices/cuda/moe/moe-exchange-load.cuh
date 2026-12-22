@@ -1,7 +1,7 @@
 #pragma once
 
 // Included in namespace q4core after the ordinary cache budget helpers.
-static int ExchangeLimit() {
+int MoeExchangeLimit() {
     const char *option = ::q4core::Environment("FASTQ4_MOE_EXCHANGE");
     if (!option || !*option) return 0;
     if (!std::strcmp(option, "auto")) return INT_MAX;
@@ -26,7 +26,7 @@ static bool ExchangeMatrix(const Data &w) {
 
 std::shared_ptr<MoeExchangeLoad> BeginMoeExchangeLoad(const std::vector<std::string> &placements,
                                                      int device, int experts, int topk) {
-    const int limit = ExchangeLimit();
+    const int limit = MoeExchangeLimit();
     if (!limit || !Q4CudaMoeCacheRequested() || device < 0 || device >= Q4CudaGetDeviceCount() ||
         experts < 1 || placements.size() > size_t(INT_MAX / experts) || topk < 1 || topk > kMaxTopK)
         return {};

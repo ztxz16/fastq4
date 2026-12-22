@@ -4,6 +4,7 @@
 #include "weights/pack.h"
 #include "weights/placement.h"
 #include "weights/reader.h"
+#include "weights/gguf_experts.h"
 #include <climits>
 #include <unordered_set>
 #include "utils.h"
@@ -3228,7 +3229,7 @@ namespace q4core {
         std::unordered_map<std::string, size_t> mergeOutputUses;
         for (const auto &group : model->weightMergeRules)
             for (const auto &rule : group.rules) ++mergeOutputUses[rule.output];
-        auto loadGGUFWeights = [&](const std::vector<std::string> &loadTensors) {
+        auto loadGGUFWeights = [&](const std::vector<std::string> &loadTensors, bool hostGroup = false) {
             if (loadTensors.empty()) {
                 return;
             }
@@ -3243,6 +3244,7 @@ namespace q4core {
                 std::vector<const ReadGGUFTask*> inputs;
                 std::vector<int> dims;
                 uint64_t bytes = 0;
+                bool direct = false;
             };
             std::unordered_map<std::string, size_t> positions;
             for (size_t i = 0; i < loadTensors.size(); ++i) positions.emplace(loadTensors[i], i);
@@ -3300,6 +3302,90 @@ namespace q4core {
                 claimed[i] = true;
                 jobs.push_back(std::move(job));
             }
+            // Only independent CPU/NUMA expert jobs may bypass canonical storage.
+            // The whole shared cache must be restorable, including mixed-quant layers.
+            std::vector<GGUFExpertSource> sources;
+            std::vector<const WeightMergeRuleSingle *> hostMerges;
+            std::vector<size_t> direct;
+            bool unbound = false;
+            if (hostGroup && GetThreads() > 0 && !isBasalt && model->MoeCudaCacheRequested() && !GetEnableAMX() &&
+                !MoeExchangeLimit() && !model->moeDeviceMap.empty()) {
+                for (size_t i = 0; i < jobs.size(); ++i) {
+                    const auto &job = jobs[i];
+                    const auto &name = loadTensors[job.index];
+                    if (!model->moeLinears.count(name)) continue;
+                    const auto &output = job.merge ? job.merge->output : name;
+                    const auto device = GetSpecialWeightSelectedDevice(model, output);
+                    if (DeviceNameMatchesType(device, "cuda")) continue;
+                    const auto it = readGGUFTaskDict.find(name);
+                    const auto *task = it == readGGUFTaskDict.end() ? nullptr : it->second;
+                    const auto kind = model->specialWeights.find(output);
+                    if ((device != "cpu" && !DeviceNameMatchesType(device, "numa")) ||
+                        (!direct.empty() && unbound != (device == "cpu")) ||
+                        kind == model->specialWeights.end() || !task ||
+                        task->weight->disableGGUFRepack || task->weight->forceGGUFFp32Dequant ||
+                        task->weight->isDiskWeight || task->weight->isFake || task->weight->multiDeviceData ||
+                        task->weight->cpuData || task->weight->cudaData || task->weight->ggmlTensor ||
+                        !task->weight->numasData.empty() ||
+                        task->replaceType != GGUFWeightReplaceRule::GGUFWeightReplaceDirect ||
+                        task->tensor.dims.size() != 2 || !ggml_is_quantized(task->tensor.type) ||
+                        (job.merge ? (kind->second != "linearSwiglu" || job.inputs.size() != 2 ||
+                            job.inputs[0]->tensor.dims != job.inputs[1]->tensor.dims ||
+                            job.inputs[0]->weight->forceGGUFFp32Dequant || job.inputs[1]->weight->forceGGUFFp32Dequant ||
+                            job.inputs[0]->weight->disableGGUFRepack || job.inputs[1]->weight->disableGGUFRepack) :
+                            (GetDiskLazyWeightType(model, name, ggml_nbytes(&task->tensor), mergeIndex) != WeightType::NONE ||
+                             kind->second != "linearColumn" || !mergeIndex.Find(name).empty()))) {
+                        direct.clear();
+                        break;
+                    }
+                    unbound = device == "cpu";
+                    const auto type = task->tensor.type;
+                    const auto *pack = get_repack_info(type);
+                    const auto &dims = job.merge ? job.dims : task->tensor.dims;
+                    const int columns = dims[1];
+                    const auto bytes = job.merge ? job.bytes : ggml_nbytes(&task->tensor);
+                    if (columns <= 0 || columns % ggml_blck_size(type) ||
+                        !Q4CudaCanLoadPackedGGUF(type, pack ? pack->new_type : type, columns) ||
+                        dims[0] <= 0 || bytes != size_t(dims[0]) * ggml_row_size(type, columns) ||
+                        bytes > (64ULL << 20) || (pack && columns % 256)) {
+                        direct.clear();
+                        break;
+                    }
+                    direct.push_back(i);
+                }
+            }
+            if (!direct.empty()) {
+                HostMoePlacementScope placement(unbound);
+                const auto shards = GetNumasMoeShardCount();
+                const auto compatible = [&](size_t i) {
+                    const auto &job = jobs[i];
+                    const auto &t = readGGUFTaskDict.at(loadTensors[job.index])->tensor;
+                    const auto *pack = get_repack_info(t.type);
+                    return shards > 0 && t.dims[0] % (shards * (pack ? pack->num_rows : 1)) == 0;
+                };
+                if (!std::all_of(direct.begin(), direct.end(), compatible)) direct.clear();
+            }
+            for (auto i : direct) {
+                auto &job = jobs[i];
+                const auto *first = job.merge ? job.inputs.front() : readGGUFTaskDict.at(loadTensors[job.index]);
+                Data *w = first->weight;
+                if (job.merge) {
+                    auto inserted = model->weight.weight.try_emplace(job.merge->output);
+                    Q4Check(inserted.second, "Duplicate GGUF expert output.");
+                    w = &inserted.first->second;
+                    w->name = job.merge->output;
+                }
+                w->isModelWeight = w->isGGUFData = true;
+                w->dataType = DATA_GGUF_FORMAT;
+                w->ggmlType = first->tensor.type;
+                w->Resize(job.merge ? job.dims : first->tensor.dims);
+                w->expansionSize = w->Count(0);
+                sources.push_back({w, first, job.merge ? job.inputs.back() : nullptr});
+                hostMerges.push_back(job.merge);
+                job.direct = true;
+            }
+            jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
+                [](const LoadJob &job) { return job.direct; }), jobs.end());
             const int workers = std::min(threadNum, (int)jobs.size());
             std::atomic<size_t> nextJob{0};
             std::atomic<bool> cancelled{false};
@@ -3535,10 +3621,26 @@ namespace q4core {
                     }
                 });
             }
+            if (!sources.empty()) {
+                try {
+                    LoadGGUFExperts(sources, unbound);
+                } catch (...) {
+                    std::lock_guard<std::mutex> guard(locker);
+                    if (!loadError) loadError = std::current_exception();
+                    cancelled.store(true, std::memory_order_relaxed);
+                }
+            }
             for (auto &thread : threads) {
                 thread.join();
             }
             if (loadError) std::rethrow_exception(loadError);
+            for (size_t i = 0; i < sources.size(); ++i) {
+                allFinishNames.insert(sources[i].first->name);
+                if (hostMerges[i]) {
+                    allFinishNames.insert(sources[i].second->name);
+                    finishMergedWeight(*hostMerges[i], *sources[i].weight);
+                }
+            }
         };
 
         std::vector<std::string> serialTensors, parallelTensors;
@@ -3564,7 +3666,7 @@ namespace q4core {
             model->OnWeightLoadGroupFinished();
             start = end;
         }
-        loadGGUFWeights(parallelTensors);
+        loadGGUFWeights(parallelTensors, true);
         model->OnWeightLoadGroupFinished();
         if (rawQwenMtpNorms) {
             // qwen4exp-mtp stores raw HF norm weights, unlike target GGUF's
