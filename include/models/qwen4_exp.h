@@ -72,6 +72,7 @@ namespace q4core {
             size_t pinned = 0, device = 0, snapshots = 0;
         };
         KvMemServingBudget KvMemServingBytes() const;
+        size_t KvMemGraphScratchBytes() const;
         bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
         bool SupportsKvMemPrefixCache() const override { return true; }
         bool SupportsKvMemVision() const override {
@@ -488,6 +489,10 @@ namespace q4core {
         }
         bool UsesNativeMtpServingGraphs() const;
         ServingCache *RequestAdmissionCache() const;
+        // A continuation prefill can keep four FP32 HyperConnection planes live.
+        size_t HcPrefillScratchBytes(size_t rows) const {
+            return rows * hcCount * embed_dim * 4 * sizeof(float);
+        }
         int KvMemLookahead() const;
         int KvMemPrefixCapacity(int tokens) const;
         int KvMemBackingSlack(const KvMemConfig &config) const;

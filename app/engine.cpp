@@ -26,7 +26,7 @@ using namespace q4core;
 struct Engine::State {
     int chunk, devices, prefillRows, slots;
     std::string profileOut;
-    size_t reserve = 0, optionalIndexBytes = 0;
+    size_t reserve = 0, optionalDeviceBytes = 0;
     size_t hostBytes = 512ull << 20;
     bool diskExperts = false;
     std::vector<std::unique_ptr<CudaMemoryReservation>> budgets;
@@ -153,7 +153,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
         // the mandatory hot KV, maps and scratch separately from that growth.
         constexpr size_t scratch = 128ull << 20;
         state->reserve += scratch;
-        state->optionalIndexBytes = std::max(scratch, size_t(p.context) * 1024) - scratch;
+        state->optionalDeviceBytes = std::max(scratch, size_t(p.context) * 1024) - scratch;
     }
 
     size_t pinned = std::max<size_t>(64ull << 20, (size_t(p.chunk) * 8192 + 4096) * (p.tp + 1));
@@ -335,15 +335,20 @@ void Engine::warm() {
             const size_t groups = model.num_attention_heads / std::max(1, model.num_key_value_heads);
             state->reserve += size_t(2) * maxSm * groups * tile * (model.head_dim + 1) * sizeof(float);
         }
+        if (const size_t scratch = model.KvMemGraphScratchBytes()) {
+            // Reclaim idle capture buffers before sizing the optional part of the arena.
+            Q4CudaReleaseIdleCachedBuffers();
+            state->optionalDeviceBytes += scratch;
+        }
         for (int device = 0; state->reserve && device < state->devices; ++device) {
             if (HasCudaReservation(device)) continue;
             size_t bytes = state->reserve;
-            if (state->optionalIndexBytes) {
+            if (state->optionalDeviceBytes) {
                 uint64_t free = 0, total = 0;
                 if (Q4CudaGetMemoryInfo(device, free, total)) {
                     const size_t leave = size_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
                     if (free > leave + bytes)
-                        bytes += std::min<size_t>(state->optionalIndexBytes, free - leave - bytes);
+                        bytes += std::min<size_t>(state->optionalDeviceBytes, free - leave - bytes);
                 }
             }
             state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, bytes));

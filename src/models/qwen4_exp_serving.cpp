@@ -345,12 +345,22 @@ namespace q4core {
         }
     }
 
+    size_t Qwen4ExpModel::KvMemGraphScratchBytes() const {
+        if (!kvMemConfig.enabled || maxBatch <= 1 || !threadTpState || !engineOptions.mtp ||
+            executionMode != ExecutionMode::Gpu || threadTpState->ranks.empty()) return 0;
+        // Only charge for graphs retained after warmup. The largest verifier
+        // is captured first, starting with a single request.
+        for (const auto &rank : threadTpState->ranks)
+            if (!rank->HasCapturedIndirectGraph(1, engineOptions.mtp + 1)) return 0;
+        return HcPrefillScratchBytes(kvMemConfig.prefillTokens);
+    }
+
     void Qwen4ExpModel::PreCaptureServingGraphs() {
         if (threadTpRank >= 0) return;
         const bool stagedDecode = GraphPolicy::StagedDecode(*this);
         const bool hybridMtp = GraphPolicy::HybridMtp(*this);
         if (!GetBackendOptions().cudaGraph ||
-            GetKVCacheInCPU() || kvMemConfig.enabled || (dataType != DataType::FLOAT16 && dataType != DataType::BFLOAT16) ||
+            GetKVCacheInCPU() || (dataType != DataType::FLOAT16 && dataType != DataType::BFLOAT16) ||
             !Qwen4CudaOnlyDeviceMap(deviceMap)) return;
 
         const bool isTp = threadTpState != nullptr;
@@ -384,7 +394,37 @@ namespace q4core {
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
         if (maxBs < 1 || verifyRows > (nativeDrafts ? 9 : 8)) return;
+        constexpr int promptLen = 16, maxCaptureRounds = 4;
+        int warmTokens = 0;
+        int64_t kvReserve = 0;
+        if (kvMemConfig.enabled) {
+            // Only descriptor-based graphs can outlive these temporary KV tables.
+            if (!nativeDrafts || maxBs < 2 || residentTp || executionMode != ExecutionMode::Gpu) return;
+            if (isTp) {
+                for (auto &rank : threadTpState->ranks) {
+                    Qwen4CudaDeviceGuard guard({threadTpState->devices[rank->threadTpRank]});
+                    if (!GraphPolicy::SupportsIndirectKvMem(*rank)) return;
+                }
+            } else if (!GraphPolicy::SupportsIndirectKvMem(*this)) return;
+            // Leave room for the pending suffix and draft even if every proposal is accepted.
+            const auto pool = KvMemPoolTokens(kvMemConfig);
+            while (maxBs > 0) {
+                warmTokens = promptLen + maxCaptureRounds * maxBs * drafts * verifyRows + 2 * verifyRows;
+                if (warmTokens <= std::min(kvMemConfig.maxTokens, Qwen4KvMem::deviceIndexTokens) &&
+                    int64_t(warmTokens) * maxBs <= pool) break;
+                --maxBs;
+            }
+            if (!maxBs) return;
+            // Request-owned hot pages and maps are allocated only after warmup.
+            kvReserve = KvMemServingBytes().device;
+        }
         auto hasFreeHeadroom = [&]() {
+            if (warmTokens) {
+                if (!isTp) return Qwen4KvAvailableBytes(Q4CudaGetDevice()) > kvReserve;
+                for (int dev : threadTpState->devices)
+                    if (Qwen4KvAvailableBytes(dev) <= kvReserve) return false;
+                return true;
+            }
             const auto freeSizes = Q4CudaGetFreeSizes();
             if (isTp) {
                 for (int dev : threadTpState->devices) {
@@ -455,12 +495,11 @@ namespace q4core {
         } guard{cleanupAll};
         setPreCapturing(verifyRows);
 
-        const int promptLen = 16;
         const int vocab = std::max(16, Qwen4DictInt(weight.dicts, "vocab_size", 1024));
         GenerationConfig cfg;
         cfg.input_token_length = promptLen;
         cfg.causalServingCache = true;
-        cfg.output_token_limit = 2048;
+        cfg.output_token_limit = warmTokens ? warmTokens - promptLen : 2048;
         cfg.do_sample = true;
         cfg.top_k = 20;
         cfg.top_p = 0.95f;
@@ -488,6 +527,10 @@ namespace q4core {
                     ids[t] = float(1 + (seed % uint32_t(std::min(vocab - 1, 10000))));
                 }
                 Data inputIds(DataType::FLOAT32, {1, promptLen}, ids);
+                if (warmTokens) {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    requestStates[&caches[i].front().first].kvMemTokens = warmTokens;
+                }
                 tokens[i] = Forward(inputIds, emptyMask, prefillPosData, caches[i], cfg);
                 positions[i] = promptLen;
             }
@@ -522,7 +565,7 @@ namespace q4core {
             };
             auto captureShape = [&](int bs) {
                 int realRounds = 0;
-                while (realRounds < 2 || (!allRanksCaptured(bs) && realRounds < 4)) {
+                while (realRounds < 2 || (!allRanksCaptured(bs) && realRounds < maxCaptureRounds)) {
                     for (int i = 0; i < bs; ++i) drainPending(i);
                     std::vector<float> ids(bs);
                     std::vector<Data> posData;
@@ -963,8 +1006,7 @@ namespace q4core {
                 }
                 // HC prefill keeps wide FP32 residuals. Short-chunk graph warmup
                 // and continuation requests can use different allocator blocks.
-                graphBytes += std::min<long long>(max_positions, std::max(0, chunkRows)) *
-                              hcCount * embed_dim * 4 * sizeof(float);
+                graphBytes += HcPrefillScratchBytes(std::min<long long>(max_positions, std::max(0, chunkRows)));
             }
             if (servingDraft && device == shapes.front().front().first.device && (!tieredKv || reserveVerify))
                 graphBytes += servingDraft->DFlashWindowReserveBytes(linearSlots, chunkRows);
@@ -1571,7 +1613,7 @@ namespace q4core {
                     const int copies = int(cache.kvMemStorage.count(rank.block_cnt)) +
                         (rank.PrefixCacheEnabled() ? std::min(kInplaceKvMemRecords, RecurrentPrefixMaxRecords(1)) + 1 : 0);
                     const int64_t rows = std::clamp(rank.GetChunkedPrefillSize(), 0, rank.kvMemConfig.maxTokens);
-                    const int64_t scratch = rows * rank.hcCount * rank.embed_dim * 4 * sizeof(float);
+                    const int64_t scratch = rank.HcPrefillScratchBytes(rows);
                     continuation = std::min(stateBytes * copies + scratch,
                         std::max<int64_t>(0, Qwen4KvAvailableBytes(device)));
                 }
@@ -1582,10 +1624,10 @@ namespace q4core {
             });
             if (tp) prefillReservation = threadTpState->ranks.front()->prefillReservation;
         }
-        if (reservePrefillFirst) PreCaptureServingGraphs();
         if ((singleKv || (gpu && maxBatch > 1 && kvMemConfig.enabled && !GetKVCacheInCPU())) &&
             kvMemConfig.maxTokens > Qwen4KvMem::deviceIndexTokens)
             ReserveKvMemIndices();
+        if (reservePrefillFirst) PreCaptureServingGraphs();
         if (!threadTpState && threadTpRank < 0 && GetMoeCpuCacheBytes() &&
             std::any_of(weights.begin(), weights.end(), [](const auto &layer) {
                 return layer.size() > 3 && layer[2] && layer[3] &&
