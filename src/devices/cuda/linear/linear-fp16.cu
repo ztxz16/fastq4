@@ -9176,7 +9176,12 @@ bool RunHyperProject(void *opaque,int impl) {
                 continue;
             }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-            auto *side = c.parallel ? GetHyperProjectionStream() : nullptr;
+            // A 1024-row HC shard on Turing launches only 32 down-projection
+            // CTAs. A concurrent injection GEMM can split them into two waves
+            // even when enqueued second. Preserve both GEMMs and their K order.
+            const bool serialShard = inner == 8192 && down == 256 && count <= 1024 &&
+                qwen4::HyperShardScope::Rows() && Q4CudaRuntimeArch() == 75;
+            auto *side = c.parallel && !serialShard ? GetHyperProjectionStream() : nullptr;
             HyperScratch downScratch(nullptr, Q4CudaFree), gateScratch(nullptr, Q4CudaFree);
 #endif
             auto project=[&](cublasHandle_t handle,Data *weight,Data &out,int width) {
