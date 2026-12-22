@@ -682,9 +682,9 @@ static void LaunchScores(Batch batch, Geometry g, const T *query, int first, int
 // The same compressed key is used by all four heads and every verifier row.
 // Stage the query once per CTA and interleave independent dot products. Each
 // accumulator follows the same 16 FMAs and XOR tree as ScoresFast128.
-template<class Batch>
+template<class Batch, int Keys>
 __global__ void ScoresSm75(Batch batch, Geometry g, const half *__restrict__ query) {
-    constexpr int Keys = 4, Warps = 4, Rows = 8;
+    constexpr int Warps = 4, Rows = 8;
     const Request &r = batch.items[blockIdx.y];
     const int valid = r.valid ? min(r.rows, max(0, *r.valid)) : r.rows;
     const int base = r.meta[0];
@@ -3797,9 +3797,16 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
                     if (Q4CudaRuntimeArch() == 75 && g.indexHeads == 4 && g.ratio == 4 &&
                         std::is_same_v<T, half> && !(uintptr_t(indexQuery.cudaData) & 3u) &&
-                        Qwen4HasKernelImage<ScoresSm75<Batch>, 75>()) {
-                        ScoresSm75<<<dim3((capacity + 63) / 64, p.count), 128, 0, cudaStreamPerThread>>>(
-                            p, g, static_cast<const half*>(indexQuery.cudaData));
+                        Qwen4HasKernelImage<ScoresSm75<Batch, 4>, 75>()) {
+                        // A short prefix has too few independent 64-key tiles
+                        // to fill the SMs. Keep the per-key reduction unchanged.
+                        auto score = [&](auto keys) {
+                            constexpr int k = decltype(keys)::value, tile = 16 * k;
+                            ScoresSm75<Batch, k><<<dim3((capacity + tile - 1) / tile, p.count), 128, 0, cudaStreamPerThread>>>(
+                                p, g, static_cast<const half*>(indexQuery.cudaData));
+                        };
+                        if (capacity <= 8192 && p.count == 1) score(std::integral_constant<int, 1>{});
+                        else score(std::integral_constant<int, 4>{});
                     } else if (g.indexHeads == 4 &&
                         ((uintptr_t(indexQuery.cudaData) & 15u) == 0u) &&
                         Qwen4HasKernelImage<ScoresMultiRowMmaTf32<Batch, 4, T>, 80>()) {

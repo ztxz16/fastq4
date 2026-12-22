@@ -1677,9 +1677,11 @@ bool q4core::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, const
         std::max(key.pagedKVCacheData->dims[0], value.pagedKVCacheData->dims[0]) <= INT_MAX / address.pageLen;
     // At longer prefixes the eight queries share fewer pages. Bound the
     // length relative to the selection width and the bitmap to 32 KiB.
-    if (arch == 75 && resolvePages && address.fp8 && groups == 8 && !tileSource &&
+    if (arch == 75 && resolvePages && (address.fp8 || key.dataType == FLOAT16) && groups == 8 && !tileSource &&
         address.pageLen >= 4 && (address.pageLen & (address.pageLen - 1)) == 0 &&
-        key.dims[1] <= std::min(width * 16, 32768) && Qwen4HasKernelImage<qwen4_sm75::UnionPrefill, 75>()) {
+        key.dims[1] <= std::min(width * 16, 32768) &&
+        (address.fp8 ? Qwen4HasKernelImage<qwen4_sm75::UnionPrefill<true>, 75>()
+                     : Qwen4HasKernelImage<qwen4_sm75::UnionPrefill<false>, 75>())) {
         const int pages = (key.dims[1] + 3) / 4;
         const int blocks = (rows + 7) / 8;
         const size_t entries = size_t(blocks) * pages;
@@ -1697,14 +1699,19 @@ bool q4core::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, const
             const float roundedScale = __half2float(__float2half_rn(scale));
             Qwen4SparsePage4PlanSm70<<<blocks, 256, pages * sizeof(uint32_t), cudaStreamPerThread>>>(
                 ids, plan, masks, counts, rows, width, key.dims[1], pages, pages);
-            qwen4_sm75::UnionPrefill<<<dim3(blocks, address.heads), 128, 0, cudaStreamPerThread>>>(
-                q, keyData, valueData, out, plan, masks, counts, rows, pages,
-                Qwen4PageShift(address.pageLen), roundedScale, address);
-            // Duplicate indices cannot be represented by a bitmap. The row kernel
-            // processes only those groups the device planner marked as invalid.
-            Qwen4SparseFlashSm70<true><<<dim3(rows, address.heads), 256, 0, cudaStreamPerThread>>>(
-                q, keyData, valueData, ids, out, rows, heads, groups, key.dims[1], width,
-                key.strides[0], value.strides[0], roundedScale, address, counts);
+            auto launch = [&](auto tag) {
+                constexpr bool fp8 = decltype(tag)::value;
+                qwen4_sm75::UnionPrefill<fp8><<<dim3(blocks, address.heads), 128, 0, cudaStreamPerThread>>>(
+                    q, keyData, valueData, out, plan, masks, counts, rows, pages,
+                    Qwen4PageShift(address.pageLen), roundedScale, address);
+                // Duplicate indices cannot be represented by a bitmap. The row kernel
+                // processes only those groups the device planner marked as invalid.
+                Qwen4SparseFlashSm70<fp8><<<dim3(rows, address.heads), 256, 0, cudaStreamPerThread>>>(
+                    q, keyData, valueData, ids, out, rows, heads, groups, key.dims[1], width,
+                    key.strides[0], value.strides[0], roundedScale, address, counts);
+            };
+            if (address.fp8) launch(std::true_type{});
+            else launch(std::false_type{});
             const auto err = cudaGetLastError();
             if (owned && !Q4CudaGraphIsCapturingFast()) Q4CudaSyncCurrentThreadStream();
             Q4ReleaseCudaTempBuffer(plan, owned);

@@ -3,6 +3,7 @@
 // retaining both Q and the FP32 PV accumulator across the union of selected pages.
 namespace qwen4_sm75 {
 
+template<bool FP8>
 __global__ __launch_bounds__(128, 2) void UnionPrefill(
         const half *query, const void *key, const void *value, half *output,
         const int *pages, const unsigned *masks, const int *counts,
@@ -46,7 +47,8 @@ __global__ __launch_bounds__(128, 2) void UnionPrefill(
     const int stride = address.heads * 256;
     // Qwen4Fp8Unpack8<true> widens E4M3 at 1/256 of its value.
     // Restore K's scale here and V's in the final normalization.
-    const float dotScale = scale * 256.f;
+    constexpr float unpackScale = FP8 ? 256.f : 1.f;
+    const float dotScale = scale * unpackScale;
 
     auto pow2 = [](float x) {
         float r;
@@ -60,12 +62,12 @@ __global__ __launch_bounds__(128, 2) void UnionPrefill(
     for (int b = 0; b < count; b += 4) {
         if (b % 128 == 0) {
             const int i = b + threadIdx.x;
-            const unsigned bits = i < count ? masks[base + i] : 0;
             const int token = i < count ? pages[base + i] * 4 : 0;
             const unsigned p = token >> shift;
             __syncthreads();
-            meta[threadIdx.x] = {bits, (unsigned(address.keyPages[p]) << shift) + (token & mask),
-                                       (unsigned(address.valuePages[p]) << shift) + (token & mask)};
+            meta[threadIdx.x] = {i < count ? masks[base + i] : 0u,
+                                 (unsigned(address.keyPages[p]) << shift) + (token & mask),
+                                 (unsigned(address.valuePages[p]) << shift) + (token & mask)};
             __syncthreads();
         }
         const Entry e = meta[b % 128 + warp];
@@ -74,21 +76,28 @@ __global__ __launch_bounds__(128, 2) void UnionPrefill(
             meta[b % 128 + pair / 4 + 2].bits >> ((pair % 4) * 8 + warp * 2)
         };
         const int offset = head * 256 + lane * 8;
-        const auto *k = static_cast<const uint8_t *>(key) + size_t(e.k) * stride + offset;
-        const auto *v = static_cast<const uint8_t *>(value) + size_t(e.v) * stride + offset;
-        uint2 kVec[4], vVec[4];
+        using Scalar = std::conditional_t<FP8, uint8_t, half>;
+        using Vec = std::conditional_t<FP8, uint2, uint4>;
+        const auto *k = static_cast<const Scalar *>(key) + size_t(e.k) * stride + offset;
+        const auto *v = static_cast<const Scalar *>(value) + size_t(e.v) * stride + offset;
+        Vec kVec[4], vVec[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const bool live = e.bits & (255u << (i * 8));
-            kVec[i] = live ? *reinterpret_cast<const uint2 *>(k + i * stride) : make_uint2(0, 0);
-            vVec[i] = live ? *reinterpret_cast<const uint2 *>(v + i * stride) : make_uint2(0, 0);
+            kVec[i] = live ? *reinterpret_cast<const Vec *>(k + i * stride) : Vec{};
+            vVec[i] = live ? *reinterpret_cast<const Vec *>(v + i * stride) : Vec{};
         }
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int r = warp * 4 + i;
-            sk[r][lane ^ (r & 7)] = Qwen4Fp8Unpack8<true>(kVec[i]);
-            sv[r][lane ^ (r & 7)] = Qwen4Fp8Unpack8<true>(vVec[i]);
+            if constexpr (FP8) {
+                sk[r][lane ^ (r & 7)] = Qwen4Fp8Unpack8<true>(kVec[i]);
+                sv[r][lane ^ (r & 7)] = Qwen4Fp8Unpack8<true>(vVec[i]);
+            } else {
+                sk[r][lane ^ (r & 7)] = kVec[i];
+                sv[r][lane ^ (r & 7)] = vVec[i];
+            }
         }
         __syncthreads();
 
@@ -161,7 +170,7 @@ __global__ __launch_bounds__(128, 2) void UnionPrefill(
         float total = sums[i];
         total += __shfl_xor_sync(all, total, 1);
         total += __shfl_xor_sync(all, total, 2);
-        const float norm = total > 0.f ? 256.f / total : 0.f;
+        const float norm = total > 0.f ? unpackScale / total : 0.f;
         half *dst = output + (size_t(head * 8 + h) * rows + first + i) * 256 + pair;
 #pragma unroll
         for (int d = 0; d < 32; ++d)
