@@ -435,8 +435,10 @@ static bool TryEnsureDenseSoa32Weight(q4core::Data &weight, int n, int m, int k,
     if (weight.name.find("embed_tokens") != std::string::npos) return false;
     // Keep HC, embeddings and other specialized readers in their native layout.
     // Only ordinary dense layers use the reversible Q8 projection tiles.
+    const bool vocabulary = weight.name == "lm_head.weight" ||
+        weight.name == "lm_head.weight.mtp_draft_subset";
     if (weight.ggmlType == GGML_TYPE_Q8_0 &&
-        (m < 1024 || m > 4096 || k < 1024 || k > 16384 ||
+        (m < 1024 || m > 4096 || k < 1024 || (k > 16384 && !vocabulary) ||
          weight.forceGGUFFp32Dequant || q4core::Q4CudaGetLinearExactBatchThreshold() != 0))
         return false;
     // Single-row target warmup precedes the MTP vocabulary gather. Let the

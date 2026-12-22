@@ -528,7 +528,8 @@ namespace q4core {
                 ToDataType(sharedOutput, FLOAT16);
                 AddTo(output, sharedOutput);
             }
-            ThreadTpAllReduce(output);
+            // A fused peer HC consumes one rank-local contribution per rank.
+            if (reduceOutput) ThreadTpAllReduce(output);
             return;
         }
         if (sharedOutput.dataType != output.dataType) ToDataType(sharedOutput, output.dataType);

@@ -5629,7 +5629,7 @@ struct HyperMixFold {
     float injection[4];
 };
 
-template <int Width, bool Inject, bool Direct = false>
+template <int Width, bool Inject, bool Direct = false, bool Q8 = false>
 __device__ __forceinline__ void OrderedHyperMixFold(
         const HyperMixPartials<Width> *parts, HyperMixFold &fold, float *sqOut,
         float *injOut, int rr, int tile, int rank, float eps, half *localOut = nullptr) {
@@ -5692,10 +5692,10 @@ __device__ __forceinline__ void OrderedHyperMixFold(
     if (tid < N) {
         const float *x = fold.sum[0] + tid;
         float v = (x[0] + x[N]) + (x[2 * N] + x[3 * N]);
-        if constexpr (Inject) v = __half2float(__float2half_rn(v));
+        if constexpr (Inject && !Q8) v = __half2float(__float2half_rn(v));
         v *= 0.25f;
         const float act = v / (1.0f + __expf(-v));
-        const half result = Inject ? __float2half_rz(act) : __float2half_rn(act);
+        const half result = Inject && !Q8 ? __float2half_rz(act) : __float2half_rn(act);
         if constexpr (Direct && Width == 256) {
             // Undo the MMA pair permutation only once, after folding all 64 partials.
             const int colOut = ((tid & 12) << 1) | ((tid & 16) >> 2) | (tid & 3);
@@ -5709,7 +5709,7 @@ __device__ __forceinline__ void OrderedHyperMixFold(
             const float *x = fold.inj[tid];
             const float v = (x[0] * fold.inv[0] + x[1] * fold.inv[1]) +
                             (x[2] * fold.inv[2] + x[3] * fold.inv[3]);
-            const float sc = __half2float(__float2half_rn(v)) * 0.25f;
+            const float sc = (Q8 ? v : __half2float(__float2half_rn(v))) * 0.25f;
             const float inj = (1.0f / (1.0f + __expf(-sc))) * 2.0f;
             fold.injection[tid] = inj;
             injOut[rr * 4 + rank * (Width / 64) + tid] = inj;
@@ -6647,18 +6647,24 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
     if constexpr (Packed) FetchHyperPacked(wuP0, wuWeight, bid, 0, warp, lane);
     else if constexpr (sm75) FetchHyperPair(wuP0, wuBase0, lane, 32);
     if constexpr (HasInject) {
-        if constexpr (packedAtomic) {
-            // Give each (output, stream) pair a warp, reusing its weights
-            // across all rows while retaining the FP32 XOR reduction tree.
+        if constexpr (sm75 && Q8) {
+            // Reuse the unrounded FP32 residual for the injection dot.
+            // Keep the FP16 normalized tile only for tensor-core MMA.
+            // One warp per (output, stream) pair reuses weights across rows.
             const int j = warp >> 2, g = warp & 3;
             const float w = __half2float(__ldg(injWeight + j * 8192 + g * 2048 + cBase + lane));
 #pragma unroll
             for (int rr = 0; rr < 8; ++rr) {
                 if (rr < rows) {
-                    float sum = __half2float(sXNorm[rr][g][lane]) * w;
+                    float sum = sHv[rr][g][lane] * sNormW[g][lane] * w;
 #pragma unroll
                     for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
-                    if (!lane) atomicAdd(&ws->injF32Local[slot][j][g][rr], sum * sLocalRms[rr][g]);
+                    if (!lane) {
+                        if constexpr (Ordered)
+                            static_cast<Sm70HyperMixWorkspaceOrdered *>(ws)->partial.inj[rr][j][g][bid] = sum;
+                        else
+                            atomicAdd(&ws->injF32Local[slot][j][g][rr], sum);
+                    }
                 }
             }
         } else if (warp >= 8 && (warp - 8) < rows) {
@@ -6713,7 +6719,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
             }
             __syncthreads();
             half *dest = ws->lowRankLocal[slot][outRow] + outTile * 32;
-            OrderedHyperMixFold<256, HasInject, direct>(&partials, fold, ws->sqSumLocal[slot],
+            OrderedHyperMixFold<256, HasInject, direct, Q8>(&partials, fold, ws->sqSumLocal[slot],
                                                        injectionOut, outRow, outTile, 0, eps, dest);
             if constexpr (!direct) {
                 if (tid < 32) dest[tid] = fold.out[tid];
@@ -6742,7 +6748,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
                     (LoadGlobalCgF32Early(&ws->downF32Local[slot][2][rr][tid]) * i2 +
                      LoadGlobalCgF32Early(&ws->downF32Local[slot][3][rr][tid]) * i3);
                 half sh;
-                if constexpr (HasInject) {
+                if constexpr (HasInject && !Q8) {
                     const float sc = __half2float(__float2half_rn(tot)) * 0.25f;
                     sh = __float2half_rz(sc / (1.0f + __expf(-sc)));
                 } else {
@@ -6762,7 +6768,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
                          LoadGlobalCgF32Early(&ws->injF32Local[slot][j][1][rr]) * i1) +
                         (LoadGlobalCgF32Early(&ws->injF32Local[slot][j][2][rr]) * i2 +
                          LoadGlobalCgF32Early(&ws->injF32Local[slot][j][3][rr]) * i3);
-                    const float scaled = __half2float(__float2half_rn(iv)) * 0.25f;
+                    const float scaled = (Q8 ? iv : __half2float(__float2half_rn(iv))) * 0.25f;
                     injectionOut[rr * 4 + j] = (1.0f / (1.0f + __expf(-scaled))) * 2.0f;
                 }
             }
@@ -6840,7 +6846,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
                      (smem.p3.upPart[2][rr][upIdx] + smem.p3.upPart[3][rr][upIdx])) +
                     ((smem.p3.upPart[4][rr][upIdx] + smem.p3.upPart[5][rr][upIdx]) +
                      (smem.p3.upPart[6][rr][upIdx] + smem.p3.upPart[7][rr][upIdx]));
-                const float logit = __half2float(__float2half_rn(rawLogit));
+                const float logit = Q8 ? rawLogit : __half2float(__float2half_rn(rawLogit));
                 const float gate = 1.0f / (1.0f + __expf(-logit));
                 const int colInCta = pass * 16 + h * 8 + lc;
                 const float nv = sHv[rr][gg][colInCta] * sInvRms[rr][gg] * sNormW[gg][colInCta];
@@ -6851,7 +6857,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
                     const float outVal = term * 0.25f;
                     const size_t outIdx = size_t(rr) * kHidden + cBase + colInCta;
                     if constexpr (std::is_same_v<MixedOutT, half>) {
-                        mixedOut[outIdx] = __float2half_rz(outVal);
+                        mixedOut[outIdx] = Q8 ? __float2half_rn(outVal) : __float2half_rz(outVal);
                     } else {
                         mixedOut[outIdx] = outVal;
                     }
@@ -7497,11 +7503,12 @@ bool TryFusedDecodeHyperMix(
     Q4VoltaTaggedPeerTransport peer{};
     Sm70HyperMixPeerPtrs peerPtrs{};
     bool usePeer = false;
-    // An FP32 block is already reduced, even on a rank with peer transport.
-    if (!floatBlock && (blockInput || allowPeerShard)) {
+    // A materialized block passed by HyperRead is already reduced, including
+    // FP16. Only an explicit rank-local input may enter the peer sum.
+    if (allowPeerShard) {
         if (Q4GetVoltaTaggedPeerTransport(deviceId, peer) && InitSm70HyperMixPeerPtrs(peer, peerPtrs)) {
             usePeer = true;
-        } else if ((blockInput && allowPeerShard) || arPrepushed) {
+        } else if (blockInput || arPrepushed) {
             return false;
         }
     }

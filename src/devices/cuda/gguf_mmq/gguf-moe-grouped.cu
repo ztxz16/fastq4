@@ -5,6 +5,7 @@
 #include "cuda-v41-gguf.h"
 #include "gguf-mmq-common.cuh"
 #include "gguf-moe-stream.cuh"
+#include "gguf-moe-q8.h"
 #include "gguf-moe-glm5.h"
 #include "gguf-w8a8.h"
 #include "../moe/moe-v41-q8.cuh"

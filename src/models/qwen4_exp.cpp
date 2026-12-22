@@ -413,10 +413,11 @@ namespace q4core {
         return false;
     }
 
-    bool Qwen4ReusePrefillWorkspace(int sequence) {
+    bool Qwen4ReusePrefillWorkspace(int sequence, bool hybridMtp) {
         if (sequence < 32 || Q4CudaGraphIsCapturingFast()) return false;
         const char *value = ::q4core::Environment("FASTQ4_QWEN38_PREFILL_REUSE");
         if (value) return std::strcmp(value, "1") == 0;
+        if (hybridMtp || CurrentPrefillWorkspace()) return true;
         if (sequence >= 32768) return qwen4ThreadTpExecution && qwen4::PreferLongPrefillReuse();
         return Qwen4CompactTpPrefill(sequence);
     }

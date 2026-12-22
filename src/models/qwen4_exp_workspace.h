@@ -156,6 +156,7 @@ namespace q4core {
         RequestState *requestState = nullptr;
         DiskEmbeddingRowReader::Ticket plePrefetch;
         std::unique_ptr<PrefillWorkspaceScope> prefillWorkspace;
+        int prefetchLoanDevice = -1;
         Data pleGraphEmbedding;
         bool fixedPrefill = false;
         Data pleAsyncEmbedding;

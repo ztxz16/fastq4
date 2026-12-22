@@ -2127,7 +2127,7 @@ namespace q4core {
     void Qwen4ExpModel::RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                                     Data *pagedMeta, Data &output,
                                     const void *indirectQsaPack, int indirectQsaMaxCap,
-                                    Data *deferredOutProjInput) {
+                                    Data *deferredOutProjInput, bool deferReduction) {
         const auto prefix = languagePrefix + "layers." + std::to_string(layer) + ".self_attn.";
         Data typed, qGate, key, value, localUnprojected;
         Data &unprojected = deferredOutProjInput ? *deferredOutProjInput : localUnprojected;
@@ -2151,7 +2151,7 @@ namespace q4core {
                     !qwen4::TryGdnVerifyLinear(unprojected, weight[prefix + "o_proj.weight"], output)) {
                     Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
                 }
-                ThreadTpAllReduce(output);
+                if (!deferReduction) ThreadTpAllReduce(output);
                 return;
             }
         }
@@ -2188,6 +2188,6 @@ namespace q4core {
             return;
         }
         Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
-        ThreadTpAllReduce(output);
+        if (!deferReduction) ThreadTpAllReduce(output);
     }
 }

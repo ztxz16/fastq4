@@ -13,6 +13,7 @@ struct StreamedMoeBatch {
     const uint8_t *const *weights = nullptr;
     const int *counts = nullptr, *offsets = nullptr, *tileExperts = nullptr, *routes = nullptr;
     bool compactScratch = false; // Valid routes replace full partial-output clearing.
+    bool interleavedGate = false; // The projection reads native (gate,up) pairs in place.
     bool diskIQ1M = false; // Ordinary canonical disk gate; other callers retain MMQ policy.
 };
 enum class StreamedMoePhase { Prepare, Compute, Finish };

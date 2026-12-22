@@ -17,6 +17,7 @@
 #include "qwen4_exp_execution.h"
 #include "qwen4_exp_graph.h"
 #include "qwen4_exp_qsa.h"
+#include "qwen4_exp_graph_policy.h"
 #include "qwen4_exp_tp.h"
 #include "qwen4_exp_hybrid.h"
 #include "models/qwen4_paged_cache.h"
@@ -192,7 +193,13 @@ namespace q4core {
         : work(new ForwardWorkspace(model, graphMode, batch, inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, lastTokens, retLogits, targetMultiHidden, allVerificationTokens, verificationAccepted, verificationCapture, recordPrefixSnapshot, allowDecodeCudaGraph, decodeEquivalentGdn, hostInputTokens, materializeCausalMaskOnGraphFallback, precomputedEmbedding, prefill)) {
     }
     void Qwen4ExpModel::ForwardState::Prepare() { work->model.PrepareForward(*work); }
-    Qwen4ExpModel::ForwardState::~ForwardState() = default;
+    Qwen4ExpModel::ForwardState::~ForwardState() {
+        if (work && work->prefetchLoanDevice >= 0) {
+            const int device = work->prefetchLoanDevice;
+            Qwen4CudaDeviceGuard guard({device});
+            Q4CudaReleaseMoeGGUFPrefetchLoan(device);
+        }
+    }
     int Qwen4ExpModel::ForwardState::FirstLayer() const { return work->firstLayer; }
     int Qwen4ExpModel::ForwardState::EndLayer() const { return work->endLayer; }
     int Qwen4ExpModel::ForwardState::BeginLayer(int &layer) { return work->model.BeginForwardLayer(*work, layer); }
@@ -241,7 +248,8 @@ namespace q4core {
                                 false, work->verificationCapture != nullptr);
     }
     void Qwen4ExpModel::ForwardState::PrefetchExperts(int layer) {
-        work->model.PrefetchHybridExperts(work->inputIds, work->prefill != nullptr, layer, work->endLayer);
+        work->model.PrefetchHybridExperts(work->inputIds,
+            work->prefill != nullptr || work->prefetchLoanDevice >= 0, layer, work->endLayer);
     }
     void Qwen4ExpModel::PrepareForward(ForwardWorkspace &f, Qwen4PagedAppendBatch *pages) {
         auto &batch = f.batch;
@@ -333,9 +341,11 @@ namespace q4core {
             }
         }
 
-        if (f.graphMode == ExecutionMode::Hybrid && !prefill && !verificationCapture &&
+        const bool localPrefill = f.graphMode == ExecutionMode::Hybrid && !prefill && !verificationCapture &&
             batch == 1 && maxBatch == 1 && !threadTpState && threadTpRank < 0 && deviceMap.size() == 1 &&
-            Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && inputIds.dims[1] >= 256 && !weights.empty()) {
+            inputIds.dims[1] >= 256 && !weights.empty();
+        const bool hybridMtp = localPrefill && GraphPolicy::HybridMtp(*this);
+        if (localPrefill && Qwen4ReusePrefillWorkspace(inputIds.dims[1], hybridMtp)) {
             ApplyDeviceMap(this->deviceMap, 1, this->block_cnt);
             const size_t rows = inputIds.dims[1];
             // Bound residual/layer tensors plus the host-expert workspace.
@@ -344,9 +354,19 @@ namespace q4core {
             const size_t experts = rows * (size_t(hcCount) * embed_dim * 2 +
                 size_t(num_experts_per_tok) * (embed_dim + weights[0][3]->dims[1])) * 4;
             const size_t bytes = std::max(residual, experts) + (size_t(384) << 20);
-            auto arena = Q4CudaBorrowMoeWorkspace(weights[0].data(), weights[0].size(), bytes);
+            // Lookahead is optional. Never take space away from the live
+            // activation budget, and keep it out of the decode cache.
+            size_t lookahead = hybridMtp && rows >= 1024 && Q4CudaRuntimeArch() >= 75
+                ? std::min(bytes / 8, size_t(144) << 20) : 0;
+            auto arena = Q4CudaBorrowMoeWorkspace(weights[0].data(), weights[0].size(), bytes + lookahead);
+            if (!arena && lookahead) {
+                lookahead = 0;
+                arena = Q4CudaBorrowMoeWorkspace(weights[0].data(), weights[0].size(), bytes);
+            }
             if (arena) {
                 f.prefillWorkspace.reset(new PrefillWorkspaceScope(std::move(arena)));
+                if (lookahead && Q4CudaBeginMoeGGUFPrefetchLoan(lookahead))
+                    f.prefetchLoanDevice = Q4CudaGetDevice();
                 Qwen4PrefillTemporaries({&f.embedding, &f.hiddenBuffers[0], &f.hiddenBuffers[1],
                     &f.carriedAttentionNorm, &f.carriedAttentionProjection, &f.finalHyperNorm});
             }

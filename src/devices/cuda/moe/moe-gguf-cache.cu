@@ -12,6 +12,7 @@
 #include "devices/cuda/moe_api.cuh"
 #include "moe-stages.cuh"
 #include "moe-gguf-common.cuh"
+#include "moe-q8-vector.h"
 #include "moe-gguf-resident.h"
 #include "../linear/qwen4-shared-down.cuh"
 #include "../models/qwen4-kernel-image.cuh"
@@ -328,7 +329,12 @@ __global__ void Q8Projection(const block_q8_1 *input, T *gate, float *partial,
         const int physicalRow = IsGate && storageType >= 0 ? 2*row : row;
         float up = 0;
         const int upRow = storageType >= 0 ? 2*row+1 : row+view.inter;
-        if constexpr (IsGate && (Type == GGML_TYPE_IQ2_S || Type == GGML_TYPE_IQ3_XXS)) {
+        if constexpr (IsGate && Type == GGML_TYPE_IQ3_S && ThreadsPerRow == 32) {
+            const float2 values = gguf_cache_q8::RowDotPair<Type>(record + size_t(physicalRow)*rowBytes,
+                record + size_t(upRow)*rowBytes, sharedX, columns, grid, 0, 0);
+            value = values.x;
+            up = values.y;
+        } else if constexpr (IsGate && (Type == GGML_TYPE_IQ2_S || Type == GGML_TYPE_IQ3_XXS)) {
             const float2 values = ProjectionDotPair<Type, ThreadsPerRow>(record, physicalRow, upRow,
                 rowBytes, storageType, sharedX, columns, grid);
             value = values.x;
@@ -386,6 +392,15 @@ void LaunchQ8Gate(const block_q8_1 *input, T *gate, float *partial,
 template<ggml_type Type, typename T, typename View>
 void LaunchQ8Down(const block_q8_1 *input, T *gate, float *partial,
                   const View &view, int topk, int routes, size_t rowBytes) {
+    // Only 16 Q8 blocks for a 512-column down projection. Share each
+    // codebook across four rows per warp, retaining the 32-lane sum tree.
+    if constexpr (std::is_same_v<View, Q4CudaMoeGGUFCacheView> &&
+                  (gguf_cache_q8::IsIQ2(Type) || Type == GGML_TYPE_IQ3_S || Type == GGML_TYPE_IQ3_XXS)) {
+        if (view.inter <= 512 && Q4CudaRuntimeArch() == 75) {
+            LaunchQ8Projection<Type, T, false, View, 8, true>(input, gate, partial, view, topk, routes, rowBytes);
+            return;
+        }
+    }
     if constexpr (Type == GGML_TYPE_IQ4_NL || Type == GGML_TYPE_IQ4_XS) {
         if constexpr (Type == GGML_TYPE_IQ4_NL) {
             if (view.hidden == 2560 && view.inter == 640 && ExactSubwarpEnabled(view)) {
@@ -1195,6 +1210,19 @@ bool Q4CudaMoeGGUFCacheComputeStaged(const q4core::Data &input, q4core::Data &ga
          NumaOrdinary(view.numaDownType) != view.downType ||
          !Q4CudaMoeGGUFCacheNumaSupported(view.numaGateType, view.numaDownType,
              view.hidden, view.inter, input.dims[0]))) return false;
+    if (input.dataType == q4core::FLOAT32 && view.gateType == GGML_TYPE_Q8_0 &&
+        view.downType == GGML_TYPE_Q8_0 &&
+        q4_gguf_moe::SupportsVector(input.dims[0], topk, view.hidden, view.inter) &&
+        view.swigluLimit <= 0 && !view.q8InputPrepared &&
+        !view.preparedQ8Input && view.workspace &&
+        !((uintptr_t(input.cudaData) | uintptr_t(gate.cudaData) | uintptr_t(view.workspace)) & 15) &&
+        view.workspaceBytes >= q4_gguf_moe::VectorScratch(input.dims[0], topk, view.hidden) &&
+        Q4CudaRuntimeArch() >= 75) {
+        return q4_gguf_moe::VectorProject({static_cast<const float *>(input.cudaData),
+            static_cast<float *>(gate.cudaData), perExpert ? nullptr : static_cast<float *>(output.cudaData),
+            perExpert, view.routeSlots, scores, input.dims[0], topk, view.hidden, view.inter,
+            view.workspace, view.workspaceBytes}, &view, &events);
+    }
     switch (input.dataType) {
         case q4core::FLOAT32: return Compute<float>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events);
         case q4core::FLOAT16: return Compute<half>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events);
@@ -2027,9 +2055,28 @@ static bool RunResidentIQ(const q4core::Data &input, q4core::Data &output, const
 
 static bool TryResidentBatch(const q4core::Data &input, q4core::Data &output, q4core::Data &workspace,
                              ResidentLayer &layer, const int32_t *indices, const float *scores,
-                             int topk, int device, const float *shared = nullptr, int region = -1) {
+                             int topk, int device, const float *shared = nullptr, int region = -1,
+                             bool halfReduction = false) {
     using q4_gguf_moe::AllocateTensor;
     const int rows = input.dims[0];
+    if (input.dataType == q4core::FLOAT32 && layer.gateType == GGML_TYPE_Q8_0 &&
+        layer.downType == GGML_TYPE_Q8_0 && layer.soaAligned &&
+        q4_gguf_moe::SupportsVector(rows, topk, layer.hidden, layer.inter) &&
+        !(uintptr_t(input.cudaData) & 15) && Q4CudaRuntimeArch() >= 75) {
+        // The plan, partials and gate outputs have disjoint lifetimes from
+        // other MoE scratch. Keep a single graph-stable allocation.
+        const size_t scratch = q4_gguf_moe::VectorScratch(rows, topk, layer.hidden);
+        const size_t gateBytes = size_t(rows) * topk * layer.inter * sizeof(float);
+        AllocateTensor(workspace, q4core::INT8, {int(scratch + gateBytes)}, device);
+        auto *gate = static_cast<uint8_t *>(workspace.cudaData);
+        if (uintptr_t(gate) & 15) return false;
+        AllocateTensor(output, halfReduction ? q4core::FLOAT16 : input.dataType, {rows, layer.hidden}, device);
+        return q4_gguf_moe::VectorProject({static_cast<const float *>(input.cudaData),
+            reinterpret_cast<float *>(gate), output.cudaData, nullptr, indices, scores, rows, topk,
+            layer.hidden, layer.inter, gate + gateBytes, scratch,
+            static_cast<const uint8_t *const *>(layer.table), layer.experts, shared, halfReduction, region});
+    }
+    if (halfReduction) return false;
     if (layer.soaRepacked.load(std::memory_order_acquire) ||
         (rows <= 8 && topk == 8 && TryEnsureResidentSoa(layer, topk, cudaStreamPerThread))) {
         return RunSoaResidentChunks(input, output, workspace, layer, indices, scores, topk, device, shared, region);
@@ -2224,7 +2271,7 @@ bool q4core::TryGgufPrefillWithShared(const Data &input, const Data &index, cons
 
 bool q4core::TryGgufExpertsWithShared(const Data &input, const Data &index, const Data &score,
                                       const Data &shared, Data &output, Data &workspace,
-                                      Data **weights, int count, int region) {
+                                      Data **weights, int count, int region, bool halfReduction) {
     if (count < 4 || count % 2 || !weights || weights[0] || weights[1] || !weights[2] || !weights[3] ||
         weights[2]->dataType != DATA_GGUF_FORMAT || weights[2]->dims.size() != 2 ||
         input.dims.size() != 2 || input.dims[0] <= 0 || input.dims[0] > 32 ||
@@ -2240,7 +2287,8 @@ bool q4core::TryGgufExpertsWithShared(const Data &input, const Data &index, cons
         !local(score, FLOAT32) || !local(*weights[2], DATA_GGUF_FORMAT)) return false;
     auto layer = GetResidentLayer(weights, count, device);
     return layer && TryResidentBatch(input, output, workspace, *layer, static_cast<const int32_t *>(index.cudaData),
-        static_cast<const float *>(score.cudaData), index.dims[1], device, static_cast<const float *>(shared.cudaData), region);
+        static_cast<const float *>(score.cudaData), index.dims[1], device,
+        static_cast<const float *>(shared.cudaData), region, halfReduction);
 }
 
 bool Q4CudaPrepareResidentGGUF(q4core::Data **table, int count, int topk) {

@@ -1,0 +1,203 @@
+#include "../src/devices/cuda/gguf_mmq/gguf-moe-q8.h"
+#include "../src/devices/cuda/moe/moe-q8-vector.h"
+#include "devices/cuda/moe_api.cuh"
+#include "gguf.h"
+#include "devices/cuda/moe-prefetch.h"
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+static_assert(q4_gguf_moe::SupportsVector(8, 8, 2048, 256));
+static_assert(q4_gguf_moe::SupportsVector(8, 8, 2048, 512));
+static_assert(!q4_gguf_moe::SupportsVector(9, 8, 2048, 512));
+static_assert(!q4_gguf_moe::SupportsVector(1, 0, 2048, 256));
+static_assert(!q4_gguf_moe::SupportsVector(1, 8, 2048, 128));
+
+template<class T>
+struct Buffer {
+    T *ptr = nullptr;
+    explicit Buffer(size_t count) { assert(cudaMalloc(&ptr, count * sizeof(T)) == cudaSuccess); }
+    explicit Buffer(const std::vector<T> &v) : Buffer(v.size()) {
+        assert(cudaMemcpy(ptr, v.data(), v.size()*sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
+    }
+    Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
+    ~Buffer() { assert(cudaFree(ptr) == cudaSuccess); }
+    void read(std::vector<T> &v) {
+        assert(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+        assert(cudaMemcpy(v.data(), ptr, v.size()*sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
+    }
+};
+
+void hostRows() {
+    constexpr int width = 513, rows = 33, total = 80;
+    std::vector<float> x(width * total), dst(x.size(), 1.0f), packed(rows * (width + 1));
+    std::vector<int> ids(rows);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(i) * 0.125f;
+    for (int i = 0; i < rows; ++i) ids[i] = 2 * i + 1;
+    std::memcpy(packed.data() + rows * width, ids.data(), rows * sizeof(int));
+    Buffer<float> source(x), staging(packed), result(dst);
+    Q4CudaMoePackHostRows(staging.ptr, source.ptr, rows, width, cudaStreamPerThread);
+    Q4CudaMoeAddHostRows(result.ptr, staging.ptr, rows, width);
+    staging.read(packed);
+    result.read(dst);
+    for (int i = 0; i < rows; ++i)
+        for (int j = 0; j < width; ++j)
+            assert(packed[i * width + j] == x[ids[i] * width + j]);
+    for (int i = 0; i < total; ++i)
+        for (int j = 0; j < width; ++j) {
+            const int idx = i * width + j;
+            assert(dst[idx] == ((i % 2 && i < rows * 2) ? 1.0f + x[idx] : 1.0f));
+        }
+}
+
+struct Block {
+    half scale;
+    int8_t q[32];
+};
+
+struct Input {
+    float scale[4];
+    int8_t q[128];
+};
+static_assert(sizeof(Block) == 34 && sizeof(Input) == 144);
+
+// One expert spans a full tile and a partial tile. Deliberately permute
+// the token and output indices so that row order cannot mask a gather bug.
+void project(bool compact) {
+    constexpr int counts[] = {193, 0, 32, 33};
+    constexpr int n = 4, cols = 256, width = 64, rows = 129;
+    std::vector<int> offsets{0}, tiles, routes, middle(n), meta(3), histogram(counts, counts+n);
+    int route = 0;
+    for (int e=0; e<n; ++e) {
+        const int padded = (counts[e]+15)/16*16;
+        for (int i=0; i<counts[e]; ++i) routes.push_back((route++*5+1) % (2*rows));
+        routes.resize(offsets.back()+padded, -1);
+        offsets.push_back(offsets.back()+padded);
+        tiles.insert(tiles.end(), padded/16, e);
+    }
+    const int cap = offsets.back();
+    if (compact) {
+        tiles[0] = 0;
+        tiles[1] = 8;
+        middle[0] = 3 << 16;
+        tiles.back() = 2 << 16;
+        meta = {2,1,1};
+    }
+    const int pitch = compact ? rows : cap;
+    std::vector<Input> x(pitch*2);
+    std::vector<Block> w(width*8*n);
+    for (int i=0; i<int(x.size()); ++i) {
+        for (int j=0; j<4; ++j) x[i].scale[j] = (1+(i+j)%13)/1024.f;
+        for (int j=0; j<128; ++j) x[i].q[j] = (i+3*j)%211-105;
+    }
+    for (int i=0; i<int(w.size()); ++i) {
+        w[i].scale = half((i%11-5)/256.f);
+        for (int j=0; j<32; ++j) w[i].q[j] = (3*i+j)%227-113;
+    }
+    Buffer<Block> weight(w);
+    std::vector<const uint8_t*> table(2*n);
+    for (int e=0; e<n; ++e)
+        table[2*e+!compact] = reinterpret_cast<uint8_t *>(weight.ptr + e*width*8);
+    Buffer<const uint8_t*> weights(table);
+    Buffer<int> c(histogram), o(offsets), t(tiles), m(middle), b(meta), r(routes);
+    Buffer<Input> input(x);
+    Buffer<float> output(cap*width);
+    Buffer<uint8_t> valid(cap);
+    assert(cudaMemset(valid.ptr, 0, cap) == cudaSuccess);
+    q4_gguf_mmq::Q8Projection p{weights.ptr, input.ptr, output.ptr, c.ptr, o.ptr, t.ptr,
+        !compact, cols, width, pitch, cap/16, compact ? r.ptr : nullptr, 2, m.ptr, b.ptr, n, 2*rows};
+    if (!compact) { p.destinations = r.ptr; p.valid = valid.ptr; }
+    q4_gguf_mmq::ProjectQ8(p, compact, cudaStreamPerThread);
+    std::vector<float> y(compact ? cap*width/2 : cap*width);
+    output.read(y);
+    std::vector<uint8_t> seen(cap);
+    valid.read(seen);
+    for (int e=0; e<n; ++e) for (int i=offsets[e]; i<offsets[e]+counts[e]; ++i) {
+        const int dst = compact ? i : routes[i];
+        if (!compact) assert(seen[dst] == 1);
+        for (int col=0; col<width; ++col) {
+            float sum = 0;
+            for (int g=0; g<8; ++g) {
+                const auto &a = x[(g/4)*pitch + (compact ? routes[i]/2 : i)];
+                const auto &v = w[(e*width+col)*8+g];
+                int dot=0;
+                for (int j=0; j<32; ++j) dot += a.q[g%4*32+j]*v.q[j];
+                sum = std::fma(dot*float(v.scale), a.scale[g%4], sum);
+            }
+            const int index = dst*width+col;
+            if (compact) {
+                half h;
+                std::memcpy(&h, reinterpret_cast<const char *>(y.data())+index*sizeof(h), sizeof(h));
+                assert(float(h) == float(half(sum)));
+            } else assert(y[index] == sum);
+        }
+    }
+}
+
+// A single record reused across both warps with masked-out routes and a
+// partial final job. Exercise both a table and the staged cache layout.
+void verify(int inner, bool staged) {
+    constexpr int hidden=2048, rows=8, topk=8, routes=rows*topk;
+    const int down=2*inner*hidden/32;
+    std::vector<Block> w(3*inner*hidden/32);
+    for (int i=0; i<int(w.size()); ++i) {
+        const bool up = staged ? i/(hidden/32)%2 : i>=down/2;
+        w[i].scale = half(i >= down ? 1.f/inner : up ? -1.f/hidden : 1.f/hidden);
+        std::fill_n(w[i].q, 32, 1);
+    }
+    std::vector<float> x(rows*hidden), y(routes*hidden, -7.f), scores(routes, 1.f/topk);
+    std::vector<int> ids(routes, 0), order(routes);
+    for (int i=0; i<rows; ++i) std::fill_n(x.data()+i*hidden, hidden, (i+1)/8.f);
+    for (int i=0; i<routes; ++i) order[i] = staged ? routes-1-i : i;
+    ids[0] = ids[31] = ids[34] = -1;
+    Buffer<Block> weight(w);
+    Buffer<const uint8_t*> table(std::vector<const uint8_t*>{
+        reinterpret_cast<uint8_t *>(weight.ptr), reinterpret_cast<uint8_t *>(weight.ptr+down)});
+    Buffer<int> slots(ids), map(order), live(std::vector<int>{routes-2});
+    Buffer<float> in(x), gate(routes*inner), out(y), s(scores);
+    const size_t size = q4_gguf_moe::VectorScratch(rows, topk, hidden);
+    Buffer<uint8_t> scratch(size);
+    Q4CudaMoeGGUFCacheView v{};
+    v.records = reinterpret_cast<uint8_t *>(weight.ptr);
+    v.downOffset = down*sizeof(Block);
+    v.activeRouteCount = live.ptr;
+    v.routeMap = map.ptr;
+    v.routeCount = routes;
+    v.numaGateType = v.numaDownType = GGML_TYPE_Q8_0;
+    v.preserveMissing = true;
+    q4_gguf_moe::VectorBatch batch{in.ptr, gate.ptr, staged ? nullptr : out.ptr, staged ? out.ptr : nullptr,
+        slots.ptr, s.ptr, rows, topk, hidden, inner, scratch.ptr, size, table.ptr, 1};
+    batch.rows++;
+    assert(!q4_gguf_moe::VectorProject(batch, staged ? &v : nullptr));
+    batch.rows--;
+    assert(q4_gguf_moe::VectorProject(batch, staged ? &v : nullptr));
+    out.read(y);
+    std::vector<float> expected(staged ? routes : rows);
+    for (int i=0; i<routes; ++i) {
+        const int r = order[i], row = r/topk;
+        const float a = x[row*hidden], val = -a*a/(1.f+std::exp(-a));
+        if (staged) expected[r] = i >= routes-2 || ids[i] < 0 ? -7.f : val;
+        else if (ids[i] >= 0) expected[row] += val/topk;
+    }
+    for (int i=0; i<int(expected.size())*hidden; ++i)
+        assert(std::fabs(y[i]-expected[i/hidden]) < 2e-6f);
+}
+}
+
+int main() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || !count || !q4_gguf_mmq::HasQ8Mma()) return 77;
+    hostRows();
+    for (bool staged : {false,true}) {
+        project(!staged);
+        for (int width : {256, 512}) verify(width, staged);
+    }
+    puts("Q8_0 resident and streamed projections passed");
+}

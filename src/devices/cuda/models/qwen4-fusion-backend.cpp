@@ -179,8 +179,10 @@ bool TryDecodeExpertsWithShared(const Data &input, const Data &index, const Data
                                 const Data &shared, Data &output, Data &gateUp, Data &middle, Data &metadata,
                                 std::vector<Data *> &weights, int layer, bool halfReduction) {
     const int count = int(weights.size());
-    if (!halfReduction && count > 2 && weights[2] && weights[2]->dataType == DATA_GGUF_FORMAT)
-        return TryGgufExpertsWithShared(input, index, score, shared, output, middle, weights.data(), count, layer);
+    if (count > 2 && weights[2] && weights[2]->dataType == DATA_GGUF_FORMAT &&
+        (!halfReduction || weights[2]->ggmlType == GGML_TYPE_Q8_0))
+        return TryGgufExpertsWithShared(input, index, score, shared, output, middle,
+                                        weights.data(), count, layer, halfReduction);
     return (halfReduction && Q4CudaTryNvfp4MarlinAddShared(
                 input, index, score, shared, output, gateUp, middle, weights.data(), count, layer, true)) ||
            Q4CudaTrySm70DecodeAddShared(

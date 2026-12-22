@@ -1745,6 +1745,31 @@ static void MatrixSoa(int type, const uint8_t *const *weights, int part, Workspa
     }
 }
 
+// Keep the ordinary Q8 MMQ rounding (FP32 accumulation, round each
+// projection to half) but read the input directly from the token row.
+static void RunQ8(const half *input, half *output, const uint8_t *const *weights,
+                  const float *scores, Workspace &w, int rows, int hidden, int inter,
+                  int experts, int topk, cudaStream_t stream) {
+    static_assert(kTile == 16);
+    auto *products = reinterpret_cast<half *>(w.products);
+    BuildStreamKTiles<<<1, 256, 0, stream>>>(
+        w.counts, w.tileExperts, w.cursors, w.tileMeta, experts, w.capacity/kTile);
+    Quantize<RouteInput<half>><<<dim3(hidden/256, rows), 256, 0, stream>>>(
+        RouteInput<half>{input}, w.quantized, nullptr, nullptr, hidden, rows);
+    auto project = [&](int part, int columns, int width) {
+        ProjectQ8({weights, w.quantized, products, w.counts, w.offsets, w.tileExperts,
+            part, columns, width, part ? w.capacity : rows, w.capacity/kTile,
+            part ? nullptr : w.groupRoutes, topk, w.cursors, w.tileMeta, experts, rows*topk},
+            true, stream);
+    };
+    project(0, hidden, 2*inter);
+    ActivateAndQuantizeVecHalf<false><<<w.capacity, 128, 0, stream>>>(
+        products, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity);
+    project(1, inter, hidden);
+    ReduceVec8<half><<<rows, 256, 0, stream>>>(
+        products, output, w.routeGroups, scores, rows, hidden, topk);
+}
+
 template<class T>
 static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weights,
                  const int *indices, const float *scores, void *workspace, size_t workspaceBytes,
@@ -1772,6 +1797,13 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
         }
     }
     if constexpr (std::is_same<T, half>::value) {
+        if (!soa && !deepSeekV41 && !downWeightsReady && swigluLimit <= 0 &&
+            gt == GGML_TYPE_Q8_0 && dt == GGML_TYPE_Q8_0 && hidden % 256 == 0 && inter % 256 == 0 &&
+            rows >= 128 && !(reinterpret_cast<uintptr_t>(output) & 15) &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= CC_TURING && HasQ8Mma()) {
+            RunQ8(input, output, weights, scores, w, rows, hidden, inter, experts, topk, stream);
+            return cudaGetLastError() == cudaSuccess;
+        }
         // Canonical K-quants use the same tensor-core tiles as the packed
         // experts. Fetch Q8 inputs by route, without a fan-out copy per expert.
         const bool directK = soa_prefill::CanonicalPair(gt, dt) && !deepSeekV41 && !downWeightsReady &&
@@ -2054,11 +2086,21 @@ static bool RunStreamed(StreamedMoePhase phase, const T *input, T *gate, T *outp
     const auto stream = cudaStreamPerThread;
     StreamedWorkspace s(workspace, rows, hidden, inter, topk, capacity, false, batch.compactScratch);
     if (batch.compactScratch) gate = nullptr; // Activated values are consumed directly by quantization.
+    // Native Q8 pairs read one quantized activation per input token. The
+    // down projection can also write each FP32 route in its final position.
+    // Other types need the rounding performed by ScatterStreamed.
+    const bool paired = batch.interleavedGate;
+    const bool scatter = paired && batch.compactScratch && std::is_same_v<T, float>;
+    auto *tokenInput = reinterpret_cast<block_q8_1_mmq *>(s.input);
     if (phase == StreamedMoePhase::Prepare) {
         if (s.valid) CUDA_CHECK(cudaMemsetAsync(s.valid, 0, size_t(rows) * topk, stream));
         else CUDA_CHECK(cudaMemsetAsync(s.routes, 0, size_t(rows) * topk * hidden * sizeof(float), stream));
         if (gate) CUDA_CHECK(cudaMemsetAsync(gate, 0, size_t(rows) * topk * inter * sizeof(T), stream));
-        quantize_mmvq_q8_1<<<dim3((hidden + 255) / 256, rows), 256, 0, stream>>>(input, s.input, hidden);
+        if (paired)
+            Quantize<RouteInput<T>><<<dim3(hidden/256, rows), 256, 0, stream>>>(
+                RouteInput<T>{input}, tokenInput, nullptr, nullptr, hidden, rows);
+        else
+            quantize_mmvq_q8_1<<<dim3((hidden + 255) / 256, rows), 256, 0, stream>>>(input, s.input, hidden);
     } else if (phase == StreamedMoePhase::Finish) {
         if (batch.compactScratch)
             ReduceStreamed<T, true><<<(rows * hidden + 255) / 256, 256, 0, stream>>>(s.routes, output, scores, rows, hidden, topk, s.valid);
@@ -2073,12 +2115,30 @@ static bool RunStreamed(StreamedMoePhase phase, const T *input, T *gate, T *outp
         const auto &device = ggml_cuda_info().devices[ggml_cuda_get_device()];
         const bool dp4a = !int8_mma_available(device.cc);
         auto project = [&](int type, int part, int columns, int width) {
-            if (dp4a)
+            if (!glm5 && !nativeV41 && device.cc >= CC_TURING &&
+                type == GGML_TYPE_Q8_0 && columns % 256 == 0 && width % 64 == 0 && HasQ8Mma()) {
+                Q8Projection p{batch.weights, w.quantized, w.products, w.counts, w.offsets, w.tileExperts,
+                    part, columns, width, capacity, batch.rows/kTile};
+                if (paired && !part) {
+                    p.input = tokenInput;
+                    p.capacity = rows;
+                    p.routes = batch.routes;
+                    p.topk = topk;
+                    p.interleavedGate = true;
+                } else if (scatter) {
+                    p.output = s.routes;
+                    p.destinations = batch.routes;
+                    p.valid = s.valid;
+                }
+                ProjectQ8(p, false, stream);
+            } else if (dp4a)
                 MatrixStreamK(type, batch.weights, part, w, w.products, batch.experts,
                               w.activeRows, columns, width, 0, stream);
             else Matrix(type, batch.weights, part, w, batch.experts, columns, width, stream);
         };
-        if (batch.diskIQ1M && gt == GGML_TYPE_IQ1_M) {
+        if (paired) {
+            project(gt, 0, hidden, 2 * inter);
+        } else if (batch.diskIQ1M && gt == GGML_TYPE_IQ1_M) {
             DiskIQ1MStreamedGate<<<dim3((inter + 7) / 8, batch.rows), 256,
                 size_t(hidden / 32) * sizeof(block_q8_1), stream>>>(s.input, s.products,
                     batch.weights, batch.routes, batch.tileExperts, hidden, inter, topk);
@@ -2096,6 +2156,7 @@ static bool RunStreamed(StreamedMoePhase phase, const T *input, T *gate, T *outp
         else
             ActivateQuantizeStreamed<false><<<activationGrid, 256, 0, stream>>>(s.products, s.quantized, gate, batch.routes, inter, capacity);
         project(dt, 1, inter, hidden);
+        if (scatter) return cudaGetLastError() == cudaSuccess;
         if (batch.compactScratch)
             ScatterStreamed<T, true><<<(batch.rows * hidden + 255) / 256, 256, 0, stream>>>(
                 s.products, s.routes, batch.routes, batch.rows, hidden, s.valid);

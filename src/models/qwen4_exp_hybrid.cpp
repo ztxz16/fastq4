@@ -405,8 +405,7 @@ namespace q4core {
 
     void Qwen4ExpModel::PrefetchHybridExperts(const Data &inputIds, bool pipelinedPrefill,
                                               int layer, int endLayer) {
-        // Resolve expert placement only for eligible pipelined prefill. Decode
-        // and ordinary prefill never schedule this host-weight prefetch.
+        // Resolve placement only for pipelined or workspace-backed prefill.
         if (!pipelinedPrefill || inputIds.dims[1] < 1024 || layer < 0 || layer >= endLayer)
             return;
         HybridMoePrefetch(weights, layer, endLayer, true, inputIds.dims[1],

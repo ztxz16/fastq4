@@ -2,7 +2,9 @@
 #include "core/environment.h"
 #include "qwen4_exp_execution.h"
 #include "qwen4_exp_qsa.h"
+#include "gguf.h"
 #include "devices/cuda/moe-exchange.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 
 namespace q4core {
 inline bool Qwen4HasExchangeExperts(const std::vector<std::vector<Data *>> &weights) {
@@ -20,6 +22,25 @@ struct Qwen4ExpModel::GraphPolicy {
             !m.hybridOwnedPp && m.dataType == FLOAT16 && !m.kvMemConfig.enabled &&
             GetBackendOptions().cudaGraph && !GetKVCacheInCPU() && m.deviceMap.size() == 1 &&
             Qwen4CudaOnlyDeviceMap(m.deviceMap) && HybridGraphEnabled();
+    }
+    static bool HybridMtp(const Qwen4ExpModel &m) {
+        if (!LocalHybridGraphEnabled(m) || m.dflash || !m.engineOptions.mtp || m.attentionDpRank >= 0 ||
+            m.maxBatch > 1 || m.engineOptions.mtp > 7 ||
+            m.draftMoePlan.backend != ExecutionMode::Gpu || !m.HasDeviceEmbedding() || !m.MoeCudaCacheRequested() ||
+            m.targetMoePlans.size() != size_t(m.block_cnt)) return false;
+        return std::all_of(m.targetMoePlans.begin(), m.targetMoePlans.end(), [](const auto &p) {
+            if (p.backend != ExecutionMode::Hybrid || !p.weights || p.weights->size() < 4) return false;
+            const auto *gate = (*p.weights)[2], *down = (*p.weights)[3];
+            return gate && down && gate->dataType == DATA_GGUF_FORMAT && down->dataType == DATA_GGUF_FORMAT &&
+                   gate->ggmlType == GGML_TYPE_Q8_0 && down->ggmlType == GGML_TYPE_Q8_0;
+        });
+    }
+    // A captured QSA append can complete only one compression group. Local
+    // hybrid stages can instead run attention eagerly between dense graphs.
+    static bool VerifierRows(const Qwen4ExpModel &m, int rows) {
+        return rows <= m.indexerCompressRatio ||
+            (rows <= 8 && m.engineOptions.mtp > 0 && !m.dflash && m.attentionDpRank < 0 &&
+             LocalHybridGraphEnabled(m) && !m.UseFullHybridGraph());
     }
     // Single-row Exchange keeps its adaptive CPU/GPU split. Only the dense
     // graph and request descriptors are shared with device-only decoding.

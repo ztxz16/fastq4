@@ -1196,6 +1196,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         Data deferredAttnCore;
         const bool isLinear = IsLinearAttentionLayer(layer);
         Data &attnOutProjW = weight[prefix + (isLinear ? "linear_attn.out_proj.weight" : "self_attn.o_proj.weight")];
+        // Quantized projections run in their native layout. Their projected
+        // partial rows can still be reduced once inside the peer mixer.
+        const bool deferAttnReduce = peerMix && attnOutProjW.dataType == DATA_GGUF_FORMAT;
         const bool tryDeferAttnProj = (peerMix || (threadTpRank < 0 && canReadMix)) &&
             fusion.deferAttention(attnOutProjW.dataType, rows, threadTpRank < 0) &&
             (!isLinear || !GdnOutputUsesTiledLayout(attnOutProjW));
@@ -1203,26 +1206,28 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             RunBatchGdn(layer, attentionInput, attentionRows, independentDecode, attentionOutput,
                 graph ? graph->ConvSpecDevice(layer) : nullptr,
                 graph ? graph->GdnSpecDevice(layer) : nullptr,
-                tryDeferAttnProj ? &deferredAttnCore : nullptr);
+                tryDeferAttnProj ? &deferredAttnCore : nullptr, deferAttnReduce);
         } else {
             Data *pagedMeta = nullptr;
             if (graph) pagedMeta = &graph->layers[layer].pagedQsaMeta;
             RunBatchQsa(layer, attentionInput, attentionRows, pagedMeta, attentionOutput,
                 graph ? graph->QsaPackDevice(layer) : nullptr,
                 graph ? graph->QsaMaxCap(layer) : 0,
-                tryDeferAttnProj ? &deferredAttnCore : nullptr);
+                tryDeferAttnProj ? &deferredAttnCore : nullptr, deferAttnReduce);
         }
         fusedAttnHyperMix = false;
-        if (tryDeferAttnProj && deferredAttnCore.cudaData) {
+        if (deferAttnReduce || (tryDeferAttnProj && deferredAttnCore.cudaData)) {
             DataType mlpHyperMixOutType = FLOAT32;
-            if (graph && flatWholeGraph && targetMode == ExecutionMode::Gpu) {
+            // Keep the usual FP32 routing input for materialized GGUF projections.
+            if (!deferAttnReduce && graph && flatWholeGraph && targetMode == ExecutionMode::Gpu) {
                 const auto &shared = weight[targetMoePlans[layer].mlpPrefix + "shared_expert.gateup_proj.weight"];
                 mlpHyperMixOutType = qwen4::SelectMoeInput(localExperts, shared.dataType, dataType, embed_dim,
                                                           rows, allVerifying, hyperMixDev);
             }
             Data &hyperMixMixedDst = mlpHyperMixOutType == FLOAT32 ? mlpInput : fusedMlpInput;
             fusedAttnHyperMix = qwen4::TryFusedDecodeHyperMix(
-                residual, &deferredAttnCore, &attnOutProjW, &injection,
+                residual, deferAttnReduce ? &attentionOutput : &deferredAttnCore,
+                deferAttnReduce ? nullptr : &attnOutProjW, &injection,
                 weight[mlp + "hc_norm.weight"],
                 weight[mlp + "input_mix_weight_down.weight"],
                 weight[mlp + "input_mix_weight_up.weight"],
@@ -1230,7 +1235,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 &next, hyperMixMixedDst, &mlpInjection, mlpHyperMixOutType, hcCount, rms_norm_eps, hyperMixDev,
                 peerMix);
             if (!fusedAttnHyperMix) {
-                Linear(deferredAttnCore, attnOutProjW, Data(), attentionOutput);
+                if (!deferAttnReduce) Linear(deferredAttnCore, attnOutProjW, Data(), attentionOutput);
                 if (threadTpRank >= 0) ThreadTpAllReduce(attentionOutput);
             }
         }

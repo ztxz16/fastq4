@@ -548,7 +548,7 @@ __device__ __forceinline__ float2 RowDotPairExactWarp16(const void *gate, const 
 template<ggml_type Type, bool Packed = false>
 __device__ __forceinline__ float2 RowDotPair(const void *gate, const void *up,
         const block_q8_1 *x, int columns, const uint64_t *grid, int gateRow, int upRow) {
-    static_assert(Type == GGML_TYPE_IQ2_S || Type == GGML_TYPE_IQ3_XXS);
+    static_assert(Type == GGML_TYPE_IQ2_S || Type == GGML_TYPE_IQ3_XXS || Type == GGML_TYPE_IQ3_S);
     float2 sum = make_float2(0, 0);
     for (int k = threadIdx.x % 32; k < columns/32; k += 32) {
         const int block = k/8, part = 2*(k%8);
@@ -556,6 +556,10 @@ __device__ __forceinline__ float2 RowDotPair(const void *gate, const void *up,
         if constexpr (Type == GGML_TYPE_IQ2_S) {
             sum.x += DotS<Packed>(gate, xb, block, part, grid, gateRow);
             sum.y += DotS<Packed>(up, xb, block, part, grid, upRow);
+        } else if constexpr (Type == GGML_TYPE_IQ3_S) {
+            const auto *grid32 = reinterpret_cast<const uint32_t *>(grid);
+            sum.x += DotIQ3S(gate, xb, block, part, grid32);
+            sum.y += DotIQ3S(up, xb, block, part, grid32);
         } else {
             const auto *grid32 = reinterpret_cast<const uint32_t *>(grid);
             sum.x += DotIQ3XXS<Packed>(gate, xb, block, part, grid32, gateRow);

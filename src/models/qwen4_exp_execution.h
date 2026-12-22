@@ -51,7 +51,7 @@ namespace q4core {
     Data Qwen4BuildCausalMask(int previousLength, int sequence);
     float Qwen4TopProbability(Data &logits, float maxLogit);
     bool Qwen4RemoteResidentExpert(const std::vector<Data *> &weights, int device);
-    bool Qwen4ReusePrefillWorkspace(int sequence);
+    bool Qwen4ReusePrefillWorkspace(int sequence, bool hybridMtp = false);
     bool Qwen4PrepareDecodeGraphTensor(Data &destination, const Data &source, int device);
     bool Qwen4PrepareDecodeGraphWorkspace(Data &workspace, DataType dataType,
                                           const std::vector<int> &dims, int device);

@@ -637,9 +637,9 @@ namespace q4core {
     void Qwen4ExpModel::RunBatchGdn(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                                     bool independentDecode, Data &output,
                                     const void *indirectConvSpec, const void *indirectGdnSpec,
-                                    Data *deferredOutProjInput) {
+                                    Data *deferredOutProjInput, bool deferReduction) {
         const bool useIndirect = indirectConvSpec != nullptr && indirectGdnSpec != nullptr;
-        if (batch.size() == 1 && !independentDecode && !useIndirect && !deferredOutProjInput) {
+        if (batch.size() == 1 && !independentDecode && !useIndirect && !deferredOutProjInput && !deferReduction) {
             const auto &row = batch[0];
             auto &kv = row.cache[layer];
             RunLinearAttention(layer, input, kv.first, kv.second, output, row.capture, row.length > 1);
@@ -712,7 +712,7 @@ namespace q4core {
                     return;
                 }
                 RunGdnOutputProjection(core, outProjWeight, output);
-                ThreadTpAllReduce(output);
+                if (!deferReduction) ThreadTpAllReduce(output);
                 return;
             }
         }
@@ -828,6 +828,6 @@ namespace q4core {
         } else {
             RunGdnOutputProjection(core, outProjWeight, output);
         }
-        ThreadTpAllReduce(output);
+        if (!deferReduction) ThreadTpAllReduce(output);
     }
 }

@@ -3,10 +3,12 @@
 #include "devices/cuda/moe_api.cuh"
 #include "devices/cuda/cuda-host-upload.h"
 #include "devices/cuda/cudaworkspace.h"
+#include "devices/cuda/prefill-workspace.h"
 #include "gguf-mmq-common.cuh"
 #include <chrono>
 #include <thread>
 #include "gguf-moe-stream.cuh"
+#include "gguf-moe-q8.h"
 #include "gguf-moe-glm5.h"
 #include "cuda-v41-gguf.h"
 #include "devices/cuda/moe-prefetch.h"
@@ -97,6 +99,11 @@ struct Prefetch {
         int type, group;
     };
     uint8_t *buffer = nullptr;
+    // Single-device prefill lends an expert region for the duration of
+    // this forward. PP has its own buffer, independent of this lease.
+    std::shared_ptr<q4core::CudaWorkspace> owner;
+    uint8_t *borrowed = nullptr;
+    size_t capacity = 0;
     cudaStream_t stream = nullptr;
     cudaEvent_t ready[groups]{};
     int pendingGroups = 0;
@@ -106,12 +113,23 @@ struct Prefetch {
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         for (auto &event : ready) CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
     }
-    void Drain() {
+    void Clear() {
         if (pendingGroups) CUDA_CHECK(cudaEventSynchronize(ready[pendingGroups - 1]));
         pendingGroups = 0;
+        table = nullptr;
+        items.clear();
+    }
+    void ReleaseLoan() {
+        if (!owner) return;
+        Clear();
+        owner->Free(borrowed);
+        borrowed = nullptr;
+        capacity = 0;
+        owner.reset();
     }
     ~Prefetch() {
-        Drain();
+        if (owner) ReleaseLoan();
+        else Clear();
         if (buffer) CUDA_CHECK(cudaFree(buffer));
         for (auto event : ready) CUDA_CHECK(cudaEventDestroy(event));
         CUDA_CHECK(cudaStreamDestroy(stream));
@@ -215,6 +233,25 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
         return false;
     });
     if (order.empty()) return false;
+    // The streamed MMA loader reads the paired gate/up rows directly.
+    const bool paired = resident.nativeGGUF && cross && !disk && !glm5 && !nativeV41 &&
+        gt == GGML_TYPE_Q8_0 && dt == GGML_TYPE_Q8_0 && hidden%256 == 0 && inter%256 == 0 &&
+        Q4CudaRuntimeArch() >= 75 && HasQ8Mma();
+    if (paired) {
+        // Issue transfers while earlier batches compute the resident routes.
+        // Leave one full batch ready, then stripe the misses across the rest.
+        // Route indices and final reduction order remain unchanged.
+        const int count = int(order.size());
+        const int hits = int(std::count_if(order.begin(), order.end(), cached));
+        const int first = std::min(hits, int(Pipeline::experts));
+        if (first < hits && hits < count) {
+            auto sorted = order;
+            for (int i = first, a = first, b = hits; i < count; ++i) {
+                const bool miss = (b - hits) * (count - first) < (i + 1 - first) * (count - hits);
+                order[i] = sorted[miss ? b++ : a++];
+            }
+        }
+    }
     struct Work {
         std::vector<int> counts, offsets{0}, tiles, routes;
         size_t countsOffset, offsetsOffset, tilesOffset, routesOffset;
@@ -232,7 +269,7 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     // Bound both upload rings so they fit the hybrid transport reservation.
     const int batchExperts = nativeV41 ? 8 : Pipeline::experts;
     const int routeCapacity = disk ? kV41DiskStreamedRoutes : nativeV41 ? kV41StreamedRoutes :
-        glm5 ? INT32_MAX : workspace.cudaWorkspace ? 4096 : 65520;
+        glm5 ? INT32_MAX : (paired || workspace.cudaWorkspace) ? 4096 : 65520;
     size_t metaBytes = 0;
     auto reserve = [&](size_t bytes) { const size_t at = metaBytes; metaBytes += Align(bytes); return at; };
     for (size_t begin = 0; begin < order.size(); begin += batchExperts) {
@@ -289,7 +326,7 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     // group on the GPU, just as for misses, without changing cache ownership.
     const size_t ringBytes = !direct || misses || resident.nativeGGUF
         ? Pipeline::groups * batchExperts * stride : 0;
-    const size_t rawOffset = 0, canonicalOffset = ringBytes, metaOffset = (disk ? 1 : 2) * ringBytes;
+    const size_t rawOffset = 0, canonicalOffset = ringBytes, metaOffset = (disk || paired ? 1 : 2) * ringBytes;
     const size_t descOffset = reserve(2 * order.size() * sizeof(WeightCopy));
     const size_t scoreOffset = reserve(size_t(rows) * topk * sizeof(float));
     const size_t indexOffset = reserve((glm5 || nativeV41) ? size_t(rows) * topk * sizeof(int32_t) : 0);
@@ -302,14 +339,14 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
         ? std::max(2 * size_t(1024 * 1024), Align(size_t(rows) * topk * 16 + size_t(expertCount) * 2048))
         : 2 * size_t(1024 * 1024);
     if (!direct && metaBytes > pooledMetadata) return false;
-    const size_t computeOffset = metaOffset + (direct ? metaBytes : pooledMetadata);
-    const int allocationCapacity = nativeV41
+    const size_t computeOffset = metaOffset + (direct && !paired ? metaBytes : std::max(metaBytes, pooledMetadata));
+    const int allocationCapacity = (nativeV41 || paired)
         ? std::min(routeCapacity, (rows * topk + 15 * batchExperts + 15) / 16 * 16)
         : (direct || workspace.cudaWorkspace)
         ? capacity : rows * topk + 15 * batchExperts;
-    // Borrowed prefill arenas opt into compact scratch; other models retain
-    // their existing workspace contract and activation materialization.
-    const bool compactScratch = workspace.cudaWorkspace && !glm5 && !nativeV41;
+    // The quantizer can consume gate/up products without a full activation
+    // plane. Keep a bounded slice even for skewed routing after warmup.
+    const bool compactScratch = paired || (workspace.cudaWorkspace && !glm5 && !nativeV41);
     const size_t bytes = Align(computeOffset + StreamedMoeWorkspaceBytes(
         rows, hidden, inter, topk, allocationCapacity, nativeV41, compactScratch));
     const size_t gateBytes = nativeV41 || compactScratch ? 0 : size_t(rows) * topk * inter * (input.dataType == q4core::FLOAT32 ? 4 : 2);
@@ -423,7 +460,7 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
                     (part ? gateWeightBytes : 0);
                 auto *admitted = 2 * e + part < int(admission.weights.size())
                     ? static_cast<uint8_t *>(admission.weights[2 * e + part]) : nullptr;
-                const bool restore = (cross && part == 0) || Ordinary(w.ggmlType) != w.ggmlType;
+                const bool restore = (cross && !paired && part == 0) || Ordinary(w.ggmlType) != w.ggmlType;
                 auto *destination = !resident.nativeGGUF && admitted
                     ? admitted : base + (disk ? 0 : canonicalOffset) + offset;
                 auto *target = restore ? base + rawOffset + offset : destination;
@@ -432,18 +469,22 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
                                  : admitted ? admitted : base + rawOffset + offset;
                     if (!restore) destination = target;
                 }
-                const auto *prefetched = !disk && !hit && !resident.nativeGGUF && pipeline.prefetch
+                const auto *prefetched = !disk && !hit && (paired || !resident.nativeGGUF) && pipeline.prefetch
                     ? pipeline.prefetch->Find(weights, w) : nullptr;
                 if (prefetched) {
                     batch.lastPrefetchedGroup = std::max(batch.lastPrefetchedGroup, prefetched->group);
                     // Restore reads the prefetched raw record directly; plain
                     // formats copy into their canonical/admission destination.
                     if (restore) target = prefetched->data;
+                    // Native MMA can read the prefetched pair in place.
+                    // Only a persistent cache admission requires a copy.
+                    if (paired && !restore && !admitted) destination = prefetched->data;
                 }
                 pointers.push_back(destination);
-                if (!hit && !(prefetched && restore)) uploads[g].push_back({&w, target, prefetched,
-                    e + 1, part, ((g % Pipeline::groups) * batchExperts + j) * hostStride +
-                    (part ? hostGateBytes : 0)});
+                if (!hit && !(prefetched && (restore || destination == prefetched->data)))
+                    uploads[g].push_back({&w, target, prefetched,
+                        e + 1, part, ((g % Pipeline::groups) * batchExperts + j) * hostStride +
+                        (part ? hostGateBytes : 0)});
                 if (restore) copies.push_back({target, destination, w.ggmlType, w.dims[0], w.dims[1],
                     int(cross && part == 0), int(ggml_blck_size((ggml_type)Ordinary(w.ggmlType))),
                     int(ggml_type_size((ggml_type)Ordinary(w.ggmlType)))});
@@ -508,6 +549,7 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     CUDA_CHECK(cudaStreamWaitEvent(pipeline.restore, pipeline.metadata, 0));
     auto run = [&](StreamedMoePhase phase, StreamedMoeBatch batch) {
         batch.compactScratch = compactScratch;
+        batch.interleavedGate = paired;
         q4core::Q4Check(RunStreamedMoe(phase, input, gate, output, base + computeOffset,
             capacity, hidden, inter, topk, gt, dt, batch,
             reinterpret_cast<const float *>(base + metaOffset + scoreOffset), glm5, swigluLimit,
@@ -614,7 +656,12 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     run(StreamedMoePhase::Finish, {});
     if (!disk) Q4CudaPublishMoePrefill(admission);
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    if (rows >= 1024 && !glm5 && !nativeV41 && pipeline.prefetch) pipeline.prefillOrder[weights] = order;
+    if (rows >= 1024 && !glm5 && !nativeV41 && pipeline.prefetch) {
+        if (paired) std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return routes[a].size() > routes[b].size();
+        });
+        pipeline.prefillOrder[weights] = std::move(order);
+    }
     return true;
 }
 } // namespace q4_gguf_stream
@@ -632,7 +679,13 @@ bool Q4CudaPrefetchMoeGGUFHost(q4core::Data **weights, int expertCount) {
     if (previous == pipeline.prefillOrder.end()) return false;
     Q4CudaMoePrefillResidents resident;
     Q4CudaGetMoePrefillResidents(weights, expertCount, resident, false);
-    if (resident.nativeGGUF) return false;
+    auto &ahead = *pipeline.prefetch;
+    const auto &arena = q4core::CurrentPrefillWorkspace();
+    if (resident.nativeGGUF) {
+        if (!arena || ahead.owner != arena || resident.gateType != GGML_TYPE_Q8_0 ||
+            resident.downType != GGML_TYPE_Q8_0) return false;
+    } else if (arena || ahead.owner) return false;
+    const size_t budget = resident.nativeGGUF ? ahead.capacity : Prefetch::budget;
     std::vector<const q4core::Data *> plan;
     size_t bytes = 0;
     for (int e : previous->second) {
@@ -647,15 +700,13 @@ bool Q4CudaPrefetchMoeGGUFHost(q4core::Data **weights, int expertCount) {
         }
         if (!valid) continue;
         const size_t extra = Align(gate->GetBytes()) + Align(down->GetBytes());
-        if (bytes + extra > Prefetch::budget ||
+        if (bytes + extra > budget ||
             plan.size() / 2 >= Prefetch::groups * Prefetch::expertsPerGroup) break;
         plan.push_back(gate); plan.push_back(down); bytes += extra;
     }
     if (plan.empty()) return false;
-    auto &ahead = *pipeline.prefetch;
-    ahead.Drain();
-    ahead.items.clear(); ahead.table = nullptr;
-    if (!ahead.buffer) {
+    ahead.Clear();
+    if (!resident.nativeGGUF && !ahead.buffer) {
         size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         if (free < Prefetch::budget + size_t(1024) * 1024 * 1024) return false;
@@ -663,12 +714,13 @@ bool Q4CudaPrefetchMoeGGUFHost(q4core::Data **weights, int expertCount) {
         if (status == cudaErrorMemoryAllocation) { cudaGetLastError(); return false; }
         CUDA_CHECK(status);
     }
+    auto *base = resident.nativeGGUF ? ahead.borrowed : ahead.buffer;
     size_t offset = 0;
     for (size_t i = 0; i < plan.size(); ++i) {
         const auto &w = *plan[i];
         const int group = i / (2 * Prefetch::expertsPerGroup);
-        UploadWeight(w, ahead.buffer + offset, ahead.stream);
-        ahead.items.emplace(&w, Prefetch::Item{ahead.buffer + offset,
+        UploadWeight(w, base + offset, ahead.stream);
+        ahead.items.emplace(&w, Prefetch::Item{base + offset,
             Prefetch::Host(w), w.GetBytes(), w.ggmlType, group});
         offset += Align(w.GetBytes());
         if ((i + 1) % (2 * Prefetch::expertsPerGroup) == 0 || i + 1 == plan.size()) {
@@ -689,6 +741,34 @@ void Q4CudaWaitMoeGGUFHostPrefetch(void *stream) {
     if (ahead && ahead->pendingGroups)
         CUDA_CHECK(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream),
             ahead->ready[ahead->pendingGroups - 1], 0));
+}
+
+bool Q4CudaBeginMoeGGUFPrefetchLoan(size_t bytes) {
+    using namespace q4_gguf_stream;
+    const auto &arena = q4core::CurrentPrefillWorkspace();
+    if (!bytes || !arena || !arena->Borrowed() || arena->Device() != Q4CudaGetDevice()) return false;
+    auto &pipeline = *GetPipeline(arena->Device());
+    std::lock_guard<std::mutex> lock(pipeline.mutex);
+    if (!pipeline.prefetch) pipeline.prefetch.reset(new Prefetch());
+    auto &ahead = *pipeline.prefetch;
+    if (ahead.owner) return false;
+    auto *data = static_cast<uint8_t *>(arena->Allocate(bytes));
+    if (!data) return false;
+    // Propagate the workspace's reuse dependencies to the transfer stream.
+    CUDA_CHECK(cudaEventRecord(pipeline.metadata, cudaStreamPerThread));
+    CUDA_CHECK(cudaStreamWaitEvent(ahead.stream, pipeline.metadata, 0));
+    ahead.owner = arena;
+    ahead.borrowed = data;
+    ahead.capacity = bytes;
+    return true;
+}
+
+void Q4CudaReleaseMoeGGUFPrefetchLoan(int device) {
+    using namespace q4_gguf_stream;
+    if (auto *pipeline = GetPipeline(device, false)) {
+        std::lock_guard<std::mutex> lock(pipeline->mutex);
+        if (pipeline->prefetch) pipeline->prefetch->ReleaseLoan();
+    }
 }
 
 void Q4CudaClearMoeGGUFHostPrefetch() {

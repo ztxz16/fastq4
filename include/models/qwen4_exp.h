@@ -996,11 +996,11 @@ namespace q4core {
         void RunBatchGdn(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                          bool independentDecode, Data &output,
                          const void *indirectConvSpec = nullptr, const void *indirectGdnSpec = nullptr,
-                         Data *deferredOutProjInput = nullptr);
+                         Data *deferredOutProjInput = nullptr, bool deferReduction = false);
         void RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                          Data *pagedMeta, Data &output,
                          const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0,
-                         Data *deferredOutProjInput = nullptr);
+                         Data *deferredOutProjInput = nullptr, bool deferReduction = false);
         struct MoEExecutionPlan {
             ExecutionMode backend = ExecutionMode::Cpu;
             int deviceLayer = 0;

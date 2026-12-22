@@ -6642,6 +6642,10 @@ bool LaunchGgufRouterShared(const Data &input, const Data &router, const Data &u
 }
 }
 
+bool Q4LaunchSharedVector(int rows, int inter, const float *input,
+        const half *up, const half *gate, const half *down,
+        float *hidden, float *scalar, float *out);
+
 bool Q4CudaQwen4SharedExpert(
         const q4core::Data &input, q4core::Data &gateUpWeight,
         q4core::Data &downWeight, q4core::Data &gateWeight,
@@ -6930,6 +6934,15 @@ bool Q4CudaQwen4SharedExpert(
     }
 #endif
     if (rows > 8) return false;
+    // The existing single-row 512-wide specialization uses one warp
+    // per channel. Reuse weights across rows for larger batches.
+    if (rows < 8 && inputWidth == 2048 && (intermediate == 256 || (intermediate == 512 && rows > 1)) &&
+        Q4CudaRuntimeArch() == 75 && q4core::Q4CudaGetLinearExactBatchThreshold() == 0) {
+        return Q4LaunchSharedVector(int(rows), intermediate, static_cast<const float *>(input.cudaData),
+            static_cast<const half *>(gateUpWeight.cudaData), static_cast<const half *>(gateWeight.cudaData),
+            static_cast<const half *>(downWeight.cudaData), static_cast<float *>(hidden.cudaData),
+            static_cast<float *>(gate.cudaData), static_cast<float *>(output.cudaData));
+    }
     if (rows == 1 && Q4CudaRuntimeArch() == 75 && inputWidth == 2048 && intermediate == 512 &&
         q4core::Q4CudaGetLinearExactBatchThreshold() == 0 &&
         ((uintptr_t(input.cudaData) | uintptr_t(gateUpWeight.cudaData) | uintptr_t(gateWeight.cudaData) |

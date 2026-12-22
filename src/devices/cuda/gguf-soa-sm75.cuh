@@ -456,20 +456,21 @@ inline size_t ProjectionBytes(int rows, int cols, int type, bool kPanel) {
     return SoaQ8Bytes(rows, cols);
 }
 
-template<class T, int Mode, int Tiles>
+template<class T, int Mode, int Tiles, int StaticBlocks = 0>
 __global__ void __launch_bounds__(256) Q8Project(const Q8Tile *__restrict__ weight,
-        const SoaQ8Block *__restrict__ input, T *__restrict__ output, int width, int blocks, int rows) {
+        const SoaQ8Block *__restrict__ input, T *__restrict__ output, int width, int nblocks, int rows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int col = lane / 4, j = lane % 4;
     const auto *panels = reinterpret_cast<const Q8Panel *>(input);
+    const int blocks = StaticBlocks ? StaticBlocks : nblocks;
     weight += blockIdx.x * (blocks / 4);
     float x[Tiles] = {}, y[Tiles] = {};
-#pragma unroll 4
+#pragma unroll 8
     for (int b = warp; b < blocks; b += 8) {
         const auto &tile = weight[b/4];
-        const int a0 = reinterpret_cast<const int *>(&tile.q[0][b%4][col])[j];
-        const int a1 = reinterpret_cast<const int *>(&tile.q[1][b%4][col])[j];
+        const int a0 = __ldcs(reinterpret_cast<const int *>(&tile.q[0][b%4][col])+j);
+        const int a1 = __ldcs(reinterpret_cast<const int *>(&tile.q[1][b%4][col])+j);
         const float scale = __half2float(tile.d[b%4][col]);
 #pragma unroll
         for (int i = 0; i < Tiles; ++i) {
@@ -1860,7 +1861,9 @@ inline bool LaunchSingleQ8(
     if (!IsSupportedShape(ty, n_in, n_out) || ncols < 1 || ncols > 16 || !w_soa || !x || !y) return false;
     if (ty == kTypeQ8) {
         const auto *w = static_cast<const Q8Tile *>(w_soa);
-        if (ncols <= 8)
+        if (ncols <= 8 && n_in == 2048)
+            Q8Project<OutT, StoreMode, 1, 64><<<n_out / 8, 256, 0, st>>>(w, x, y, n_out, 64, ncols);
+        else if (ncols <= 8)
             Q8Project<OutT, StoreMode, 1><<<n_out / 8, 256, 0, st>>>(w, x, y, n_out, n_in / 32, ncols);
         else
             Q8Project<OutT, StoreMode, 2><<<n_out / 8, 256, 0, st>>>(w, x, y, n_out, n_in / 32, ncols);
