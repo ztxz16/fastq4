@@ -41,9 +41,14 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
         ApplyDeviceMap(model.deviceMap, 1, model.block_cnt);
         const int device = Q4CudaGetDevice();
         auto &table = model.weight[model.languagePrefix + "embed_tokens.weight"];
-        if (!qwen4::DenseOn(table, {device}) || table.lockInCPU ||
-            (table.dataType != BFLOAT16 && table.dataType != FLOAT32 && table.dataType != FLOAT16) ||
+        if (!RequestBatchState::CanCaptureEmbedding(table, device) ||
             table.dims.size() != 2 || table.dims[1] != model.embed_dim) return false;
+        if (table.dataType == DATA_GGUF_FORMAT) {
+            if (model.hcCount < 1 || table.dims[1] % ggml_blck_size((ggml_type)table.ggmlType)) return false;
+            int available = 65535 / model.hcCount;
+            for (auto *frame : frames)
+                if ((available -= frame->work->inputIds.dims[1]) < 0) return false;
+        } else if (!qwen4::DenseOn(table, {device})) return false;
         const std::string local = "cuda:" + std::to_string(device);
         auto localPlacement = [&](const auto &entry) { return entry.first == "cuda" || entry.first == local; };
         if (model.deviceMap.empty() || !std::all_of(model.deviceMap.begin(), model.deviceMap.end(), localPlacement) ||
@@ -1303,6 +1308,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         Data &output = graph ? graph->logits : logits;
         const int dflashPreRegion = (graph && doPrecomputeDFlash && fusion.separateDraftRegion())
             ? Q4CudaGraphBeginIndependentRegion() : 0;
+        auto publishTopK = [&](int width) {
+            graph->inGraphTopKValid = true;
+            graph->inGraphTopKInv = 1.0f;
+            graph->inGraphTopKRows = rows;
+            graph->inGraphTopKWidth = width;
+            if ((doPrecomputeDFlash || doTp4DFlashFc) && graph->inGraphTopKReadyEvent)
+                graph->inGraphTopKEventValid = Q4CudaEventRecordExternalCurrentThread(graph->inGraphTopKReadyEvent);
+        };
         bool boundedHeadDone = false;
         if (graph) {
             graph->inGraphTopKValid = false;
@@ -1325,17 +1338,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     if (qwen4::TryBoundedExactHeadTopK(headInput, weight["lm_head.weight"], igSel,
                             rows, width, kCertK, graph->device) &&
                         Q4CudaCopyFromDeviceToHostAsyncCurrentThread(igSampling.pinnedHost, igSel, igCopyBytes)) {
-                        graph->inGraphTopKValid = true;
                         graph->inGraphTopKBounded = true;
                         graph->inGraphTopKCertK = kCertK;
-                        graph->inGraphTopKInv = 1.0f;
-                        graph->inGraphTopKRows = rows;
-                        graph->inGraphTopKWidth = width;
                         boundedHeadDone = true;
-                        if ((doPrecomputeDFlash || doTp4DFlashFc) && graph->inGraphTopKReadyEvent &&
-                            Q4CudaEventRecordExternalCurrentThread(graph->inGraphTopKReadyEvent)) {
-                            graph->inGraphTopKEventValid = true;
-                        }
+                        publishTopK(width);
                     }
                 }
             }
@@ -1352,9 +1358,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             }
         }
         if (graph && !boundedHeadDone) {
-            graph->inGraphTopKValid = false;
-            graph->inGraphTopKEventValid = false;
-            if (fusion.peerTopK(rows) && threadTpOwner && threadTpOwner->vocabSize > 0 &&
+            // A sampled native proposal needs full softmax mass as well as
+            // candidates. Select once, after applying this request's masks.
+            const bool sampleShards = threadTpOwner && threadTpOwner->peerMtp && !threadTpOwner->hasDFlash &&
+                frames.size() == 1 && !frames.front()->work->generationConfig.IsSimpleGreedy();
+            if (!sampleShards && fusion.peerTopK(rows) && threadTpOwner && threadTpOwner->vocabSize > 0 &&
                 allVerifying && !Qwen4TensorDumpDirectory() &&
                 output.dataDevice == CUDA && output.dataType == FLOAT32 && output.cudaData && !output.dims.empty()) {
                 const int worldSize = int(threadTpOwner->devices.size());
@@ -1380,14 +1388,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     if (Q4CudaLogitsTopK(igRows.data(), rows, width, igSel,
                             igSampling.scratch.cudaData, igScratchBytes) &&
                         Q4CudaCopyFromDeviceToHostAsyncCurrentThread(igSampling.pinnedHost, igSel, igCopyBytes)) {
-                        graph->inGraphTopKValid = true;
-                        graph->inGraphTopKInv = 1.0f;
-                        graph->inGraphTopKRows = rows;
-                        graph->inGraphTopKWidth = width;
-                        if ((doPrecomputeDFlash || doTp4DFlashFc) && graph->inGraphTopKReadyEvent &&
-                            Q4CudaEventRecordExternalCurrentThread(graph->inGraphTopKReadyEvent)) {
-                            graph->inGraphTopKEventValid = true;
-                        }
+                        publishTopK(width);
                     }
                 }
             }
@@ -2098,13 +2099,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 ensureMaterializedLogits();
                 qwen4DeferredPleCommit.Flush();
                 std::function<bool()> verifyCandidates;
-                bool commitPrepared = false;
-                if (nativeSampled && tp.peerMtp && frames.size() == 1) {
-                    auto &f = *frames.front()->work;
-                    // Overlap descriptor preparation with the verification graph.
-                    PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
-                    commitPrepared = true;
-                    verifyCandidates = tp.PrepareShardVerification(threadTpRank, f, graph, logits, rows);
+                // Prepare the per-lane rollback descriptors while the target
+                // graph is running, before GatherLogits waits on the peers.
+                if (nativeSampled) {
+                    for (auto *frame : frames) {
+                        auto &f = *frame->work;
+                        if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
+                    }
+                    if (tp.peerMtp && frames.size() == 1)
+                        verifyCandidates = tp.PrepareShardVerification(threadTpRank, *frames.front()->work, graph, logits, rows);
                 }
                 tp.GatherLogits(threadTpRank, logits, [&] {
                     tp.sharedVerifiedTokens.assign(frames.size(), std::vector<int>(commonSeq, -1));
@@ -2159,7 +2162,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 }, verifyCandidates);
                 for (size_t b = 0; b < frames.size(); ++b) {
                     auto &f = *frames[b]->work;
-                    if (!commitPrepared && f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
+                    if (!nativeSampled && f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
                     if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
                     *f.allVerificationTokens = tp.sharedVerifiedTokens[b];
                     if (f.verificationAccepted && !f.generationConfig.IsSimpleGreedy()) {

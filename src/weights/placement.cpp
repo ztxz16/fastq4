@@ -173,6 +173,10 @@ void Placement::apply() {
     } else if (hybrid) {
         if (limit < fixed + 1024*MiB)
             throw std::invalid_argument("GPU budget too low even with host experts, reduce context or use a smaller checkpoint");
+        // Delay mapped embeddings until auto placement has actually selected
+        // a hybrid GGUF model. A fully resident checkpoint keeps its table.
+        if (!direct && cfg.mtp && q4core::GetBackendOptions().cudaGraph)
+            q4core::SetCudaEmbedding(false);
         q4core::SetMoeDeviceMap({{"cpu",1}});
         q4core::SetCudaSlabMB(64);
         if (budget >= 256*MiB) {

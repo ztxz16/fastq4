@@ -1980,7 +1980,9 @@ namespace q4core {
                 mtp.deferredTargetHidden.FreeSpace();
                 mtp.deferredTargetHidden = Data();
             } else if (pairedCurrentRows > 0) {
-                Split(targetHidden, 1, 0, pairedCurrentRows, pairedHidden);
+                if (Qwen4PackedPromptRows(targetHidden) && targetHidden.dims[1] == sequence)
+                    Qwen4BatchView(pairedHidden, targetHidden, 0, pairedCurrentRows);
+                else Split(targetHidden, 1, 0, pairedCurrentRows, pairedHidden);
             }
 
             for (int row = 0; row < pairedCurrentRows; row++) {
@@ -1995,7 +1997,8 @@ namespace q4core {
                 appendPosition(mtp.deferredPosition, sequence - 1);
                 mtp.hasDeferredTargetHidden = true;
             }
-            targetHidden.FreeSpace();
+            // The row view borrows targetHidden through the draft forward.
+            if (!pairedHidden.isFake) targetHidden.FreeSpace();
             if (!finalPromptChunk) {
                 if (!mtpTokens.empty()) {
                     RunMtpDraft(

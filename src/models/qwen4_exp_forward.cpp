@@ -999,7 +999,7 @@ namespace q4core {
 
         if (allowDecodeCudaGraph && GetBackendOptions().cudaGraph && !f.prefill &&
             (inputIds.dims[1] == 1 || (verificationCapture &&
-                f.decodeEquivalentGdn && inputIds.dims[1] <= this->indexerCompressRatio)) &&
+                f.decodeEquivalentGdn && GraphPolicy::VerifierRows(*this, inputIds.dims[1]))) &&
             (layer == 0 || layer == this->pleLayer ||
              SelectDeviceFromMap(this->deviceMap, layer, this->block_cnt) !=
              SelectDeviceFromMap(this->deviceMap, layer + 1, this->block_cnt))) {
@@ -1476,10 +1476,12 @@ namespace q4core {
                     lastHidden.Allocate(false);
                 }
                 ThreadTpBroadcastFromRank(lastHidden, ownerRank);
-            } else if (!allVerificationTokens && !targetMultiHidden && !Qwen4TensorDumpDirectory() &&
+            } else if (!allVerificationTokens && !Qwen4TensorDumpDirectory() &&
                        finalHyperNorm.dataDevice == DataDevice::CUDA && finalHyperNorm.dims.size() == 3 &&
                        finalHyperNorm.dims[0] == 1 && finalHyperNorm.dims[1] > 1) {
-                // The final mixer is row-local. Only the last prompt position feeds the vocabulary head.
+                // MTP consumes the residual stream, not the final mixer. Keep
+                // the residual but only mix the position feeding the vocabulary.
+                if (targetMultiHidden) targetMultiHidden->CopyFrom(*hiddenStates);
                 Data lastNorm;
                 const int end = finalHyperNorm.dims[1];
                 Split(finalHyperNorm, 1, end - 1, end, lastNorm);

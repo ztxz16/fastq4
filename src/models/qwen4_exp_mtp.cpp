@@ -145,25 +145,38 @@ namespace q4core {
                                                           const Data &shard, float *peaks) {
         auto &tp = *threadTpOwner;
         const auto *subset = static_cast<const int *>(mtpDraftSubsetRows.cudaData);
-        tp.GatherLogits(threadTpRank, shard, [&] {
-            std::vector<Q4MtpDraftOutput> outputs(states.size());
-            std::vector<float> temperatures(states.size());
+        std::vector<Q4MtpDraftOutput> outputs;
+        std::vector<float> temperatures;
+        auto prepare = [&] {
+            outputs.resize(states.size());
+            temperatures.resize(states.size());
             for (size_t i = 0; i < states.size(); ++i) {
                 outputs[i] = states[i]->PrepareDraftOutput(tp.vocabSize, tp.devices.front(), peaks ? peaks + i : nullptr);
                 temperatures[i] = states[i]->proposalTemperature;
             }
             tp.sharedProposals.resize(states.size());
+        };
+        tp.GatherLogits(threadTpRank, shard, [&] {
+            prepare();
             Q4Check(Q4CudaMtpSampleDraftLogitsBatch(static_cast<const float*>(tp.gatheredLogits.cudaData),
                 outputs.data(), temperatures.data(), tp.sharedProposals.data(), int(states.size()), tp.vocabSize,
                 subset, tp.DraftWidth()),
                 "Qwen4 TP batched MTP proposal sampling failed.");
         }, [&] {
-            if (!tp.peerMtp || states.size() != 1 || !qwen4::CanSampleMtpShards(tp.devices, 0)) return false;
             const int world = int(tp.devices.size());
+            if (!tp.peerMtp || (states.size() != 1 && world != 2) ||
+                !qwen4::CanSampleMtpShards(tp.devices, 0)) return false;
             for (int r = 0; r < world; ++r) {
                 const auto range = qwen4_tp::VocabRange(tp.DraftWidth(), world, r);
-                if (tp.shardLogits[r]->Count(0) != size_t(range.second - range.first)) return false;
+                if (tp.shardLogits[r]->Count(0) != states.size() * (range.second - range.first)) return false;
                 tp.draftShards[r] = {static_cast<const float *>(tp.shardLogits[r]->cudaData), range.first};
+            }
+            if (states.size() > 1) {
+                prepare();
+                Q4Check(Q4CudaMtpSampleDraftShardsBatch(tp.draftShards.data(), world,
+                    outputs.data(), temperatures.data(), tp.sharedProposals.data(), int(states.size()),
+                    tp.vocabSize, subset, tp.DraftWidth()), "Qwen4 TP batched MTP peer sampling failed.");
+                return true;
             }
             const auto out = states.front()->PrepareDraftOutput(tp.vocabSize, tp.devices.front(), peaks);
             tp.sharedProposals.resize(1);
@@ -727,7 +740,7 @@ namespace q4core {
             // The projection has consumed normalizedHidden. Reuse the same
             // wide scratch for the draft attention norm during prompt fill.
             Data separateNorm;
-            Data &attentionNorm = !sampleToken && !nextMultiHidden &&
+            Data &attentionNorm = !prefixSegment && !draftGraphSegment &&
                 normalizedHidden.dataType == projected.dataType &&
                 normalizedHidden.dataDevice == projected.dataDevice &&
                 normalizedHidden.dataDeviceIds == projected.dataDeviceIds
@@ -749,7 +762,7 @@ namespace q4core {
                 // capturing it; its previous warmup could reuse the same blocks.
                 state.draftGraphState->DestroySegment(*draftGraphSegment);
             }
-        } else if (kvMemConfig.enabled && !draftGraphSegment && !sampleToken && !nextMultiHidden &&
+        } else if (!draftGraphSegment &&
                    sequence > qwen4::HyperPrefillTileRows && prefixHidden.dataDevice == CUDA &&
                    Qwen4PackedPromptRows(prefixHidden) && Qwen4PackedPromptRows(prefixEmbeds) &&
                    prefixEmbeds.dims[1] == sequence && !FastQ4FixedPrefillCapture() &&
@@ -767,6 +780,10 @@ namespace q4core {
                 Qwen4BatchView(embeds, inputEmbeds, first, count);
                 Qwen4BatchView(hidden, prefixHidden, first, count);
                 projectRows(embeds, hidden, count, projected, mixed[first / tile], injection);
+                if (first + count == sequence && (sampleToken || nextMultiHidden)) {
+                    Split(projected, 1, count - 1, count, projectedHidden);
+                    Split(injection, 1, count - 1, count, attentionInjection);
+                }
                 parts.push_back(&mixed[first / tile]);
             }
             Qwen4BatchPack(parts, attentionInput);
@@ -796,12 +813,14 @@ namespace q4core {
         const Data *postAttention = &attentionOutput;
         const Data *postInjection = &attentionInjection;
         if (sequence > 1) {
-            Split(projectedHidden, 1, sequence - 1, sequence, lastProjected);
+            if (projectedHidden.dims[1] > 1) {
+                Split(projectedHidden, 1, sequence - 1, sequence, lastProjected);
+                Split(attentionInjection, 1, sequence - 1, sequence, lastInjection);
+                postProjected = &lastProjected;
+                postInjection = &lastInjection;
+            }
             Split(attentionOutput, 1, sequence - 1, sequence, lastAttention);
-            Split(attentionInjection, 1, sequence - 1, sequence, lastInjection);
-            postProjected = &lastProjected;
             postAttention = &lastAttention;
-            postInjection = &lastInjection;
         }
 
         if (draftGraphSegment != nullptr) {

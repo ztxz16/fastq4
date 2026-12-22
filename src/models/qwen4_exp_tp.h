@@ -102,7 +102,8 @@ namespace q4core {
             void Resolve();
         } pendingDraft;
         bool TryDraftChain(Qwen4ExpModel &model, const std::vector<BatchedRequest*> &requests,
-                           BatchGraph &first, int count);
+                           BatchGraph &first, int count, AdaptiveDraftWindow *window,
+                           float *peaks, const float *hostPeaks);
         void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {},
                           const std::function<bool()> &tryConsumeShards = {}, bool draft = false);
         int BroadcastToken(int rank, int token);

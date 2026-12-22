@@ -155,29 +155,32 @@ template<class Source> struct DraftSubsetRow {
     Source logits;
     const int *rows;
     int stride;
-    __device__ __forceinline__ float read(int batch, int id) const {
-        const int row = rows[id];
-        return row >= 0 ? logits[size_t(batch) * stride + row] : -INFINITY;
-    }
 };
 template<class Source>
 __device__ __forceinline__ float DraftScore(Source src, int row, int id, int vocab) {
     return src[size_t(row) * vocab + id];
 }
-template<class Source>
-__device__ __forceinline__ float DraftScore(DraftSubsetRow<Source> src, int row, int id, int) {
-    return src.read(row, id);
-}
 template<int Peers> struct DraftShardRow {
     const float *shards[Peers];
     int start[Peers];
-    __device__ __forceinline__ float operator[](size_t id) const {
-        int rank = 0;
-#pragma unroll
-        for (int i = 1; i < Peers; ++i) rank += int(id) >= start[i];
-        return shards[rank][int(id) - start[rank]];
-    }
 };
+template<int Peers>
+__device__ __forceinline__ float DraftScore(DraftShardRow<Peers> src, int row, int id, int columns) {
+    // Each rank owns [batch, localWidth], including uneven TP partitions.
+    // Philox and the saved proposal stay in full target vocabulary order.
+#pragma unroll
+    for (int i = 0; i < Peers; ++i) {
+        const int end = i + 1 < Peers ? src.start[i + 1] : columns;
+        if (id < end || i + 1 == Peers)
+            return src.shards[i][size_t(row) * (end - src.start[i]) + id - src.start[i]];
+    }
+    return -INFINITY;
+}
+template<class Source>
+__device__ __forceinline__ float DraftScore(DraftSubsetRow<Source> src, int row, int id, int) {
+    const int column = src.rows[id];
+    return column < 0 ? -INFINITY : DraftScore(src.logits, row, column, src.stride);
+}
 template<bool Indirect = false, class Source = const float *>
 __global__ void DraftKernel(Source logits, float *saved, Partial *partials,
         const float *temperatures, float temperature, int vocab, int blocks,
@@ -733,7 +736,7 @@ static bool SampleDraftShards(const Q4MtpDraftShard *shards, const Q4MtpDraftOut
         DraftKernel<false><<<blocks, Threads, 0, cudaStreamPerThread>>>(
             source, out.logits, ws.partials, nullptr, temperature, vocab, blocks, ws.seed, ws.counter);
     };
-    if (subsetRows) sample(DraftSubsetRow<DraftShardRow<Peers>>{row, subsetRows, 0});
+    if (subsetRows) sample(DraftSubsetRow<DraftShardRow<Peers>>{row, subsetRows, vocab});
     else sample(row);
     if (next) {
         feedback.position = next->position;
@@ -760,32 +763,46 @@ bool Q4CudaMtpSampleDraftShards(const Q4MtpDraftShard *shards, int count, const 
 }
 
 namespace {
-constexpr int MassTiles = 32;
 static_assert(Q4CudaLogitsTopKCapacity >= 32, "MTP needs one warp of sorted candidates");
-template<int Peers> struct MtpTargetShards { Q4MtpVerifyShard parts[Peers]; };
+// Each request owns one subsequence. Draft rows use successive draws
+// from it even when separate warps verify different rows or TP shards.
+__device__ __forceinline__ float MtpAcceptanceDraw(unsigned long long seed, int request,
+        int drafts, unsigned long long round, int row) {
+    curandStatePhilox4_32_10_t rng;
+    InitSmallAcceptanceRng(rng, seed, request, drafts, round);
+    float u = 0.f;
+    for (int i = 0; i <= row; ++i) u = Uniform(curand(&rng));
+    return u;
+}
 
-__device__ float MtpWarpSum(float x) {
+__device__ __forceinline__ float MtpWarpPrefix(float value) {
+    const int lane = threadIdx.x & 31;
 #pragma unroll
-    for (int i = 16; i; i >>= 1) x += __shfl_xor_sync(0xffffffff, x, i);
-    return x;
+    for (int off = 1; off < 32; off <<= 1) {
+        const float add = __shfl_up_sync(0xffffffffu, value, off);
+        if (lane >= off) value += add;
+    }
+    return value;
 }
 
-__global__ void MtpShardMass(const float *logits, const Q4CudaTopKCandidate *top,
-                             float *mass, int width) {
-    int row = blockIdx.y, tile = blockIdx.x;
-    float maxLogit = top[row * Q4CudaLogitsTopKCapacity].score;
-    float sum = 0;
-    for (int i = tile * blockDim.x + threadIdx.x; i < width; i += MassTiles * blockDim.x)
-        sum += expf(logits[row * width + i] - maxLogit);
-    sum = MtpWarpSum(sum);
-    __shared__ float warps[8];
-    if (!(threadIdx.x & 31)) warps[threadIdx.x >> 5] = sum;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float total = MtpWarpSum(threadIdx.x < 8 ? warps[threadIdx.x] : 0.f);
-        if (!threadIdx.x) mass[row * MassTiles + tile] = total;
-    }
+// Both filters retain all equal probabilities at their cutoff. The
+// final candidate is a sentinel: fall back if a tie could extend beyond
+// the visible prefix or a rounded softmax could change the boundary.
+__device__ __forceinline__ int MtpVerifiedPrefix(float score, float prefix,
+        float total, float topP, int k) {
+    const int lane = threadIdx.x & 31;
+    const unsigned mask = __ballot_sync(0xffffffffu, prefix >= topP * total);
+    const int keep = mask ? min(k, __ffs(mask)) : k;
+    const float cutoff = __shfl_sync(0xffffffffu, score, keep - 1);
+    const int n = __popc(__ballot_sync(0xffffffffu, score >= cutoff));
+    const bool near = topP < 1.f && lane < k - 1 && fabsf(prefix - topP * total) < 2.e-6f * total;
+    const bool ambiguous = score != cutoff && fabsf(score - cutoff) < 2.e-6f;
+    if (__any_sync(0xffffffffu, near || ambiguous) || !(total > 0) || !isfinite(cutoff) || n == 32)
+        return 0;
+    return n;
 }
+
+template<int Peers> struct MtpTargetShards { Q4MtpVerifyShard parts[Peers]; };
 
 // One warp per sorted shard. Compute each candidate's global
 // rank by lower_bound, keeping a spare entry to detect ambiguous cutoffs.
@@ -795,7 +812,7 @@ __global__ void MtpVerifyCandidates(MtpTargetShards<VerifyPeers> src, Q4MtpPropo
     const int row = blockIdx.x, tid = threadIdx.x, rank = tid >> 5, lane = tid & 31;
     const auto shard = src.parts[rank];
     auto c = shard.top[row * Q4CudaLogitsTopKCapacity + lane];
-    const float sum = MtpWarpSum(shard.mass[row * MassTiles + lane]);
+    const float sum = shard.mass[row];
     __shared__ float maxima[VerifyPeers], masses[VerifyPeers];
     __shared__ Q4CudaTopKCandidate local[VerifyPeers * 32], sorted[32];
     if (lane == 0) {
@@ -836,17 +853,9 @@ __global__ void MtpVerifyCandidates(MtpTargetShards<VerifyPeers> src, Q4MtpPropo
     for (int r = 0; r < VerifyPeers; ++r) total += masses[r] * expf(maxima[r] - maximum);
     c = sorted[lane];
     const float weight = expf(c.score - maximum);
-    float prefix = weight;
-#pragma unroll
-    for (int i = 1; i < 32; i *= 2) {
-        float add = __shfl_up_sync(0xffffffff, prefix, i);
-        if (lane >= i) prefix += add;
-    }
-    const unsigned mask = __ballot_sync(0xffffffff, prefix >= topP * total);
-    const int keep = mask ? min(k, __ffs(mask)) : k;
-    const bool near = topP < 1.f && lane < k - 1 && fabsf(prefix - topP * total) < 2.e-6f * total;
-    if (__any_sync(0xffffffff, near) || !(total > 0) ||
-        sorted[keep - 1].score - sorted[keep].score < 2.e-6f) {
+    const float prefix = MtpWarpPrefix(weight);
+    const int keep = MtpVerifiedPrefix(c.score, prefix, total, topP, k);
+    if (!keep) {
         if (lane == 0) results[row] = results[rows + row] = -1;
         return;
     }
@@ -858,10 +867,9 @@ __global__ void MtpVerifyCandidates(MtpTargetShards<VerifyPeers> src, Q4MtpPropo
     bool accept = false;
     if (!bonus) {
         float logq = q.logits[size_t(row) * vocab + c.token] - q.logsumexp[row];
-        curandStatePhilox4_32_10_t rng;
-        InitSmallAcceptanceRng(rng, seed, row, rows - 1, round);
+        const float u = MtpAcceptanceDraw(seed, 0, rows - 1, round, row);
         accept = draft == c.token && isfinite(logp) &&
-            (logp >= logq || logf(Uniform(curand(&rng))) < logp - logq);
+            (logp >= logq || logf(u) < logp - logq);
         float delta = logq - logp;
         score = delta < 0 ? logp + logf(-expm1f(delta)) : -INFINITY;
     }
@@ -886,18 +894,6 @@ __global__ void MtpVerifyCandidates(MtpTargetShards<VerifyPeers> src, Q4MtpPropo
 bool Q4CudaMtpCanVerifyShards(int count, int rows, int topK, float topP) {
     // One warp merges the global prefix, with one spare candidate for ties.
     return (count == 2 || count == 4) && rows >= 2 && rows <= 9 && topK > 0 && topK < 32 && topP > 0 && topP <= 1;
-}
-
-bool Q4CudaMtpPrepareVerifyShard(Q4MtpVerifyShard &out, const float *logits, int start,
-        int width, int rows, const Q4CudaTopKCandidate *top, void *scratch, size_t bytes) {
-    out = {};
-    if (!logits || !top || !scratch || start < 0 || rows < 2 || rows > 9 || width < Q4CudaLogitsTopKCapacity ||
-        width > INT_MAX / rows || bytes < rows * MassTiles * sizeof(float)) return false;
-    float *mass = static_cast<float *>(scratch);
-    MtpShardMass<<<dim3(MassTiles, rows), 256, 0, cudaStreamPerThread>>>(logits, top, mass, width);
-    if (cudaGetLastError() != cudaSuccess) return false;
-    out = {top, mass, start};
-    return true;
 }
 
 bool Q4CudaMtpVerifyShards(const Q4MtpVerifyShard *shards, int count,
@@ -1057,11 +1053,12 @@ bool Q4CudaMtpSingletonRelay(const float *p, const float *q,
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool Q4CudaMtpSampleDraftLogitsBatch(const float *logits,
+template<class Source>
+static bool SampleDraftBatch(Source logits,
         const Q4MtpDraftOutput *outputs, const float *temperatures,
         int *hostTokens, int batch, int vocab, const int *subsetRows, int subsetStride) {
     if (subsetRows && (subsetStride <= 0 || subsetStride > vocab)) return false;
-    if (!logits || !outputs || !temperatures || batch <= 0 || vocab <= 0) return false;
+    if (!outputs || !temperatures || batch <= 0 || vocab <= 0) return false;
     for (int b = 0; b < batch; ++b)
         if (!outputs[b].logits || !outputs[b].logsumexp || !outputs[b].token) return false;
     auto &ws = GetWorkspace();
@@ -1076,7 +1073,7 @@ bool Q4CudaMtpSampleDraftLogitsBatch(const float *logits,
             source, nullptr, ws.partials, uniform ? nullptr : ws.temperatures,
             temperatures[0], vocab, blocks, ws.seed, ws.counter, deviceOutputs);
     };
-    if (subsetRows) sample(DraftSubsetRow<const float *>{logits, subsetRows, subsetStride});
+    if (subsetRows) sample(DraftSubsetRow<Source>{logits, subsetRows, subsetStride});
     else sample(logits);
     FinishDraftKernel<true><<<batch, Threads, 0, cudaStreamPerThread>>>(
         ws.partials, nullptr, hostTokens ? ws.results : nullptr, nullptr,
@@ -1089,6 +1086,21 @@ bool Q4CudaMtpSampleDraftLogitsBatch(const float *logits,
         std::copy_n(ws.hostResults, batch, hostTokens);
     }
     return true;
+}
+
+bool Q4CudaMtpSampleDraftLogitsBatch(const float *logits,
+        const Q4MtpDraftOutput *outputs, const float *temperatures,
+        int *hostTokens, int batch, int vocab, const int *subsetRows, int subsetStride) {
+    return logits && SampleDraftBatch(logits, outputs, temperatures, hostTokens, batch, vocab, subsetRows, subsetStride);
+}
+
+bool Q4CudaMtpSampleDraftShardsBatch(const Q4MtpDraftShard *shards, int count,
+        const Q4MtpDraftOutput *outputs, const float *temperatures,
+        int *hostTokens, int batch, int vocab, const int *subsetRows, int subsetStride) {
+    if (!shards || count != 2 || shards[0].start || !shards[0].logits || !shards[1].logits ||
+        shards[1].start <= 0 || shards[1].start >= (subsetRows ? subsetStride : vocab)) return false;
+    DraftShardRow<2> source{{shards[0].logits, shards[1].logits}, {0, shards[1].start}};
+    return SampleDraftBatch(source, outputs, temperatures, hostTokens, batch, vocab, subsetRows, subsetStride);
 }
 
 bool Q4CudaMtpRejectionFromProbsBatch(const float *p,
@@ -1132,10 +1144,7 @@ constexpr int FastVerifyMaxRows = 9;
 constexpr int FastVerifyBatchRows = 64;
 constexpr int FastVerifyCandK = 32;
 
-struct FastCand {
-    float score;
-    int token;
-};
+using FastCand = Q4CudaTopKCandidate;
 struct FastTileMeta {
     float maxVal;
     float sumExp;
@@ -1148,7 +1157,7 @@ struct FastVerifyParams {
 };
 
 __device__ __forceinline__ bool FastCandBetter(const FastCand &a, const FastCand &b) {
-    return a.score > b.score || (a.score == b.score && a.token < b.token);
+    return Better(a.score, a.token, b.score, b.token);
 }
 
 __device__ __forceinline__ float FastWarpReduceSum(float v) {
@@ -1173,6 +1182,9 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
     const int lane = tid & 31;
     const int start = tile * FastVerifyTileSize;
     const int end = min(start + FastVerifyTileSize, vocab);
+    // At least four live lanes per warp are needed for a finite
+    // pruning bound. Stripe the final partial 1024 over the eight warps.
+    const int reader = end - start < 1024 ? (lane / 4 * 32 + warp * 4 + lane % 4) : tid;
     const float invT = params.invT[row];
     const float *rowLogits = logits + size_t(row) * vocab;
     const bool aligned4 = ((reinterpret_cast<uintptr_t>(rowLogits) & 15u) == 0u);
@@ -1183,7 +1195,7 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
 
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
-        const int base = start + g * 1024 + tid * 4;
+        const int base = start + g * 1024 + reader * 4;
         if (aligned4 && base + 3 < end) {
             const float4 q = *reinterpret_cast<const float4 *>(rowLogits + base);
             const float arr[4] = {q.x, q.y, q.z, q.w};
@@ -1259,7 +1271,7 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
     const bool finiteMax = isfinite(blockMax);
 #pragma unroll
     for (int m = 0; m < 16; ++m) {
-        const int idx = start + (m >> 2) * 1024 + tid * 4 + (m & 3);
+        const int idx = start + (m >> 2) * 1024 + reader * 4 + (m & 3);
         if (idx < end) {
             const float vm = v[m];
             if (finiteMax && vm > -INFINITY) tsum += expf(vm - blockMax);
@@ -1299,6 +1311,97 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
     }
 }
 
+// One warp merges a complete row. Use the same cutoff ordering and
+// full-vocabulary mass for a local verifier and for each TP shard.
+__device__ __forceinline__ bool MergeVerifyTiles(const FastTileMeta *tileMeta,
+        const FastCand *tileCands, int row, int tiles, FastCand &top, float &rowTotal) {
+    const int lane = threadIdx.x & 31;
+    int ov = 0;
+    float rMax = -INFINITY;
+    for (int t = lane; t < tiles; t += 32) {
+        const FastTileMeta m = tileMeta[row * tiles + t];
+        ov |= m.overflow;
+        rMax = fmaxf(rMax, m.maxVal);
+    }
+    if (__any_sync(0xffffffffu, ov != 0)) {
+        return false;
+    }
+    const float rowMax = FastWarpReduceMax(rMax);
+    float rSum = 0.f;
+    if (isfinite(rowMax)) {
+        for (int t = lane; t < tiles; t += 32) {
+            const FastTileMeta m = tileMeta[row * tiles + t];
+            if (m.sumExp > 0.f && isfinite(m.maxVal)) rSum += m.sumExp * expf(m.maxVal - rowMax);
+        }
+    }
+    rowTotal = FastWarpReduceSum(rSum);
+    if (!isfinite(rowTotal) || !(rowTotal > 0.f)) {
+        return false;
+    }
+
+    // Exact overflow-free warp-register bitonic top-32 merge across all sorted tile top-32s.
+    const FastCand *rowCands = tileCands + size_t(row) * tiles * FastVerifyCandK;
+    top = rowCands[lane];
+    for (int t = 1; t < tiles; ++t) {
+        const FastCand cutoff = {__shfl_sync(0xffffffffu, top.score, 31),
+                                 __shfl_sync(0xffffffffu, top.token, 31)};
+        if (tileMeta[row * tiles + t].maxVal < cutoff.score) continue;
+        const FastCand cand = rowCands[t * FastVerifyCandK + lane];
+        if (!__any_sync(0xffffffffu, FastCandBetter(cand, cutoff))) continue;
+        // Reverse sorted cand -> (top, bRev) is a 64-element bitonic sequence.
+        const FastCand bRev = {__shfl_sync(0xffffffffu, cand.score, 31 - lane),
+                               __shfl_sync(0xffffffffu, cand.token, 31 - lane)};
+        if (FastCandBetter(bRev, top)) top = bRev;
+        // 5-stage 32-element bitonic sort -> exact descending top-32.
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const FastCand other = {__shfl_xor_sync(0xffffffffu, top.score, d),
+                                    __shfl_xor_sync(0xffffffffu, top.token, d)};
+            const bool takeMax = ((lane & d) == 0);
+            const bool otherBetter = FastCandBetter(other, top);
+            if (takeMax ? otherBetter : !otherBetter) top = other;
+        }
+    }
+    return true;
+}
+
+__global__ void MtpMergeShard(const FastTileMeta *meta, const FastCand *candidates, int tiles,
+        Q4CudaTopKCandidate *dst, float *mass) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    FastCand c;
+    float total;
+    const bool ok = MergeVerifyTiles(meta, candidates, row, tiles, c, total);
+    if (!lane) mass[row] = ok ? total : 0.f;
+    dst[row * Q4CudaLogitsTopKCapacity + lane] = ok ? Q4CudaTopKCandidate{c.score, c.token}
+                                                     : Q4CudaTopKCandidate{0.f, -1};
+}
+}
+
+bool Q4CudaMtpPrepareVerifyShard(Q4MtpVerifyShard &out, const float *logits, int start,
+        int width, int rows, Q4CudaTopKCandidate *top, void *scratch, size_t bytes,
+        float temperature) {
+    out = {};
+    if (!logits || !top || !scratch || start < 0 || rows < 2 || rows > FastVerifyMaxRows ||
+        width < Q4CudaLogitsTopKCapacity || width > FastVerifyTileSize * FastVerifyMaxTiles ||
+        !std::isfinite(temperature) || temperature <= 0.f) return false;
+    const int tiles = (width + FastVerifyTileSize - 1) / FastVerifyTileSize;
+    const int n = tiles * rows;
+    if (bytes < rows * sizeof(float) + n * (sizeof(FastTileMeta) + FastVerifyCandK * sizeof(FastCand)))
+        return false;
+    auto *meta = static_cast<FastTileMeta *>(scratch);
+    auto *cand = reinterpret_cast<FastCand *>(meta + n);
+    float *mass = reinterpret_cast<float *>(cand + n * FastVerifyCandK);
+    FastVerifyParams params{};
+    std::fill_n(params.invT, rows, 1.f / temperature);
+    MtpFastTopKMassKernel<<<dim3(tiles, rows), 256, 0, cudaStreamPerThread>>>(
+        logits, params, width, tiles, meta, cand);
+    MtpMergeShard<<<rows, 32, 0, cudaStreamPerThread>>>(meta, cand, tiles, top, mass);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    out = {top, mass, start};
+    return true;
+}
+
+namespace {
 template<bool Probability>
 __global__ __launch_bounds__(256)
 void MtpFastVerifyCandidatesKernel(
@@ -1322,7 +1425,6 @@ void MtpFastVerifyCandidatesKernel(
     const unsigned long long round = *counter;
 
     // 8 warps process up to 8 rows completely in parallel (9th row loops on warp 0).
-    __shared__ FastCand sTop[8][FastVerifyCandK];
     __shared__ int sFallback;
     __shared__ int sRowAccept[FastVerifyMaxRows];
     __shared__ int sRowDraft[FastVerifyMaxRows];
@@ -1332,74 +1434,19 @@ void MtpFastVerifyCandidatesKernel(
     __syncthreads();
 
     for (int row = warp; row < rows; row += 8) {
-        int ov = 0;
-        float rMax = -INFINITY;
-        for (int t = lane; t < tiles; t += 32) {
-            const FastTileMeta m = tileMeta[row * tiles + t];
-            ov |= m.overflow;
-            rMax = fmaxf(rMax, m.maxVal);
-        }
-        if (__any_sync(0xffffffffu, ov != 0)) {
+        FastCand c;
+        float rowTotal;
+        if (!MergeVerifyTiles(tileMeta, tileCands, row, tiles, c, rowTotal)) {
             if (lane == 0) atomicOr(&sFallback, 1);
             continue;
         }
-        const float rowMax = FastWarpReduceMax(rMax);
-        float rSum = 0.f;
-        if (isfinite(rowMax)) {
-            for (int t = lane; t < tiles; t += 32) {
-                const FastTileMeta m = tileMeta[row * tiles + t];
-                if (m.sumExp > 0.f && isfinite(m.maxVal)) rSum += m.sumExp * expf(m.maxVal - rowMax);
-            }
-        }
-        const float rowTotal = FastWarpReduceSum(rSum);
-        if (!isfinite(rowTotal) || !(rowTotal > 0.f)) {
-            if (lane == 0) atomicOr(&sFallback, 1);
-            continue;
-        }
-
-        // Exact overflow-free warp-register bitonic top-32 merge across all sorted tile top-32s.
-        const FastCand *rowCands = tileCands + size_t(row) * tiles * FastVerifyCandK;
-        FastCand top = rowCands[lane];
-        for (int t = 1; t < tiles; ++t) {
-            const FastCand cutoff = {__shfl_sync(0xffffffffu, top.score, 31),
-                                     __shfl_sync(0xffffffffu, top.token, 31)};
-            if (tileMeta[row * tiles + t].maxVal < cutoff.score) continue;
-            const FastCand cand = rowCands[t * FastVerifyCandK + lane];
-            if (!__any_sync(0xffffffffu, FastCandBetter(cand, cutoff))) continue;
-            // Reverse sorted cand -> (top, bRev) is a 64-element bitonic sequence.
-            const FastCand bRev = {__shfl_sync(0xffffffffu, cand.score, 31 - lane),
-                                   __shfl_sync(0xffffffffu, cand.token, 31 - lane)};
-            if (FastCandBetter(bRev, top)) top = bRev;
-            // 5-stage 32-element bitonic sort -> exact descending top-32.
-#pragma unroll
-            for (int d = 16; d > 0; d >>= 1) {
-                const FastCand other = {__shfl_xor_sync(0xffffffffu, top.score, d),
-                                        __shfl_xor_sync(0xffffffffu, top.token, d)};
-                const bool takeMax = ((lane & d) == 0);
-                const bool otherBetter = FastCandBetter(other, top);
-                if (takeMax ? otherBetter : !otherBetter) top = other;
-            }
-        }
-        sTop[warp][lane] = top;
-        __syncwarp();
-
-        const FastCand c = sTop[warp][lane];
-        const float maximum = sTop[warp][0].score;
+        const float maximum = __shfl_sync(0xffffffffu, c.score, 0);
         const int topK = params.topK[base + row];
         const float topP = params.topP[base + row];
         const float weight = (c.token < vocab && isfinite(c.score)) ? expf(c.score - maximum) : 0.f;
-        float prefix = weight;
-#pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const float add = __shfl_up_sync(0xffffffffu, prefix, off);
-            if (lane >= off) prefix += add;
-        }
-        const unsigned mask = __ballot_sync(0xffffffffu, prefix >= topP * rowTotal);
-        const int keep = mask ? min(topK, __ffs(mask)) : topK;
-        const bool near = topP < 1.f && lane < topK - 1 && fabsf(prefix - topP * rowTotal) < 2.e-6f * rowTotal;
-        const bool tie = (keep < 32 && sTop[warp][keep - 1].score - sTop[warp][keep].score < 2.e-6f);
-        const bool badCand = (keep <= 0 || sTop[warp][keep - 1].token >= vocab);
-        if (__any_sync(0xffffffffu, near) || tie || badCand) {
+        const float prefix = MtpWarpPrefix(weight);
+        const int keep = MtpVerifiedPrefix(c.score, prefix, rowTotal, topP, topK);
+        if (!keep) {
             if (lane == 0) atomicOr(&sFallback, 1);
             continue;
         }
@@ -1416,10 +1463,7 @@ void MtpFastVerifyCandidatesKernel(
                 const float qProb = (lane < keep && c.token < vocab)
                     ? prop.logits[size_t(row) * vocab + c.token] : 0.f;
                 if (lane < keep && c.token == draft && draft >= 0 && draft < vocab) {
-                    curandStatePhilox4_32_10_t rng;
-                    InitSmallAcceptanceRng(rng, seed, request, drafts, round);
-                    float u = 0.f;
-                    for (int s = 0; s <= row; ++s) u = Uniform(curand(&rng));
+                    const float u = MtpAcceptanceDraw(seed, request, drafts, round, row);
                     accept = pLane > 0.f && (pLane >= qProb || (pLane == 1.f && isfinite(qProb)) ||
                                              u * qProb < pLane);
                 }
@@ -1429,10 +1473,7 @@ void MtpFastVerifyCandidatesKernel(
                     ? prop.logits[size_t(row) * vocab + c.token] : -INFINITY;
                 const float logq = (lane < keep && isfinite(qRaw)) ? (qRaw - prop.logsumexp[row]) : -INFINITY;
                 if (lane < keep && c.token == draft && draft >= 0 && draft < vocab) {
-                    curandStatePhilox4_32_10_t rng;
-                    InitSmallAcceptanceRng(rng, seed, request, drafts, round);
-                    float u = 0.f;
-                    for (int s = 0; s <= row; ++s) u = Uniform(curand(&rng));
+                    const float u = MtpAcceptanceDraw(seed, request, drafts, round, row);
                     const float logu = logf(u);
                     accept = pLane > 0.f && (logp >= logq || logu < logp - logq);
                 }
@@ -1640,7 +1681,8 @@ struct VerifierState {
 };
 struct VerifierPlan {
     int maxRows;
-    explicit VerifierPlan(int rows) : maxRows(rows) {}
+    bool reserveFallback;
+    VerifierPlan(int rows, bool reserve) : maxRows(rows), reserveFallback(reserve) {}
     std::map<VerifierShape, std::unique_ptr<VerifierState>> shapes;
     VerifierState *active = nullptr;
     uint64_t peak = 0, clock = 0;
@@ -1682,7 +1724,9 @@ struct VerifierPlan {
 };
 }
 
-void *Q4CudaMtpCreateVerifier(int maxRows) { return new VerifierPlan(maxRows); }
+void *Q4CudaMtpCreateVerifier(int maxRows, bool reserveFallback) {
+    return new VerifierPlan(maxRows, reserveFallback);
+}
 void Q4CudaMtpDestroyVerifier(void *plan) { delete static_cast<VerifierPlan *>(plan); }
 
 static bool MtpVerifierEnqueue(void *opaque, float *logits,
@@ -1712,6 +1756,9 @@ static bool MtpVerifierEnqueue(void *opaque, float *logits,
     if (!state.Prepare(proposals, wantFast)) return fail();
     state.useFastTopK = wantFast;
     if (wantFast) {
+        // An ambiguous top-k boundary must retry the full distribution.
+        // Claim the shared planes before later captures fragment the pool.
+        if (plan.reserveFallback && !plan.PrepareDense(state)) return fail();
         if (state.savedTemps.size() != size_t(totalRows) ||
             !std::equal(state.savedTemps.begin(), state.savedTemps.end(), temperatures) ||
             !std::equal(state.savedTopKs.begin(), state.savedTopKs.end(), topKs) ||

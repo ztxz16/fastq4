@@ -55,6 +55,7 @@ class AdaptiveDraftWindow {
         double residual = 0;
         double fastest = 0;
         int last = 0;
+        int probes = 0;
     };
 
     // The peak is a feature of q, not the probability of the sampled token.
@@ -199,7 +200,13 @@ public:
                 UpdateSlope(width, entry.fastest);
             }
             entry.last = round;
-            entry.residual = entry.fastest - (costBaseline + costSlope * (width - 1));
+            const double fit = costBaseline + costSlope * (width - 1);
+            entry.residual = entry.fastest - fit;
+            // Sequential MTP may still be capturing dense segments on all
+            // three visits. Don't price a rare width permanently at its
+            // capture cost. Subsequent warm samples learn actual cliffs.
+            if (firstDraft.samples)
+                entry.residual = std::min(entry.residual, fallbackSlope * fit);
             prevWidth = width;
             prevElapsed = entry.fastest;
             return;
@@ -295,6 +302,19 @@ public:
             (nextDraft.value > 0 ? std::min(firstDraft.value, nextDraft.value) : firstDraft.value);
         if (ShouldContinue(index, Limit(), expected, next, added, std::max(keep, drop), spent, step))
             return Action::Continue;
+        // Probe a cold continuation only when the current prefix is likely
+        // to survive and the next proposal would pay at the fitted cost.
+        // No future or sampled token is inspected. Never skip a proposal.
+        const int width = index + 2;
+        if (width <= Limit() && costBaseline > 0 && !verify[width].Known() &&
+            verify[width].probes < warmupSamples &&
+            added >= 0.75 * survival.size() &&
+            (expected + added) > std::max(keep, drop) * (VerifyCost(width) + spent + step)) {
+            // A later peak may discard this proposal or extend past this
+            // width. Bound exploration even if we never verify it directly.
+            ++verify[width].probes;
+            return Action::Continue;
+        }
         return stop;
     }
 };

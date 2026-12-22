@@ -1310,9 +1310,11 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
 // 256-element group using the same block arithmetic as dense dequantization.
 // No whole-table expansion or host token round trip is needed during replay.
 template<ggml_type Type, bool Repeat>
-__global__ void Q4GGUFEmbeddingKernel(const float *ids, const uint8_t *weight,
-        float *output, int vocab, int width, size_t rowBytes, int repeats) {
-    const float raw = ids[Repeat ? blockIdx.y / repeats : blockIdx.y];
+__global__ void Q4GGUFEmbeddingKernel(const void *ids, const uint8_t *weight,
+        float *output, int vocab, int width, size_t rowBytes, int repeats, bool integerIds) {
+    const int index = Repeat ? blockIdx.y / repeats : blockIdx.y;
+    const float raw = integerIds ? float(static_cast<const int32_t *>(ids)[index]) :
+                                  static_cast<const float *>(ids)[index];
     const int token = isfinite(raw) && raw >= 0 && raw < vocab ? int(raw) : -1;
     const int group = blockIdx.x * 4 + threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
@@ -1330,8 +1332,8 @@ __global__ void Q4GGUFEmbeddingKernel(const float *ids, const uint8_t *weight,
 template<bool Repeat>
 static bool LaunchGGUFEmbedding(const q4core::Data &input, const q4core::Data &weight,
                                 q4core::Data &output, int repeats) {
-    if (input.dataType != q4core::FLOAT32 || output.dataType != q4core::FLOAT32 ||
-        weight.dataType != q4core::DATA_GGUF_FORMAT || weight.IsRepacked ||
+    if ((input.dataType != q4core::FLOAT32 && (!Repeat || input.dataType != q4core::INT32)) ||
+        output.dataType != q4core::FLOAT32 || weight.dataType != q4core::DATA_GGUF_FORMAT || weight.IsRepacked ||
         weight.dims.size() != 2 || !q4core::GGUFSupportsCudaEmbedding((ggml_type)weight.ggmlType)) return false;
     const auto type = (ggml_type)weight.ggmlType;
     const int width = weight.dims[1];
@@ -1349,8 +1351,9 @@ static bool LaunchGGUFEmbedding(const q4core::Data &input, const q4core::Data &w
     switch (type) {
 #define EMBEDDING_CASE(name) case GGML_TYPE_##name: \
         Q4GGUFEmbeddingKernel<GGML_TYPE_##name, Repeat><<<grid, 128, 0, cudaStreamPerThread>>>( \
-            (const float *)input.cudaData, (const uint8_t *)weight.cudaData, \
-            (float *)output.cudaData, weight.dims[0], width, ggml_row_size(type, width), repeats); break;
+            input.cudaData, (const uint8_t *)weight.cudaData, \
+            (float *)output.cudaData, weight.dims[0], width, ggml_row_size(type, width), \
+            repeats, input.dataType == q4core::INT32); break;
         EMBEDDING_CASE(IQ4_XS)
         EMBEDDING_CASE(IQ4_NL)
         EMBEDDING_CASE(IQ3_XXS)

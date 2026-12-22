@@ -1,5 +1,6 @@
 #include "devices/cuda/qwen4_ops.cuh"
 #include "qwen4-device.cuh"
+#include "devices/cuda/tensor_ops.cuh"
 
 namespace {
     struct Fp8Lookup { float values[256]; };
@@ -145,6 +146,7 @@ namespace {
 }
 
 bool q4core::qwen4::RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups) {
+    if (table.dataType == DATA_GGUF_FORMAT) return Q4CudaGGUFEmbeddingRepeat(ids, table, hidden, groups);
     const int rows = ids.Count(0), hiddenDim = table.dims[1];
     auto dispatch = [&](auto idTag) -> bool {
         using IdT = decltype(idTag);

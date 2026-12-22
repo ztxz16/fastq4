@@ -344,6 +344,7 @@ namespace q4core {
     void Qwen4ExpModel::PreCaptureServingGraphs() {
         if (threadTpRank >= 0) return;
         const bool stagedDecode = GraphPolicy::StagedDecode(*this);
+        const bool hybridMtp = GraphPolicy::HybridMtp(*this);
         if (!GetBackendOptions().cudaGraph ||
             GetKVCacheInCPU() || kvMemConfig.enabled || (dataType != DataType::FLOAT16 && dataType != DataType::BFLOAT16) ||
             !Qwen4CudaOnlyDeviceMap(deviceMap)) return;
@@ -360,7 +361,7 @@ namespace q4core {
                 Qwen4CudaDeviceGuard guard({threadTpState->devices[rank->threadTpRank]});
                 if (!Q4CudaResidentExpertsReady(rank->weights, block_cnt)) return;
             }
-        } else if (executionMode != ExecutionMode::Gpu && !stagedDecode) return;
+        } else if (executionMode != ExecutionMode::Gpu && !stagedDecode && !hybridMtp) return;
         if (isTp ? (threadTpState->ranks.empty() || !threadTpState->ranks.front()->servingCache)
                  : !servingCache) return;
         const bool hasDraft = isTp ? threadTpState->hasDFlash : bool(dflash);
@@ -369,11 +370,13 @@ namespace q4core {
         if (nativeDrafts && !residentTp && !nativeOwner->UsesNativeMtpServingGraphs()) return;
 
         constexpr int maxPrecap = 32;
-        // Single-row Exchange already owns its expert slots. Leave headroom
-        // for runtime scratch without applying the large GPU batch threshold.
-        const size_t minFreeBytes = (stagedDecode ? 1ULL : 4ULL) << 30;
+        // A single MTP stream reuses the largest verifier's scratch for
+        // shorter proposals. Check headroom again before each capture.
+        const bool singleMtp = nativeDrafts && maxBatch == 1 && isTp && !residentTp;
+        const size_t minFreeBytes = (hybridMtp || singleMtp) ? (512ULL << 20) :
+            (stagedDecode ? 1ULL : 4ULL) << 30;
         const int limit = std::min(std::max(1, maxBatch), qwen4::BatchQsaPackCapacity());
-        int maxBs = stagedDecode ? 1 : std::min(limit, maxPrecap);
+        int maxBs = (stagedDecode || hybridMtp) ? 1 : std::min(limit, maxPrecap);
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
         if (maxBs < 1 || verifyRows > (nativeDrafts ? 9 : 8)) return;
@@ -1113,7 +1116,7 @@ namespace q4core {
         // each lane's backing, refill tables and QSA index before replay.
         const bool tieredDp = tieredKv && threadTpState && threadTpState->attentionDp2;
         if (residentTopology && hasMtp && !dflash && !(threadTpState && threadTpState->hasDFlash) &&
-            executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !tieredDp &&
+            (executionMode == ExecutionMode::Gpu || GraphPolicy::HybridMtp(*this)) && dataType == FLOAT16 && !tieredDp &&
             GetBackendOptions().cudaGraph && (HasDeviceEmbedding() || stagedTpMtp)) {
             for (auto &target : targets) {
                 target.first->servingCache->nativeMtpVerifiers.resize(linearSlots);
@@ -1200,7 +1203,7 @@ namespace q4core {
 
     bool Qwen4ExpModel::UsesNativeMtpServingGraphs() const {
         return servingCache && !servingCache->nativeMtpVerifiers.empty() &&
-            Qwen4ResidentExperts::Mode(this) == ExecutionMode::Gpu;
+            (Qwen4ResidentExperts::Mode(this) == ExecutionMode::Gpu || GraphPolicy::HybridMtp(*this));
     }
 
     void Qwen4ExpModel::OnExpertPagesShared() {

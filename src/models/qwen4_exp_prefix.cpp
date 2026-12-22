@@ -1451,10 +1451,9 @@ namespace q4core {
             if (this->IsLinearAttentionLayer(layer)) ++totalLinearLayers;
         const bool canDeferRecurrentCommit = !synchronize && capture.usedDeferredLinearCommit &&
             state.deferredLinearUpdates[capture.usedDeferredLinearSlot].size() == size_t(this->block_cnt);
-        // Native single-device MTP also runs on the current stream without
-        // an asynchronous transfer. The graph consumes the pending rank-one
-        // updates, while the convolution must be committed before checkpoint.
-        const bool localCommit = canDeferRecurrentCommit && !threadTpOwner && !HasDFlashDraft() &&
+        // Native MTP can commit the convolution on the current rank's
+        // stream. The graph consumes the pending recurrent updates.
+        const bool localCommit = canDeferRecurrentCommit && !HasDFlashDraft() &&
             UsesNativeMtpServingGraphs();
         auto recordPending = [&](int device) {
             state.deferredLinearPendingSlot = capture.usedDeferredLinearSlot;

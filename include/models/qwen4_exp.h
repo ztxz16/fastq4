@@ -1126,7 +1126,7 @@ namespace q4core {
                                         const std::vector<Data*> &hidden,
                                         std::vector<Data> &nextHidden, std::vector<float> &probabilities,
                                         const Data *deviceIds, float *nextEmbeddingIds, float *peaks,
-                                        BatchGraph *&continuation);
+                                        BatchGraph *&continuation, AdaptiveDraftWindow *window, const float *hostPeaks);
         void ForwardMtpBatch(const std::vector<BatchedRequest*> &requests,
             const std::function<void()> &publishKv = {});
         bool TryForwardDecodeBatch(const Data &inputIds, const Data &attentionMask,

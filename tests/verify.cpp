@@ -1,5 +1,6 @@
 #include "devices/cuda/fastq4-state.h"
 #include "devices/cuda/fastq4-verify.h"
+#include "utils/adaptive_draft.h"
 #include "utils/dflash_sampling.h"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -9,6 +10,37 @@
 #include <vector>
 
 using namespace fastq4;
+
+static void adaptiveMtp() {
+    using Window = q4core::AdaptiveDraftWindow;
+    Window window;
+    window.Reset(2);
+    auto start = [&](float peak) {
+        window.BeginSequence(1, 0);
+        return window.Step(0, &peak, 2);
+    };
+    // Expensive first graph captures must not lock out a profitable width.
+    for (int i = 0; i < 3; ++i) {
+        start(1);
+        window.ObserveTime(1, 18);
+        window.ObservePrefix({1}, 1, 1);
+    }
+    for (int i = 0; i < 3; ++i) window.ObserveTime(2, 100);
+    assert(start(1) == Window::Action::Continue);
+    float peak = 1;
+    assert(window.Step(1, &peak, 4) == Window::Action::Finish);
+    assert(start(0.01f) == Window::Action::Finish);
+    // Even a confident first proposal can have poor continuation. A run
+    // of discarded probes must not force another speculative step forever.
+    window.Reset(3);
+    for (int i = 0; i < 20; ++i) {
+        window.ObserveTime(1, 18);
+        window.ObservePrefix({1, 0.01f}, 2, 1);
+    }
+    assert(start(1) == Window::Action::Continue);
+    for (int i = 0; i < 3; ++i) start(1);
+    assert(start(1) == Window::Action::Finish);
+}
 
 static void draftCoverage() {
     q4core::dflash::DraftCoverage recent;
@@ -174,6 +206,7 @@ static void tails() {
     cudaFree(source); cudaFree(backup); cudaFree(key); cudaFree(saved); cudaFree(entries);
 }
 int main() {
+    adaptiveMtp();
     draftCoverage();
     verificationBudget();
     adaptiveRejection();

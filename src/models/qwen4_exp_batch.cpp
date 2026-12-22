@@ -90,10 +90,8 @@ std::function<bool()> Qwen4ExpModel::ThreadTpState::PrepareShardVerification(
     const auto &cfg = f.generationConfig;
     const auto range = qwen4_tp::VocabRange(vocabSize, devices.size(), rank);
     const int width = range.second - range.first;
-    if (!graph || !graph->inGraphTopKValid || graph->inGraphTopKBounded ||
-        graph->inGraphTopKInv != 1.f || graph->inGraphTopKRows != rows || graph->inGraphTopKWidth != width ||
-        logits.Count(0) != uint64_t(rows) * width || cfg.temperature != 1.f ||
-        cfg.thinking || cfg.output_token_least > 0 || cfg.output_logits || cfg.repeat_penalty != 1.f ||
+    if (!graph || graph->inGraphTopKBounded || logits.Count(0) != uint64_t(rows) * width ||
+        cfg.thinking || cfg.output_logits || cfg.repeat_penalty != 1.f ||
         cfg.tool_call_token_mask || !cfg.tool_call_allowed_token_ids.empty() ||
         !Q4CudaMtpCanVerifyShards(devices.size(), rows, cfg.top_k, cfg.top_p) ||
         !qwen4::CanSampleMtpShards(devices, rank)) return {};
@@ -105,9 +103,13 @@ std::function<bool()> Qwen4ExpModel::ThreadTpState::PrepareShardVerification(
                 data->dataDeviceIds.front() != devices.front()) return {};
     }
     auto &sampling = graph->Sampling();
+    if (sampling.candidates.GetBytes() < size_t(rows) * Q4CudaLogitsTopKCapacity * sizeof(Q4CudaTopKCandidate))
+        return {};
+    // The dense fallback re-applies the same idempotent mask after gather.
+    f.MaskMinimumLogits(static_cast<float *>(logits.cudaData), width, range.first);
     if (!Q4CudaMtpPrepareVerifyShard(shard, static_cast<const float *>(logits.cudaData),
-            range.first, width, rows, static_cast<const Q4CudaTopKCandidate *>(sampling.candidates.cudaData),
-            sampling.scratch.cudaData, sampling.scratch.GetBytes()) || rank != 0) return {};
+            range.first, width, rows, static_cast<Q4CudaTopKCandidate *>(sampling.candidates.cudaData),
+            sampling.scratch.cudaData, sampling.scratch.GetBytes(), cfg.temperature) || rank != 0) return {};
     return [this, &f, rows] {
         const auto &cfg = f.generationConfig;
         sharedVerifiedTokens.assign(1, std::vector<int>(rows, -1));
@@ -311,7 +313,8 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
             (threadTpState->hybrid.hostMoe && !threadTpState->hasDFlash && !threadTpState->ranks.empty() &&
              threadTpState->ranks.front()->CanUseResidentExperts()) ||
             (mtp && BatchGraph::HostTpVerify(*this)));
-        const bool singleVerify = mtp && dflash && attentionDpRank < 0 && deviceMap.size() == 1;
+        const bool singleVerify = mtp && (dflash || (UsesNativeMtpServingGraphs() &&
+            !Qwen4NeedsOrderedDecode(config))) && attentionDpRank < 0 && deviceMap.size() == 1;
         const bool exchangeGraph = !threadTpState && (hybridOwnedPp || singleVerify) && Qwen4HasExchangeExperts(weights);
         const bool singleDecode = !mtp && GraphPolicy::StagedDecode(*this);
         if (!tpGraph && !exchangeGraph && !singleDecode &&
@@ -844,7 +847,9 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
             const bool packed = servingCache && !servingCache->nativeMtpVerifiers.empty() &&
                 &slot == &servingCache->nativeMtpVerifiers.front();
             const int capacity = (engineOptions.mtp + 1) * (packed ? std::max(1, maxBatch) : 1);
-            verifier.reset(Q4CudaMtpCreateVerifier(capacity), Q4CudaMtpDestroyVerifier);
+            const bool dynamicHybrid = executionMode == ExecutionMode::Hybrid && !threadTpState &&
+                !kvMemConfig.enabled && engineOptions.minP != 0 && GetBackendOptions().cudaGraph;
+            verifier.reset(Q4CudaMtpCreateVerifier(capacity, dynamicHybrid), Q4CudaMtpDestroyVerifier);
         }
         Q4Check(Q4CudaMtpVerifierEnqueue(verifier.get(), static_cast<float*>(logits.cudaData),
             views.data(), temperatures.data(), topKs.data(), topPs.data(), batch, drafts, vocab, GetBackendOptions().cudaGraph),

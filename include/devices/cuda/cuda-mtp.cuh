@@ -69,7 +69,7 @@ struct Q4MtpVerifyShard {
 // Keep full softmax mass on each shard for top-p before top-k.
 bool Q4CudaMtpCanVerifyShards(int count, int rows, int topK, float topP);
 bool Q4CudaMtpPrepareVerifyShard(Q4MtpVerifyShard &out, const float *logits, int start,
-    int width, int rows, const Q4CudaTopKCandidate *top, void *scratch, size_t bytes);
+    int width, int rows, Q4CudaTopKCandidate *top, void *scratch, size_t bytes, float temperature);
 bool Q4CudaMtpVerifyShards(const Q4MtpVerifyShard *shards, int count,
     Q4MtpProposalView q, int vocab, int rows, int topK, float topP, int *tokens, int &accepted);
 
@@ -145,6 +145,9 @@ bool Q4CudaMtpRejectionSamplingLogits(float *targetLogits,
 bool Q4CudaMtpSampleDraftLogitsBatch(const float *logits,
     const Q4MtpDraftOutput *outputs, const float *temperatures,
     int *hostTokens, int batch, int vocab, const int *subsetRows = nullptr, int subsetStride = 0);
+bool Q4CudaMtpSampleDraftShardsBatch(const Q4MtpDraftShard *shards, int count,
+    const Q4MtpDraftOutput *outputs, const float *temperatures,
+    int *hostTokens, int batch, int vocab, const int *subsetRows = nullptr, int subsetStride = 0);
 bool Q4CudaMtpRejectionFromProbsBatch(const float *targetProbs,
     const Q4MtpProposalView *proposals, int *output, int *accepted,
     int batch, int drafts, int vocab);
@@ -179,7 +182,7 @@ inline constexpr uint64_t Q4MtpVerifierShapeLimit(uint64_t peakElements) {
 // Enqueue borrows logits/proposals until Resolve and may replay a CUDA graph.
 // Resolve is the only host-result fence. A plan must not have overlapping calls;
 // distinct requests own distinct plans, including across scheduler workers.
-void *Q4CudaMtpCreateVerifier(int maxRows = 0);
+void *Q4CudaMtpCreateVerifier(int maxRows = 0, bool reserveFallback = false);
 void Q4CudaMtpDestroyVerifier(void *plan);
 bool Q4CudaMtpVerifierEnqueue(void *plan, float *targetLogits,
     const Q4MtpProposalView *proposals, const float *temperatures,

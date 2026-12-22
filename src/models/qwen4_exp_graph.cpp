@@ -9,6 +9,7 @@
 #include <cstring>
 #include "qwen4_exp_graph.h"
 #include "qwen4_exp_execution.h"
+#include "qwen4_exp_graph_policy.h"
 #include "models/qwen4_paged_cache.h"
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -690,14 +691,15 @@ namespace q4core {
         const bool mtpTargetGraph = verificationCapture != nullptr &&
                                     qwen4MtpDecodeEquivalentTarget &&
                                     hiddenStates.dims.size() == 3 && hiddenStates.dims[1] > 1 &&
-                                    hiddenStates.dims[1] <= this->indexerCompressRatio;
+                                    GraphPolicy::VerifierRows(*this, hiddenStates.dims[1]);
         const auto policy = graphMode == ExecutionMode::Gpu
                                 ? GpuDecodeGraphPolicy()
                                 : HybridDecodeGraphPolicy(hiddenStates, mtpTargetGraph);
         const bool hybridDenseGraph = policy.hybridDense;
         // Hybrid policy selects CUDA dense segments plus mailbox graph nodes
         // for NUMA experts, including multi-row MTP verification.
-        if (!GetBackendOptions().cudaGraph || (boundedStage && !hybridDenseGraph) ||
+        const bool wideVerifier = mtpTargetGraph && hiddenStates.dims[1] > indexerCompressRatio;
+        if (!GetBackendOptions().cudaGraph || ((boundedStage || wideVerifier) && !hybridDenseGraph) ||
             (hybridDenseGraph && !startBeforeAttention) || !supportedStart ||
             hiddenStates.dims.size() != 3 || hiddenStates.dims[0] != 1 ||
             (hiddenStates.dims[1] != 1 && !mtpTargetGraph) ||
@@ -854,7 +856,7 @@ namespace q4core {
             : requestState.denseGraphWidth > 0 ? requestState.denseGraphWidth
             : Qwen4AxisCapacity(pastKeyValues[fullAttentionCacheStartLayer].first, 1);
         const bool hybridEagerAttention =
-            hybridDenseGraph && !fullHybrid && (wholeDenseGraph || preserveVerifierAttention);
+            hybridDenseGraph && !fullHybrid && (wholeDenseGraph || preserveVerifierAttention || wideVerifier);
         wholeGraphReady =
             wholeGraphReady &&
             (linearOnlyStage || (graphFullLayerCount > 0 &&
@@ -960,7 +962,7 @@ namespace q4core {
             // copy before entering/replaying the capture domain.
             Q4CudaSyncCurrentThreadStream();
         }
-        if (wholeGraphReady) {
+        if (wholeGraphReady && !hybridEagerAttention) {
             std::vector<void *> tailSnapshotDestinations;
             std::vector<const void *> tailSnapshotSources;
             std::vector<size_t> tailSnapshotSizes;

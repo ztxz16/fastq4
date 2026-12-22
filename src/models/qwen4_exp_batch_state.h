@@ -99,7 +99,8 @@ struct Qwen4ExpModel::BatchGraph {
     // Only the dense backbone is resident. Keep the native expert graphs
     // between dense segments so the host dispatcher still owns each route.
     static bool LocalHybridTarget(const Qwen4ExpModel &m) {
-        if (!GraphPolicy::LocalHybridGraphEnabled(m) || m.autoWarmupRunning.load() || !m.dflash ||
+        if (!m.dflash) return m.UsesNativeMtpServingGraphs() && GraphPolicy::HybridMtp(m);
+        if (!GraphPolicy::LocalHybridGraphEnabled(m) || m.autoWarmupRunning.load() ||
             !m.MoeCudaCacheRequested() || m.targetMoePlans.size() != size_t(m.block_cnt))
             return false;
         return std::all_of(m.targetMoePlans.begin(), m.targetMoePlans.end(), [](const auto &p) {
@@ -587,10 +588,12 @@ struct Qwen4ExpModel::RequestBatchState {
             m.deviceMap.size() == 1 && m.PrefixCacheEnabled() && m.servingCache &&
             m.servingCache->kvMemStorage.count(m.block_cnt) && SupportsIndirectKvMem(m);
     }
-    static bool CanCaptureDraftEmbedding(const Data &table, int device) {
+    static bool CanCaptureEmbedding(const Data &table, int device) {
         return !table.lockInCPU && !table.multiDeviceData && table.dataDevice == CUDA &&
-            table.cudaData && table.dataType == BFLOAT16 && table.dataDeviceIds.size() == 1 &&
-            table.dataDeviceIds.front() == device;
+            table.cudaData && table.dataDeviceIds.size() == 1 && table.dataDeviceIds.front() == device &&
+            (table.dataType == BFLOAT16 || table.dataType == FLOAT16 || table.dataType == FLOAT32 ||
+             (table.dataType == DATA_GGUF_FORMAT && !table.IsRepacked &&
+              GGUFSupportsCudaEmbedding((ggml_type)table.ggmlType)));
     }
     // Fully resident storage cannot launch a refill, even at the end of
     // lookahead. The indirect QSA pack supplies every request-owned address.

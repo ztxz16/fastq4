@@ -116,8 +116,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     // After warmup only replay an existing shape, including its QSA layout.
     const bool replayOnly = localHybridVerify && fastq4::memory::sealed();
     if (replayOnly && (!owned || !owned->CanReplay())) return false;
+    const bool hybridDraft = indirectVerify && !drafts.empty() && mode == ExecutionMode::Hybrid &&
+        UsesNativeMtpServingGraphs() && draftMoePlan.backend == ExecutionMode::Gpu;
     const bool fullHybridGraph = mode == ExecutionMode::Hybrid &&
-        ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights) || localHybridVerify);
+        ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights) || localHybridVerify || hybridDraft);
     if (mode == ExecutionMode::Hybrid) {
         if (!GraphPolicy::HybridGraphEnabled()) return false;
         if (localHybridVerify) {
@@ -245,13 +247,13 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     std::vector<uint64_t> discardSig;
     discardSig.reserve(32);
     auto address = [&](const void *p) { signature.push_back(uint64_t(uintptr_t(p))); };
-    if (draft && !threadTpOwner && mode == ExecutionMode::Gpu) {
-        // The local draft graph may read the embedding table directly. A
+    if (draft && (!threadTpOwner || threadTpOwner->fusedMtp) && (mode == ExecutionMode::Gpu || hybridDraft)) {
+        // The draft graph may read the embedding table directly. A
         // change of placement must invalidate that capture, even for one row.
         const auto &table = weight[languagePrefix + "embed_tokens.weight"];
         address(table.cudaData);
         signature.push_back(table.dataType);
-        signature.push_back(HasDeviceEmbedding() && RequestBatchState::CanCaptureDraftEmbedding(table, device));
+        signature.push_back(HasDeviceEmbedding() && RequestBatchState::CanCaptureEmbedding(table, device));
     }
     constexpr int packetWords = BatchGraph::packetWords;
     std::vector<int32_t> packets;
@@ -367,12 +369,13 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             g.targetWorkspace->readers.emplace_back(transfer);
         }
 
-        // A single-device native verifier uses the same sequenced GDN kernel.
-        // Its next launch can apply the accepted prefix before reading state.
-        const bool localNative = nativeVerify && !threadTpOwner &&
-            threadTpRank < 0 && deviceMap.size() == 1 && head_k_dim == 128 && head_v_dim == 128 &&
-            dataType == FLOAT16 && Q4CudaRuntimeArch() == 75;
-        const bool deferLinear = indirectVerify && (hasDFlash || localNative) && capture &&
+        // The sequenced verifier applies the previous accepted rank-one
+        // updates before reading state. In TP each rank owns its GDN heads.
+        const bool nativeGdn = nativeVerify && head_k_dim == 128 && head_v_dim == 128 &&
+            dataType == FLOAT16 && Q4CudaRuntimeArch() == 75 &&
+            ((!threadTpOwner && threadTpRank < 0 && deviceMap.size() == 1) ||
+             (threadTpOwner && threadTpOwner->peerMtp && mode == ExecutionMode::Gpu && count > 1));
+        const bool deferLinear = indirectVerify && (hasDFlash || nativeGdn) && capture &&
             firstLayer == 0 && endLayer == block_cnt;
         graph.verification.usedDeferredLinearCommit = deferLinear;
         graph.verification.usedDeferredLinearSlot = deferLinear ? state.deferredLinearSlot : 0;

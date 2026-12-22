@@ -145,15 +145,8 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
         // Per-shape sampling state and the two dense FP32 vocabulary planes.
         size_t rows = size_t(p.batch) * (p.mtp ? p.mtp + 1 : p.block ? p.block : 16);
         state->reserve += (32ull << 20) + rows * 248320 * 2 * sizeof(float);
-        if (p.mtp && p.batch > 1 && !p.resident) {
-            // Each retained MTP batch has draft logits and a graph output.
-            // Include drain batches, attention scratch and a second set
-            // of buffers for the next graph preparation.
-            state->reserve += 8 * rows * 248320 * sizeof(float) + (size_t(p.batch) << 25);
-        }
     }
     if (p.pp > 1 || p.dp > 1) state->reserve += 512ull << 20;
-    if (p.patches) state->reserve += std::max<size_t>(384ull << 20, size_t(p.chunk) * 131072);
     if (p.resident) {
         // The logical context is backed by host memory. Device indices can
         // grow into spare space or fall back to mapped host storage. Reserve
@@ -183,7 +176,11 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     SetCudaSharedExpert(true);
     SetMaxTokens(int(budget));
     SetCudaSlabMB(gpu || p.layers >= 0 ? 225 : 64);
-    SetCudaEmbedding(true);
+    // MTP graphs can gather GGUF embedding rows directly from the mapped
+    // host table. Avoid replicating the vocabulary on each TP rank.
+    const bool hostTable = p.graph && !p.strictMemory && p.pp == 1 && p.mtp &&
+        (p.tp > 1 || p.moe == "cpu") && !std::filesystem::is_directory(p.model);
+    SetCudaEmbedding(!hostTable);
     SetCudaGraph(p.graph);
     ContextOptions context;
     context.maxLength = p.context;
@@ -221,6 +218,16 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     if (p.kvBytes) m->kvCacheLimit = p.kvBytes;
     if (!gpu || layout.hybrid)
         state->reserve += std::max<size_t>(256ull << 20, size_t(p.chunk) * 131072);
+    // A hybrid verifier retains GDN records for each captured length.
+    // Variable lookahead needs both the live and retained sets even with
+    // one request. Keep the next prefill's scratch outside this budget.
+    const bool hybridGraph = !p.strictMemory && p.graph && p.tp == 1 && p.pp == 1 &&
+        (!gpu || layout.hybrid);
+    if (p.mtp && !p.resident && (p.batch > 1 || hybridGraph)) {
+        const size_t lanes = hybridGraph && layout.options.minP != 0 ? std::max(2, p.batch) : p.batch;
+        const size_t rows = lanes * (p.mtp + 1);
+        state->reserve += 8 * rows * 248320 * sizeof(float) + (lanes << 25);
+    }
     m->SetDataType(type(p.activation));
     if (p.precision == "w4a4" || p.precision == "w4a8")
         static_cast<Qwen4ExpModel *>(m.get())->SetNvfp4PrefillMode(
@@ -301,6 +308,13 @@ void Engine::warm() {
         // sealing. Strict graphs have already pinned their exact storage.
         const auto &model = *static_cast<Qwen4ExpModel *>(state->model.get());
         if (state->diskExperts) state->hostBytes += model.DiskExpertPoolBytes();
+        if (cfg.patches) {
+            // Prepare() already reserved the encoder workspace on each vision rank.
+            // Media features are merged on the host, one language chunk at a time.
+            // Allow for the FP32 embedding, a copy and their converted inputs.
+            const size_t embedding = size_t(state->chunk) * model.embed_dim * sizeof(float);
+            state->reserve += 4 * embedding;
+        }
         // Single-lane DFlash appends a whole prefill chunk before trimming
         // its sliding KV. The sampling reserve alone cannot hold these rows.
         if (state->slots == 1 && state->devices == 1 && !state->layout.draftPath.empty())
