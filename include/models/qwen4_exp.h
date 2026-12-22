@@ -1305,6 +1305,8 @@ namespace q4core {
             return !GetLowMemMode() && (GetCudaEmbedding() || embeddingRegistration);
         }
         void PrepareMappedEmbedding(const std::vector<int> &devices);
+        bool CompactPrefill(int rows) const;
+        bool ReusePrefillWorkspace(int rows, bool hybridMtp = false) const;
     };
 }
 

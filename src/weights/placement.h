@@ -26,6 +26,7 @@ struct Placement {
     bool nvfp4 = false;
     bool hybrid = false;
     bool onDeviceTable = false;
+    bool allowMappedEmbedding = false;
     int tokens = 0;
     int batch = 1;
     int chunk = 0;

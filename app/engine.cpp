@@ -176,17 +176,18 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     SetCudaSharedExpert(true);
     SetMaxTokens(int(budget));
     SetCudaSlabMB(gpu || p.layers >= 0 ? 225 : 64);
-    // MTP graphs can gather GGUF embedding rows directly from the mapped
-    // host table. Avoid replicating the vocabulary on each TP rank.
-    const bool hostTable = p.graph && !p.strictMemory && p.pp == 1 && p.mtp &&
-        (p.tp > 1 || p.moe == "cpu") && !std::filesystem::is_directory(p.model);
+    layout.direct = std::filesystem::is_directory(p.model);
+    // TP and CPU experts can gather GGUF rows without replicating the embedding.
+    // Defer the single-GPU decision until the checkpoint sizes are known.
+    const bool canMap = p.graph && !p.strictMemory && p.pp == 1 && !layout.direct;
+    const bool hostTable = canMap && p.mtp && (p.tp > 1 || p.moe == "cpu");
+    layout.allowMappedEmbedding = canMap && p.tp == 1 && gpu && p.draft.empty();
     SetCudaEmbedding(!hostTable);
     SetCudaGraph(p.graph);
     ContextOptions context;
     context.maxLength = p.context;
     layout.packedPrefill = p.precision == "auto" || p.precision == "w4a4";
     layout.peer = p.peer;
-    layout.direct = std::filesystem::is_directory(p.model);
     layout.automatic = p.automatic;
     layout.onDeviceTable = p.ngram == "cuda";
     // Place weights with room for one full request before growing the pool.

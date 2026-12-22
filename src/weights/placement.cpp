@@ -1,4 +1,5 @@
 #include "core/runtime.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "placement.h"
 #include "core/operators.h"
 #include "cuda_common.cuh"
@@ -112,7 +113,7 @@ void Placement::observe(const std::string &name, uint64_t n, bool packed) {
     }
 }
 void Placement::apply() {
-    if (!automatic) return;
+    if (!automatic && !allowMappedEmbedding) return;
     const auto &cfg = options;
     if (peer >= 0) {
         int access = 0;
@@ -138,10 +139,19 @@ void Placement::apply() {
         if (!draftPath.empty()) workspace += 1024*MiB + uint64_t(tokens)*5120;
     }
     if (onDeviceTable) fixed += table;
-    uint64_t reserved = fixed + attention + workspace;
+    const uint64_t reserved = fixed + attention + workspace;
+    const uint64_t budget = limit > reserved ? limit - reserved : 0;
+    const bool needsCache = budget < experts + experts/16;
+    // Keep the embedding on device when there is room. Manual expert
+    // placement never spills experts or changes the requested device map.
+    if (allowMappedEmbedding && experts && fixed &&
+        (budget < experts || (automatic && needsCache && cfg.mtp))) {
+        q4core::SetCudaEmbedding(false);
+        if (!automatic && chunk > q4core::qwen4::HyperPrefillTileRows) q4core::SetCudaSlabMB(64);
+    }
+    if (!automatic) return;
     if (!experts || !fixed) throw std::invalid_argument("unrecognized checkpoint layout, specify --moe");
-    uint64_t budget = limit > reserved ? limit - reserved : 0;
-    hybrid = budget < experts + experts/16;
+    hybrid = needsCache;
     uint64_t cache = 0;
     if (hybrid && cfg.strict) {
         if (!direct || (nvfp4 && Q4CudaRuntimeArch() != 120))
@@ -173,10 +183,6 @@ void Placement::apply() {
     } else if (hybrid) {
         if (limit < fixed + 1024*MiB)
             throw std::invalid_argument("GPU budget too low even with host experts, reduce context or use a smaller checkpoint");
-        // Delay mapped embeddings until auto placement has actually selected
-        // a hybrid GGUF model. A fully resident checkpoint keeps its table.
-        if (!direct && cfg.mtp && q4core::GetBackendOptions().cudaGraph)
-            q4core::SetCudaEmbedding(false);
         q4core::SetMoeDeviceMap({{"cpu",1}});
         q4core::SetCudaSlabMB(64);
         if (budget >= 256*MiB) {

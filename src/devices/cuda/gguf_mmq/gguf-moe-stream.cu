@@ -1,4 +1,3 @@
-#include "core/environment.h"
 #include "utils/hybrid_expert_order.h"
 #include "devices/cuda/moe_api.cuh"
 #include "devices/cuda/cuda-host-upload.h"
@@ -314,13 +313,8 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     const auto *gu = weights[2 * (order[0] + 1)], *down = weights[2 * (order[0] + 1) + 1];
     const size_t gateWeightBytes = Align(gu->GetBytes());
     const size_t stride = gateWeightBytes + Align(down->GetBytes());
-    // With phase reuse enabled the caller releases this workspace after
-    // every eager MoE. Recycle it through the event-aware tensor pool rather
-    // than synchronizing and cudaFree/cudaMalloc at each layer. The default
-    // persistent path retains direct ownership to bound routing-driven growth.
-    const char *reuse = ::q4core::Environment("FASTQ4_QWEN38_PREFILL_REUSE");
-    const bool direct = !workspace.cudaWorkspace && !(Q4CudaMoeCacheIsQwen38(weights, 4) &&
-                          reuse && std::string(reuse) == "1");
+    // Borrowed prefill storage is recycled after each eager MoE.
+    const bool direct = !workspace.cudaWorkspace;
     const bool misses = std::any_of(order.begin(), order.end(), [&](int e) { return !cached(e); });
     // Native EP residents remain R4 in cache. Restore their bounded working
     // group on the GPU, just as for misses, without changing cache ownership.

@@ -235,7 +235,7 @@ namespace q4core {
         const Data *mlpHalf = work->layerData->mlpHalfInput.cudaData ? &work->layerData->mlpHalfInput : nullptr;
         work->model.RunMoE(layer, work->layerData->mlpInput,
                           work->mlpBlock->output, true, work->prefill, nullptr, {}, nullptr, mlpHalf);
-        if (mlpHalf && Qwen4ReusePrefillWorkspace(work->inputIds.dims[1]) && !work->verificationCapture) {
+        if (mlpHalf && work->model.ReusePrefillWorkspace(work->inputIds.dims[1]) && !work->verificationCapture) {
             ReleasePrefillTemporary(work->layerData->mlpHalfInput);
         } else
         if (mlpHalf) {
@@ -345,7 +345,7 @@ namespace q4core {
             batch == 1 && maxBatch == 1 && !threadTpState && threadTpRank < 0 && deviceMap.size() == 1 &&
             inputIds.dims[1] >= 256 && !weights.empty();
         const bool hybridMtp = localPrefill && GraphPolicy::HybridMtp(*this);
-        if (localPrefill && Qwen4ReusePrefillWorkspace(inputIds.dims[1], hybridMtp)) {
+        if (localPrefill && ReusePrefillWorkspace(inputIds.dims[1], hybridMtp)) {
             ApplyDeviceMap(this->deviceMap, 1, this->block_cnt);
             const size_t rows = inputIds.dims[1];
             // Bound residual/layer tensors plus the host-expert workspace.
@@ -534,7 +534,7 @@ namespace q4core {
             hiddenStates->Reshape({batch, inputIds.dims[1],
                                    this->hcCount * this->embed_dim});
             DumpTensorIfRequested("embedding", *hiddenStates);
-            if (Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture)
+            if (ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture)
                 ReleasePrefillTemporary(embedding);
         }
 
@@ -1225,7 +1225,7 @@ namespace q4core {
         if (f.TryTiledFactoredHyperRead(attentionOutput, attentionInjection,
                 mlpHyperPrefix, mlpMixDest, f.mlpBlock->injection, mlpPrefillType,
                 f.layerData->mlpInput, mlpGathered, true, mlpHalfDest)) {
-            if (Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
+            if (ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
                 ReleasePrefillTemporary(attentionInput);
                 ReleasePrefillTemporary(attentionOutput);
                 ReleasePrefillTemporary(attentionInjection);
@@ -1237,7 +1237,7 @@ namespace q4core {
                     mlpHyperPrefix, mlpProjection);
             f.AdvanceHyperResidual(attentionOutput, attentionInjection,
                 weight[mlpHyperPrefix + "hc_norm.weight"], mlpNorm, mlpProjectionStorage);
-            if (Qwen4ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
+            if (ReusePrefillWorkspace(inputIds.dims[1]) && !verificationCapture) {
                 ReleasePrefillTemporary(attentionInput);
                 ReleasePrefillTemporary(attentionOutput);
                 ReleasePrefillTemporary(attentionInjection);
@@ -1355,8 +1355,8 @@ namespace q4core {
             // Neither the MLP input nor the old residual is needed by PLE.
             const int rows = f.inputIds.dims[1];
             f.FinishScatter(mlpOutput);
-            const bool compact = !f.targetMultiHidden && !f.prefill && Qwen4CompactTpPrefill(rows);
-            const bool recycle = !f.verificationCapture && (compact || rows >= 32768) && Qwen4ReusePrefillWorkspace(rows);
+            const bool compact = !f.targetMultiHidden && !f.prefill && CompactPrefill(rows);
+            const bool recycle = !f.verificationCapture && (compact || rows >= 32768) && ReusePrefillWorkspace(rows);
             if (compact && recycle) ReleasePrefillTemporary(f.layerData->mlpInput);
             // Before PLE the old residual has no remaining consumers. Each
             // vector belongs to one lane, so combine directly into its owner.

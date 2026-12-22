@@ -150,7 +150,7 @@ namespace q4core {
         }
         pastConv.expansionDims = pastConv.dims;
 
-        if (Qwen4ReusePrefillWorkspace(sequence) && !convInputCapture)
+        if (ReusePrefillWorkspace(sequence) && !convInputCapture)
             ReleasePrefillTemporary(qkv);
 
         convolution.mixedPrefill = mixedGdnPrefill;
@@ -330,7 +330,7 @@ namespace q4core {
                     this->head_v_dim, 1e-6f / this->head_k_dim, core,
                     recurrentStateOutput);
             }
-            if ((trimPrefill || Qwen4ReusePrefillWorkspace(sequence)) && !convInputCapture) {
+            if ((trimPrefill || ReusePrefillWorkspace(sequence)) && !convInputCapture) {
                 ReleasePrefillTemporary(currentConvolved);
                 ReleasePrefillTemporary(alpha);
                 ReleasePrefillTemporary(beta);
@@ -469,7 +469,7 @@ namespace q4core {
                 paddedDecay, paddedBeta, keyBeta, valueBeta);
             if (fusedPostConv) {
                 pastConv.expansionDims = pastConv.dims;
-                if (Qwen4ReusePrefillWorkspace(sequence) && !convInputCapture) {
+                if (ReusePrefillWorkspace(sequence) && !convInputCapture) {
                     ReleasePrefillTemporary(qkv);
                 }
             } else {

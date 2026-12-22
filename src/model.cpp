@@ -3070,11 +3070,11 @@ namespace q4core {
         if (!isBasalt) {
             for (const auto &s : ggufFileNames) AppendGGUFTasks(arch, s, readGGUFTasks);
         }
-        if (placement && placement->automatic) {
+        if (placement && (placement->automatic || placement->allowMappedEmbedding)) {
             for (const auto &task : readGGUFTasks)
                 placement->observe(task.name, ggml_nbytes(&task.tensor));
             placement->apply();
-            model->moeDeviceMap = GetMoeDeviceMap();
+            if (placement->automatic) model->moeDeviceMap = GetMoeDeviceMap();
         }
         if (!mmprojPath.empty() && arch == "qwen4_exp")
             ConfigureQwen4GGUFVision(*model, mmprojPath, params["qwen4exp.embedding_length"].int_value());

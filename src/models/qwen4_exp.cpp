@@ -413,13 +413,18 @@ namespace q4core {
         return false;
     }
 
-    bool Qwen4ReusePrefillWorkspace(int sequence, bool hybridMtp) {
+    bool Qwen4ExpModel::CompactPrefill(int rows) const {
+        if (rows < qwen4::HyperPrefillTileRows) return false;
+        if (qwen4ThreadTpExecution) return qwen4::PreferCompactTpMemory();
+        return chunkedPrefillSize > qwen4::HyperPrefillTileRows && executionMode == ExecutionMode::Gpu &&
+               !threadTpState && threadTpRank < 0 && embeddingRegistration;
+    }
+
+    bool Qwen4ExpModel::ReusePrefillWorkspace(int sequence, bool hybridMtp) const {
         if (sequence < 32 || Q4CudaGraphIsCapturingFast()) return false;
-        const char *value = ::q4core::Environment("FASTQ4_QWEN38_PREFILL_REUSE");
-        if (value) return std::strcmp(value, "1") == 0;
         if (hybridMtp || CurrentPrefillWorkspace()) return true;
-        if (sequence >= 32768) return qwen4ThreadTpExecution && qwen4::PreferLongPrefillReuse();
-        return Qwen4CompactTpPrefill(sequence);
+        if (sequence >= 32768 && qwen4ThreadTpExecution) return qwen4::PreferLongPrefillReuse();
+        return CompactPrefill(sequence);
     }
 
     thread_local bool qwen4MtpDecodeEquivalentTarget = false;

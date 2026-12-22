@@ -938,7 +938,7 @@ namespace q4core {
         // A short final chunk must respect the tile used during warmup.
         const bool hybrid = executionMode == ExecutionMode::Hybrid;
         const bool compact = hybrid || (hyperInput.dims.size() == 3 &&
-            Qwen4CompactTpPrefill(std::max(hyperInput.dims[1], GetChunkedPrefillSize())));
+            CompactPrefill(std::max(hyperInput.dims[1], GetChunkedPrefillSize())));
         const int tile = compact ? qwen4::CompactPleTileRows : qwen4::HyperPrefillTileRows;
         auto packedRows = [](const Data &x) {
             return x.dataDevice == CUDA && x.cudaData && Qwen4PackedPromptRows(x);

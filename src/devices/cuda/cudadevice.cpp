@@ -3089,6 +3089,14 @@ namespace q4core {
         Data tempFloatSwiglu;
         Data tempFloatOutput;
         Data floatOutput;
+
+        void SetPrefillWorkspace(const std::shared_ptr<CudaWorkspace> &arena) {
+            for (Data *data : {&tempInput, &tempMiddle, &tempSwiglu, &tempOutput, &tempFloatMiddle,
+                               &tempFloatSwiglu, &tempFloatOutput, &floatOutput, &ggufGate, &ggufWorkspace}) {
+                if (!arena || data->cudaData) ReleasePrefillTemporary(*data);
+                data->cudaWorkspace = arena;
+            }
+        }
     };
 
     static CudaMergeMoeFromCpuWorkspace &GetCudaMergeMoeFromCpuWorkspace(
@@ -3125,41 +3133,17 @@ namespace q4core {
         CudaMergeMoeFromCpuWorkspace &workspace =
             GetCudaMergeMoeFromCpuWorkspace(curDeviceId);
         std::lock_guard<std::mutex> workspaceGuard(workspace.mutex);
-        // Keep release under the workspace lock, including early grouped-MMQ
-        // returns. Every transient belongs to this eager invocation; no
-        // captured decode storage, output tensor or weight alias is released.
-        struct ReleaseWorkspace {
-            CudaMergeMoeFromCpuWorkspace &work;
-            bool enabled;
-            ~ReleaseWorkspace() {
-                if (!enabled) return;
-                for (Data *data : {&work.tempInput, &work.tempMiddle,
-                        &work.tempSwiglu, &work.tempOutput, &work.tempFloatMiddle,
-                        &work.tempFloatSwiglu, &work.tempFloatOutput, &work.floatOutput})
-                    ReleasePrefillTemporary(*data);
-                ReleasePrefillTemporary(work.ggufGate);
-                ReleasePrefillTemporary(work.ggufWorkspace);
-            }
-        } releaseWorkspace {workspace,
-            input.dims[0] >= 32 &&
-            Q4CudaMoeCacheIsQwen38(weights, 4) &&
-            ::q4core::Environment("FASTQ4_QWEN38_PREFILL_REUSE") &&
-            std::string(::q4core::Environment("FASTQ4_QWEN38_PREFILL_REUSE")) == "1" &&
-            !Q4CudaGraphIsCapturingFast()
-        };
         // Decode and graph replay never borrow prefill storage.
         auto prefillWorkspace = input.dims[0] > 32 && !Q4CudaGraphIsCapturingFast()
             ? Q4CudaGetMoeWorkspace(weights[2]) : nullptr;
-        if (prefillWorkspace) {
-            releaseWorkspace.enabled = true;
-            for (Data *data : {&workspace.tempInput, &workspace.tempMiddle,
-                    &workspace.tempSwiglu, &workspace.tempOutput, &workspace.tempFloatMiddle,
-                    &workspace.tempFloatSwiglu, &workspace.tempFloatOutput, &workspace.floatOutput,
-                    &workspace.ggufGate, &workspace.ggufWorkspace}) {
-                if (data->cudaData) ReleasePrefillTemporary(*data);
-                data->cudaWorkspace = prefillWorkspace;
+        // Release borrowed tensors under the lock, including early MMQ returns.
+        struct ReleaseWorkspace {
+            CudaMergeMoeFromCpuWorkspace *work;
+            ~ReleaseWorkspace() {
+                if (work) work->SetPrefillWorkspace(nullptr);
             }
-        }
+        } releaseWorkspace {prefillWorkspace ? &workspace : nullptr};
+        if (prefillWorkspace) workspace.SetPrefillWorkspace(prefillWorkspace);
         Data &tempInput = workspace.tempInput;
         Data &tempMiddle = workspace.tempMiddle;
         Data &tempSwiglu = workspace.tempSwiglu;

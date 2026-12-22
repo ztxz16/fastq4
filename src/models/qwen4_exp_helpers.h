@@ -93,10 +93,6 @@ namespace q4core {
                x.strides.size() == 3 && x.strides[1] == size_t(x.dims[2]) && x.strides[2] == 1;
     }
 
-    inline bool Qwen4CompactTpPrefill(int sequence) {
-        return sequence >= qwen4::HyperPrefillTileRows && qwen4ThreadTpExecution && qwen4::PreferCompactTpMemory();
-    }
-
     inline void Qwen4SplitCpu(const Data &input, int axis, int start, int end, Data &output) {
         GetExecutor()->RunOnDevice("cpu", Op::Split,
             {{"input", const_cast<Data*>(&input)}, {"output", &output}},
