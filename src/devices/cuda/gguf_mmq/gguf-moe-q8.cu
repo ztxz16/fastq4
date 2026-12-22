@@ -1,4 +1,5 @@
 #include "gguf-moe-q8.h"
+#include "devices/cuda/cuda_common.cuh"
 #include <cuda_fp16.h>
 #include <cstring>
 #include "../models/qwen4-kernel-image.cuh"
@@ -56,8 +57,8 @@ struct Weight {
 };
 #endif
 
-template<int Rows, class Out, bool Compact>
-__global__ void __launch_bounds__(256, Rows == 32 ? 3 : 2)
+template<int Rows, bool Compact, int Cols = 64>
+__global__ void __launch_bounds__(Cols * 4, Cols == 128 ? 1 : Rows == 32 ? 3 : 2)
 GroupedQ8(Q8Projection p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     int expert, start, live;
@@ -76,55 +77,73 @@ GroupedQ8(Q8Projection p) {
     const int first = p.offsets[expert] + start;
     live = min(Rows, p.counts[expert] - start);
     const int steps = p.columns / 128;
-    const int col = blockIdx.x * 64;
+    static_assert((Cols == 64 || Cols == 128) && Rows % (Cols/2) == 0);
+    const int col = blockIdx.x * Cols;
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int wr = tid / 4, wg = tid % 4, xr = tid / 8, xg = tid % 8;
+    // Each lane accumulates four pairs spaced eight channels apart.
+    // Transpose the 4 x 4 pairs within each 32-channel stripe in shared
+    // memory so the pairs form one 16-byte store. Keep GGUF reads linear.
+    const int slot = Compact ? (wr & ~0x1e) | ((wr & 6) << 2) | ((wr & 24) >> 2) : wr;
     int row = col+wr;
     if (!Compact && p.interleavedGate && !p.part) row = row*2 - (row >= p.width/2 ? p.width-1 : 0);
     const auto *base = p.weights[expert*2+p.part] + size_t(row) * (p.columns/256*272) + 32*wg;
     const auto *in = static_cast<const InputBlock *>(p.input);
     constexpr int slices = Rows / 32;
-    const int channel = (warp % 2)*32, token = warp/2*8;
-    __shared__ uint4 weights[64][8], values[Rows][8];
+    const int channel = (warp % (Cols/32))*32, token = warp/(Cols/32)*8;
+    __shared__ uint4 weights[Cols][8], values[Rows][8];
     // Consecutive subgroups write four different scales. Skew their
     // shared-memory banks while keeping the weight pairs 8-byte aligned.
-    __shared__ float wd[4][64+8], xd[4][Rows+4];
+    __shared__ float wd[4][Cols+8], xd[4][Rows+4];
     float sums[slices][4][2] = {};
-    int idx[slices];
+    // Four threads load one weight row. Eight load one activation row.
+    // A wider CTA reuses each gathered activation across more output channels.
+    constexpr int inputRows = Cols/2;
+    constexpr int reads = Rows/inputRows;
+    const InputBlock *inputs[reads];
 #pragma unroll
-    for (int t = 0; t < slices; ++t) {
-        const int i = first + (xr + 32*t < live ? xr + 32*t : 0);
-        idx[t] = p.routes ? p.routes[i] / p.topk : i;
+    for (int t = 0; t < reads; ++t) {
+        const int src = xr + inputRows*t;
+        const int i = first + (src < live ? src : 0);
+        inputs[t] = in + (p.routes ? p.routes[i] / p.topk : i);
     }
     Weight w;
-    uint4 x[slices];
-    float dx[slices];
-    auto fetch = [&](int k) {
+    uint4 x[reads];
+    float dx[reads];
+    auto fetchWeight = [&](int k) {
         w.fetch(base + (k/2)*272 + (k%2)*128);
+    };
+    auto fetchInput = [&](int k) {
 #pragma unroll
-        for (int t=0; t<slices; ++t) {
-            const InputBlock &b = in[k*p.capacity+idx[t]];
+        for (int t=0; t<reads; ++t) {
+            const InputBlock &b = inputs[t][k*p.capacity];
             x[t] = b.q[xg];
             if (xg < 4) dx[t] = b.scale[wg];
         }
     };
-    fetch(0);
+    fetchWeight(0);
+    fetchInput(0);
     for (int k = 0; k < steps; ++k) {
         uint4 lo,hi;
         float d;
         w.unpack(4*(k%2)+wg,lo,hi,d);
-        weights[wr][(2*wg)^(wr%8)] = lo;
-        weights[wr][(2*wg+1)^(wr%8)] = hi;
-        wd[wg][wr] = d;
+        weights[slot][(2*wg)^(slot%8)] = lo;
+        weights[slot][(2*wg+1)^(slot%8)] = hi;
+        wd[wg][slot] = d;
 #pragma unroll
-        for (int t=0; t<slices; ++t) {
-            values[xr+32*t][xg^(xr%8)] = x[t];
-            if (xg < 4) xd[wg][xr+32*t] = dx[t];
+        for (int t=0; t<reads; ++t) {
+            values[xr+inputRows*t][xg^(xr%8)] = x[t];
+            if (xg < 4) xd[wg][xr+inputRows*t] = dx[t];
         }
         __syncthreads();
 #pragma unroll
         for (int g=0; g<4; ++g) {
-            if (g == (Compact ? 3 : 2) && k+1<steps) fetch(k+1);
+            // Start the scattered input reads one MMA group before the
+            // contiguous weights when the wide tile leaves one CTA per SM.
+            constexpr int weightStage = Compact ? 3 : 2;
+            constexpr int inputStage = Cols == 128 ? 2 : weightStage;
+            if (g == weightStage && k+1 < steps) fetchWeight(k+1);
+            if (g == inputStage && k+1 < steps) fetchInput(k+1);
             const int bcol = channel + 2*wg;
             const auto a = LoadTile(&weights[channel + lane%16][(2*g + lane/16) ^ (lane%8)]);
             const auto b = LoadTile(&weights[channel + 16 + lane%16][(2*g + lane/16) ^ (lane%8)]);
@@ -162,13 +181,20 @@ GroupedQ8(Q8Projection p) {
                 if (col == 0 && channel == 0 && wg == 0) p.valid[dest] = 1;
             }
         }
-        Out *dst = static_cast<Out *>(p.output) + size_t(dest)*p.width + col + channel + 2*wg;
+        const size_t offset = size_t(dest)*p.width + col + channel;
+        if constexpr (Compact) {
+            half2 pairs[4];
 #pragma unroll
-        for (int j=0; j<4; ++j) {
-            if constexpr (sizeof(Out) == 2)
-                reinterpret_cast<half2 *>(dst)[4*j] = __floats2half2_rn(sums[t][j][0],sums[t][j][1]);
-            else
-                reinterpret_cast<float2 *>(dst)[4*j] = make_float2(sums[t][j][0],sums[t][j][1]);
+            for (int j=0; j<4; ++j)
+                pairs[j] = __floats2half2_rn(sums[t][j][0], sums[t][j][1]);
+            uint4 packed;
+            memcpy(&packed, pairs, sizeof(packed));
+            reinterpret_cast<uint4 *>(static_cast<half *>(p.output) + offset)[wg] = packed;
+        } else {
+            auto *dst = static_cast<float *>(p.output) + offset;
+#pragma unroll
+            for (int j=0; j<4; ++j)
+                reinterpret_cast<float2 *>(dst)[wg+4*j] = make_float2(sums[t][j][0], sums[t][j][1]);
         }
     }
 #endif
@@ -176,17 +202,26 @@ GroupedQ8(Q8Projection p) {
 } // namespace
 
 bool HasQ8Mma() {
-    return Qwen4HasKernelImage<GroupedQ8<64, float, false>, 75>();
+    return Qwen4HasKernelImage<GroupedQ8<64, false>, 75>();
 }
 
 void ProjectQ8(const Q8Projection &p, bool halfOutput, cudaStream_t stream) {
     const int nx = p.width/64;
     if (halfOutput) {
-        GroupedQ8<128,half,true><<<dim3(nx,(p.totalRoutes+64)/65),256,0,stream>>>(p);
-        GroupedQ8<64,half,true><<<dim3(nx,p.experts),256,0,stream>>>(p);
-        GroupedQ8<32,half,true><<<dim3(nx,p.experts),256,0,stream>>>(p);
+        const int blocks = (p.totalRoutes+64)/65;
+        // Wide tiles halve the number of CTAs. Keep narrow tiles when
+        // a short prefill has fewer than 32 routes per expert on average.
+        if (p.routes && p.totalRoutes >= 32*p.experts && p.width % 128 == 0 &&
+            Q4CudaRuntimeArch() == 75) {
+            GroupedQ8<128,true,128><<<dim3(nx/2,blocks),512,0,stream>>>(p);
+            GroupedQ8<64,true,128><<<dim3(nx/2,p.experts),512,0,stream>>>(p);
+        } else {
+            GroupedQ8<128,true><<<dim3(nx,blocks),256,0,stream>>>(p);
+            GroupedQ8<64,true><<<dim3(nx,p.experts),256,0,stream>>>(p);
+        }
+        GroupedQ8<32,true><<<dim3(nx,p.experts),256,0,stream>>>(p);
     } else {
-        GroupedQ8<64,float,false><<<dim3(nx,p.tileCount),256,0,stream>>>(p);
+        GroupedQ8<64,false><<<dim3(nx,p.tileCount),256,0,stream>>>(p);
     }
 }
 } // namespace q4_gguf_mmq

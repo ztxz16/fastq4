@@ -68,11 +68,62 @@ struct Input {
 };
 static_assert(sizeof(Block) == 34 && sizeof(Input) == 144);
 
+// Adding one empty expert puts the same routes below the IQ1_M MMQ
+// threshold. Compare the two projections including a partial final tile.
+void iq1Gate() {
+    using namespace q4core;
+    constexpr int rows = 65, dim = 256;
+    std::vector<block_iq1_m> gu(2*dim);
+    std::vector<Block> down(dim*dim/32);
+    for (int i = 0; i < 2*dim; ++i) {
+        auto &b = gu[i];
+        for (int j = 0; j < 32; ++j) b.qs[j] = uint8_t(7*i + 37*j);
+        for (int j = 0; j < 16; ++j) b.qh[j] = uint8_t(3*i + 23*j);
+        // Base FP16 scale 0x2000, different sub-block scales.
+        const uint16_t scales[] = {0x0a61, 0x0354, 0x0093, 0x2162};
+        std::memcpy(b.scales, scales, sizeof(scales));
+    }
+    for (auto &b : down) {
+        b.scale = half(1.f/dim);
+        std::fill_n(b.q, 32, 1);
+    }
+    std::vector<int> ids(rows, 0);
+    std::vector<half> x(rows*dim), ref(x.size()), y(x.size());
+    for (int i = 0; i < int(x.size()); ++i) x[i] = half(((i*13)%127-63)/128.f);
+    Buffer<block_iq1_m> g(gu);
+    Buffer<Block> d(down);
+    std::vector<const uint8_t *> table(10, nullptr);
+    table[0] = reinterpret_cast<const uint8_t *>(g.ptr);
+    table[1] = reinterpret_cast<const uint8_t *>(d.ptr);
+    Buffer<const uint8_t *> weights(table);
+    Buffer<int> indices(ids);
+    Buffer<float> scores(std::vector<float>(rows, 1.f));
+    Buffer<half> in(x), act(x.size()), out(x.size());
+    Data input(FLOAT16, {rows,dim}, CUDA, in.ptr), gate(FLOAT16, {rows,dim}, CUDA, act.ptr);
+    Data output(FLOAT16, {rows,dim}, CUDA, out.ptr);
+    for (int experts : {5,4}) {
+        size_t bytes = Q4CudaMoeGGUFGroupedWorkspaceBytes(GGML_TYPE_IQ1_M, GGML_TYPE_Q8_0,
+            rows, dim, dim, experts, 1);
+        assert(bytes);
+        Buffer<uint8_t> scratch(bytes);
+        assert(Q4CudaMoeGGUFGrouped(input, gate, output, weights.ptr, indices.ptr, scores.ptr,
+            scratch.ptr, GGML_TYPE_IQ1_M, GGML_TYPE_Q8_0, dim, dim, experts, 1));
+        out.read(experts == 5 ? ref : y);
+    }
+    double norm = 0, error = 0;
+    for (size_t i = 0; i < y.size(); ++i) {
+        const double a = float(ref[i]), diff = a - float(y[i]);
+        norm += a*a;
+        error += diff*diff;
+    }
+    assert(norm > 0 && error <= 1e-6*norm);
+}
+
 // One expert spans a full tile and a partial tile. Deliberately permute
 // the token and output indices so that row order cannot mask a gather bug.
-void project(bool compact) {
+void project(bool compact, int width) {
     constexpr int counts[] = {193, 0, 32, 33};
-    constexpr int n = 4, cols = 256, width = 64, rows = 129;
+    constexpr int n = 4, cols = 256, rows = 129;
     std::vector<int> offsets{0}, tiles, routes, middle(n), meta(3), histogram(counts, counts+n);
     int route = 0;
     for (int e=0; e<n; ++e) {
@@ -108,14 +159,17 @@ void project(bool compact) {
     Buffer<const uint8_t*> weights(table);
     Buffer<int> c(histogram), o(offsets), t(tiles), m(middle), b(meta), r(routes);
     Buffer<Input> input(x);
-    Buffer<float> output(cap*width);
+    // Only live destinations are written. Poison padding as well, since
+    // the reference reads the entire device allocation back to the host.
+    std::vector<float> y(compact ? cap*width/2 : cap*width);
+    Buffer<float> output(y.size());
+    assert(cudaMemset(output.ptr, 0xff, y.size()*sizeof(float)) == cudaSuccess);
     Buffer<uint8_t> valid(cap);
     assert(cudaMemset(valid.ptr, 0, cap) == cudaSuccess);
     q4_gguf_mmq::Q8Projection p{weights.ptr, input.ptr, output.ptr, c.ptr, o.ptr, t.ptr,
         !compact, cols, width, pitch, cap/16, compact ? r.ptr : nullptr, 2, m.ptr, b.ptr, n, 2*rows};
     if (!compact) { p.destinations = r.ptr; p.valid = valid.ptr; }
     q4_gguf_mmq::ProjectQ8(p, compact, cudaStreamPerThread);
-    std::vector<float> y(compact ? cap*width/2 : cap*width);
     output.read(y);
     std::vector<uint8_t> seen(cap);
     valid.read(seen);
@@ -195,8 +249,11 @@ int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count || !q4_gguf_mmq::HasQ8Mma()) return 77;
     hostRows();
+    iq1Gate();
+    project(false, 64);
+    project(true, 64);
+    project(true, 256);
     for (bool staged : {false,true}) {
-        project(!staged);
         for (int width : {256, 512}) verify(width, staged);
     }
     puts("Q8_0 resident and streamed projections passed");

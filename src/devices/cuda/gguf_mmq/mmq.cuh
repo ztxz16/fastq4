@@ -2250,28 +2250,32 @@ static __device__ __forceinline__ void load_tiles_iq1_m(
     const int group = threadIdx.x % 8;
 #pragma unroll
     for (int i0 = 0; i0 < mmq_y; i0 += nwarps*4) {
-        int i = i0 + threadIdx.y*4 + threadIdx.x/8;
-        if (need_check) i = min(i, i_max);
-        const block_iq1_m * b = (const block_iq1_m *)(x + i*stride) + kbx0;
+        const int i = i0 + threadIdx.y*4 + threadIdx.x/8;
+        const int row = need_check ? min(i, i_max) : i;
+        const block_iq1_m * b = (const block_iq1_m *)(x + row*stride) + kbx0;
+        uint32_t ql;
+        uint16_t qh;
+        memcpy(&ql, b->qs + 4*group, sizeof(ql));
+        memcpy(&qh, b->qh + 2*group, sizeof(qh));
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const unsigned high = b->qh[2*group + l/2] >> (4*(l%2));
-            const unsigned index = b->qs[4*group + l] | ((high & 7u) << 8);
+            const unsigned high = qh >> (4*l);
+            const unsigned index = ((ql >> (8*l)) & 255u) | ((high & 7u) << 8);
             const uint64_t grid = iq1s_grid[index];
-            uint32_t lo = uint32_t(grid), hi = uint32_t(grid >> 32);
-#pragma unroll
-            for (int bit = 0; bit < 3; ++bit) {
-                lo = __vadd4(lo, lo);
-                hi = __vadd4(hi, hi);
-            }
-            const uint32_t delta = (high & 8u) ? 0xffffffffu : 0x01010101u;
+            // Bias the four signed lanes into [120,136]. Adding or subtracting
+            // one per byte cannot carry into a neighbouring lane.
+            const uint32_t delta = (high & 8u) ? -0x01010101u : 0x01010101u;
+            auto expand = [delta](uint32_t v) {
+                const uint32_t biased = ((v << 3) & 0xf8f8f8f8u) ^ 0x80808080u;
+                return (biased + delta) ^ 0x80808080u;
+            };
 #ifdef INT8_MMA_AVAILABLE
             const int offset = i*MMQ_MMA_TILE_X_K_Q3_K + 8*group + 2*l;
 #else
             const int offset = i*(2*WARP_SIZE + 1) + 8*group + 2*l;
 #endif
-            x_qs[offset] = __vadd4(lo, delta);
-            x_qs[offset + 1] = __vadd4(hi, delta);
+            x_qs[offset] = expand(uint32_t(grid));
+            x_qs[offset + 1] = expand(uint32_t(grid >> 32));
         }
         const uint16_t * sc = (const uint16_t *)b->scales;
         iq1m_scale_t base;

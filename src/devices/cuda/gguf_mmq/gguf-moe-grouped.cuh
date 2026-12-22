@@ -1609,7 +1609,7 @@ __global__ void ActivateAndQuantizeVecHalf(const half * __restrict__ products, b
     }
 }
 
-// Q8 dot fallback for gate/up when the W8A8 path is unavailable.
+// For sparse batches a direct dot avoids padding each expert to an MMQ tile.
 template<class T>
 __global__ void IQ1Gate(const block_q8_1 *input, T *gate,
                         const uint8_t *const *weights, const int *indices,
@@ -1769,8 +1769,12 @@ static void RunQ8(const half *input, half *output, const uint8_t *const *weights
     auto *products = reinterpret_cast<half *>(w.products);
     BuildStreamKTiles<<<1, 256, 0, stream>>>(
         w.counts, w.tileExperts, w.cursors, w.tileMeta, experts, w.capacity/kTile);
-    Quantize<RouteInput<half>><<<dim3(hidden/256, rows), 256, 0, stream>>>(
-        RouteInput<half>{input}, w.quantized, nullptr, nullptr, hidden, rows);
+    // Hidden is a multiple of 256. Quantize four values per lane with
+    // the same per-32 division, rounding and half-precision scale.
+    constexpr int tile = 4 * kQuantizeBlockSize;
+    quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, half, false, true>
+        <<<dim3((hidden+tile-1)/tile, rows), kQuantizeBlockSize, 0, stream>>>(
+            input, w.quantized, hidden, rows, hidden);
     auto project = [&](int part, int columns, int width) {
         ProjectQ8({weights, w.quantized, products, w.counts, w.offsets, w.tileExperts,
             part, columns, width, part ? w.capacity : rows, w.capacity/kTile,
@@ -1840,7 +1844,15 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
     // first consumer of products, so this scratch reuse adds no allocation.
     auto *q = reinterpret_cast<block_q8_1 *>(w.products);
     quantize_mmvq_q8_1<<<dim3((hidden+255)/256, rows), 256, 0, stream>>>(input, q, hidden);
-    if (gt == GGML_TYPE_IQ1_M) {
+    // Canonical IQ1_M already has an MMQ loader. It folds the signed 1/8
+    // offset into the integer tile and keeps both scales per 32 weights.
+    // Amortize the tile load over grouped routes on tensor-core devices.
+    const auto &dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const bool iq1Matrix = gt == GGML_TYPE_IQ1_M && !soa && !downWeightsReady &&
+        routes >= experts * kTile && int8_mma_available(dev.cc) &&
+        mmq_get_shmem(GGML_TYPE_IQ1_M, 64, get_mmq_y_host(dev.cc), dev.cc) <= dev.smpbo;
+    const bool iq1Dot = gt == GGML_TYPE_IQ1_M && !iq1Matrix;
+    if (iq1Dot) {
         // grid.y is limited to 65535, including for 8192 rows with top-8.
         for (int first = 0; first < routes; first += 65535) {
             IQ1Gate<<<dim3((inter+7)/8, std::min(65535, routes-first)), 256, hidden/32*sizeof(block_q8_1), stream>>>(
@@ -1861,7 +1873,6 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
     const bool dtStreamK = StreamKType(dt);
     const bool canCompact = !soa && w.inputRows >= Q4CudaGGUFExpertGroups::wideBatchRows &&
         experts < 65536 && w.capacity / kTile < 65536;
-    const auto &dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
     int compactDown = canCompact && dtStreamK ? CompactTileWidth(dt, dev) : 0;
     // Both projections share tileExperts. Only replace ordinary IDs when every
     // remaining consumer can use the same packed list.
@@ -1872,7 +1883,7 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
         BuildStreamKTiles<<<1, 256, 0, stream>>>(
             w.counts, w.tileExperts, w.cursors, w.tileMeta, experts, w.capacity / kTile, compactGate);
     }
-    if (gt != GGML_TYPE_IQ1_M) {
+    if (!iq1Dot) {
         if ((hidden & 255) == 0) {
             for (int row0 = 0; row0 < w.capacity; row0 += 32768) {
                 const int chunk = std::min(32768, w.capacity - row0);
@@ -1916,6 +1927,7 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
             }
         } else {
             if (soa) MatrixSoa(gt, weights, 0, w, w.products, experts, hidden, 2*inter, stream);
+            else if (iq1Matrix) LaunchMatrix<GGML_TYPE_IQ1_M, 64>(weights, 0, w, experts, hidden, 2*inter, stream);
             else Matrix(gt, weights, 0, w, experts, hidden, 2*inter, stream, false, true);
             for (int row0 = 0; row0 < w.capacity; row0 += 32768) {
                 const int chunk = std::min(32768, w.capacity - row0);

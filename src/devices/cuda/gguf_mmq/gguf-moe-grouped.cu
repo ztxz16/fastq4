@@ -22,6 +22,7 @@ namespace q4_gguf_mmq {
 #include "gguf-mmq-iq1.cuh"
 #include "../moe/moe-gguf-q8.cuh"
 #include "gguf-mmq-io.cuh"
+#include "gguf-mmq-quantize.cuh"
 #include "gguf-moe-grouped.cuh"
 
 namespace grouped_moe {
