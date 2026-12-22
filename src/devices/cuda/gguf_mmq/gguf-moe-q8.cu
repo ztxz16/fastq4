@@ -86,7 +86,9 @@ GroupedQ8(Q8Projection p) {
     constexpr int slices = Rows / 32;
     const int channel = (warp % 2)*32, token = warp/2*8;
     __shared__ uint4 weights[64][8], values[Rows][8];
-    __shared__ float wd[4][64], xd[4][Rows];
+    // Consecutive subgroups write four different scales. Skew their
+    // shared-memory banks while keeping the weight pairs 8-byte aligned.
+    __shared__ float wd[4][64+8], xd[4][Rows+4];
     float sums[slices][4][2] = {};
     int idx[slices];
 #pragma unroll
@@ -122,7 +124,7 @@ GroupedQ8(Q8Projection p) {
         __syncthreads();
 #pragma unroll
         for (int g=0; g<4; ++g) {
-            if (g==2 && k+1<steps) fetch(k+1);
+            if (g == (Compact ? 3 : 2) && k+1<steps) fetch(k+1);
             const int bcol = channel + 2*wg;
             const auto a = LoadTile(&weights[channel + lane%16][(2*g + lane/16) ^ (lane%8)]);
             const auto b = LoadTile(&weights[channel + 16 + lane%16][(2*g + lane/16) ^ (lane%8)]);
@@ -130,7 +132,8 @@ GroupedQ8(Q8Projection p) {
 #pragma unroll
             for (int t=0; t<slices; ++t) {
                 const int r = token + 32*t;
-                if (r >= live) break;
+                // Compact 128/64 tiles are always more than half full.
+                if ((!Compact || t >= slices/2) && r >= live) break;
                 unsigned a0,a1;
                 const auto *ptr = &values[r + lane%8][(2*g + (lane/8)%2) ^ (lane%8)];
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"

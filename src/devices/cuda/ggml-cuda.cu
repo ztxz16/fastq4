@@ -1487,6 +1487,26 @@ static void ProjectDenseSoaGroup(const q4core::Data &input,
     }
 }
 
+static bool TrySharedMmvq(const q4core::Data &input, q4core::Data *const *weights,
+                          q4core::Data *const *outputs, int count, int rows, int columns) {
+    block_q8_1 *q8 = nullptr;
+    if (Q4CudaTryMalloc(reinterpret_cast<void **>(&q8),
+            size_t(rows)*(columns/QK8_1)*sizeof(block_q8_1)) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS) return false;
+    const auto stream = cudaStreamPerThread;
+    if (input.dataType == q4core::BFLOAT16) {
+        quantize_row_q8_1_cuda(static_cast<const __nv_bfloat16 *>(input.cudaData), q8,
+            columns, rows, 1, columns, GGML_TYPE_Q8_1, stream);
+        GgufProjectSharedQ8<__nv_bfloat16>(q8, weights, outputs, count, rows, columns, stream);
+    } else {
+        quantize_row_q8_1_cuda(static_cast<const half *>(input.cudaData), q8,
+            columns, rows, 1, columns, GGML_TYPE_Q8_1, stream);
+        if (!GgufTryProjectionPair(input, weights, outputs, count, rows, columns, nullptr, q8, stream))
+            GgufProjectSharedQ8<half>(q8, weights, outputs, count, rows, columns, stream);
+    }
+    Q4CudaFree(q8);
+    return true;
+}
+
 static bool TryDenseSoaGroup(const q4core::Data &input, q4core::Data *const *weights,
         q4core::Data *const *outputs, int count, int rows, int columns,
         const Q4CudaGGUFProjectionHooks &hooks = {}) {
@@ -1524,6 +1544,13 @@ static bool TryDenseSoaGroup(const q4core::Data &input, q4core::Data *const *wei
     const auto project = input.dataType == q4core::BFLOAT16
         ? Q4CudaBFloat16MatMulGGUF : Q4CudaHalfMatMulGGUF;
     for (int i = 0; i < count; ++i) {
+        // TP can leave two narrow, canonical Q8 KV matrices after a packed
+        // query. Share their input quantization without re-reading packed rows.
+        if (i == 1 && count == 3 && rows <= MMVQ_MAX_BATCH_SIZE && input.dataType == q4core::FLOAT16 &&
+            !hooks.preparing && !hooks.prepared && !hooks.projected &&
+            weights[1]->ggmlType == GGML_TYPE_Q8_0 && weights[2]->ggmlType == GGML_TYPE_Q8_0 &&
+            !weights[1]->IsRepacked && !weights[2]->IsRepacked &&
+            TrySharedMmvq(input, weights + 1, outputs + 1, 2, rows, columns)) return true;
         if (!project(input, *weights[i], emptyBias, *outputs[i], rows, columns, weights[i]->dims[0]))
             throw std::runtime_error("Failed to project packed GGUF group");
         if (hooks.projected) hooks.projected(i);
@@ -1561,22 +1588,7 @@ bool Q4CudaGGUFLinearShared(const q4core::Data &input,
             return true;
         }
     }
-    block_q8_1 *q8 = nullptr;
-    if (Q4CudaTryMalloc(reinterpret_cast<void **>(&q8),
-            size_t(rows)*(columns/QK8_1)*sizeof(block_q8_1)) != FASTQ4_CUDA_TRY_MALLOC_SUCCESS) return false;
-    const auto stream = cudaStreamPerThread;
-    if (input.dataType == q4core::BFLOAT16) {
-        quantize_row_q8_1_cuda(static_cast<const __nv_bfloat16 *>(input.cudaData), q8,
-            columns, rows, 1, columns, GGML_TYPE_Q8_1, stream);
-        GgufProjectSharedQ8<__nv_bfloat16>(q8, weights, outputs, count, rows, columns, stream);
-    } else {
-        quantize_row_q8_1_cuda(static_cast<const half *>(input.cudaData), q8,
-            columns, rows, 1, columns, GGML_TYPE_Q8_1, stream);
-        if (!GgufTryProjectionPair(input, weights, outputs, count, rows, columns, nullptr, q8, stream))
-            GgufProjectSharedQ8<half>(q8, weights, outputs, count, rows, columns, stream);
-    }
-    Q4CudaFree(q8);
-    return true;
+    return TrySharedMmvq(input, weights, outputs, count, rows, columns);
 }
 
 bool Q4CudaGGUFLinearShared(const q4core::Data &input,

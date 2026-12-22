@@ -456,15 +456,27 @@ inline size_t ProjectionBytes(int rows, int cols, int type, bool kPanel) {
     return SoaQ8Bytes(rows, cols);
 }
 
-template<class T, int Mode, int Tiles, int StaticBlocks = 0>
+template<class T, int Mode, int Tiles, int StaticBlocks = 0, bool Pair = false>
 __global__ void __launch_bounds__(256) Q8Project(const Q8Tile *__restrict__ weight,
-        const SoaQ8Block *__restrict__ input, T *__restrict__ output, int width, int nblocks, int rows) {
+        const SoaQ8Block *__restrict__ input, T *__restrict__ output, int width, int nblocks, int rows,
+        const Q8Tile *second = nullptr, T *other = nullptr, int otherWidth = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int col = lane / 4, j = lane % 4;
     const auto *panels = reinterpret_cast<const Q8Panel *>(input);
     const int blocks = StaticBlocks ? StaticBlocks : nblocks;
-    weight += blockIdx.x * (blocks / 4);
+    // QKV and Z use the same activation panel and reduction tree.
+    // Concatenate only the grid, keeping the two weights in place.
+    int tileId = blockIdx.x;
+    if constexpr (Pair) {
+        if (tileId >= width / 8) {
+            tileId -= width / 8;
+            weight = second;
+            output = other;
+            width = otherWidth;
+        }
+    }
+    weight += tileId * (blocks / 4);
     float x[Tiles] = {}, y[Tiles] = {};
 #pragma unroll 8
     for (int b = warp; b < blocks; b += 8) {
@@ -499,7 +511,7 @@ __global__ void __launch_bounds__(256) Q8Project(const Q8Tile *__restrict__ weig
             lo += acc[warp][i][lane].x;
             hi += acc[warp][i][lane].y;
         }
-        T *p = output + blockIdx.x * 8 + col;
+        T *p = output + tileId * 8 + col;
         const int row = warp * 8 + 2 * j;
         if (row < rows) StoreOutVal<T, Mode>(p + row * width, lo);
         if (row + 1 < rows) StoreOutVal<T, Mode>(p + (row + 1) * width, hi);
@@ -1902,7 +1914,14 @@ inline bool LaunchPairQ8(
     int ty, const void *w0_soa, const void *w1_soa, const SoaQ8Block *x, OutT *y0, OutT *y1,
     int n_in, int n_out0, int n_out1, int ncols, cudaStream_t st) {
     if (!IsSupportedShape(ty, n_in, n_out0) || !IsSupportedShape(ty, n_in, n_out1) ||
-        ty == kTypeQ8 || n_in > 2048 || ncols < 1 || ncols > 16 || !w0_soa || !w1_soa || !x || !y0 || !y1) return false;
+        n_in > 2048 || ncols < 1 || ncols > 16 || !w0_soa || !w1_soa || !x || !y0 || !y1) return false;
+    if (ty == kTypeQ8) {
+        if (n_in != 2048 || ncols > 8) return false;
+        Q8Project<OutT, 0, 1, 64, true><<<n_out0 / 8 + n_out1 / 8, 256, 0, st>>>(
+            static_cast<const Q8Tile *>(w0_soa), x, y0, n_out0, 64, ncols,
+            static_cast<const Q8Tile *>(w1_soa), y1, n_out1);
+        return true;
+    }
     if (ncols > 8) {
         if (!LaunchPairQ8<OutT>(ty, w0_soa, w1_soa, x, y0, y1, n_in, n_out0, n_out1, 8, st)) return false;
         x += 8 * (n_in >> 5);

@@ -1727,6 +1727,20 @@ static void PrepareRoutes(const uint8_t *const *weights, const int *indices,
 }
 #include "gguf-moe-v41.cuh"
 #include "gguf-moe-glm5.cuh"
+
+static void ReduceHalfProducts(Workspace &w, half *output, const float *scores, int hidden,
+                               int topk, cudaStream_t stream, const half *shared, const half *gate) {
+    const int rows = w.inputRows;
+    auto *products = reinterpret_cast<half *>(w.products);
+    if (gate) {
+        ReduceVec8<half, true><<<rows, 256, 0, stream>>>(
+            products, output, w.routeGroups, scores, rows, hidden, topk, shared, gate);
+    } else {
+        ReduceVec8<half><<<rows, 256, 0, stream>>>(
+            products, output, w.routeGroups, scores, rows, hidden, topk);
+    }
+}
+
 #include "gguf-moe-soa-prefill-sm75.cuh"
 template<class T>
 static void MatrixSoa(int type, const uint8_t *const *weights, int part, Workspace &w, T *out,
@@ -1749,7 +1763,8 @@ static void MatrixSoa(int type, const uint8_t *const *weights, int part, Workspa
 // projection to half) but read the input directly from the token row.
 static void RunQ8(const half *input, half *output, const uint8_t *const *weights,
                   const float *scores, Workspace &w, int rows, int hidden, int inter,
-                  int experts, int topk, cudaStream_t stream) {
+                  int experts, int topk, cudaStream_t stream,
+                  const half *shared = nullptr, const half *gate = nullptr) {
     static_assert(kTile == 16);
     auto *products = reinterpret_cast<half *>(w.products);
     BuildStreamKTiles<<<1, 256, 0, stream>>>(
@@ -1766,8 +1781,7 @@ static void RunQ8(const half *input, half *output, const uint8_t *const *weights
     ActivateAndQuantizeVecHalf<false><<<w.capacity, 128, 0, stream>>>(
         products, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity);
     project(1, inter, hidden);
-    ReduceVec8<half><<<rows, 256, 0, stream>>>(
-        products, output, w.routeGroups, scores, rows, hidden, topk);
+    ReduceHalfProducts(w, output, scores, hidden, topk, stream, shared, gate);
 }
 
 template<class T>

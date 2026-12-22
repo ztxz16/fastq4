@@ -172,6 +172,8 @@ bool q4_gguf_mmq::RunGrouped(const q4core::Data &input, q4core::Data &gate,
 
 bool q4_moe_soa_sm75::SupportsGated(int gateType, int downType, bool packed) {
     using namespace q4_gguf_mmq::grouped_moe;
+    if (!packed && gateType == GGML_TYPE_Q8_0 && downType == GGML_TYPE_Q8_0)
+        return q4_gguf_mmq::HasQ8Mma();
     return packed ? IsSoaMoeDownType(downType) : soa_prefill::CanonicalPair(gateType, downType);
 }
 
@@ -184,9 +186,14 @@ bool q4_moe_soa_sm75::RunGated(const q4core::Data &input, q4core::Data &output,
     const auto *weights = static_cast<const uint8_t *const *>(table);
     Workspace w(workspace, rows, kDModel, inter, experts, 8);
     PrepareRoutes(weights, indices, w, rows * 8, experts, cudaStreamPerThread);
-    soa_prefill::Run(static_cast<const half *>(input.cudaData), static_cast<half *>(output.cudaData),
-        weights, scores, w, gateType, downType, cudaStreamPerThread, inter, experts,
-        static_cast<const half *>(shared.cudaData), static_cast<const half *>(gate.cudaData));
+    const auto *x = static_cast<const half *>(input.cudaData);
+    auto *y = static_cast<half *>(output.cudaData);
+    const auto *down = static_cast<const half *>(shared.cudaData);
+    const auto *scalar = static_cast<const half *>(gate.cudaData);
+    if (gateType == GGML_TYPE_Q8_0 && downType == GGML_TYPE_Q8_0)
+        RunQ8(x, y, weights, scores, w, rows, kDModel, inter, experts, 8, cudaStreamPerThread, down, scalar);
+    else
+        soa_prefill::Run(x, y, weights, scores, w, gateType, downType, cudaStreamPerThread, inter, experts, down, scalar);
     return cudaGetLastError() == cudaSuccess;
 }
 

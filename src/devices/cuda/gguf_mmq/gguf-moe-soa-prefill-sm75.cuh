@@ -438,12 +438,7 @@ static void Run(const half *input, half *output, const uint8_t *const *weights, 
             products, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity);
     }
     Matrix(downType, weights, 1, w, products, rows*8, stream, inter, experts, streamOrder);
-    if (gate) {
-        ReduceVec8<half, true><<<rows, 256, 0, stream>>>(
-            products, output, w.routeGroups, scores, rows, kDModel, 8, shared, gate);
-    } else {
-        ReduceVec8<half><<<rows, 256, 0, stream>>>(products, output, w.routeGroups, scores, rows, kDModel, 8);
-    }
+    ReduceHalfProducts(w, output, scores, kDModel, 8, stream, shared, gate);
 }
 
 } // namespace soa_prefill
