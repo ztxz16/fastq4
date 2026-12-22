@@ -438,6 +438,19 @@ __global__ void Q8Reduce(const float *partial, T *output, const float *scores,
     output[dst] = DequantizeCast<T>::cast(sum);
 }
 
+template<ggml_type type>
+__device__ __forceinline__ void LoadSmallK(const float *base, int lane, float *x) {
+    if constexpr (type == GGML_TYPE_Q3_K) {
+        const float4 *a = reinterpret_cast<const float4 *>(base) + lane;
+        const float4 lo = a[0], hi = a[32];
+        x[0] = lo.x; x[1] = lo.y; x[2] = lo.z; x[3] = lo.w;
+        x[4] = hi.x; x[5] = hi.y; x[6] = hi.z; x[7] = hi.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) x[i] = base[lane + 32 * i];
+    }
+}
+
 // Unpack two 128-column halves together. Each lane still accumulates exactly
 // the same eight elements in the same order as Q4GgufGemvBlock.
 template<ggml_type Type, class Block>
@@ -473,7 +486,30 @@ __device__ __forceinline__ float SmallKDotBlock(const Block &b, int lane, const 
     return sum;
 }
 
-template<ggml_type type, typename T>
+// One 256-column Q4_K block per warp. Load the low/high nibble pairs
+// together but interleave the FMAs exactly as in dequantize_block_q4_K_impl.
+__device__ __forceinline__ float Q4KDownBlock(const block_q4_K &b, int lane, const float *input) {
+    const int pair = lane / 8;
+    const float d = __low2float(b.dm), dm = __high2float(b.dm);
+    uint8_t sc, m;
+    get_scale_min_k4(2 * pair, b.scales, sc, m);
+    const float d1 = d * sc, m1 = dm * m;
+    get_scale_min_k4(2 * pair + 1, b.scales, sc, m);
+    const float d2 = d * sc, m2 = dm * m;
+    const unsigned q = __ldg(reinterpret_cast<const unsigned *>(b.qs) + lane);
+    const auto *a = reinterpret_cast<const float4 *>(input) + pair * 16 + lane % 8;
+    const float4 lo = a[0], hi = a[8];
+    const float x[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    float sum = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        sum = fmaf(d1 * int((q >> (8*i)) & 15) - m1, x[i], sum);
+        sum = fmaf(d2 * int((q >> (8*i+4)) & 15) - m2, x[i+4], sum);
+    }
+    return sum;
+}
+
+template<ggml_type type, bool ResidentDown = false, typename T>
 __device__ __forceinline__ float Dot(const void *weight, const T *input,
                                       int columns, int warp, int warps) {
     const int lane = threadIdx.x % 32;
@@ -502,6 +538,10 @@ __device__ __forceinline__ float Dot(const void *weight, const T *input,
             }
             sum = fmaf(float(DequantizeCast<T>::cast(w)), float(input[b * 32 + lane]), sum);
         }
+    } else if (ResidentDown && type == GGML_TYPE_Q4_K && std::is_same_v<T, float> &&
+               columns == QK_K && !(uintptr_t(weight) & 3) && !(uintptr_t(input) & 15)) {
+        sum = Q4KDownBlock(*static_cast<const block_q4_K *>(weight), lane,
+                           reinterpret_cast<const float *>(input));
     } else if (type == GGML_TYPE_Q8_0 && columns == warps * 512) {
         // Two full 256-column tiles per warp. Unroll both while keeping
         // the same lane assignment, weight rounding and FMA order as GEMV.
@@ -521,17 +561,8 @@ __device__ __forceinline__ float Dot(const void *weight, const T *input,
             using Block = std::conditional_t<type == GGML_TYPE_Q3_K, block_q3_K, block_q2_K>;
 #pragma unroll 2
             for (int k = warp; k < columns / QK_K; k += warps) {
-                const float *base = input + k * QK_K;
                 float x[8];
-                if constexpr (type == GGML_TYPE_Q3_K) {
-                    const float4 *a = reinterpret_cast<const float4 *>(base) + lane;
-                    const float4 lo = a[0], hi = a[32];
-                    x[0] = lo.x; x[1] = lo.y; x[2] = lo.z; x[3] = lo.w;
-                    x[4] = hi.x; x[5] = hi.y; x[6] = hi.z; x[7] = hi.w;
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) x[i] = base[lane + 32 * i];
-                }
+                LoadSmallK<type>(input + k * QK_K, lane, x);
                 sum = SmallKDotBlock<type>(static_cast<const Block *>(weight)[k], lane, x, sum);
             }
         }
@@ -653,7 +684,8 @@ __global__ void Down(const T *gateOutput, T *output, View view,
     float value = 0;
     if (record != nullptr) {
         const uint8_t *weight = record + size_t(row) * rowBytes;
-        value = Dot<type>(weight, gateOutput + route * view.inter, view.inter, 0, 1);
+        value = Dot<type, std::is_same_v<View, ResidentView>>(
+            weight, gateOutput + route * view.inter, view.inter, 0, 1);
     }
     if (perExpert) {
         if constexpr (std::is_same_v<View, Q4CudaMoeGGUFCacheView>) {
@@ -2053,6 +2085,76 @@ static bool RunResidentIQ(const q4core::Data &input, q4core::Data &output, const
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Q2_K/Q3_K use FP32 inputs, including in mixed-format layers. Group
+// repeated routes without going through the input quantizer. Two warps
+// share the four partials of the original gate and up projections.
+template<ggml_type Type, int Rows>
+__device__ __forceinline__ void SmallKPair(const float *input, float *output,
+        const uint8_t *record, const int *routes) {
+    using Block = std::conditional_t<Type == GGML_TYPE_Q3_K, block_q3_K, block_q2_K>;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int row = blockIdx.x * 2 + warp / 2;
+    const auto *w = reinterpret_cast<const Block *>(record) + row * 8;
+    float2 acc[Rows][2] = {};
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+#pragma unroll
+        for (int tile = 0; tile < 2; ++tile) {
+            const int k = warp % 2 + part * 2 + tile * 4;
+#pragma unroll
+            for (int t = 0; t < Rows; ++t) {
+                float x[8];
+                LoadSmallK<Type>(input + (routes[t] / 8) * 2048 + k * QK_K, lane, x);
+                auto &r = acc[t][part];
+                r.x = SmallKDotBlock<Type>(w[k], lane, x, r.x);
+                r.y = SmallKDotBlock<Type>(w[QK_K * 8 + k], lane, x, r.y);
+            }
+        }
+    }
+    __shared__ float2 partial[Rows][2][4];
+#pragma unroll
+    for (int t = 0; t < Rows; ++t) {
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            auto &r = acc[t][part];
+#pragma unroll
+            for (int d = 16; d; d >>= 1) {
+                r.x += __shfl_down_sync(0xffffffffu, r.x, d);
+                r.y += __shfl_down_sync(0xffffffffu, r.y, d);
+            }
+            if (!lane) partial[t][warp / 2][part * 2 + warp % 2] = r;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 2 * Rows) {
+        const int t = threadIdx.x / 2, col = threadIdx.x % 2;
+        float g = 0, u = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            g += partial[t][col][i].x;
+            u += partial[t][col][i].y;
+        }
+        output[routes[t] * QK_K + blockIdx.x * 2 + col] = g / (1.f + expf(-g)) * u;
+    }
+}
+
+template<ggml_type Type>
+__global__ void SmallKGate(const float *input, float *output, q4core::moe_routes::Plan plan) {
+    const int group = blockIdx.y;
+    if (group >= *plan.groups) return;
+    const auto *record = reinterpret_cast<const uint8_t *>(plan.records[group]);
+    const int start = plan.starts[group];
+    if (plan.starts[group + 1] - start == 2)
+        SmallKPair<Type, 2>(input, output, record, plan.entries + start);
+    else
+        SmallKPair<Type, 1>(input, output, record, plan.entries + start);
+}
+
+// The route plan omits masked experts. Their gate rows have no producer.
+__global__ void QuantizeRoutedGate(const float *gate, block_q8_1 *output, const uint64_t *down) {
+    if (down[blockIdx.x]) QuantizeQ8Tile(gate, output, QK_K, blockIdx.x, threadIdx.x);
+}
+
 static bool TryResidentBatch(const q4core::Data &input, q4core::Data &output, q4core::Data &workspace,
                              ResidentLayer &layer, const int32_t *indices, const float *scores,
                              int topk, int device, const float *shared = nullptr, int region = -1,
@@ -2075,6 +2177,52 @@ static bool TryResidentBatch(const q4core::Data &input, q4core::Data &output, q4
             reinterpret_cast<float *>(gate), output.cudaData, nullptr, indices, scores, rows, topk,
             layer.hidden, layer.inter, gate + gateBytes, scratch,
             static_cast<const uint8_t *const *>(layer.table), layer.experts, shared, halfReduction, region});
+    }
+    const bool iqDown = layer.downType == GGML_TYPE_IQ4_XS;
+    if (input.dataType == q4core::FLOAT32 && layer.soaAligned &&
+        (layer.gateType == GGML_TYPE_Q2_K || layer.gateType == GGML_TYPE_Q3_K) &&
+        ((iqDown && shared && halfReduction) ||
+         (layer.downType == GGML_TYPE_Q4_K && !shared && !halfReduction)) &&
+        layer.hidden == 2048 && layer.inter == QK_K && topk == 8 && rows >= 2 && rows <= 8 &&
+        layer.experts <= q4core::moe_routes::GroupThreads && layer.sources.size() == 2 * size_t(layer.experts) &&
+        !(uintptr_t(input.cudaData) & 15) &&
+        Q4CudaRuntimeArch() >= 75) {
+        const int routes = rows * topk;
+        using Plan = q4core::moe_routes::Plan;
+        const size_t gateBytes = size_t(routes) * QK_K * sizeof(float);
+        const size_t planOffset = gateBytes + (iqDown ? Q8Bytes(routes, QK_K) : 0);
+        const size_t bytes = planOffset + Plan::WorkspaceBytes(routes);
+        AllocateTensor(workspace, q4core::INT8, {int(bytes)}, device);
+        auto *base = static_cast<uint8_t *>(workspace.cudaData);
+        if (uintptr_t(base) & 15) return false;
+        AllocateTensor(output, halfReduction ? q4core::FLOAT16 : q4core::FLOAT32, {rows, layer.hidden}, device);
+        const auto *x = static_cast<const float *>(input.cudaData);
+        auto *gate = reinterpret_cast<float *>(base);
+        const ResidentView view{static_cast<const uint8_t *const *>(layer.table), indices,
+            layer.experts, layer.gateType, layer.downType, layer.hidden, layer.inter, base, bytes};
+        Plan plan(base + planOffset, routes, Plan::TemporaryBytes(routes));
+        const auto stream = cudaStreamPerThread;
+        // Only the CSR builder runs. Each tile holds one or two routes.
+        kbatch_moe::KBatchPrepare<float><<<1, q4core::moe_routes::GroupThreads, 0, stream>>>(
+            x, nullptr, view, nullptr, plan, routes, 1);
+        const dim3 grid(QK_K / 2, routes);
+        if (layer.gateType == GGML_TYPE_Q2_K)
+            SmallKGate<GGML_TYPE_Q2_K><<<grid, 128, 0, stream>>>(x, gate, plan);
+        else
+            SmallKGate<GGML_TYPE_Q3_K><<<grid, 128, 0, stream>>>(x, gate, plan);
+        if (iqDown) {
+            auto *qGate = reinterpret_cast<block_q8_1 *>(base + gateBytes);
+            QuantizeRoutedGate<<<routes, QK_K, 0, stream>>>(gate, qGate, plan.keys);
+            if (region >= 0) Q4CudaGraphMarkParallelJoin(region);
+            kbatch_moe::KBatchDownTop8<GGML_TYPE_IQ4_XS, false, 1, half>
+                <<<dim3(layer.hidden / 4, rows), 256, 0, stream>>>(
+                    qGate, view, scores, shared, static_cast<half *>(output.cudaData),
+                    sizeof(block_iq4_xs), plan.keys);
+        } else {
+            Down<GGML_TYPE_Q4_K><<<dim3(layer.hidden, rows), topk * 32, topk * sizeof(float), stream>>>(
+                gate, static_cast<float *>(output.cudaData), view, scores, topk, sizeof(block_q4_K), nullptr, routes);
+        }
+        return cudaGetLastError() == cudaSuccess;
     }
     if (halfReduction) return false;
     if (layer.soaRepacked.load(std::memory_order_acquire) ||

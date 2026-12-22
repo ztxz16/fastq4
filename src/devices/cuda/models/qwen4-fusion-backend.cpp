@@ -180,7 +180,8 @@ bool TryDecodeExpertsWithShared(const Data &input, const Data &index, const Data
                                 std::vector<Data *> &weights, int layer, bool halfReduction) {
     const int count = int(weights.size());
     if (count > 2 && weights[2] && weights[2]->dataType == DATA_GGUF_FORMAT &&
-        (!halfReduction || weights[2]->ggmlType == GGML_TYPE_Q8_0))
+        (!halfReduction || weights[2]->ggmlType == GGML_TYPE_Q8_0 ||
+         weights[2]->ggmlType == GGML_TYPE_Q2_K || weights[2]->ggmlType == GGML_TYPE_Q3_K))
         return TryGgufExpertsWithShared(input, index, score, shared, output, middle,
                                         weights.data(), count, layer, halfReduction);
     return (halfReduction && Q4CudaTryNvfp4MarlinAddShared(

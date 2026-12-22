@@ -1,5 +1,6 @@
 #include "../src/devices/cuda/gguf_mmq/gguf-moe-q8.h"
 #include "../src/devices/cuda/moe/moe-q8-vector.h"
+#include "../src/devices/cuda/moe/moe-gguf-resident.h"
 #include "devices/cuda/moe_api.cuh"
 #include "gguf.h"
 #include "devices/cuda/moe-prefetch.h"
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -195,6 +197,83 @@ void project(bool compact, int width) {
     }
 }
 
+// Compare repeated routes in the verifier with the single-token path.
+// IQ4_XS consumes Q8_1 activations, whereas Q4_K must retain FP32.
+template<class G, class D>
+void smallK(int gateType, int downType) {
+    using namespace q4core;
+    constexpr int h=2048, f=256, k=8, n=5;
+    std::vector<G> gu(2*f*h/256);
+    std::vector<D> dw(h);
+    auto fill = [](auto &blocks) {
+        unsigned seed=83;
+        for (auto &b : blocks) {
+            auto *p = reinterpret_cast<unsigned char *>(&b);
+            for (size_t i=0; i<sizeof(b); ++i) {
+                seed = 1664525u*seed + 1013904223u;
+                p[i] = seed >> 24;
+            }
+            b.d = 0x0800;
+        }
+    };
+    fill(gu);
+    fill(dw);
+    if constexpr (std::is_same_v<G,block_q2_K>) for (auto &b : gu) b.dmin = 0x0c00;
+    if constexpr (std::is_same_v<D,block_q4_K>) for (auto &b : dw) b.dmin = 0x0c00;
+    Buffer<G> g(gu);
+    Buffer<D> d(dw);
+    Data a(DATA_GGUF_FORMAT, gateType, {2*f,h}), b(DATA_GGUF_FORMAT, downType, {h,f});
+    for (auto *w : {&a,&b}) {
+        w->isFake = true;
+        w->dataDevice = CUDA;
+        w->dataDeviceIds = {0};
+    }
+    a.cudaData = g.ptr;
+    b.cudaData = d.ptr;
+    Data *weights[] = {nullptr,nullptr,&a,&b};
+    std::vector<int> ids(n*k, 0);
+    ids[1] = -1;
+    ids[k+3] = 1;
+    ids.back() = -1; // Odd route count exercises the unpaired tail.
+    std::vector<float> x(n*h), shared(n*h), scores(n*k);
+    for (int i=0; i<n*h; ++i) {
+        x[i] = ((i*7)%97-48)/64.f;
+        shared[i] = ((i*13)%23-11)/4096.f;
+    }
+    for (int i=0; i<n*k; ++i) scores[i] = (i%11+1)/48.f;
+    Buffer<int> idx(ids);
+    Buffer<float> in(x), sh(shared), sc(scores);
+    Data input(FLOAT32,{n,h},CUDA,in.ptr), index(INT32,{n,k},CUDA,idx.ptr);
+    Data score(FLOAT32,{n,k},CUDA,sc.ptr), add(FLOAT32,{n,h},CUDA,sh.ptr);
+    Data gate, work, result;
+    auto plain = [&](const Data &src, int offset, Data &out) {
+        assert(Q4CudaMergeMOEGGUFResidentIndexed(src,gate,work,out,weights,4,
+                                                  idx.ptr+offset*k,sc.ptr+offset*k,k));
+    };
+    std::vector<float> ref(n*h);
+    Data row;
+    for (int r=0; r<n; ++r) {
+        Data one(FLOAT32,{1,h},CUDA,in.ptr+r*h);
+        plain(one,r,row);
+        assert(cudaStreamSynchronize(cudaStreamPerThread)==cudaSuccess);
+        assert(cudaMemcpy(ref.data()+r*h,row.cudaData,h*sizeof(float),cudaMemcpyDeviceToHost)==cudaSuccess);
+    }
+    if (downType == GGML_TYPE_IQ4_XS) {
+        assert(TryGgufExpertsWithShared(input,index,score,add,result,work,weights,4,-1,true));
+        assert(cudaStreamSynchronize(cudaStreamPerThread)==cudaSuccess);
+        std::vector<half> y(n*h);
+        assert(cudaMemcpy(y.data(),result.cudaData,y.size()*sizeof(half),cudaMemcpyDeviceToHost)==cudaSuccess);
+        for (int i=0; i<n*h; ++i) assert(float(y[i]) == float(half(ref[i]+shared[i])));
+    } else {
+        plain(input,0,result);
+        assert(cudaStreamSynchronize(cudaStreamPerThread)==cudaSuccess);
+        std::vector<float> y(n*h);
+        assert(cudaMemcpy(y.data(),result.cudaData,y.size()*sizeof(float),cudaMemcpyDeviceToHost)==cudaSuccess);
+        assert(y==ref);
+    }
+    Q4CudaReleaseMoeGGUFResident(&a);
+}
+
 // A single record reused across both warps with masked-out routes and a
 // partial final job. Exercise both a table and the staged cache layout.
 void verify(int inner, bool staged) {
@@ -250,6 +329,10 @@ int main() {
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count || !q4_gguf_mmq::HasQ8Mma()) return 77;
     hostRows();
     iq1Gate();
+    smallK<block_q2_K,block_iq4_xs>(GGML_TYPE_Q2_K,GGML_TYPE_IQ4_XS);
+    smallK<block_q3_K,block_iq4_xs>(GGML_TYPE_Q3_K,GGML_TYPE_IQ4_XS);
+    smallK<block_q2_K,block_q4_K>(GGML_TYPE_Q2_K,GGML_TYPE_Q4_K);
+    smallK<block_q3_K,block_q4_K>(GGML_TYPE_Q3_K,GGML_TYPE_Q4_K);
     project(false, 64);
     project(true, 64);
     project(true, 256);
