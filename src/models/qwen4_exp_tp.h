@@ -97,6 +97,7 @@ namespace q4core {
             std::vector<Slot> slots;
             int *tokens = nullptr;
             const void *deviceTokens = nullptr;
+            void *idsReady = nullptr;
             bool Active() const { return !slots.empty() && slots.front().owner; }
             void Publish(int rank);
             void Resolve();

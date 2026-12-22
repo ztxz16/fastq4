@@ -214,7 +214,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         auto *r = f.pendingMtpInput;
         if (!r) return;
         auto &p = threadTpOwner->pendingDraft;
-        Q4CudaEventSynchronize(p.slots.front().done);
+        // Each rank's stream already waits for checkpoint restoration.
+        // The CPU can start disk PLE as soon as the ID readback completes.
+        Q4CudaEventSynchronize(p.idsReady);
         p.Publish(threadTpRank);
         r->PublishProposalPrefix(eosToken, threadTpRank == 0);
         r->state->activeDeviceProposalTokens = nullptr;
@@ -223,7 +225,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         decodeEmbedding.tokens.assign(r->tokens.begin(), r->tokens.end());
     };
     if (frames.front()->work->pendingMtpInput &&
-        !ThreadTpAllTrue(packedEmbedding && !pleDiskReader && (threadTpRank != 0 ||
+        !ThreadTpAllTrue(packedEmbedding && (threadTpRank != 0 || pleDiskReader ||
             (pinnedPleCtx && int64_t(ngramHeads) * ngramHeadDim == pleEmbedDim)))) resolveMtpInput();
     // Keep one contiguous CUDA residual from token lookup through graph staging.
     // Individual frames still own KV reservation, PLE history and prefix state.
@@ -393,7 +395,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             }
         }
         if (frames.front()->work->pendingMtpInput &&
-            !ThreadTpAllTrue(graph && graph->indirectVerify)) resolveMtpInput();
+            !ThreadTpAllTrue(graph && graph->indirectVerify && !pleDiskReader)) resolveMtpInput();
         if (!graph) {
             decodeEmbedding.Stage(graph, hidden[0], hcCount);
             Qwen4WaitDeferredAsyncProposalEvent();
@@ -537,7 +539,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 for (size_t i = 0; i < frames.size() && canPackDiskPle; ++i) {
                     const auto &f = *frames[i]->work;
                     if (!f.hostInputTokens || int(f.hostInputTokens->size()) != f.inputIds.dims[1] ||
-                        f.plePrefetch.values.valid()) {
+                        (frames.size() != 1 && f.plePrefetch.values.valid())) {
                         canPackDiskPle = false;
                     }
                 }
@@ -584,8 +586,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         state.processedTokens.insert(state.processedTokens.end(),
                             f.hostInputTokens->begin(), f.hostInputTokens->end());
                     }
-                    pendingDiskPleTicket = matchedPrefetch ? std::move(matchedPrefetch->ticket)
-                                                          : pleDiskReader->ReadAsync(allDiskRows);
+                    auto &prefetch = frames.front()->work->plePrefetch;
+                    if (matchedPrefetch) {
+                        pendingDiskPleTicket = std::move(matchedPrefetch->ticket);
+                    } else if (frames.size() == 1 && prefetch.values.valid() && prefetch.rows == allDiskRows) {
+                        pendingDiskPleTicket = std::move(prefetch);
+                    } else {
+                        pendingDiskPleTicket = pleDiskReader->ReadAsync(allDiskRows);
+                    }
                     pendingDiskPleBytes = size_t(rows) * size_t(pleEmbedDim);
                     graph->rawPle.device = stageDevice;
                     graph->rawPle.ReserveHost(pendingDiskPleBytes);

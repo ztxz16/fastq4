@@ -71,6 +71,10 @@ namespace q4core {
             Qwen4CudaDeviceGuard guard({devices[r]});
             Q4CudaEventDestroy(pendingDraft.slots[r].done);
         }
+        if (pendingDraft.idsReady) {
+            Qwen4CudaDeviceGuard guard({devices.front()});
+            Q4CudaEventDestroy(pendingDraft.idsReady);
+        }
         if (pendingDraft.tokens) Q4CudaHostFreeSafe(pendingDraft.tokens);
         for (auto &item : caches)
             ReleaseCache(item.first, item.second);

@@ -648,6 +648,18 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 draft.tokens = r.output;
                 draft.positions.assign(r.positions.begin(), r.positions.begin() + committed);
                 Qwen4BatchView(draft.hidden, r.hidden, 0, committed);
+                // The live PLE history still includes rejected candidates here.
+                // Warm just the known anchor from the committed prefix. The
+                // verifier rechecks all row IDs after the rollback.
+                if (!threadTpRank && pleDiskReader && pleLayer > 0 && pleDiskReader->GetStats().cacheBytes) {
+                    const auto &history = mtp.targetCheckpoint.request;
+                    int p1 = history.previousToken1 < 0 ? eosToken : history.previousToken1;
+                    int p2 = history.previousToken2 < 0 ? eosToken : history.previousToken2;
+                    for (int j = 0; j < committed; ++j) AdvancePLEHistory(r.tokens[j], eosToken, p1, p2);
+                    std::vector<int32_t> rows;
+                    AppendPLEDiskRows(r.output.back(), p1, p2, rows);
+                    pleDiskReader->ReadAsync(rows);
+                }
                 draft.overlapDraft = true;
                 GenerateMtpProposalBatch({&draft});
             }
@@ -1219,6 +1231,13 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
                 static_cast<int *>(attention.decodeMeta.cudaData)};
         }
     }
+    // Adaptive sampling returns each proposal to the CPU. Start its disk
+    // read while the next draft runs. The normal verifier checks the IDs.
+    const bool warmRows = window && !rank && model.pleDiskReader && model.pleLayer > 0 &&
+        !r.outputEnd && !r.output.empty() && model.pleDiskReader->GetStats().cacheBytes;
+    int p1 = r.state->previousToken1 < 0 ? model.eosToken : r.state->previousToken1;
+    int p2 = r.state->previousToken2 < 0 ? model.eosToken : r.state->previousToken2;
+    std::vector<int32_t> rows;
     for (int step = 0; step < count; ++step) {
         if (step > 1) {
             Q4Check(Q4CudaCopyFromDeviceToDeviceAsyncCurrentThread(
@@ -1252,6 +1271,12 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
             if (!rank) {
                 choice = window->Step(step, hostPeaks, Qwen4DraftClock());
                 if (choice != Action::Discard) mtp.draftPeaks.push_back(*hostPeaks);
+                if (warmRows && choice == Action::Continue && step + 1 < count) {
+                    rows.clear();
+                    if (!step) model.AppendPLEDiskRows(r.output.back(), p1, p2, rows);
+                    model.AppendPLEDiskRows(sharedProposals[step], p1, p2, rows);
+                    model.pleDiskReader->ReadAsync(rows);
+                }
             }
             choice = Action(BroadcastToken(rank, int(choice)));
             if (choice != Action::Continue) {
@@ -1273,15 +1298,17 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
     if (r.overlapDraft && rank == 0 && !p.tokens)
         p.tokens = static_cast<int *>(Q4CudaTryHostMalloc(mtp.capacity * sizeof(int)));
     const bool async = !window && r.overlapDraft && AllTrue(rank, caches.size() == 1 && (rank || p.tokens) &&
-        !model.pleDiskReader && (rank || model.pinnedPleCtx) &&
+        (rank || model.pinnedPleCtx || model.pleDiskReader) &&
         samePages(mtp.key) && samePages(mtp.value));
     if (async) {
         auto &slot = p.slots[rank];
         if (!slot.done) slot.done = Q4CudaEventCreate();
         if (!rank) {
             p.deviceTokens = mtp.sampledTokenIds.cudaData;
+            if (!p.idsReady) p.idsReady = Q4CudaEventCreate();
             Q4Check(Q4CudaCopyFromDeviceToHostAsyncCurrentThread(
                 p.tokens, p.deviceTokens, count * sizeof(int)), "Qwen4 MTP token readback failed.");
+            Q4CudaEventRecordCurrentThread(p.idsReady);
         }
         slot.owner = r.state->mtpState;
     } else {
@@ -1296,8 +1323,10 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
     }
     Qwen4ResizeKVCache(mtp.key, previous);
     Qwen4ResizeKVCache(mtp.value, previous);
-    draftGraphs[rank] = nullptr;
+    // Rank 0 still reads peer graph pointers to launch the last sampler.
+    // Retire each rank's slot only after those reads have finished.
     Barrier();
+    draftGraphs[rank] = nullptr;
     return true;
 }
 

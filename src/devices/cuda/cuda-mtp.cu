@@ -1182,8 +1182,7 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
     const int lane = tid & 31;
     const int start = tile * FastVerifyTileSize;
     const int end = min(start + FastVerifyTileSize, vocab);
-    // At least four live lanes per warp are needed for a finite
-    // pruning bound. Stripe the final partial 1024 over the eight warps.
+    // Preserve the same reduction order for the final partial tile.
     const int reader = end - start < 1024 ? (lane / 4 * 32 + warp * 4 + lane % 4) : tid;
     const float invT = params.invT[row];
     const float *rowLogits = logits + size_t(row) * vocab;
@@ -1230,13 +1229,17 @@ void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams p
     __shared__ int sCount;
     __shared__ int sBad;
 
+    // Stripe thread maxima across warps for pruning only. Contiguous
+    // vocabulary ranges can have very different score distributions,
+    // making one weak warp overflow the block's candidate list.
+    sCand[reader] = best;
     if (tid == 0) { sCount = 0; sBad = 0; }
     __syncthreads();
     if (bad) atomicOr(&sBad, 1);
 
     // Find top-4 thread-maxes per warp in registers (4 x 5 shuffles, 0 barriers).
     // Across 8 warps, min_w(warp_4th) is guaranteed <= the tile's 32nd-largest element.
-    FastCand cur = best;
+    FastCand cur = sCand[tid ^ ((lane & 7) << 5)];
     FastCand w4{-INFINITY, INT_MAX};
 #pragma unroll
     for (int it = 0; it < 4; ++it) {

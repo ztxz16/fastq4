@@ -421,7 +421,8 @@ namespace q4core {
             hostInputTokens = &f.ownedHostTokens;
         }
         if (firstLayer <= pleLayer && pleLayer < endLayer &&
-            !f.fixedPrefill && pleDiskReader && threadTpRank <= 0 && inputIds.dims[0] == 1 && inputIds.dims[1] >= 1 &&
+            !f.fixedPrefill && !f.pendingMtpInput && pleDiskReader && threadTpRank <= 0 &&
+            inputIds.dims[0] == 1 && inputIds.dims[1] >= 1 &&
             this->pleLayer > 0 &&
             ((hostInputTokens && int(hostInputTokens->size()) >= inputIds.dims[1]) ||
              (inputIds.dataDevice == DataDevice::CPU && inputIds.cpuData &&

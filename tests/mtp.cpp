@@ -31,11 +31,13 @@ static void checkVerifyShards(int ranks) {
     assert(cudaMemset(normalizer, 0, sizeof(float)) == cudaSuccess);
 
     Q4MtpVerifyShard shards[4]{};
-    for (int pass = 0; pass < 4; ++pass) {
+    for (int pass = 0; pass < 5; ++pass) {
         for (int rank = 0; rank < ranks; ++rank) {
             const int n = width + (rank == ranks - 1);
             for (int i = 0; i < n; ++i) {
                 logits[i] = logits[i + n] = -10.f - float((i * 491) % n) / 1024.f;
+                // Mask one entire contiguous warp in each 1024-logit strip.
+                if (pass == 4 && i % 1024 >= 896) logits[i] = logits[i + n] = -INFINITY;
             }
             logits[0] = -INFINITY;
             if (rank == 0) {
