@@ -490,6 +490,10 @@ namespace q4core {
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
         int KvMemPrefixCapacity(int tokens) const;
+        int KvMemBackingSlack(const KvMemConfig &config) const;
+        int KvMemBackingTokens(int tokens) const;
+        void DiscardFailedKvPrefix(const std::vector<std::pair<Data, Data>> &kv);
+        void PrepareSharedKvPrefixLocked(const std::shared_ptr<PrefixSnapshot> &hit, int reservation);
         void PrepareQsaKvMemCache(int layer, const Data &key, int heads, RequestState &state,
                                   Data &pastKey, Data &pastValue);
         int KvMemIndexBlocks(int tokens) const;
@@ -1253,7 +1257,8 @@ namespace q4core {
             const std::vector<int> &tokens, int maxCachedLen,
             const std::vector<ResponseContext::PrefixImage> &images = {});
         bool FindHistoryForRequest(std::vector<int> &tokens, int &cacheLen,
-                                   const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix = 0);
+                                   const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix = 0,
+                                   const ResponseContext *request = nullptr);
         int StableTextPrefix(const GenerationConfig &config) const;
         int TextCheckpoint(const ResponseContext &context);
         bool IsSinglePrefillTail(const RequestState &state, const GenerationConfig &config);

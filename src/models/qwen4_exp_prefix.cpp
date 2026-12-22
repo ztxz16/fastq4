@@ -265,6 +265,23 @@ namespace q4core {
 
     }
 
+    // A shared pool cannot afford maxTokens per slot. Reserve one extra
+    // append chunk for KV planes only. Keep the QSA index at its original size.
+    int Qwen4ExpModel::KvMemBackingSlack(const KvMemConfig &config) const {
+        if (maxBatch <= 1 || !PrefixCacheEnabled() || executionMode != ExecutionMode::Gpu) return 0;
+        // A single GPU with a full pool already reserves exclusive lanes.
+        if (engineOptions.tp <= 1 && !threadTpOwner &&
+            KvMemPoolTokens(config) == int64_t(maxBatch) * config.maxTokens) return 0;
+        return std::min({2048, config.prefillTokens, config.maxTokens / maxBatch});
+    }
+
+    int Qwen4ExpModel::KvMemBackingTokens(int tokens) const {
+        const int slack = KvMemBackingSlack(kvMemConfig);
+        if (tokens <= 0 || !slack)
+            return KvMemPrefixCapacity(tokens);
+        return int(std::min<int64_t>(kvMemConfig.maxTokens, int64_t(tokens) + slack));
+    }
+
     // Keep headroom across nearby agent turns without reserving the whole
     // logical context for a short request. One quantum is 4 MiB of QSA index.
     int Qwen4ExpModel::KvMemPrefixCapacity(int tokens) const {
@@ -289,12 +306,14 @@ namespace q4core {
         if (!kvMemConfig.enabled || maxBatch <= 1) return {};
         const uint64_t backing = CheckKvMemBudget(kvMemConfig);
         const int64_t capacity = KvMemPoolTokens(kvMemConfig);
-        const int lookahead = KvMemLookahead();
+        const int slack = KvMemBackingSlack(kvMemConfig);
+        const int lookahead = KvMemLookahead() + slack;
         const Qwen4KvPoolBudget pool(capacity, maxBatch, lookahead, kvMemConfig.residentTokens);
         const uint64_t tokens = capacity + int64_t(maxBatch) * (lookahead + Qwen4KvMem::pageTokens - 1);
         uint64_t layers = 1; // Include the optional MTP layer, as in CheckKvMemBudget.
         for (int i = 0; i < block_cnt; ++i) layers += !IsLinearAttentionLayer(i);
-        const uint64_t index = tokens / indexerCompressRatio * layers * indexerHeadDim * sizeof(float);
+        const uint64_t indexTokens = tokens - int64_t(maxBatch) * slack;
+        const uint64_t index = indexTokens / indexerCompressRatio * layers * indexerHeadDim * sizeof(float);
         const uint64_t padding = 4096 * layers * maxBatch; // per-layer alignment and pool headers
         KvMemServingBudget bytes;
         // CheckKvMemBudget counts all KV heads, including TP replication.
@@ -329,7 +348,7 @@ namespace q4core {
             const int64_t pool = KvMemPoolTokens(kvMemConfig);
             const int64_t slots = maxBatch;
             const int lookahead = KvMemLookahead();
-            const Qwen4KvPoolBudget budget(pool, slots, lookahead, kvMemConfig.residentTokens);
+            const Qwen4KvPoolBudget budget(pool, slots, lookahead + KvMemBackingSlack(kvMemConfig), kvMemConfig.residentTokens);
             const int64_t blocks = (pool + slots * (lookahead + indexerCompressRatio - 1)) /
                                    indexerCompressRatio;
             // Each per-request index is aligned independently by CudaWorkspace.
@@ -510,7 +529,8 @@ namespace q4core {
 
     // Dense cache copies cannot describe KVMem: cudaData contains only the
     // resident slots. An exclusive serving lane can rewind its original backing.
-    // Requests sharing a smaller token pool fork from a budgeted host copy.
+    // Shared pools retain the current backing until a fork or capacity change
+    // requires an independent copy. Charge that copy at publication time.
     struct Qwen4ExpModel::KvMemPrefix {
         struct Layer {
             int id, device, heads;
@@ -519,10 +539,21 @@ namespace q4core {
             std::shared_ptr<QsaHostMirrorTransfer> mirror;
             std::vector<uint8_t> planes;
             std::vector<float> blocks, raw, positions;
+
+            void Materialize() {
+                const size_t plane = planes.size() / 2;
+                std::memcpy(planes.data(), backing->hostKey, plane);
+                std::memcpy(planes.data() + plane, backing->hostValue, plane);
+                backing.reset();
+            }
         };
         std::vector<Layer> layers;
         uint64_t bytes = 0;
         int lane = -1;
+
+        const Qwen4KvMem *SharedBacking() const {
+            return lane < 0 && !layers.empty() ? layers.front().backing.get() : nullptr;
+        }
 
         bool Save(Qwen4ExpModel &model, const std::vector<std::pair<Data, Data>> &kv,
                   const RequestState &state, int length, uint64_t limit) {
@@ -574,6 +605,7 @@ namespace q4core {
                 return true;
             }
 
+            const bool retain = model.KvMemBackingSlack(model.kvMemConfig) > 0 && model.UsesDirectKvMemIndex(state);
             // Validate the complete checkpoint against the per-rank limit
             // before allocating any host copies. Never copy a resident slot.
             for (auto &layer : layers) {
@@ -581,9 +613,10 @@ namespace q4core {
                 Qwen4CudaDeviceGuard guard({layer.device});
                 Q4CudaSyncCurrentThreadStream();
                 const size_t plane = size_t(rows) * GetDataBytes(model.kvCacheDataType, layer.heads, model.head_dim);
-                layer.planes.resize(2 * plane);
-                std::memcpy(layer.planes.data(), layer.backing->hostKey, plane);
-                std::memcpy(layer.planes.data() + plane, layer.backing->hostValue, plane);
+                if (!retain) {
+                    layer.planes.resize(2 * plane);
+                    layer.Materialize();
+                }
                 if (rows >= ratio) {
                     layer.blocks.resize(size_t(rows / ratio) * width);
                     const size_t size = layer.blocks.size() * sizeof(float);
@@ -593,7 +626,6 @@ namespace q4core {
                         Q4CudaCopyFromDeviceToHost(layer.blocks.data(), layer.index->cudaData, size);
                     if (layer.mirror) layer.mirror->Materialize(layer.raw, layer.positions, (rows / ratio) * ratio);
                 }
-                layer.backing.reset();
                 layer.mirror.reset();
                 layer.index.reset();
             }
@@ -618,12 +650,11 @@ namespace q4core {
                 const int rows = length - draft, count = rows / ratio;
                 Qwen4CudaDeviceGuard guard({layer.device});
                 auto &index = s.indexerBlockKeyTensors[layer.id];
-                if (layer.backing) {
+                if (layer.backing && (model.maxBatch == 1 || lane >= 0)) {
                     auto &current = layer.backing->prefixIndex;
                     if (count && !model.UsesDirectKvMemIndex(s) &&
                         (!layer.mirror || !layer.mirror->Covers(count * ratio, width))) return false;
-                    if ((model.maxBatch != 1 && lane < 0) ||
-                        layer.backing->capacity < reservation + model.KvMemLookahead() ||
+                    if (layer.backing->capacity < reservation + model.KvMemLookahead() ||
                         (count && (!current || current->dims.size() != 2 || current->dims[0] < count))) return false;
                     layer.backing->Attach(key, value, layer.backing);
                     if (current) current->Resize({count, width});
@@ -635,17 +666,25 @@ namespace q4core {
                         layer.mirror->Rollback(count * ratio);
                     }
                 } else {
-                    KvMemConfig config = model.kvMemConfig;
-                    config.maxTokens = reservation + model.KvMemLookahead();
-                    auto storage = std::make_shared<Qwen4KvMem>(config, model.kvCacheDataType,
-                                                               layer.heads, model.head_dim, layer.device,
-                                                               model.deviceMap.size() == 1 ? &hostBatch : nullptr);
-                    storage->Attach(key, value, storage);
-                    const auto plane = layer.planes.size() / 2;
-                    std::memcpy(storage->hostKey, layer.planes.data(), plane);
-                    std::memcpy(storage->hostValue, layer.planes.data() + plane, plane);
-                    if (!storage->StagePrefix(storage->deviceKey, storage->deviceValue,
-                                              std::min(rows, storage->resident))) return false;
+                    if (layer.blocks.size() != size_t(count) * width) return false;
+                    if (layer.backing) {
+                        if (layer.backing->capacity < reservation + model.KvMemLookahead()) return false;
+                        layer.backing->Attach(key, value, layer.backing);
+                    } else {
+                        KvMemConfig config = model.kvMemConfig;
+                        config.maxTokens = model.KvMemBackingTokens(reservation) + model.KvMemLookahead();
+                        auto storage = std::make_shared<Qwen4KvMem>(config, model.kvCacheDataType,
+                                                                   layer.heads, model.head_dim, layer.device,
+                                                                   model.deviceMap.size() == 1 ? &hostBatch : nullptr);
+                        storage->Attach(key, value, storage);
+                        const size_t plane = size_t(rows) * GetDataBytes(
+                            model.kvCacheDataType, layer.heads, model.head_dim);
+                        if (layer.planes.size() != 2 * plane) return false;
+                        std::memcpy(storage->hostKey, layer.planes.data(), plane);
+                        std::memcpy(storage->hostValue, layer.planes.data() + plane, plane);
+                        if (!storage->StagePrefix(storage->deviceKey, storage->deviceValue,
+                                                  std::min(rows, storage->resident))) return false;
+                    }
                     index = model.AllocateKvMemIndex(layer.id, layer.device, reservation);
                     index->Resize({count, width});
                     if (count) {
@@ -666,8 +705,57 @@ namespace q4core {
         }
     };
 
-    // Admission can look up a checkpoint before taking a recurrent slot. Claim
-    // its KV lane first, so a simultaneous fork never rewinds a live backing.
+    // Admission serializes lookup and restore. Only an idle, compatible
+    // backing can be reused in place. Other snapshots pay for exactly their
+    // valid rows, even when two checkpoints have different lengths.
+    void Qwen4ExpModel::PrepareSharedKvPrefixLocked(
+            const std::shared_ptr<PrefixSnapshot> &hit, int reservation) {
+        const auto *reuse = hit && hit->tiered ? hit->tiered->SharedBacking() : nullptr;
+        if (reuse && (!reservation || reuse->capacity < reservation + KvMemLookahead() ||
+                      reuse->capacity > KvMemBackingTokens(reservation) + KvMemLookahead() +
+                                        Qwen4KvMem::pageTokens - 1))
+            reuse = nullptr;
+        for (const auto &item : prefixSnapshots) {
+            auto *prefix = item->tiered.get();
+            if (!prefix || !prefix->SharedBacking() || prefix->SharedBacking() == reuse) continue;
+            // Reserve the entire checkpoint before detaching its first layer.
+            for (auto &layer : prefix->layers) {
+                const int rows = item->cachedLen - (layer.id == block_cnt);
+                const size_t plane = size_t(rows) * GetDataBytes(kvCacheDataType, layer.heads, head_dim);
+                layer.planes.resize(2 * plane);
+            }
+            for (auto &layer : prefix->layers) layer.Materialize();
+        }
+        if (!reuse) return;
+        // Rewinding this backing invalidates later positions, not other sessions.
+        prefixSnapshots.erase(std::remove_if(prefixSnapshots.begin(), prefixSnapshots.end(),
+            [&](const auto &s) {
+                return s->tiered && s->tiered->SharedBacking() == reuse && s->cachedLen > hit->cachedLen;
+            }), prefixSnapshots.end());
+    }
+
+    void Qwen4ExpModel::DiscardFailedKvPrefix(const std::vector<std::pair<Data, Data>> &kv) {
+        auto discard = [](Qwen4ExpModel &rank, const auto &local) {
+            for (const auto &pair : local) {
+                if (!pair.first.kvMemCache) continue;
+                std::lock_guard<std::mutex> lock(rank.prefixCacheMutex);
+                auto &records = rank.prefixSnapshots;
+                records.erase(std::remove_if(records.begin(), records.end(), [&](const auto &s) {
+                    return s->tiered && s->tiered->SharedBacking() == pair.first.kvMemCache.get();
+                }), records.end());
+                break;
+            }
+        };
+        if (!threadTpState) return discard(*this, kv);
+        auto &tp = *threadTpState;
+        std::lock_guard<std::mutex> guard(tp.forwardMutex);
+        auto it = tp.caches.find(&kv.front().first);
+        if (it == tp.caches.end() || !it->second) return;
+        auto &cache = *it->second;
+        for (size_t r = 0; r < tp.ranks.size(); ++r)
+            discard(*tp.ranks[r], r == 0 && !cache.ownsRankZero ? kv : cache.ranks[r]);
+    }
+
     bool Qwen4ExpModel::ClaimKvMemPrefixLane(const Data *key, const std::shared_ptr<PrefixSnapshot> &snapshot) {
         if (!servingCache || servingCache->kvPrefixOwners.empty()) return true;
         std::lock_guard<std::mutex> guard(prefixCacheMutex);
@@ -2870,35 +2958,46 @@ namespace q4core {
 
     bool Qwen4ExpModel::TryRestoreRequestHistory(ResponseContext *context) {
         return FindHistoryForRequest(context->currentTokens, context->cacheLen, {},
-                                     TextCheckpoint(*context));
+                                     TextCheckpoint(*context), context);
     }
 
     bool Qwen4ExpModel::TryRestoreMultimodalHistoryCache(ResponseContext *context) {
         if (context->prefixImages.empty()) context->SetMediaPrefixKeys(imageTokenId, videoTokenId);
-        return !context->prefixImages.empty() &&
-            FindHistoryForRequest(context->currentTokens, context->cacheLen, context->prefixImages);
+        return FindHistoryForRequest(context->currentTokens, context->cacheLen, context->prefixImages, 0, context);
     }
 
     bool Qwen4ExpModel::FindHistoryForRequest(std::vector<int> &inputTokens, int &cacheLen,
-            const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix) {
+            const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix, const ResponseContext *request) {
         cacheLen = 0;
-        if (!PrefixCacheEnabled() || inputTokens.size() <= 1) {
-            return false;
+        if (!PrefixCacheEnabled()) return false;
+        const bool lookup = inputTokens.size() > 1 && (!request || request->multimodalInput.empty() || !images.empty());
+        const bool shared = kvMemConfig.enabled && KvMemBackingSlack(kvMemConfig) > 0;
+        int reservation = 0;
+        if (shared && request) {
+            std::lock_guard<std::mutex> guard(stateMutex);
+            const auto *cache = RequestAdmissionCache();
+            if (cache && std::none_of(cache->requestOwners.begin(), cache->requestOwners.end(),
+                                      [](const auto *owner) { return owner != nullptr; }))
+                reservation = KVReservationTokens(*request, kvMemConfig.maxTokens);
         }
 
         std::shared_ptr<PrefixSnapshot> snapshot;
         if (threadTpState) {
-            // Exclude worker updates and cache teardown. Lookup itself does
-            // not allocate CUDA storage or require the scheduler's forward lock.
+            // Exclude worker updates and teardown while changing snapshot ownership.
             std::lock_guard<std::mutex> guard(threadTpState->forwardMutex);
             std::vector<Qwen4ExpModel *> models;
             for (auto &rank : threadTpState->ranks) models.push_back(rank.get());
-            snapshot = FindCommonPrefixSnapshot(
-                models, inputTokens, (int)inputTokens.size() - 1, images);
+            if (lookup) snapshot = FindCommonPrefixSnapshot(models, inputTokens, (int)inputTokens.size() - 1, images);
+            if (shared) {
+                for (size_t r = 0; r < models.size(); ++r) {
+                    std::lock_guard<std::mutex> lock(models[r]->prefixCacheMutex);
+                    models[r]->PrepareSharedKvPrefixLocked(snapshot ? snapshot->ranks[r] : nullptr, reservation);
+                }
+            }
         }
         {
             std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
-            if (!threadTpState) {
+            if (!threadTpState && lookup) {
                 // The last prompt token must still produce logits on an exact repeat.
                 const int limit = int(inputTokens.size()) - 1;
                 snapshot = FindPrefixSnapshotLocked(
@@ -2913,9 +3012,8 @@ namespace q4core {
                         snapshot = std::move(boundary);
                 }
             }
-            if (snapshot == nullptr) {
-                return false;
-            }
+            if (shared && !threadTpState) PrepareSharedKvPrefixLocked(snapshot, reservation);
+            if (!snapshot) return false;
             if (!threadTpState) {
                 // A retry can replace the chat trailer after many successful
                 // appends. Keep the last common state when the matching

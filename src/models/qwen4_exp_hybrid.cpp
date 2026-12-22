@@ -729,7 +729,7 @@ namespace q4core {
         ++layers;
         const int64_t pool = KvMemPoolTokens(config);
         const int64_t slots = std::max(1, maxBatch);
-        const int64_t drafts = KvMemLookahead();
+        const int64_t drafts = KvMemLookahead() + KvMemBackingSlack(config);
         if (pool < config.maxTokens || pool + slots * (drafts + 4) > std::numeric_limits<int>::max())
             throw std::invalid_argument("Qwen4 KVMem token pool must fit one max_tokens request and its verification workspace");
         // Each request rounds its own host allocation to four-token pages.
@@ -761,7 +761,7 @@ namespace q4core {
         else {
             KvMemConfig storageConfig = kvMemConfig;
             const bool requestOwned = maxBatch > 1 || autoWarmupRunning.load();
-            const int requestTokens = requestOwned ? KvMemPrefixCapacity(state.kvMemTokens) : 0;
+            const int requestTokens = requestOwned ? KvMemBackingTokens(state.kvMemTokens) : 0;
             if (requestTokens > 0) storageConfig.maxTokens = requestTokens;
             storageConfig.maxTokens += KvMemLookahead();
             // TP ranks have private request state and one device each. PP

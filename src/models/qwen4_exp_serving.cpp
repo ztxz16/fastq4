@@ -319,11 +319,14 @@ namespace q4core {
         if (context == nullptr) {
             return;
         }
-        const bool completed = !context->replayingKV && !context->isAbort && context->error == ResponseContextErrorNone;
+        const bool failed = context->replayingKV || context->error != ResponseContextErrorNone;
+        const bool completed = !failed && !context->isAbort;
         if (!context->pastKeyValues.empty())
             RemoveDecodeServingRequest(&context->pastKeyValues.front().first, completed);
         std::lock_guard<std::mutex> guard(this->stateMutex);
         if (!context->pastKeyValues.empty()) {
+            if (failed && kvMemConfig.enabled && maxBatch > 1)
+                DiscardFailedKvPrefix(context->pastKeyValues);
             RemoveThreadTpRequest(&context->pastKeyValues[0].first, completed);
             this->decodeCudaGraphStates.erase(
                 &context->pastKeyValues[0].first);
@@ -333,8 +336,9 @@ namespace q4core {
             if (requestStates.empty()) peakVerifyBatch.store(0, std::memory_order_relaxed);
         }
         if (auto *cache = RequestAdmissionCache()) {
+            // Aborting a generation does not invalidate its earlier prompt.
             if (!context->pastKeyValues.empty())
-                ReleaseKvMemPrefixLane(&context->pastKeyValues.front().first, !completed);
+                ReleaseKvMemPrefixLane(&context->pastKeyValues.front().first, failed);
             auto &owners = cache->requestOwners;
             auto slot = std::find(owners.begin(), owners.end(), context);
             if (slot != owners.end()) *slot = nullptr;
@@ -977,7 +981,8 @@ namespace q4core {
                 if (tieredKv) {
                     // Only hot pages are device-resident. Each request also owns
                     // a page map, while staging is shared one layer at a time.
-                    const Qwen4KvPoolBudget pool(tokens, linearSlots, lookahead, kvMemConfig.residentTokens);
+                    const Qwen4KvPoolBudget pool(tokens, linearSlots, lookahead + KvMemBackingSlack(kvMemConfig),
+                                                 kvMemConfig.residentTokens);
                     const long long context = 1LL * kvMemConfig.maxTokens + lookahead;
                     const long long stage = kvCacheDataType == FP4_E2M1 ? context :
                         std::min<long long>(context, Qwen4KvMem::stageTokens);
