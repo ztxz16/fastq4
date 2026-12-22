@@ -457,10 +457,6 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 graph->usePinnedPle = true;
                 independentPinnedPle = true;
             }
-            if (graph->usePinnedPle != graph->capturedPinnedPle) {
-                if (!graph->changed) graph->Reset();
-                graph->capturedPinnedPle = graph->usePinnedPle;
-            }
         }
         if (graph && pleLayer >= firstLayer && pleLayer < endLayer && !independentPinnedPle &&
             !(independentDecode && threadTpRank <= 0 && (graph->ConsumeSampledPLE(frames, eosToken) ||
@@ -514,16 +510,6 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     graph->usePinnedPle = true;
                     batchPinnedPle = true;
                 }
-                const bool pinnedPleChanged = graph->usePinnedPle != graph->capturedPinnedPle;
-                if (pinnedPleChanged) {
-                    if (!graph->changed) graph->Reset();
-                    graph->capturedPinnedPle = graph->usePinnedPle;
-                }
-                if (threadTpRank == 0 && !ThreadTpAllTrue(!pinnedPleChanged)) {
-                    // Peer ranks reset in the matching branch below.
-                }
-            } else if (!independentDecode && threadTpRank > 0) {
-                if (!ThreadTpAllTrue(true) && !graph->changed) graph->Reset();
             }
             graph->usePackedDiskPle = false;
             if (!batchPinnedPle && !independentDecode && threadTpRank <= 0 && pleDiskReader && !frames.empty() &&
@@ -605,10 +591,6 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     hasPendingDiskPle = true;
                 }
             }
-            if (graph->usePackedDiskPle != graph->capturedPackedDiskPle) {
-                if (!graph->changed) graph->Reset();
-                graph->capturedPackedDiskPle = graph->usePackedDiskPle;
-            }
             if (!batchPinnedPle && !hasPendingDiskPle) for (size_t i = 0; i < frames.size(); ++i) {
                 auto &f = *frames[i]->work;
                 if (threadTpRank > 0) {
@@ -664,12 +646,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 graph->pleUpload.Upload(embedding, pleRows.data(), embedding.GetBytes());
             }
         }
-        // A peer must not submit a graph with collectives if rank zero's disk
-        // lookup failed. The packed path normally consumes its ticket at layer 1.
-        if (graph && threadTpRank >= 0 && ngramDevice == "disk" &&
-            pleLayer >= firstLayer && pleLayer < endLayer) {
-            if (hasPendingDiskPle) pendingDiskPleTicket.values.get();
-            threadTpOwner->Barrier();
+        if (graph && pleLayer >= firstLayer && pleLayer < endLayer) {
+            // Only rank zero reads PLE. Finish disk I/O before any peer can
+            // submit collectives and invalidate the same graph on all ranks.
+            if (threadTpRank >= 0) finishPendingDiskPle(true);
+            const bool sameLayout = graph->usePinnedPle == graph->capturedPinnedPle &&
+                                    graph->usePackedDiskPle == graph->capturedPackedDiskPle;
+            if (!ThreadTpAllTrue(sameLayout) && !graph->changed) graph->Reset();
+            graph->capturedPinnedPle = graph->usePinnedPle;
+            graph->capturedPackedDiskPle = graph->usePackedDiskPle;
         }
         if (dpWave && graph) BindDpGraphPair(*graph);
         lastGraph = graph;
@@ -1474,7 +1459,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             }
         }
     }
-    const bool splitFlatPle = flatWholeGraph && !dpWave && hasPendingDiskPle && pleLayer > firstLayer && pleLayer < endLayer;
+    // TP peers must capture the same number of segments in the same order.
+    const bool splitFlatPle = flatWholeGraph && !threadTpOwner && !dpWave && hasPendingDiskPle &&
+                              pleLayer > firstLayer && pleLayer < endLayer;
     auto embedGraphTokens = [&] {
         if (decodeEmbedding.weight)
             Q4Check(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
