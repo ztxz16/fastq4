@@ -537,13 +537,22 @@ namespace q4core {
             std::shared_ptr<Qwen4KvMem> backing;
             std::shared_ptr<Data> index;
             std::shared_ptr<QsaHostMirrorTransfer> mirror;
-            std::vector<uint8_t> planes;
+            // Reserve both planes before releasing a backing. Their entire
+            // contents are overwritten, so avoid a separate zero-fill pass.
+            std::unique_ptr<uint8_t[]> planes;
+            size_t planeBytes = 0;
             std::vector<float> blocks, raw, positions;
 
+            void ReservePlanes(size_t plane) {
+                if (planeBytes != plane) planes.reset(new uint8_t[2 * plane]);
+                planeBytes = plane;
+            }
+
             void Materialize() {
-                const size_t plane = planes.size() / 2;
-                std::memcpy(planes.data(), backing->hostKey, plane);
-                std::memcpy(planes.data() + plane, backing->hostValue, plane);
+                if (planeBytes) {
+                    std::memcpy(planes.get(), backing->hostKey, planeBytes);
+                    std::memcpy(planes.get() + planeBytes, backing->hostValue, planeBytes);
+                }
                 backing.reset();
             }
         };
@@ -614,7 +623,7 @@ namespace q4core {
                 Q4CudaSyncCurrentThreadStream();
                 const size_t plane = size_t(rows) * GetDataBytes(model.kvCacheDataType, layer.heads, model.head_dim);
                 if (!retain) {
-                    layer.planes.resize(2 * plane);
+                    layer.ReservePlanes(plane);
                     layer.Materialize();
                 }
                 if (rows >= ratio) {
@@ -679,9 +688,11 @@ namespace q4core {
                         storage->Attach(key, value, storage);
                         const size_t plane = size_t(rows) * GetDataBytes(
                             model.kvCacheDataType, layer.heads, model.head_dim);
-                        if (layer.planes.size() != 2 * plane) return false;
-                        std::memcpy(storage->hostKey, layer.planes.data(), plane);
-                        std::memcpy(storage->hostValue, layer.planes.data() + plane, plane);
+                        if (layer.planeBytes != plane) return false;
+                        if (plane) {
+                            std::memcpy(storage->hostKey, layer.planes.get(), plane);
+                            std::memcpy(storage->hostValue, layer.planes.get() + plane, plane);
+                        }
                         if (!storage->StagePrefix(storage->deviceKey, storage->deviceValue,
                                                   std::min(rows, storage->resident))) return false;
                     }
@@ -722,7 +733,7 @@ namespace q4core {
             for (auto &layer : prefix->layers) {
                 const int rows = item->cachedLen - (layer.id == block_cnt);
                 const size_t plane = size_t(rows) * GetDataBytes(kvCacheDataType, layer.heads, head_dim);
-                layer.planes.resize(2 * plane);
+                layer.ReservePlanes(plane);
             }
             for (auto &layer : prefix->layers) layer.Materialize();
         }
@@ -2989,10 +3000,12 @@ namespace q4core {
             for (auto &rank : threadTpState->ranks) models.push_back(rank.get());
             if (lookup) snapshot = FindCommonPrefixSnapshot(models, inputTokens, (int)inputTokens.size() - 1, images);
             if (shared) {
-                for (size_t r = 0; r < models.size(); ++r) {
+                // Each rank owns independent host planes and device storage.
+                // Join the copies before admitting the request or restoring a hit.
+                threadTpState->RunRanks([&](int r) {
                     std::lock_guard<std::mutex> lock(models[r]->prefixCacheMutex);
                     models[r]->PrepareSharedKvPrefixLocked(snapshot ? snapshot->ranks[r] : nullptr, reservation);
-                }
+                }, false);
             }
         }
         {
