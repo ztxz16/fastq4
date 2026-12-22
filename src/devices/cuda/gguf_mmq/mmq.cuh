@@ -3988,22 +3988,25 @@ static __device__ void mul_mat_q_process_tile(
 
     const int * y = (const int *) yc + jt*(mmq_x*sizeof(block_q8_1_mmq)/sizeof(int));
 
+    // Only shared memory is rounded up to a whole CTA. A 16-row tile
+    // contains 576 words, leaving only 64 active lanes in the third load.
+    auto load_y = [&](int kb0, int part) {
+        constexpr int words = mmq_x*MMQ_TILE_Y_K;
+        constexpr int block_words = sizeof(block_q8_1_mmq)/sizeof(int);
+        const int *src = y + stride11*(kb0*(qk*block_words/(4*QK8_1)) + part*block_words);
+#pragma unroll
+        for (int l0 = 0; l0 < words; l0 += nwarps*WARP_SIZE) {
+            const int l = l0 + threadIdx.y*WARP_SIZE + threadIdx.x;
+            if (l >= words) continue;
+            // Wide tiles may span the last padded row of a grouped expert.
+            const int index = check_y ? min(l/MMQ_TILE_Y_K, tile_y_max_j)*MMQ_TILE_Y_K + l%MMQ_TILE_Y_K : l;
+            tile_y[l] = src[index];
+        }
+    };
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x + int64_t(stride01)*it*mmq_y, tile_x, kb0, tile_x_max_i, stride01);
 
-        {
-            const int * by0 = y + stride11*(kb0*(qk*sizeof(block_q8_1_mmq) / (4*QK8_1*sizeof(int))) + 0*sizeof(block_q8_1_mmq)/sizeof(int));
-#pragma unroll
-            for (int l0 = 0; l0 < mmq_x*MMQ_TILE_Y_K; l0 += nwarps*WARP_SIZE) {
-                int l = l0 + threadIdx.y*WARP_SIZE + threadIdx.x;
-
-                // Grouped experts can retain their compact row padding when
-                // using a wider compute tile. Clamp the last tile's reads;
-                // write_back already discards those extra output columns.
-                const int src = check_y ? min(l/MMQ_TILE_Y_K, tile_y_max_j)*MMQ_TILE_Y_K + l%MMQ_TILE_Y_K : l;
-                tile_y[l] = by0[src];
-            }
-        }
+        load_y(kb0, 0);
 
         __syncthreads();
 
@@ -4014,16 +4017,7 @@ static __device__ void mul_mat_q_process_tile(
         if constexpr (type == GGML_TYPE_Q2_0) {
             if (kb0 + blocks_per_iter / 2 >= kb0_stop) break;
         }
-        {
-            const int * by0 = y + stride11*(kb0*(qk*sizeof(block_q8_1_mmq) / (4*QK8_1*sizeof(int))) + 1*sizeof(block_q8_1_mmq)/sizeof(int));
-#pragma unroll
-            for (int l0 = 0; l0 < mmq_x*MMQ_TILE_Y_K; l0 += nwarps*WARP_SIZE) {
-                int l = l0 + threadIdx.y*WARP_SIZE + threadIdx.x;
-
-                const int src = check_y ? min(l/MMQ_TILE_Y_K, tile_y_max_j)*MMQ_TILE_Y_K + l%MMQ_TILE_Y_K : l;
-                tile_y[l] = by0[src];
-            }
-        }
+        load_y(kb0, 1);
 
         __syncthreads();
 
