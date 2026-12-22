@@ -5,6 +5,7 @@
 #include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/cuda-mapped-host.h"
 #include "devices/cuda/prefill-workspace.h"
+#include "qwen4-kvmem-pages.cuh"
 namespace {
     void Qwen4KvMemCheck(cudaError_t status) {
         if (status != cudaSuccess) throw std::runtime_error(
@@ -50,29 +51,7 @@ namespace {
 
     __global__ void Qwen4KvMemMark(const int *indices, int count, int *needed, int *counts,
                                   int length, const int *decodeMeta, int appended) {
-        if (blockIdx.x == 0 && threadIdx.x < 3) counts[threadIdx.x] = 0;
-        if (decodeMeta) length = decodeMeta[0] + appended;
-        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
-             i += blockDim.x * gridDim.x) {
-            const int token = indices[i];
-            // QSA expands most selected blocks to four adjacent tokens. One
-            // mark suffices, including when an invalid entry precedes a run.
-            if (token >= 0 && token < length &&
-                (!i || indices[i - 1] >= length || (unsigned(indices[i - 1]) >> 2) != (unsigned(token) >> 2)))
-                atomicExch(needed + token / 4, -1);
-        }
-    }
-
-    template<bool reverse = false>
-    __device__ void Qwen4KvMemEnqueue(bool take, int item, int *queue, int *count) {
-        const unsigned mask = __ballot_sync(0xffffffffu, take);
-        if (!mask) return;
-        const int lane = threadIdx.x % 32, leader = __ffs(mask) - 1;
-        int base = 0;
-        if (lane == leader) base = atomicAdd(count, __popc(mask));
-        base = __shfl_sync(0xffffffffu, base, leader);
-        const int offset = base + __popc(mask & ((1u << lane) - 1));
-        if (take) queue[reverse ? -offset : offset] = item;
+        MarkPages(indices, count, needed, counts, length, decodeMeta, appended);
     }
 
     // One bit per group of queries. Count distinct pages once, so all groups
@@ -95,31 +74,11 @@ namespace {
         if (mask && !(threadIdx.x & 31)) atomicAdd(sizes + group, __popc(mask));
     }
 
-    // Two ends of each slot array grow toward one another. Each mapped page
-    // is eligible for at most one queue; current hits are never victims.
     template<bool planned>
     __global__ void Qwen4KvMemFind(int *needed, const int *pageSlots, int *misses, int *available,
                                   int *counts, int pages, int slots, const unsigned *plan = nullptr,
                                   int planPages = 0, int group = 0, int *nearby = nullptr) {
-        const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        const int slot = i < pages ? pageSlots[i] : -1;
-        const int age = i < pages ? needed[i] : 0;
-        const unsigned uses = planned && i < planPages ? plan[i] >> group : 0;
-        const bool requested = planned ? (uses & 1u) != 0 : age < 0;
-        const bool victim = !requested && slot >= 0;
-        if (age || requested) needed[i] = requested ? 8 : age - 1;
-        Qwen4KvMemEnqueue(requested && slot < 0, i, misses, counts);
-        if constexpr (planned) {
-            // Evict in order of decreasing distance to the next use.
-            const int distance = uses ? __ffs(uses) - 1 : 32;
-            Qwen4KvMemEnqueue(victim && distance > 16, slot, available, counts + 1);
-            Qwen4KvMemEnqueue<true>(victim && distance > 6 && distance <= 16, slot, available + slots - 1, counts + 2);
-            Qwen4KvMemEnqueue(victim && distance > 2 && distance <= 6, slot, nearby, counts + 3);
-            Qwen4KvMemEnqueue<true>(victim && distance <= 2, slot, nearby + slots - 1, counts + 4);
-        } else {
-            Qwen4KvMemEnqueue(victim && age == 0, slot, available, counts + 1);
-            Qwen4KvMemEnqueue<true>(victim && age > 0, slot, available + slots - 1, counts + 2);
-        }
+        FindPages<planned>(needed, pageSlots, misses, available, counts, pages, slots, plan, planPages, group, nearby);
     }
 
     template<bool planned>
@@ -129,30 +88,8 @@ namespace {
                                     const int *misses, const int *available,
                                     const int *counts, unsigned long long *metrics, int vectors, int slots,
                                     const int *nearby = nullptr) {
-        const int cold = counts[1] + counts[2];
-        const int loaded = min(counts[0], cold + (planned ? counts[3] + counts[4] : 0));
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            // All slots start mapped to the resident prefix and remain mapped,
-            // so every refill both replaces an old page and restores a new one.
-            metrics[0] += loaded;
-            metrics[1] += loaded;
-        }
-        for (int i = blockIdx.x; i < loaded; i += gridDim.x) {
-            const bool near = planned && i >= cold;
-            const int index = near ? i - cold : i, front = counts[near ? 3 : 1];
-            const int page = misses[i];
-            const int slot = (near ? nearby : available)[index < front ? index : slots - 1 - (index - front)];
-            for (int j = threadIdx.x; j < vectors; j += blockDim.x) {
-                deviceKey[size_t(slot) * vectors + j] = hostKey[size_t(page) * vectors + j];
-                deviceValue[size_t(slot) * vectors + j] = hostValue[size_t(page) * vectors + j];
-            }
-            if (threadIdx.x == 0) {
-                const int old = slotPages[slot];
-                if (old >= 0) pageSlots[old] = -1;
-                slotPages[slot] = page;
-                pageSlots[page] = slot;
-            }
-        }
+        RefillPagesImpl<planned>(hostKey, hostValue, deviceKey, deviceValue, pageSlots, slotPages,
+                                 misses, available, counts, metrics, vectors, slots, nearby);
     }
 }
 
@@ -327,16 +264,17 @@ namespace q4core {
                     keyStorage->Registrations(), valueStorage->Registrations(), bytes);
             for (auto p : {&deviceKey, &deviceValue})
                 Qwen4KvMemCheck(cudaMalloc(p, size_t(residentPages) * pageBytes));
-            const size_t words = (3 * size_t(logicalPages) + 2 * size_t(residentPages) + 4) & ~size_t(1);
+            const size_t words = Qwen4PageTables::Words(logicalPages, residentPages);
             const size_t metadataBytes = words * sizeof(int) + 2 * sizeof(unsigned long long);
             Qwen4KvMemCheck(cudaMalloc(&metadata, metadataBytes));
-            pageSlots = metadata;
-            slotPages = pageSlots + logicalPages;
-            needed = slotPages + residentPages;
-            misses = needed + logicalPages;
-            available = misses + logicalPages;
-            counts = available + residentPages;
-            metrics = reinterpret_cast<unsigned long long *>(metadata + words);
+            const Qwen4PageTables tables(metadata, logicalPages, residentPages);
+            pageSlots = tables.pageSlots;
+            slotPages = tables.slotPages;
+            needed = tables.needed;
+            misses = tables.misses;
+            available = tables.available;
+            counts = tables.counts;
+            metrics = tables.metrics;
             InitializeSlots();
             gpuBytes = 2 * size_t(residentPages) * pageBytes + metadataBytes;
         } catch (...) {

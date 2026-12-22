@@ -2,6 +2,7 @@
 #include "core/runtime.h"
 #include "parallel/prefill_combine.h"
 struct Q4CudaQwen4QSARequest;
+struct Q4Qwen4QsaExchange;
 namespace q4core { struct ReadGGUFTask; }
 
 namespace q4core::qwen4 {
@@ -270,7 +271,8 @@ bool RunQsaBatchGraphIndirect(const std::vector<Q4CudaQwen4QSARequest> &requests
                               Data *pagedBatchMeta, const void *devicePack, int overrideCapacity,
                               const std::function<void()> &projectIndex = {},
                               const std::function<void()> &projectQkv = {},
-                              bool forceIndexed = false);
+                              bool forceIndexed = false,
+                              const Q4Qwen4QsaExchange *exchange = nullptr, int refillPages = 0);
 bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,
                        const Data &z, const Data &aLog, const Data &dtBias, const Data &norm,
                        int keyHeads, int valueHeads, int valueDim, float normEps, Data &output,

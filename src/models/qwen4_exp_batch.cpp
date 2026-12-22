@@ -66,17 +66,17 @@ bool Qwen4ExpModel::HasPendingOutputTokens(const Data *cacheKey) const {
 bool Qwen4ExpModel::RequestBatchState::UseIndirectQsa(const Qwen4ExpModel &m,
         const std::vector<ForwardState*> &frames, const std::vector<BatchedRequest*> &drafts) {
     if (!m.kvMemConfig.enabled || CanRebindKvMem(m)) return true;
-    const bool resident = m.maxBatch > 1 && SupportsIndirectKvMem(m);
-    if (!drafts.empty()) return resident && std::all_of(drafts.begin(), drafts.end(), [&](const auto *r) {
+    const bool tiered = m.maxBatch > 1 && GraphPolicy::SupportsIndirectKvMem(m);
+    if (!drafts.empty()) return tiered && std::all_of(drafts.begin(), drafts.end(), [&](const auto *r) {
         const auto &mtp = *r->state->mtpState;
-        return ResidentQsa(m, mtp.key, mtp.attentionState);
+        return Qwen4GetKvMem(mtp.key) && mtp.attentionState.kvMemTokens > 0;
     });
     return !frames.empty() && std::all_of(frames.begin(), frames.end(), [&](const auto *frame) {
         const auto &f = *frame->work;
         if (size_t(m.kvCacheId) >= f.pastKeyValues.size()) return false;
         const auto &key = f.pastKeyValues[m.kvCacheId].first;
         return Qwen4IsPagedKV(key) ||
-            (resident && f.verificationCapture && ResidentQsa(m, key, *f.requestState));
+            (tiered && f.verificationCapture && Qwen4GetKvMem(key) && f.requestState->kvMemTokens > 0);
     });
 }
 

@@ -8,6 +8,7 @@
 #include "devices/cuda/tensor_ops.cuh"
 #include "json11.hpp"
 #include <set>
+#include "qwen4-kvmem-pages.cuh"
 
 namespace q4_qsa_batch {
 template<typename T>
@@ -73,7 +74,31 @@ struct Request {
     int start, rows, capacity;
     Qwen4CacheAddress address;
     Qwen4IndexPages indexPages;
+    int logicalPages = 0, residentPages = 0;
 };
+
+// No request-owned address may be baked into a replayable refill. Each
+// y-lane owns distinct page tables. All stages use the current packed rows.
+enum class RefillStage { Mark, Find, Copy };
+template<RefillStage stage>
+__global__ void RefillBatch(const Request *requests, const int *indices, int width) {
+    const Request &r = requests[blockIdx.y];
+    if (r.logicalPages == r.residentPages) return;
+    const auto &a = r.address;
+    const Qwen4PageTables t(const_cast<int *>(a.residentSlots), r.logicalPages, r.residentPages);
+    if constexpr (stage == RefillStage::Mark) {
+        MarkPages(indices + size_t(r.start) * width, r.rows * width, t.needed, t.counts, 0, r.meta, r.rows);
+    } else if constexpr (stage == RefillStage::Find) {
+        if (blockIdx.x * blockDim.x < r.logicalPages)
+            FindPages<false>(t.needed, t.pageSlots, t.misses, t.available, t.counts, r.logicalPages, r.residentPages);
+    } else {
+        const int vectors = a.heads * a.headDim * q4core::Qwen4KvMem::pageTokens * (a.fp8 ? 1 : 2) / sizeof(uint4);
+        RefillPagesImpl<false>(static_cast<const uint4 *>(a.hostKey), static_cast<const uint4 *>(a.hostValue),
+            reinterpret_cast<uint4 *>(r.key), reinterpret_cast<uint4 *>(r.value), t.pageSlots, t.slotPages,
+            t.misses, t.available, t.counts, t.metrics, vectors, r.residentPages);
+    }
+}
+
 struct Requests {
     // CUDA kernel argument storage is bounded; logical batches are not.
     // Large batches are submitted in physical packs without changing math.
@@ -4252,6 +4277,11 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<Q4CudaQwen4QSARequest> &r
             r.key->strides[0], r.value->strides[0], rows, r.rows, cap,
             Qwen4GetCacheAddress(*r.key, *r.value), Qwen4IndexMapping(*r.blocks)
         };
+        if (auto *cache = Qwen4GetKvMem(*r.key)) {
+            auto &item = dstItems[itemCount - 1];
+            item.logicalPages = cache->capacity / Qwen4KvMem::pageTokens;
+            item.residentPages = cache->resident / Qwen4KvMem::pageTokens;
+        }
         rows += r.rows;
         maxCap = std::max(maxCap, cap);
         cacheLayouts |= r.key->isPagedKVCache ? 2 : 1;
@@ -4283,7 +4313,8 @@ bool RunQsaBatchGraphIndirect(const std::vector<Q4CudaQwen4QSARequest> &requests
                               int ratio, int budget, int rotaryDim, float theta, float eps,
                               Data *pagedBatchMeta, const void *devicePack, int overrideCapacity,
                               const std::function<void()> &projectIndex,
-                              const std::function<void()> &projectQkv, bool forceIndexed) {
+                              const std::function<void()> &projectQkv, bool forceIndexed,
+                              const Q4Qwen4QsaExchange *exchange, int refillPages) {
     using namespace q4core;
     using namespace q4_qsa_batch;
     if (!devicePack || requests.empty() || requests.size() > 65535 ||
@@ -4362,11 +4393,23 @@ bool RunQsaBatchGraphIndirect(const std::vector<Q4CudaQwen4QSARequest> &requests
         Data scratch(FLOAT32, {rows, QsaScratchSplits(width, heads / keyHeads, kvType, false), heads, headDim + 2});
         scratch.ToDevice(CUDA, {device}, false);
         scratch.Allocate(false);
-        BindTieredSelector(g, scratch, rows, capacity);
+        const bool receive = exchange && exchange->receive;
+        if (!receive) BindTieredSelector(g, scratch, rows, capacity);
         PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
                 queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery,
-                static_cast<int32_t *>(indices.cudaData), nullptr, capacity, maxRequestRows, false);
-        PrepareTieredPages(requests, indices, ratio, capacity);
+                receive ? nullptr : static_cast<int32_t *>(indices.cudaData), nullptr, capacity, maxRequestRows, false);
+        if (exchange && exchange->broadcast) exchange->broadcast(indices);
+        if (refillPages > 0) {
+            const int n = int(requests.size());
+            const int marks = std::min(1024, (maxRequestRows * width + 255) / 256);
+            RefillBatch<RefillStage::Mark><<<dim3(marks, n), 256, 0, cudaStreamPerThread>>>(
+                dItems, static_cast<const int *>(indices.cudaData), width);
+            RefillBatch<RefillStage::Find><<<dim3((refillPages + 255) / 256, n), 256, 0, cudaStreamPerThread>>>(
+                dItems, nullptr, 0);
+            RefillBatch<RefillStage::Copy><<<dim3(512, n), 128, 0, cudaStreamPerThread>>>(dItems, nullptr, 0);
+        } else {
+            PrepareTieredPages(requests, indices, ratio, capacity);
+        }
         AttentionCase operation{nullptr, g, query.cudaData, queryGate.cudaData,
             (const int32_t*)indices.cudaData, (float*)scratch.cudaData, output.cudaData,
             rows, false, &indirectPacks, kvType, actType};

@@ -835,9 +835,8 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             key.push_back(uint64_t(uintptr_t(requests[i]->state)));
             key.push_back(draftRows(i));
         }
-        // The proposal destination and RNG are outside the graph. KVMem needs
-        // the request addresses in the key, but all continuation steps can
-        // replay the same one-row graph for this set of refill tables.
+        // Direct fallback graphs bind the refill tables. All continuation
+        // steps for the same requests can share the one-row graph.
         const bool tiered = kvMemConfig.enabled && UsesNativeMtpServingGraphs();
         const int phase = tiered ? 0 : int(requests.front()->state->mtpState->proposals.size());
         auto &owned = pool.Select(phase, key, maxBatch, nullptr, false,

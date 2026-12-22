@@ -149,7 +149,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     // Bucket launch bounds, not token counts. The device descriptor retains
     // the exact stride and valid length. Include the speculative lookahead.
     auto scoreCapacity = [&](int cap) {
-        if (!rebindKv) return cap;
+        if (!rebindKv || maxBatch > 1) return cap;
         int bucket = 2048;
         while (bucket < cap - 16 && bucket <= (INT_MAX - 16) / 2) bucket *= 2;
         return std::max(cap, bucket + 16);
@@ -425,7 +425,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             if (!PrepareFullAttentionGraphStorage(layer, key, value, state, a.rows, device,
                     &graph.verification, layerSig, packedDecode ? &pageTables : nullptr)) return false;
             if (indirectQsa && key.kvMemCache && maxBatch > 1) {
-                if (!RequestBatchState::ResidentQsa(*this, key, state)) return false;
+                if (!Qwen4GetKvMem(key) || state.kvMemTokens <= 0) return false;
             } else if (indirectQsa && key.kvMemCache) {
                 // The descriptor points at the current index and request
                 // buffers. Refill kernels still capture the serving pool.
@@ -458,7 +458,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             if (g.reuseLayerScratch && (key.kvMemCache || Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer]))) {
                 auto &ws = *g.targetWorkspace;
                 const int start = int(i) * a.rows;
-                const auto *owner = key.kvMemCache && maxBatch > 1 && !indirectQsa ? &state : nullptr;
+                const auto *owner = key.kvMemCache && maxBatch > 1 ? &state : nullptr;
                 const int scoreRows = owner ? servingCache->verifyLookahead + 1 : int(plannedRows);
                 if (!TargetWorkspace::Bind(scores, ws.scores[owner][capacity], FLOAT32, device,
                         scoreRows, owner ? 0 : start, {a.rows, capacity}) ||
@@ -659,7 +659,13 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                 num_key_value_heads, head_dim, indexerHeadDim, indexerCompressRatio, indexerBudget,
                 device, maxCap, cacheLayouts, maxPageLen, allowTC,
                 servingCache && servingCache->preCapturingIndexedQsa)) return false;
-        maxCap = scoreCapacity(maxCap);
+        if (rebindKv && maxBatch > 1) {
+            // Grid dimensions are shared across requests. Each descriptor
+            // still carries the exact bound and stride of its own score buffer.
+            const int bound = kvMemConfig.maxTokens;
+            maxCap = std::max(maxCap, KvMemIndexBlocks(bound));
+            qsaSig.push_back(uint64_t(KvMemIndexOwner(layer, bound) + 1));
+        } else maxCap = scoreCapacity(maxCap);
         g.qsaMaxCaps[layer] = maxCap;
         qsaSig.push_back(uint64_t(maxCap));
         qsaSig.push_back(uint64_t(cacheLayouts));
@@ -801,6 +807,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                         key.push_back(uint64_t(uintptr_t(kv.first.cudaData)));
                         key.push_back(uint64_t(uintptr_t(kv.second.cudaData)));
                         if (auto *store = Qwen4GetKvMem(kv.first)) {
+                            key.push_back(uint64_t(state.kvMemTokens));
+                            key.push_back(uint64_t(store->capacity));
+                            key.push_back(uint64_t(store->resident));
                             key.push_back(uint64_t(uintptr_t(store->pageSlots)));
                             key.push_back(uint64_t(uintptr_t(store->mappedKey)));
                             key.push_back(uint64_t(uintptr_t(store->mappedValue)));

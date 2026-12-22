@@ -163,27 +163,33 @@ namespace q4core {
                     Q4CudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
         const bool forceIndexed = servingCache && servingCache->preCapturingIndexedQsa;
+        Q4Qwen4QsaExchange exchange;
+        int refillPages = 0;
+        if (Qwen4GetKvMem(*batch.front().key)) {
+            // The owner of any sharded lane can select for the whole
+            // batch. Keep TP ownership fixed when the request pack changes.
+            int tokens = 0;
+            if (indirectQsaPack && maxBatch > 1) {
+                tokens = kvMemConfig.maxTokens;
+                // Prefix reuse can lend a larger backing to a shorter request.
+                refillPages = (kvMemConfig.maxTokens + KvMemLookahead() + Qwen4KvMem::pageTokens - 1) /
+                              Qwen4KvMem::pageTokens;
+            } else {
+                for (const auto &r : requests) tokens = std::max(tokens, r.state->kvMemTokens);
+            }
+            const int owner = KvMemIndexOwner(layer, tokens);
+            if (owner >= 0) {
+                exchange.receive = owner != threadTpRank;
+                exchange.broadcast = [this, owner](Data &ids) { ThreadTpBroadcastFromRank(ids, owner); };
+            }
+        }
         auto runProjected = [&] {
             if (indirectQsaPack) {
                 return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                     *projections.value, projected, qn, kn, iqn, ikn, unprojected,
                     num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
                     indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
-                    indirectQsaPack, indirectQsaMaxCap, {}, {}, forceIndexed);
-            }
-            Q4Qwen4QsaExchange exchange;
-            if (Qwen4GetKvMem(*batch.front().key)) {
-                // One selected-ID tensor covers all rows. Short lanes are replicated,
-                // so the owner of any sharded lane can select for the whole batch.
-                int owner = -1;
-                for (const auto &request : requests) {
-                    owner = KvMemIndexOwner(layer, request.state->kvMemTokens);
-                    if (owner >= 0) break;
-                }
-                if (owner >= 0) {
-                    exchange.receive = owner != threadTpRank;
-                    exchange.broadcast = [this, owner](Data &ids) { ThreadTpBroadcastFromRank(ids, owner); };
-                }
+                    indirectQsaPack, indirectQsaMaxCap, {}, {}, forceIndexed, &exchange, refillPages);
             }
             return Q4CudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
@@ -211,7 +217,7 @@ namespace q4core {
                 indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
                 indirectQsaPack, indirectQsaMaxCap,
                 [&]() { Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected); },
-                [&]() { ProjectFullAttention(attention, typed, projections); }, forceIndexed);
+                [&]() { ProjectFullAttention(attention, typed, projections); }, forceIndexed, &exchange, refillPages);
         }
         // The two projections read the same packed input and have disjoint outputs.
         // Their scratch lifetimes are recorded by the common graph scheduler.

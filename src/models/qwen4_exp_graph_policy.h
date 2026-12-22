@@ -5,6 +5,7 @@
 #include "gguf.h"
 #include "devices/cuda/moe-exchange.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/cuda_common.cuh"
 
 namespace q4core {
 inline bool Qwen4HasExchangeExperts(const std::vector<std::vector<Data *>> &weights) {
@@ -50,6 +51,13 @@ struct Qwen4ExpModel::GraphPolicy {
             m.HasDeviceEmbedding() &&
             m.stagedNVFP4Layers.size() == size_t(m.block_cnt) && Qwen4HasExchangeExperts(m.weights) &&
             std::all_of(m.stagedNVFP4Layers.begin(), m.stagedNVFP4Layers.end(), [](bool v) { return v; });
+    }
+
+    static bool SupportsIndirectKvMem(const Qwen4ExpModel &m) {
+        return m.UsesNativeMtpServingGraphs() && m.dataType == FLOAT16 &&
+            (m.kvCacheDataType == FP8_E4M3 || m.kvCacheDataType == FLOAT16) &&
+            m.head_dim == 256 && m.num_attention_heads == 8 * m.num_key_value_heads &&
+            Q4CudaRuntimeArch() == 75;
     }
 
     static bool ShortQsa(const Qwen4ExpModel &m, size_t batch, int rows) {

@@ -576,17 +576,11 @@ struct Qwen4ExpModel::RequestBatchState {
         uint64_t used = 0;
         size_t rows = 0;
     };
-    static bool SupportsIndirectKvMem(const Qwen4ExpModel &m) {
-        return m.UsesNativeMtpServingGraphs() && m.dataType == FLOAT16 &&
-            (m.kvCacheDataType == FP8_E4M3 || m.kvCacheDataType == FLOAT16) &&
-            m.head_dim == 256 && m.num_attention_heads == 8 * m.num_key_value_heads &&
-            Q4CudaRuntimeArch() == 75;
-    }
     // A single-lane serving pool owns the refill tables for the graph's lifetime.
     static bool CanRebindKvMem(const Qwen4ExpModel &m) {
         return m.maxBatch == 1 && !m.threadTpOwner && !m.threadTpState && m.threadTpRank < 0 &&
             m.deviceMap.size() == 1 && m.PrefixCacheEnabled() && m.servingCache &&
-            m.servingCache->kvMemStorage.count(m.block_cnt) && SupportsIndirectKvMem(m);
+            m.servingCache->kvMemStorage.count(m.block_cnt) && GraphPolicy::SupportsIndirectKvMem(m);
     }
     static bool CanCaptureEmbedding(const Data &table, int device) {
         return !table.lockInCPU && !table.multiDeviceData && table.dataDevice == CUDA &&
@@ -595,14 +589,8 @@ struct Qwen4ExpModel::RequestBatchState {
              (table.dataType == DATA_GGUF_FORMAT && !table.IsRepacked &&
               GGUFSupportsCudaEmbedding((ggml_type)table.ggmlType)));
     }
-    // Fully resident storage cannot launch a refill, even at the end of
-    // lookahead. The indirect QSA pack supplies every request-owned address.
-    // Sharded TP indices still require the direct graph's ID exchange.
-    static bool ResidentQsa(const Qwen4ExpModel &m, const Data &key, const RequestState &state) {
-        const auto *store = Qwen4GetKvMem(key);
-        return store && store->resident == store->capacity && state.kvMemTokens > 0 &&
-            (!m.threadTpOwner || state.kvMemTokens <= m.threadTpOwner->replicatedIndexTokens);
-    }
+    // Indirect verification rebinds per-request QSA, KV and refill tables.
+    // The TP rank that selects indices stays fixed for the captured graph.
     static bool UseIndirectQsa(const Qwen4ExpModel &m, const std::vector<ForwardState*> &frames,
                               const std::vector<BatchedRequest*> &drafts = {});
     using Key = std::vector<uint64_t>;
