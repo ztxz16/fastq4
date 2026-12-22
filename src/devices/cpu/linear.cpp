@@ -22,6 +22,7 @@
 #include "computeutils.h"
 #include <array>  // For std::array
 #include "gguf.h"
+#include "ggml-iq32.h"
 #include <assert.h>
 #include <cstdlib>
 
@@ -505,60 +506,34 @@ namespace q4core {
         ggml_type weightType = (ggml_type)((int)BType - (int)DataType::DATA_GGUF_FORMAT);
 
         auto vec_dot_type = ggml_type_vec_dot_type(weightType);
-        auto vec_dot = ggml_type_vec_dot(weightType);
-        if (auto single = GetMulMatFunction(weightType, 1)) {
-            // Decode needs only the one-row kernel. Avoid allocating a table
-            // and resolving all eight batch sizes for every worker slice.
-            if (n == 1) {
-                const size_t weightRowBytes = ggml_row_size(weightType, m);
-                const size_t inputRowBytes = ggml_row_size(vec_dot_type, m);
-                DataInfo info{outputData + st, (const char *)q8kInputData,
-                    (size_t)k, inputRowBytes, 0, 1, nullptr, 0};
-                single(m, weightData + size_t(st) * weightRowBytes,
-                       weightRowBytes, info, end - st);
-                if (biasData)
-                    for (int j = st; j < end; ++j) outputData[j] += biasData[j];
-                return true;
-            }
-            const int part = 64;
-            int oldSt = st, oldEnd = end;
-
-            int maxRows = 8;
-            std::vector <mul_mat_t> mats;
-            mats.resize(maxRows + 1);
-            for (int i = 1; i <= maxRows; i++) {
-                mats[i] = GetMulMatFunction(weightType, i);
-            }
-            while (st < oldEnd) {
-                end = std::min(st + part, oldEnd);
-                int i = 0;
-
-                for (; i + 7 < n; i += 8) {
-                    DataInfo info{&outputData[i * k + st], 
-                        (const char*)q8kInputData + i * ggml_row_size(vec_dot_type, m), 
-                        (size_t)k, ggml_row_size(vec_dot_type, m), 
-                        0, 1, nullptr, 0};
-                    mats[8](m, weightData + st * ggml_row_size(weightType, m), ggml_row_size(weightType, m), info, end - st);
+        const bool group32 = inputType == GGML_TYPE_Q8_1 && vec_dot_type == GGML_TYPE_Q8_K;
+        auto kernel = [&](int count) {
+            return group32 ? GetIQ32Function(weightType, count) : GetMulMatFunction(weightType, count);
+        };
+        const auto single = kernel(1);
+        if (group32) Q4Check(single != nullptr, "Unsupported Q8_1 hybrid expert dot product.");
+        if (single) {
+            const size_t weightRowBytes = ggml_row_size(weightType, m);
+            const size_t inputRowBytes = ggml_row_size(group32 ? inputType : vec_dot_type, m);
+            const int tile = group32 ? 4 : 8;
+            const auto full = n >= tile ? kernel(tile) : nullptr;
+            const auto tail = n % tile == 1 ? single : (n % tile ? kernel(n % tile) : nullptr);
+            for (int col = st; col < end; ) {
+                const int width = n <= tile ? end - col : std::min(64, end - col);
+                for (int i = 0; i < n; i += tile) {
+                    DataInfo info{outputData + size_t(i) * k + col,
+                        (const char *)q8kInputData + i * inputRowBytes,
+                        (size_t)k, inputRowBytes, 0, 1, nullptr, 0};
+                    const auto dot = i + tile <= n ? full : tail;
+                    dot(m, weightData + col * weightRowBytes, weightRowBytes, info, width);
                 }
-
-                if (i < n) {
-                    DataInfo info{&outputData[i * k + st], 
-                        (const char*)q8kInputData + i * ggml_row_size(vec_dot_type, m), 
-                        (size_t)k, ggml_row_size(vec_dot_type, m), 
-                        0, 1, nullptr, 0};
-                    mats[n - i](m, weightData + st * ggml_row_size(weightType, m), ggml_row_size(weightType, m), info, end - st);
-                }
-
-                if (biasData) {
-                    for (int i = 0; i < n; i++) {
-                        for (int j = st; j < end; j++) {
-                            outputData[i * k + j] += biasData[j];
-                        }
-                    }
-                }
-                st = end;
+                col += width;
             }
-        } else if (vec_dot != nullptr) {
+            if (biasData) {
+                for (int i = 0; i < n; ++i)
+                    for (int j = st; j < end; ++j) outputData[size_t(i)*k + j] += biasData[j];
+            }
+        } else if (auto vec_dot = ggml_type_vec_dot(weightType)) {
             // These strides are constant for the whole operation. Resolving
             // GGUF type metadata for every output row is costly for small dots.
             const size_t weightRowBytes = ggml_row_size(weightType, m);

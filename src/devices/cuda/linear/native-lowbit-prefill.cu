@@ -25,7 +25,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <tuple>
-#include <vector>
 
 // Optional activation quantization. Decode retains its existing weight-only path.
 namespace q4_native_prefill {
@@ -39,7 +38,11 @@ struct Plan {
     cublasLtMatmulAlgo_t algo{};
     bool hasRouterTile = false;
     bool valid = false, tuned = false;
-    std::vector<cublasLtMatmulAlgo_t> candidates;
+    // cuBLASLt returns at most this many algorithms. Fixed storage also
+    // avoids an NVCC 12.8 C++20 failure instantiating vector<Algo>.
+    static constexpr int maxCandidates = 8;
+    cublasLtMatmulAlgo_t candidates[maxCandidates];
+    int candidateCount = 0;
     ~Plan() {
         if (op)
             cublasLtMatmulDescDestroy(op);
@@ -157,20 +160,20 @@ inline Plan *GetPlan(State &s, int bits, int M, int N, int K, cudaDataType_t out
     size_t bytes = State::workspaceBytes;
     auto status = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &bytes,
                                                        sizeof(bytes));
-    cublasLtMatmulHeuristicResult_t h[8];
+    cublasLtMatmulHeuristicResult_t h[Plan::maxCandidates];
     int count = 0;
     if (status == CUBLAS_STATUS_SUCCESS)
-        status = cublasLtMatmulAlgoGetHeuristic(s.handle, p->op, p->a, p->b, p->c, p->c, pref, 8, h, &count);
+        status = cublasLtMatmulAlgoGetHeuristic(s.handle, p->op, p->a, p->b, p->c, p->c, pref, Plan::maxCandidates, h, &count);
     cublasLtMatmulPreferenceDestroy(pref);
     if (status != CUBLAS_STATUS_SUCCESS || count == 0)
         return nullptr;
     for (int i = 0; i < count; i++)
         if (h[i].state == CUBLAS_STATUS_SUCCESS &&
-            (bits != 32 || p->candidates.empty() || SameReduction(p->candidates.front(), h[i].algo)))
-            p->candidates.push_back(h[i].algo);
-    if (p->candidates.empty())
+            (bits != 32 || !p->candidateCount || SameReduction(p->candidates[0], h[i].algo)))
+            p->candidates[p->candidateCount++] = h[i].algo;
+    if (!p->candidateCount)
         return nullptr;
-    p->algo = p->candidates.front();
+    p->algo = p->candidates[0];
     if (bits == 32 && N == 256 && K == 4096) {
         // The default 128x128 tile can leave a partial wave on Hopper for
         // narrow gates. Only change the output tile; preserve the FP32 kernel,
@@ -211,7 +214,8 @@ inline void Tune(State &s, Plan &p, const void *a, const void *b, void *c, void 
         return;
     }
     float best = 1.e30f, alpha = 1, beta = 0;
-    for (auto &candidate : p.candidates) {
+    for (int i = 0; i < p.candidateCount; ++i) {
+        auto &candidate = p.candidates[i];
         auto run = [&]() {
             return cublasLtMatmul(s.handle, p.op, &alpha, a, p.a, b, p.b, &beta, c, p.c, c, p.c, &candidate,
                                   workspace ? workspace : s.workspace, State::workspaceBytes, cudaStreamPerThread);

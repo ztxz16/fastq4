@@ -147,7 +147,7 @@ ninja -C build
 CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 ```
 
-开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的 C++ 使用 `-O0`，对 CUDA 使用 `-Ofc=mid`。QSA 批处理文件保持完整优化，降低优化等级可能导致静态共享内存超限。编译器支持时，QSA、融合解码和 GGUF 专家缓存三个大文件使用 `--split-compile=8`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。权重包含 MTP 时可配置 `-DFASTQ4_TEST_MTP=ON`，另可设置 `-DFASTQ4_TEST_DRAFT=/path/to/Dflash2` 测试外部草稿。无 GPU 时可加 `-E packing` 运行纯主机测试。
+开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的编译单元使用 `-O0`，NVCC 支持时额外启用 `-Ofc=max`。测速前请关闭快速编译。QSA 批处理文件保持完整优化，降低优化等级可能导致静态共享内存超限。编译器支持时，QSA、融合解码和 GGUF 专家缓存三个大文件使用 `--split-compile=8`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。权重包含 MTP 时可配置 `-DFASTQ4_TEST_MTP=ON`，另可设置 `-DFASTQ4_TEST_DRAFT=/path/to/Dflash2` 测试外部草稿。无 GPU 时可加 `-E packing` 运行纯主机测试。
 
 - `app/` 是命令行、HTTP、分词器和推理接口。改协议不需要编译 CUDA。`app/engine.cpp` 把参数转为后端配置。
 - `src/weights/` 负责放置估算、文件读取、逐张量计划和投影转换。`src/model.cpp` 处理权重映射，模型只保留 Qwen4。不同厂商导出和不匹配布局保留兼容读取。
@@ -158,6 +158,18 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 模型部分按修改范围单独编译。修改权重布局先看 `qwen4_exp_weights.cpp`，单请求前向看 `qwen4_exp_forward.cpp`，批处理和推测看 `qwen4_exp_batch.cpp` 与 `qwen4_exp_mtp.cpp`。前缀、PLE、视觉和服务逻辑分别位于 `_prefix.cpp`、`_ple.cpp`、`_vision.cpp` 和 `_serving.cpp`。改图的适用条件时先检查 `qwen4_exp_graph_policy.h`。
 
 仍保留的后端调优项优先读 `FASTQ4_` 前缀，只有该键不存在时才兼容同名 `FASTLLM_` 前缀。显式空值也会阻止回退。该兼容规则不恢复已移除的选项。权重文件中的旧格式标识保持兼容。
+
+### 回放 GGUF 专家点积
+
+在配置过的 Linux 构建目录中，单独编译并运行 CPU 算子测试。此目标不编译 CUDA 算子，也不加载模型。构建仍需项目的 CUDA 开发环境。缺少 AVX2、F16C 或 FMA 的机器跳过这项测试。
+
+```bash
+cmake -S . -B build -DFASTQ4_TESTS=ON
+cmake --build build --target test_iq32 --parallel 6
+ctest --test-dir build -R '^iq32$' --output-on-failure
+```
+
+测试使用随机 GGUF 权重、每 32 个激活一组的量化输入和 FP64 点积参考值，覆盖 512 和 2048 列、1 到 4 个输入行。使用相同量化输入能够单独检查解包、比例因子和累加误差。
 
 ### 调试严格回放
 
