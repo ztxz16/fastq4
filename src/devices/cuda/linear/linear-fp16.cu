@@ -7602,6 +7602,27 @@ bool TryShardedHyperProjection(const void *x, const void *weight, void *out, int
                 !CheckBlas(cublasLtMatmulAlgoCheck(state->handle, plan->op, plan->a, plan->b, plan->c, plan->c,
                                                   &algo.algo, &checked)) ||
                 checked.state != CUBLAS_STATUS_SUCCESS || checked.workspaceSize > workspaceBytes) return false;
+            // The full-prompt tile can leave half a Turing GPU idle after
+            // row sharding. Retile the output only, keeping the reference
+            // algorithm, K partition and reduction scheme unchanged.
+            if (!halfCompute && columns == 256 && rows == 2048 && Q4CudaRuntimeArch() == 75) {
+                auto tiled = algo.algo;
+                uint32_t tile = 0;
+                size_t written = 0;
+                const uint32_t smaller = CUBLASLT_MATMUL_TILE_128x128;
+                cublasLtMatmulHeuristicResult_t candidate{};
+                if (cublasLtMatmulAlgoConfigGetAttribute(&tiled, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                        &tile, sizeof(tile), &written) == CUBLAS_STATUS_SUCCESS &&
+                    tile == CUBLASLT_MATMUL_TILE_256x128 &&
+                    cublasLtMatmulAlgoConfigSetAttribute(&tiled, CUBLASLT_ALGO_CONFIG_TILE_ID,
+                        &smaller, sizeof(smaller)) == CUBLAS_STATUS_SUCCESS &&
+                    cublasLtMatmulAlgoCheck(state->handle, plan->op, plan->a, plan->b, plan->c, plan->c,
+                                            &tiled, &candidate) == CUBLAS_STATUS_SUCCESS &&
+                    candidate.state == CUBLAS_STATUS_SUCCESS && candidate.workspaceSize <= workspaceBytes) {
+                    algo.algo = tiled;
+                    checked = candidate;
+                }
+            }
             plan->algo = algo.algo;
             plan->workspaceSize = checked.workspaceSize;
             return true;
