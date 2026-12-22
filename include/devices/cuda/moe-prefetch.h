@@ -5,3 +5,7 @@ bool Q4CudaPrefetchMoeGGUFHost(q4core::Data **weights, int expertCount);
 // Order a host-input readback after outstanding expert uploads.
 void Q4CudaWaitMoeGGUFHostPrefetch(void *stream);
 void Q4CudaClearMoeGGUFHostPrefetch();
+
+// FP32 staging buffer followed by one unique destination index per row.
+void Q4CudaMoePackHostRows(void *buffer, const void *source, int rows, int width, void *stream);
+void Q4CudaMoeAddHostRows(void *dst, const void *buffer, int rows, int width);

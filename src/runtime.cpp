@@ -461,17 +461,19 @@ namespace q4core {
     namespace {
         std::mutex moeCacheConfigMutex;
         MoeCacheConfig moeCacheConfig;
+        bool moeCacheConfigured = false;
     }
 
     void SetMoeCacheConfig(const MoeCacheConfig &config) {
         config.Validate();
         std::lock_guard<std::mutex> lock(moeCacheConfigMutex);
         moeCacheConfig = config;
+        moeCacheConfigured = true;
     }
 
-    MoeCacheConfig GetMoeCacheConfig() {
+    MoeCacheConfig GetMoeCacheConfig(const MoeCacheConfig &defaults) {
         std::lock_guard<std::mutex> lock(moeCacheConfigMutex);
-        return moeCacheConfig;
+        return moeCacheConfigured ? moeCacheConfig : defaults;
     }
 
     void SetMoeCpuCacheBytes(uint64_t bytes) {

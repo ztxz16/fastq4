@@ -1,3 +1,4 @@
+#include "utils/hybrid_expert_order.h"
 #include "devices/cuda/moe_capture.h"
 #include "core/environment.h"
 #include "devices/cuda/linear_policy.cuh"
@@ -1667,6 +1668,7 @@ namespace q4core {
             const LastTokensManager &lastTokens,
             std::vector<std::vector<float> *> *retLogits,
             PrefillStageContext *prefill, const Data *precomputedEmbedding) {
+        HybridExpertOrder expertOrder(Qwen4NeedsOrderedDecode(generationConfig));
         Q4Check(batch == 1 && inputIds.dims.size() == 2 &&
                         inputIds.dims[0] == 1,
                         "Qwen4-Exp currently runs one request per Forward call.");
@@ -1776,6 +1778,17 @@ namespace q4core {
             std::lock_guard<std::mutex> guard(this->stateMutex);
             requestState = &this->requestStates[&pastKeyValues[0].first];
         }
+#if defined(USE_CUDA) && !defined(USE_ROCM) && defined(__linux__)
+        // Start from the same expert placement on a fresh greedy prompt.
+        // Restored prefixes and subsequent chunks retain their working set.
+        if (executionMode == ExecutionMode::Hybrid && maxBatch == 1 && !prefill && rows > 0 &&
+            HybridExpertOrder::Ordered() && !autoWarmupRunning.load() &&
+            requestState->processedTokens.empty() && positionIds.dataDevice == CPU && positionIds.cpuData &&
+            positionIds.dataType == FLOAT32 && positionIds.Count(0) == rows &&
+            *reinterpret_cast<const float *>(positionIds.cpuData) == 0.f) {
+            StartOrderedExperts(weights);
+        }
+#endif
         // Target verification may have advanced several accepted inputs at
         // once. The ordinary scheduler still consumes one output per call;
         // drain those already-verified outputs without touching model state.

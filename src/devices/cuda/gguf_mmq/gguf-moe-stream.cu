@@ -1,4 +1,5 @@
 #include "core/environment.h"
+#include "utils/hybrid_expert_order.h"
 #include "devices/cuda/moe_api.cuh"
 #include "devices/cuda/cuda-host-upload.h"
 #include "devices/cuda/cudaworkspace.h"
@@ -390,6 +391,7 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     auto *base = static_cast<uint8_t *>(workspace.cudaData);
     Q4CudaMoePrefillPlan admission;
     if (!disk) Q4CudaPlanMoePrefill(weights, expertCount, indices, scores, rows, topk, experts, admission);
+    if (!disk && resident.nativeGGUF) q4core::ReuseOrderedExperts(admission, resident);
     struct Upload {
         const q4core::Data *weight;
         uint8_t *target;
@@ -917,4 +919,34 @@ bool Q4CudaMergeMOEGGUFDisk(const q4core::Data &input,
 
 Q4CudaV41DiskStaging::~Q4CudaV41DiskStaging() {
     if (data) cudaFreeHost(data);
+}
+
+namespace {
+// CPU expert partials are sparse by token row. The two transfers reuse
+// the same output staging allocation, with a unique row list at its tail.
+template<bool Add>
+__global__ void TransferMoeRows(float *dst, const float *src, const int *rowIds, int width) {
+    const int i = blockIdx.x;
+    const int row = rowIds[i];
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        if constexpr (Add) dst[size_t(row) * width + j] += src[size_t(i) * width + j];
+        else dst[size_t(i) * width + j] = src[size_t(row) * width + j];
+    }
+}
+}
+
+void Q4CudaMoePackHostRows(void *buffer, const void *source, int rows, int width, void *stream) {
+    auto *packed = static_cast<float *>(buffer);
+    const auto *ids = reinterpret_cast<const int *>(packed + size_t(rows) * width);
+    TransferMoeRows<false><<<rows, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        packed, static_cast<const float *>(source), ids, width);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void Q4CudaMoeAddHostRows(void *dst, const void *buffer, int rows, int width) {
+    const auto *packed = static_cast<const float *>(buffer);
+    const auto *ids = reinterpret_cast<const int *>(packed + size_t(rows) * width);
+    TransferMoeRows<true><<<rows, 256, 0, cudaStreamPerThread>>>(
+        static_cast<float *>(dst), packed, ids, width);
+    CUDA_CHECK(cudaGetLastError());
 }

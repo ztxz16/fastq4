@@ -1,3 +1,4 @@
+#include "utils/hybrid_expert_order.h"
 #include "qwen4_exp_batch_state.h"
 
 namespace q4core {
@@ -15,9 +16,11 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     Qwen4ForwardScope dispatch;
     // A mixed batch shares the verification kernels. Preserve greedy order
     // for the whole batch if any request needs it.
-    qwen4::Sm75ReductionScope reductions(std::any_of(requests.begin(), requests.end(), [](const auto *r) {
+    const bool ordered = std::any_of(requests.begin(), requests.end(), [](const auto *r) {
         return Qwen4NeedsOrderedDecode(*r->config);
-    }));
+    });
+    qwen4::Sm75ReductionScope reductions(ordered);
+    HybridExpertOrder expertOrder(ordered);
     const bool persistent = std::all_of(requests.begin(), requests.end(),
         [](const auto *r) { return r->state->servingSlot != nullptr; });
     auto &pool = persistent || threadTpRank >= 0 || (servingCache != nullptr)

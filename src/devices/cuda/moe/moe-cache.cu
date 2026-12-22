@@ -1,3 +1,4 @@
+#include "utils/hybrid_expert_order.h"
 #include "core/environment.h"
 #include "core/operators.h"
 #include "devices/cuda/kernel-benchmark.cuh"
@@ -463,8 +464,19 @@ struct DeviceCache {
     double frequencyStepUs = 0, frequencyCreditUs = 0;
     uint64_t frequencyUploadBytes = 0;
     int admissionCopyBlocks = 64;
+    bool keepDecodeHeat = false;
+    bool PreserveWorkingSet() const {
+        return keepDecodeHeat && frequency->HasWarmWorkingSet() && !q4core::HybridExpertOrder::Ordered();
+    }
     bool frequencyActive = false;
     bool frequencyResidencyDirty = true;
+    // A previous payload may save a DMA after an ordered reset. It is never
+    // considered by the router. The first write to its slot invalidates it.
+    std::vector<int> previousSlots, previousOwners;
+    void ForgetPrevious() {
+        previousSlots.clear();
+        previousOwners.clear();
+    }
     std::weak_ptr<q4core::CudaWorkspace> prefillWorkspace;
     bool prefillWorkspaceReported = false;
     // EP plans from a CPU-owned snapshot while cache admissions run. Pending
@@ -2545,14 +2557,45 @@ bool LaunchNVFP4Cache(const q4core::Data &input, q4core::Data &gateOutput,
     return cudaGetLastError() == cudaSuccess;
 }
 
-void ResetWarmupSlots(DeviceCache &cache, size_t records, int slots) {
-    checkCudaErrors("MoE reset warmup slots", cudaMemset(cache.slotKeys, 0xff, slots * sizeof(int32_t)));
-    checkCudaErrors("MoE reset warmup keys", cudaMemset(cache.keyToSlot, 0xff, records * sizeof(int32_t)));
-    checkCudaErrors("MoE reset warmup ages", cudaMemset(cache.lastUsed, 0, slots * sizeof(unsigned long long)));
+void ResetExpertSlots(DeviceCache &cache, size_t records, int slots) {
+    checkCudaErrors("MoE reset slots", cudaMemset(cache.slotKeys, 0xff, slots * sizeof(int32_t)));
+    checkCudaErrors("MoE reset keys", cudaMemset(cache.keyToSlot, 0xff, records * sizeof(int32_t)));
+    checkCudaErrors("MoE reset ages", cudaMemset(cache.lastUsed, 0, slots * sizeof(unsigned long long)));
     if (cache.hostKeyToSlot) std::fill_n(cache.hostKeyToSlot, records, -1);
 }
 
 } // namespace
+
+void q4core::StartOrderedExperts(const std::vector<std::vector<Data *>> &weights) {
+    for (const auto &table : weights) {
+        auto *group = FindGroup(table.data(), int(table.size()));
+        if (!group) continue;
+        std::lock_guard<std::mutex> guard(group->mutex);
+        if (group->layout.weightType != DATA_GGUF_FORMAT || !NativeStandardGGUFRecords(*group) ||
+            group->fullyResident || group->exchange || group->tensorParallelRequested ||
+            !group->expertDevices.empty() || group->deviceCaches.size() != 1) return;
+        auto *cache = group->deviceCaches.begin()->second.get();
+        if (!cache || !cache->ready || !cache->hostKeyToSlot || cache->elastic ||
+            cache->frequencyActive || !cache->frequency || cache->frequencyResidencyDirty ||
+            (cache->nativeMailbox && !cache->keepDecodeHeat) || !cache->prefillWorkspace.expired() ||
+            !cache->NeedsReplacement(group->totalRecords)) return;
+
+        CudaDeviceScope scope(std::vector<int>{cache->device});
+        FinishNativeMoeMailbox(*cache, true);
+        WaitCacheAdmission(*cache);
+        checkCudaErrors("MoE ordered request fence", cudaStreamSynchronize(cudaStreamPerThread));
+        cache->previousSlots.assign(cache->hostKeyToSlot, cache->hostKeyToSlot + group->totalRecords);
+        cache->previousOwners.assign(cache->slots, -1);
+        for (int key = 0; key < int(cache->previousSlots.size()); ++key) {
+            const int slot = cache->previousSlots[key];
+            if (slot >= 0 && slot < cache->slots) cache->previousOwners[slot] = key;
+        }
+        ResetExpertSlots(*cache, group->totalRecords, cache->slots);
+        ResetEpResidency(*cache);
+        cache->frequency->Reset();
+        return;
+    }
+}
 
 void Q4CudaGrowMoeCache(const std::vector<std::vector<q4core::Data *>> &weights,
                             int device, uint64_t extraBytes, uint64_t headroom) {
@@ -2586,7 +2629,7 @@ void Q4CudaGrowMoeCache(const std::vector<std::vector<q4core::Data *>> &weights,
             const auto old = cache.layerSlots[i], next = plan.layers[i];
             if (old.count && (old.begin != next.begin || old.count > next.count)) preserve = false;
         }
-        if (!preserve) ResetWarmupSlots(cache, group->totalRecords, slots);
+        if (!preserve) ResetExpertSlots(cache, group->totalRecords, slots);
         if (cache.slotOffsets)
             checkCudaErrors("MoE expanded offsets", cudaMemcpy(cache.slotOffsets, plan.offsets.data(),
                             slots * sizeof(uint64_t), cudaMemcpyHostToDevice));
@@ -3655,6 +3698,7 @@ bool EnsureCachedExperts(OffloadGroup *group, DeviceCache *cache, int tableId,
     if (cache->slots == 0) return false;
     if (group->exchange && (topk != group->exchange->topk || !group->exchange->active ||
                             !cache->pageableSource || stagedRecord)) return false;
+    cache->ForgetPrevious();
     cache->frequencyResidencyDirty = true;
     ResetEpResidency(*cache);
     const auto &layout = group->layout;
@@ -3890,7 +3934,18 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
             std::fill_n(keys.begin() + layer * group->layout.experts, group->layout.experts, id);
             std::fill_n(slots.begin() + span.begin, span.count, id);
         }
-        const auto config = q4core::GetMoeCacheConfig();
+        // A long queue of large expert copies blocks the next iteration's
+        // input transfers. Bound bytes instead of counting all records alike.
+        cache->keepDecodeHeat = NativeStandardGGUFRecords(*group) && !group->exchange &&
+            !cache->elastic && group->deviceCaches.size() == 1 && NativeMailboxOwnsLayer(*group, *cache, 0) &&
+            group->layout.recordStride >= (2ULL << 20) && !Is16BitProjectionPair(group->layout);
+        q4core::MoeCacheConfig defaults;
+        if (cache->keepDecodeHeat) {
+            defaults.halfLife = 64;
+            defaults.prefillPrior = .15f;
+            defaults.maxBytes = std::max<uint64_t>(52ULL << 20, group->layout.recordStride);
+        }
+        const auto config = q4core::GetMoeCacheConfig(defaults);
         cache->frequency = std::make_unique<q4core::MoeFrequencyPolicy>(
             std::move(keys), std::move(slots), group->tableKeys.size(), config, std::move(recordBytes));
         if (cache->elastic) {
@@ -3977,6 +4032,39 @@ std::shared_ptr<q4core::CudaWorkspace> Q4CudaGetMoeWorkspace(const q4core::Data 
         it->second->prefillWorkspace.lock();
 }
 
+static void LeaseExpertSlots(DeviceCache &cache, const std::vector<std::pair<int, int>> &leased) {
+    // Retain the hottest experts across workspace loans. Only use victim
+    // slots in the same storage partition, never a second weight buffer.
+    auto &policy = *cache.frequency;
+    const bool preserve = cache.PreserveWorkingSet();
+    std::vector<std::pair<int, int>> hot;
+    for (const auto &span : leased) {
+        for (int slot = span.first; slot < span.second; ++slot) {
+            const int key = policy.Owner(slot);
+            if (preserve && key >= 0 && policy.Score(key) > 0) hot.emplace_back(key, slot);
+            policy.SetSlotAvailable(slot, false);
+        }
+    }
+    if (hot.empty()) return;
+    std::sort(hot.begin(), hot.end(), [&](auto a, auto b) { return policy.Score(a.first) > policy.Score(b.first); });
+    auto &group = *cache.frequencyGroup;
+    Q4CudaMoePrefillPlan plan;
+    plan.cache = &cache;
+    for (auto [key, from] : hot) {
+        const auto move = policy.SelectPrefill(key, 0, {});
+        if (move.slot < 0) continue;
+        const int table = key / group.layout.experts;
+        const auto &layout = group.LayerLayout(table);
+        checkCudaErrors("MoE workspace relocation", cudaMemcpyAsync(
+            cache.records + cache.hostSlotOffsets[move.slot], cache.records + cache.hostSlotOffsets[from],
+            layout.recordStride, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        policy.Admit(table, move);
+        plan.keys.push_back(key);
+        plan.slots.push_back(move.slot);
+    }
+    Q4CudaPublishMoePrefill(plan);
+}
+
 std::shared_ptr<q4core::CudaWorkspace> Q4CudaBorrowMoeWorkspace(
         q4core::Data **weights, int weightsBatch, size_t bytes) {
     if (!bytes || Q4CudaGraphIsCapturingFast()) return {};
@@ -4035,6 +4123,7 @@ std::shared_ptr<q4core::CudaWorkspace> Q4CudaBorrowMoeWorkspace(
         capacity += available; count += extent.end - first;
     }
     if (capacity < bytes) return {};
+    cache->ForgetPrevious();
     if (cache->admissionDone) checkCudaErrors("MoE workspace upload fence", cudaEventSynchronize(cache->admissionDone));
     checkCudaErrors("MoE workspace reader fence", cudaStreamSynchronize(cudaStreamPerThread));
     PrepareFrequencyPolicy(group, cache);
@@ -4047,9 +4136,8 @@ std::shared_ptr<q4core::CudaWorkspace> Q4CudaBorrowMoeWorkspace(
             for (const auto &span : leased) for (int slot = span.first; slot < span.second; ++slot)
                 cache->frequency->SetSlotAvailable(slot, true);
         });
+    LeaseExpertSlots(*cache, leased);
     for (const auto &span : leased) {
-        for (int slot = span.first; slot < span.second; ++slot)
-            cache->frequency->SetSlotAvailable(slot, false);
         const int slots = span.second - span.first;
         InvalidateWorkspaceSlots<<<(slots + 255) / 256, 256, 0, cudaStreamPerThread>>>(
             span.first, slots, cache->slotKeys, cache->keyToSlot, cache->mappedKeyToSlot);
@@ -4103,7 +4191,7 @@ void Q4CudaPlanMoePrefill(q4core::Data **weights, int experts,
     }
     auto &policy = *cache->frequency;
     const bool preserveDecode = (layout.weightType != q4core::DATA_GGUF_FORMAT ||
-        Is16BitProjectionPair(layout)) && policy.HasDecodeHistory();
+        Is16BitProjectionPair(layout) || cache->PreserveWorkingSet()) && policy.HasDecodeHistory();
     policy.ObservePrefill(base, counts, rows, preserveDecode);
     std::vector<int> candidates;
     for (int e : selected) {
@@ -4127,12 +4215,40 @@ void Q4CudaPlanMoePrefill(q4core::Data **weights, int experts,
         const auto admission = policy.SelectPrefill(base + e, base, active, preserveDecode);
         if (admission.key < 0) continue;
         policy.Admit(table, admission);
+        if (!cache->previousOwners.empty() && cache->previousOwners[admission.slot] != admission.key)
+            cache->previousOwners[admission.slot] = -1;
         auto *record = cache->records + (cache->hostSlotOffsets.empty() ?
             size_t(admission.slot) * layout.recordStride : cache->hostSlotOffsets[admission.slot]);
         plan.weights[2 * e] = record;
         plan.weights[2 * e + 1] = record + layout.downOffset;
         plan.keys.push_back(admission.key); plan.slots.push_back(admission.slot);
+        plan.uploadBytes += layout.gateBytes + layout.downBytes;
     }
+}
+
+// Called after all destinations for this layer have been reserved. An
+// unclaimed old slot is safe to read until this layer finishes. Copy only
+// if the deterministic policy assigned this expert a different destination.
+void q4core::ReuseOrderedExperts(Q4CudaMoePrefillPlan &plan, Q4CudaMoePrefillResidents &resident) {
+    auto *cache = static_cast<DeviceCache *>(plan.cache);
+    if (!cache || cache->previousOwners.empty() || plan.weights.size() != resident.weights.size()) return;
+    const auto &group = *cache->frequencyGroup;
+    const auto &layout = group.LayerLayout(plan.table);
+    for (int e = 0; e < int(plan.weights.size() / 2); ++e) {
+        if (resident.weights[2 * e]) continue;
+        const int key = plan.table * layout.experts + e;
+        const int slot = cache->previousSlots[key];
+        if (slot < 0 || slot >= cache->slots || cache->previousOwners[slot] != key) continue;
+        const auto *record = cache->records + cache->hostSlotOffsets[slot];
+        auto *destination = plan.weights[2 * e];
+        if (destination) plan.uploadBytes -= layout.gateBytes + layout.downBytes;
+        if (destination && destination != record)
+            checkCudaErrors("MoE reuse previous record", cudaMemcpyAsync(destination, record,
+                layout.recordStride, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        resident.weights[2 * e] = record;
+        resident.weights[2 * e + 1] = record + layout.downOffset;
+    }
+    if (plan.table + 1 == int(group.tableKeys.size())) cache->ForgetPrevious();
 }
 
 void Q4CudaStoreMoePrefillExpert(const Q4CudaMoePrefillPlan &plan,
@@ -4188,10 +4304,7 @@ void Q4CudaPublishMoePrefill(const Q4CudaMoePrefillPlan &plan) {
     PublishCacheAdmissions<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
         cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, cache.lastUsed, cache.step, changes, count);
     checkCudaErrors("MoE prefill admission", cudaGetLastError());
-    for (int key : plan.keys) {
-        const auto &layout = cache.frequencyGroup->LayerLayout(key / cache.frequencyGroup->layout.experts);
-        cache.uploadedExpertBytes += layout.gateBytes + layout.downBytes;
-    }
+    cache.uploadedExpertBytes += plan.uploadBytes;
     if (cache.admissionDone) checkCudaErrors("MoE prefill admission fence",
         cudaEventRecord(cache.admissionDone, cudaStreamPerThread));
 }
@@ -4920,7 +5033,9 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
                 : Q4BF16ToFloat(input.cudaData, work.inputFloat.cudaData, input.Count(0));
         expertInput = &work.inputFloat;
     }
-    const bool overlapAdmissions = packedRoutes && !scoredBatch;
+    const bool ordinaryGGUF = packedRoutes && !scoredBatch && !batchFp8;
+    const bool ordered = ordinaryGGUF && HybridExpertOrder::Ordered();
+    const bool overlapAdmissions = packedRoutes && !scoredBatch && !ordered;
     work.cache = work.ready ? GetDeviceCache(*work.group, !overlapAdmissions) : nullptr;
     if (work.cache && overlapAdmissions && (!work.cache->hostKeyToSlot ||
             work.cache->frequencyResidencyDirty || work.cache->epKeySlots.empty()))
@@ -4936,6 +5051,7 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
         work.cache->prefillOwnerRank = rank;
         work.cache->prefillOwnerCount = count;
     }
+    bool sharedQueued = false;
     if (rank == routingRank && work.ready) {
         work.ready = PackedCacheRows(index) && PackedCacheRows(score) &&
             index.dims[0] == work.rows && index.dims == score.dims &&
@@ -4953,6 +5069,18 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
                     work.mappedHost, work.mappedRoutes,
                     reinterpret_cast<float *>(work.mappedRoutes + 2 * maxRoutes), work.rows * work.hidden, routes);
                 checkCudaErrors("EP mapped readback", cudaGetLastError());
+                // The local shared expert needs the activation, not the host
+                // routing decision. Queue it behind the readback and wait
+                // only for the mapped inputs, not the shared projection.
+                if (!preparedReadback && count == 1 && work.cache &&
+                    work.group->layout.weightType == DATA_GGUF_FORMAT && launchParallel && work.rows > 1) {
+                    // Prepare joined the previous use of done. Re-record it
+                    // for completion below, after the host consumes the rows.
+                    checkCudaErrors("EP local routes", cudaEventRecord(work.done, cudaStreamPerThread));
+                    launchParallel();
+                    checkCudaErrors("EP restore device", cudaSetDevice(device));
+                    sharedQueued = true;
+                }
             } else {
                 checkCudaErrors("EP routes", cudaMemcpyAsync(work.Indices(), index.cudaData,
                     routes * sizeof(int32_t), cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -4961,8 +5089,9 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
                 checkCudaErrors("EP input", cudaMemcpyAsync(work.host, expertInput->cudaData,
                     work.rows * work.hidden * (scoredBatch ? sizeof(uint16_t) : sizeof(float)), cudaMemcpyDeviceToHost, cudaStreamPerThread));
             }
-            checkCudaErrors("EP routing", mappedReadback && preparedReadback && work.routesReady
-                ? cudaEventSynchronize(work.routesReady) : cudaStreamSynchronize(cudaStreamPerThread));
+            const auto ready = sharedQueued ? work.done :
+                mappedReadback && preparedReadback ? work.routesReady : nullptr;
+            checkCudaErrors("EP routing", ready ? cudaEventSynchronize(ready) : cudaStreamSynchronize(cudaStreamPerThread));
             for (int r = 0; r < routes; ++r)
                 work.ready &= work.Indices()[r] >= -1 && work.Indices()[r] < work.group->layout.experts;
         }
@@ -4999,7 +5128,7 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
     }
     // Routing is ready. Start independent GPU work while both ranks prepare
     // their CPU/GPU plans; the later rendezvous still precedes all NUMA jobs.
-    if (launchParallel) launchParallel();
+    if (!sharedQueued && launchParallel) launchParallel();
     checkCudaErrors("EP restore device", cudaSetDevice(device));
     const int topk = root.topk, hidden = root.hidden;
     const int rows = root.rows, routes = rows * topk;
@@ -5103,7 +5232,11 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
     // CPU layouts during upload. Admission is separate from execution.
     // One decision per unique expert gives every row the same CPU/GPU owner.
     DecodeOverlapWorkspace *overlap = nullptr;
-    const int capacity = std::min(routes, (layout.experts + count - 1 - rank) / count);
+    // Single-device mailbox replay stages at most one top-k of uploads.
+    // The eager verifier shares this policy. Do not reserve a full copy of
+    // every routed record for every row when the remaining misses run on CPU.
+    const int capacity = count == 1 && work.cache && work.cache->keepDecodeHeat
+        ? std::min(kMaxTopK, routes) : std::min(routes, (layout.experts + count - 1 - rank) / count);
     if (capacity > 0 && work.cache) {
         if (work.overlapAttempted < capacity) {
             work.overlapAttempted = capacity;
@@ -5114,7 +5247,7 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
                 work.overlap = std::move(next);
             } else (void)cudaGetLastError(); // Retain resident GPU + CPU fallback.
         }
-        if (work.overlap && int(work.overlap->expertReady.size()) >= capacity)
+        if (!ordered && work.overlap && int(work.overlap->expertReady.size()) >= capacity)
             overlap = work.overlap.get();
     }
     const int timingLayer = (rows - 1) * work.group->tableKeys.size() + work.table;
@@ -5151,7 +5284,7 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
     state.Barrier([&] {
         if (count == 1) {
             if (overlap)
-                plan.selected = overlap->layers[timingLayer].SelectMisses(reuse.size(), hits, reuse.data());
+                plan.selected = std::min(capacity, overlap->layers[timingLayer].SelectMisses(reuse.size(), hits, reuse.data()));
         } else {
             state.cpuExpert.resize(root.group->tableKeys.size() * Q4CudaMoeExpertParallel::maxRows);
             q4core::MoeDecodeOverlapScheduler::SelectParallelMisses(state.plans, state.cpuExpert[timingLayer]);
@@ -5647,6 +5780,7 @@ static void *BeginMoeDecodeGroup(q4core::Data **weights, int weightsBatch, int t
     auto *cache = GetDeviceCache(*group, false);
     if (!cache) return nullptr;
     if (cache->elastic && cache->elastic->generation) return nullptr;
+    cache->ForgetPrevious();
     q4core::Q4Check(cache->prefillWorkspace.expired(), "MoE decode started before prefill workspace was returned");
     const bool cooperativeFrequency = group->layout.deepSeekV41 &&
         group->layout.weightType == q4core::DATA_GGUF_FORMAT && devices && devices->size() > 1;
@@ -5766,6 +5900,7 @@ static int UploadCacheAdmissions(OffloadGroup &group, DeviceCache &cache,
         const std::vector<q4core::MoeFrequencyPolicy::Admission> &admissions,
         const q4core::MoeFrequencyPolicy::RuntimeBudget *budget) {
     if (admissions.empty()) return 0;
+    cache.ForgetPrevious();
     int previousDevice = -1;
     checkCudaErrors("MoE admission device", cudaGetDevice(&previousDevice));
     checkCudaErrors("MoE admission device", cudaSetDevice(cache.device));
@@ -5838,9 +5973,22 @@ static int UploadCacheAdmissions(OffloadGroup &group, DeviceCache &cache,
         cache.frequencyHostChanges[count + i] = admissions[i].slot;
     }
     const auto stream = cache.admissionStream;
+    // A long DMA queue blocks tiny H2D copies for the next draft. A few
+    // background CTAs can stream homogeneous mapped records instead.
+    const bool mappedBatch = concurrent && cache.keepDecodeHeat && cache.numaPointers &&
+        std::all_of(admissions.begin(), admissions.end(), [&](const auto &a) {
+            const auto &s = group.ggufSources[a.key / group.layout.experts];
+            const auto &ref = group.ggufSources.front();
+            return s.shards == ref.shards && s.stride == ref.stride && s.downOffset == ref.downOffset &&
+                s.weights[0].Bytes() == ref.weights[0].Bytes() && s.weights[1].Bytes() == ref.weights[1].Bytes();
+        });
+    auto uploadChanges = [&](cudaStream_t target) {
+        cache.frequencyHostChanges[2 * count] = count;
+        checkCudaErrors("MoE admission metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
+            (2 * count + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, target));
+    };
     if (concurrent) {
-        checkCudaErrors("MoE eviction metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
-            2 * count * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
+        uploadChanges(cudaStreamPerThread);
         InvalidateCacheAdmissions<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
             cache.keyToSlot, cache.slotKeys, cache.mappedKeyToSlot, changes, count);
         checkCudaErrors("MoE eviction", cudaGetLastError());
@@ -5850,9 +5998,7 @@ static int UploadCacheAdmissions(OffloadGroup &group, DeviceCache &cache,
     if(budget) checkCudaErrors("MoE upload begin",cudaEventRecord(cache.frequencyUploadBegin,stream));
     if (group.exchange) {
         const auto &l = group.layout;
-        cache.frequencyHostChanges[2 * count] = count;
-        checkCudaErrors("MoE exchange admission metadata", cudaMemcpyAsync(changes, cache.frequencyHostChanges,
-            (2 * count + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        uploadChanges(stream);
         CopyMappedNVFP4Experts<true, true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
             cache.pageableSource->compact.deviceTable, cache.records,
             changes, changes + count, changes + 2 * count,
@@ -5862,6 +6008,13 @@ static int UploadCacheAdmissions(OffloadGroup &group, DeviceCache &cache,
         checkCudaErrors("MoE exchange swap", cudaGetLastError());
         cache.uploadedExpertBytes += size_t(count) * (l.gateBytes + l.downBytes);
         if (budget) cache.frequencyUploadBytes += size_t(count) * l.recordStride;
+    } else if (mappedBatch) {
+        const auto &src = group.ggufSources.front();
+        checkCudaErrors("MoE native mapped admission", q4_gguf_restore::CopyNativeRecords(
+            src, cache.numaPointers, cache.records, stream, changes, changes + count, changes + 2 * count,
+            cache.slotOffsets, 0, nullptr, -1, std::max(4, cache.admissionCopyBlocks / 4)));
+        cache.uploadedExpertBytes += size_t(count) * (src.weights[0].Bytes() + src.weights[1].Bytes());
+        if (budget) cache.frequencyUploadBytes += size_t(count) * src.stride;
     } else
     for (int i = 0; i < count; ++i) {
         const auto a = admissions[i];
@@ -6537,7 +6690,9 @@ static bool MergeMOEHybrid(const q4core::Data &input,
             work.overlap = std::move(stream);
         else (void)cudaGetLastError();
     }
-    auto *overlap = frequency ? work.overlap.get() : nullptr;
+    const bool ordinaryGGUF = !scoredBfloat && layout.weightType == q4core::DATA_GGUF_FORMAT;
+    const bool ordered = ordinaryGGUF && q4core::HybridExpertOrder::Ordered();
+    auto *overlap = frequency && !ordered ? work.overlap.get() : nullptr;
     if (overlap) overlap->ConfigureLayout(*group, tableId, 1);
     work.previousPrefetch = false;
     auto *hostIndices = reinterpret_cast<int32_t *>(work.host + (kMaxTopK + 1) * hidden);

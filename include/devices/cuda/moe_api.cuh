@@ -164,6 +164,8 @@ bool Q4CudaGetMoePrefillResidents(q4core::Data **weights, int experts,
 struct Q4CudaMoePrefillPlan {
     std::vector<void *> weights;
     std::vector<int> keys, slots;
+    // Count host transfers only. Slot relocation and reuse stay on the GPU.
+    uint64_t uploadBytes = 0;
     void *cache = nullptr;
     int table = -1;
 };

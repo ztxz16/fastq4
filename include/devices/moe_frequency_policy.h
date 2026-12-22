@@ -69,6 +69,19 @@ public:
         SetResidents(slots.data());
     }
 
+    // Forget the previous request without rebuilding the partition layout
+    // or changing transport eligibility and leased-slot restrictions.
+    void Reset() {
+        steps = decodeSteps = 0;
+        prefill = active = false;
+        for (auto &key : keys) {
+            key.score = 0;
+            key.admitted = 0;
+        }
+        std::fill(slots.begin(), slots.end(), -1);
+        SetResidents(slots.data());
+    }
+
     // Reconcile external cache updates without discarding observed frequencies.
     void SetResidents(const int *owners) {
         if (!slots.empty() && !owners) throw std::invalid_argument("missing MoE residency snapshot");
@@ -260,6 +273,10 @@ public:
     // Prefill preserves its existing scale and borrowed-pointer protection.
     // Only the first prefill layer converts preceding decode history.
     bool HasDecodeHistory() const { return steps > 0; }
+    bool HasWarmWorkingSet() const {
+        // A handful of initialization steps should not freeze a cold cache.
+        return decodeSteps >= std::max(1.f, config.halfLife * .25f);
+    }
 
     void ObservePrefill(int base, const std::vector<int> &counts, int rows,
                         bool preserveDecode = false) {
@@ -306,6 +323,7 @@ public:
 
     float Score(int key) const { return keys[key].score; }
     int Slot(int key) const { return keys[key].slot; }
+    int Owner(int slot) const { return slots[slot]; }
 
 private:
     // Indexed binary heap: identifiers never move outside their partition,

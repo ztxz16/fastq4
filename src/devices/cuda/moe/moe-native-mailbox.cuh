@@ -728,7 +728,12 @@ struct NativeMoeMailbox {
         // The CPU producer publishes a complete immutable plan and submits no
         // CUDA work. The graph can already execute shared and resident experts.
         __atomic_store_n(&box.planned, 1u, __ATOMIC_RELEASE);
-        cache.frequency->Observe(w.table * layout.experts, box.ids(), w.routes);
+        if (cache.keepDecodeHeat) {
+            // Each extra verifier row hitting the same expert also avoids
+            // CPU work. Count the reuse, but still deduplicate within a row.
+            for (int r = 0; r < w.rows; ++r)
+                cache.frequency->Observe(w.table * layout.experts, box.ids() + r*w.topk, w.topk);
+        } else cache.frequency->Observe(w.table * layout.experts, box.ids(), w.routes);
         const int cpuRoutes = activeRoutes - w.hits - w.stagedRoutes;
         if (group.exchange) {
             const double cpuUs = RunExchangeCpu(w, layout, cpuRoutes);
@@ -802,6 +807,8 @@ struct NativeMoeMailbox {
                 w.hidden, layout.inter, w.compute->ggufWorkspace[branch].cudaData,
                 size_t(w.compute->ggufWorkspace[branch].GetBytes()), resident ? cache.slotOffsets : nullptr};
             SetStandardGGUFLayout(group, w.table, view);
+            // ReduceStandardMailbox picks exactly one producer per route.
+            view.preserveMissing = true;
             view.exactSubwarp = group.qwen38FlashNext && w.rows > 1;
             if (w.sharedQ8Input) view.preparedQ8Input = w.compute->ggufWorkspace[0].cudaData;
             return ComputeGGUFExperts(w.compute->quantized, gate, dummy, layout, view, scores,

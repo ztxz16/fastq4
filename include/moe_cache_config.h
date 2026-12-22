@@ -41,6 +41,7 @@ void SetMoeCudaCacheReserve(int device, uint64_t bytes);
 bool GetMoeCudaCacheReserve(int device, uint64_t &bytes);
 
 void SetMoeCacheConfig(const MoeCacheConfig &config);
-MoeCacheConfig GetMoeCacheConfig();
+// Explicit settings replace the backend defaults, even if set to {}.
+MoeCacheConfig GetMoeCacheConfig(const MoeCacheConfig &defaults = {});
 
 } // namespace q4core

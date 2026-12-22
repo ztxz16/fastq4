@@ -222,7 +222,7 @@ struct ElasticExpertCache {
             if ((key % experts) % cache.prefillOwnerCount != size_t(cache.prefillOwnerRank) ||
                 slot < span.begin || slot >= span.begin + span.count || used[slot]) {
                 ResetEpResidency(cache);
-                ResetWarmupSlots(cache, group.totalRecords, cache.slots);
+                ResetExpertSlots(cache, group.totalRecords, cache.slots);
                 cache.frequencyResidencyDirty = true;
                 std::fill(used.begin(), used.end(), false);
                 break;
@@ -481,7 +481,7 @@ void BindExpertPages(OffloadGroup &group, DeviceCache &cache, const ExpertPagePo
         part.span = {begin, count};
         positions.insert(positions.end(), part.offsets.begin(), part.offsets.end());
     }
-    if (plan.size() > 1) ResetWarmupSlots(cache, group.totalRecords, slots);
+    if (plan.size() > 1) ResetExpertSlots(cache, group.totalRecords, slots);
     if (cache.slotOffsets) checkCudaErrors("elastic offsets", cudaMemcpy(cache.slotOffsets,
         positions.data(), slots * sizeof(uint64_t), cudaMemcpyHostToDevice));
     cache.fixedLayerSlots = cache.layerSlots;

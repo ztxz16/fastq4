@@ -1,3 +1,4 @@
+#include "utils/hybrid_expert_order.h"
 #include "core/runtime.h"
 #include "core/environment.h"
 #include "exl3.h"
@@ -7395,6 +7396,44 @@ namespace q4core {
         return true;
     }
 
+    // Keep the original order of both tokens and routes. The host MoE still
+    // applies its expert mask and uses the same per-row quantization.
+    struct NumasMoeHostRows {
+        std::vector<int> rows;
+        std::vector<int32_t> ids;
+        std::vector<float> scores;
+        std::unique_ptr<Data> input, index, score;
+
+        int Select(const std::unordered_set<int> &experts, const int32_t *routes,
+                   int count, int topk) {
+            for (int r = 0; r < count; ++r) {
+                for (int j = 0; j < topk; ++j) {
+                    if (experts.count(routes[size_t(r) * topk + j] + 1)) {
+                        rows.push_back(r);
+                        break;
+                    }
+                }
+            }
+            // A full transfer is cheaper for short or nearly dense copies.
+            return rows.size() >= kNumasMoeGpuPrefillMinRows &&
+                   rows.size() <= size_t(count) * 3 / 4 ? int(rows.size()) : 0;
+        }
+
+        void Bind(Data &host, const int32_t *routes, const float *weights, int topk) {
+            const int count = int(rows.size());
+            ids.resize(rows.size() * topk);
+            scores.resize(rows.size() * topk);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const size_t offset = size_t(rows[i]) * topk;
+                std::copy_n(routes + offset, topk, ids.data() + i * topk);
+                std::copy_n(weights + offset, topk, scores.data() + i * topk);
+            }
+            input.reset(new Data(FLOAT32, {count, host.dims[1]}, DataDevice::CPU, host.cpuData));
+            index.reset(new Data(INT32, {count, topk}, DataDevice::CPU, reinterpret_cast<uint8_t *>(ids.data())));
+            score.reset(new Data(FLOAT32, {count, topk}, DataDevice::CPU, reinterpret_cast<uint8_t *>(scores.data())));
+        }
+    };
+
     void NumasMergeMOE::Run(Op opType, const q4core::DataDict &datas,
                     const q4core::FloatDict &floatParams, const q4core::IntDict &intParams) {
         HostMoePlacementScope placement(datas.at("weights") ? ((Data **)datas.at("weights"))[2] : nullptr);
@@ -7474,6 +7513,8 @@ namespace q4core {
         uint8_t *assistPinnedInputHost = nullptr;
         // Peer copies need only the source event. Do not copy a full chunk
         // back to the host until a CPU expert or a non-peer worker needs it.
+        const bool deepSeekV4Mode = intParams.find("deepSeekV4Mode") != intParams.end() &&
+                              intParams.find("deepSeekV4Mode")->second != 0;
         bool deferHostInput = false;
         std::once_flag inputTransfer;
         auto enqueueHostInput = [&] {
@@ -7572,7 +7613,10 @@ namespace q4core {
                     deferHostInput = !independentGpuPrep && rawInput.dims.size() == 2 &&
                         rawInput.dims[0] >= kNumasMoeGpuPrefillMinRows &&
                         pipelineWeightCount > 2 && pipelineWeights[2] &&
-                        pipelineWeights[2]->dataType == FP8_E4M3_BLOCK_128 &&
+                        (pipelineWeights[2]->dataType == FP8_E4M3_BLOCK_128 ||
+                         (!deepSeekV4Mode && rawInput.dataType == FLOAT32 &&
+                          pipelineWeights[2]->dataType == DATA_GGUF_FORMAT &&
+                          pipelineWeights[2]->ggmlType == GGML_TYPE_Q8_0)) &&
                         MoeEnvConfig::GetInstance().GetGpuPrefill();
                     if (!deferHostInput) enqueueHostInput();
                 }
@@ -7660,8 +7704,7 @@ namespace q4core {
         float sharedScale = floatParams.find("sharedScale") != floatParams.end() ? floatParams.find("sharedScale")->second : 1.0f;
         float swigluLimit = floatParams.find("swigluLimit") != floatParams.end() ?
                             floatParams.find("swigluLimit")->second : 0.0f;
-        bool deepSeekV4Mode = intParams.find("deepSeekV4Mode") != intParams.end() &&
-                              intParams.find("deepSeekV4Mode")->second != 0;
+
         const bool quantizeSharedExpert = intParams.count("quantizeSharedExpert") && intParams.at("quantizeSharedExpert");
         const auto quantBlockIt = intParams.find("activationQuantBlock");
         const int activationQuantBlock = quantBlockIt == intParams.end() ? 128 : quantBlockIt->second;
@@ -8701,7 +8744,7 @@ namespace q4core {
                                 [=](int n) { return n == participants; }) &&
                     std::set<int>(cacheOwnerRanks.begin(), cacheOwnerRanks.end()).size() == cudaInputReplicas.size();
             }
-            const bool groupedFp8 = deferHostInput && allCacheOwners;
+            const bool groupedFp8 = deferHostInput && allCacheOwners && weights[2]->dataType == FP8_E4M3_BLOCK_128;
             // Feed back whole parallel calls, keyed by the actual weight formats
             // and CPU geometry. Mixed GGUF layers must not share a synthetic
             // single-expert curve simply because their matrix sizes match.
@@ -8734,7 +8777,12 @@ namespace q4core {
             std::vector<int> cpuProbeExperts;
             // Respect an explicit FT_EXPERT_LIMIT override and skip the dynamic
             // CPU/GPU expert split benchmark in that case.
-            if (gpuPrefill && !hasExpertLimitOverride) {
+            if (gpuPrefill && !hasExpertLimitOverride && !deepSeekV4Mode &&
+                weights[2] && weights[2]->dataType == DATA_GGUF_FORMAT && HybridExpertOrder::Ordered()) {
+                // Route low-reuse, nonresident experts to the host. The cutoff
+                // scales with available CPU workers per GPU, never wall time.
+                expertLimit = std::max(1, GetThreads() / (2 * std::max(1, int(cudaInputReplicas.size()))));
+            } else if (gpuPrefill && !hasExpertLimitOverride) {
                 // Prefer actual parallel-call timings. Native formats retain
                 // synthetic calibration until full calls provide CPU samples:
                 // their fixed output-preparation cost dominates a tiny probe.
@@ -9134,9 +9182,9 @@ namespace q4core {
                 }
             }
             phaseLap(phasePrepMs);
+            int packedRows = 0;
             auto runCpuPrefill = [&] {
-                if (!deferHostInput || !cpuExperts.empty())
-                waitForCpuInput();
+                if (!deferHostInput) waitForCpuInput();
                 if (!gpuPrefill || gpuExperts.empty()) {
                     ensureCpuOutput();
                 }
@@ -9144,13 +9192,47 @@ namespace q4core {
                     if (gpuPrefill && !gpuExperts.empty()) {
                         cpuOutputPinned = q4MoeDataManagerNumas.EnsurePinnedOutput(partialOutput.GetBytes());
                     }
+                    NumasMoeHostRows compact;
+                    const int width = input.dims[1];
+                    if (deferHostInput && inputCopyPending && !deepSeekV4Mode && !weights[0] &&
+                        weights[2]->dataType == DATA_GGUF_FORMAT && cpuOutputPinned &&
+                        cudaDeviceId == gpuId && cudaInputReplicas.size() == 1 &&
+                        input.dataType == FLOAT32 && partialOutput.dataType == FLOAT32 &&
+                        input.strides.size() == 2 && input.strides[0] == width && input.strides[1] == 1 &&
+                        bs >= 256 && topk > 0 && width >= 256 && partialOutput.dims == input.dims) {
+                        const int n = compact.Select(cpuExperts, indexData, bs, topk);
+                        const size_t bytes = size_t(n) * width * sizeof(float);
+                        const size_t mapBytes = n * sizeof(int);
+                        if (n && bytes + mapBytes <= partialOutput.GetBytes()) {
+                            // Reuse output staging for both directions. The row map
+                            // survives the return copy immediately after the payload.
+                            Q4CudaSetDevice(gpuId);
+                            cpuOutputStaging = q4MoeDataManagerNumas.EnsureGpuOutputStaging(
+                                partialOutput.GetBytes(), gpuId);
+                            auto *map = static_cast<uint8_t *>(cpuOutputStaging) + bytes;
+                            std::memcpy(cpuOutputPinned + bytes, compact.rows.data(), mapBytes);
+                            Q4CudaCopyFromPinnedHostToDeviceAsync(
+                                map, cpuOutputPinned + bytes, mapBytes, inputCopyStream);
+                            Q4CudaMoePackHostRows(cpuOutputStaging, rawInput.cudaData, n, width, inputCopyStream);
+                            Q4Check(Q4CudaCopyFromDeviceToPinnedHostAsync(
+                                assistPinnedInputHost, cpuOutputStaging, bytes, inputCopyStream),
+                                "MoE compact readback failed.");
+                            Q4CudaStreamSynchronize(inputCopyStream);
+                            inputCopyPending = false;
+                            packedRows = n;
+                            compact.Bind(input, indexData, scoreData, topk);
+                        }
+                    }
+                    waitForCpuInput();
                     const auto cpuExpertStart = speedTracker
                         ? std::chrono::steady_clock::now()
                         : std::chrono::steady_clock::time_point{};
                     DoNumasMergeMOEOnCPU(
-                        input, partialOutput, index, score, weights, biass,
+                        packedRows ? *compact.input : input, partialOutput,
+                        packedRows ? *compact.index : index, packedRows ? *compact.score : score, weights, biass,
                         sharedScale, weightsBatch, topk, cpuExperts, q4MoeDataManagerNumas,
-                        cpuOutputPinned, swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert
+                        cpuOutputPinned, swigluLimit, deepSeekV4Mode, activationQuantBlock, quantizeSharedExpert,
+                        nullptr, false, nullptr, false, gpuPrefill
                     );
                     if (speedTracker) {
                         size_t cpuRoutes = 0;
@@ -9166,8 +9248,9 @@ namespace q4core {
                     // CPU partial 直接写入 pinned buffer，再异步搬到复用的 GPU staging buffer。
                     if (gpuPrefill && !gpuExperts.empty() && cpuOutputPinned != nullptr) {
                         Q4CudaSetDevice(gpuId);
-                        size_t outputBytes = partialOutput.GetBytes();
-                        cpuOutputStaging = q4MoeDataManagerNumas.EnsureGpuOutputStaging(outputBytes, gpuId);
+                        size_t outputBytes = packedRows ? size_t(packedRows) * width * sizeof(float) : partialOutput.GetBytes();
+                        if (!cpuOutputStaging)
+                            cpuOutputStaging = q4MoeDataManagerNumas.EnsureGpuOutputStaging(outputBytes, gpuId);
                         cpuOutputCopyStream = q4MoeDataManagerNumas.EnsureGpuOutputCopyStream(gpuId);
                         Q4CudaCopyFromPinnedHostToDeviceAsync(
                             cpuOutputStaging, cpuOutputPinned, outputBytes, cpuOutputCopyStream
@@ -9221,8 +9304,12 @@ namespace q4core {
                     } else {
                         Q4CudaStreamSynchronize(cpuOutputCopyStream);
                     }
-                    Data cpuOutputAlias(partialOutput.dataType, partialOutput.dims, DataDevice::CUDA, cpuOutputStaging);
-                    Q4CudaAddTo(gpuOutputAlias, cpuOutputAlias, 1.0f);
+                    if (packedRows) {
+                        Q4CudaMoeAddHostRows(partialOutput.cudaData, cpuOutputStaging, packedRows, input.dims[1]);
+                    } else {
+                        Data cpuOutputAlias(partialOutput.dataType, partialOutput.dims, DataDevice::CUDA, cpuOutputStaging);
+                        Q4CudaAddTo(gpuOutputAlias, cpuOutputAlias, 1.0f);
+                    }
                 }
                 if (gpuOutputPartials.size() > 1) {
                     // Workers have copied each partial into its own root-device

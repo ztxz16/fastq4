@@ -1,4 +1,7 @@
 #include "core/runtime.h"
+#include "devices/moe_frequency_policy.h"
+#include "devices/cuda/moe-exchange.h"
+#include "utils/hybrid_expert_order.h"
 #include "deny.h"
 #include "core/environment.h"
 #include "core/operators.h"
@@ -19,6 +22,40 @@ using namespace q4core;
 namespace fastq4 {
 void configureExpertPlacement(const Plan &, const std::map<std::string,int> &, const std::string &);
 }
+static void testHybridExpertOrder() {
+    assert(!HybridExpertOrder::Ordered());
+    {
+        HybridExpertOrder outer(true), inner(false);
+        assert(HybridExpertOrder::Ordered());
+    }
+    assert(!HybridExpertOrder::Ordered());
+    MoeFrequencyPolicy policy({0, 0, 0, 1}, {0, 0, 1}, 2);
+    policy.SetSlotAvailable(0, false);
+    policy.SetCandidateEligible(1, false);
+    policy.Admit(0, {2, 1});
+    assert(policy.Owner(1) == 2 && policy.Owner(0) == -1);
+    policy.BeginStep();
+    const int expert = 2;
+    policy.Observe(0, &expert, 1);
+    policy.EndStep();
+    assert(policy.Score(2) > 0 && policy.HasDecodeHistory());
+    assert(!policy.HasWarmWorkingSet());
+    for (int step = 1; step < 32; ++step) {
+        policy.BeginStep();
+        policy.Observe(0, &expert, 1);
+        policy.EndStep();
+    }
+    assert(policy.HasWarmWorkingSet());
+    policy.Reset();
+    assert(!policy.HasWarmWorkingSet());
+    assert(!policy.HasDecodeHistory() && policy.Score(2) == 0 && policy.Slot(2) == -1);
+    const std::vector<int> counts{1, 1, 1, 1};
+    policy.ObservePrefill(0, counts, 1);
+    assert(policy.SelectPrefill(0, 0, counts).slot == 1);
+    assert(policy.SelectPrefill(1, 0, counts).slot == -1);
+    assert(policy.SelectPrefill(3, 0, counts).slot == 2);
+}
+
 static void testDraftThreshold() {
     fastq4::Plan plan;
     assert(plan.draftThreshold() == 0.f);
@@ -106,6 +143,16 @@ int main() {
     assert(std::strcmp(Environment(key), "native") == 0);
     unsetenv(key);
     unsetenv("FASTLLM_TEST_BACKEND_KEY");
+
+    for (const char *disabled : {"", "0", "-1", "invalid"}) {
+        setenv("FASTQ4_MOE_EXCHANGE", disabled, 1);
+        assert(MoeExchangeLimit() == 0);
+    }
+    setenv("FASTQ4_MOE_EXCHANGE", "auto", 1);
+    assert(MoeExchangeLimit() > 0);
+    setenv("FASTQ4_MOE_EXCHANGE", "32", 1);
+    assert(MoeExchangeLimit() == 32);
+    unsetenv("FASTQ4_MOE_EXCHANGE");
     assert(Environment(key) == nullptr);
     dies("Q4CudaMalloc", []{sink = Q4CudaMalloc(1);});
     dies("Q4CudaDirectMalloc", []{sink = Q4CudaDirectMalloc(1);});
@@ -122,6 +169,7 @@ int main() {
     static auto *workspace = new (storage) CudaWorkspace(0, {{backing,sizeof(backing)}}, []{});
     dies("CUDA workspace", []{sink = workspace->Allocate(128);});
     dies("mmap", []{sink = AllocateHostPages(128);});
+    testHybridExpertOrder();
     testDraftThreshold();
     testPlacement();
     testPack(true);
