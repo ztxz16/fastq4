@@ -1,14 +1,19 @@
 #include "moe-q8-vector.h"
 #include "moe-stages.cuh"
+#include <type_traits>
 
 namespace q4_gguf_moe {
 namespace {
 
+// Six routes fit in the old 32-byte job. A fifth verifier row can now
+// reuse the same expert instead of streaming both projections twice.
+constexpr int JobRows = 6;
 struct alignas(16) Job {
     const uint8_t *gate, *down;
-    uint8_t slot[4], route[4];
+    uint8_t slot[JobRows], route[JobRows];
     int n;
 };
+static_assert(sizeof(Job) == 32);
 
 struct Plan {
     int count;
@@ -25,7 +30,7 @@ struct Records {
     bool preserve;
 };
 
-// Split a hot expert into jobs of at most four rows. Every route has
+// Split a hot expert into bounded jobs. Every route has
 // its own partial row, so grouping changes neither top-k order nor the
 // reduction tree. Slot IDs and mappings are read at graph replay time.
 template<bool Cached>
@@ -55,7 +60,7 @@ __global__ void PlanQ8(const int *indices, int limit, Records v, Plan *plan) {
     if (routes < 64) hi &= routes > 32 ? (1u << (routes-32)) - 1 : 0;
     const unsigned before = (1u << lane) - 1;
     const int rank = t < 32 ? __popc(lo & before) : __popc(lo) + __popc(hi & before);
-    const bool leader = t < routes && (rank & 3) == 0 && (e >= 0 || !v.preserve);
+    const bool leader = t < routes && rank % JobRows == 0 && (e >= 0 || !v.preserve);
     const unsigned heads = __ballot_sync(0xffffffffu, leader);
     if (t == 0) first = __popc(heads);
     __syncthreads();
@@ -77,10 +82,10 @@ __global__ void PlanQ8(const int *indices, int limit, Records v, Plan *plan) {
     job.down = d;
     lo = t < 32 ? lo & ~before : 0;
     if (t >= 32) hi &= ~before;
-    const int count = min(4, __popc(lo)+__popc(hi));
+    const int count = min(JobRows, __popc(lo)+__popc(hi));
     job.n = !d && v.preserve ? 0 : count;
 #pragma unroll
-    for (int i=0; i<4; ++i) {
+    for (int i=0; i<JobRows; ++i) {
         const int r = lo ? __ffs(lo)-1 : hi ? __ffs(hi)+31 : t;
         job.slot[i] = r;
         job.route[i] = rows[r];
@@ -140,7 +145,7 @@ __device__ __forceinline__ void DotRows(const float *input, float *dst, const ui
             gate[i] += __shfl_down_sync(0xffffffffu,gate[i],m);
             if constexpr (Gate) up[i] += __shfl_down_sync(0xffffffffu,up[i],m);
         }
-        if (lane == 0 && (N<=2 || i<job.n)) {
+        if (lane == 0) {
             const float v = Gate ? gate[i]/(1.f+expf(-gate[i]))*up[i] : gate[i];
             dst[(Gate ? slots[i] : ids[i])*pitch+col] = v;
         }
@@ -154,6 +159,7 @@ __global__ void __launch_bounds__(128) Q8Rows(const Plan *plan, const float *inp
     const Job &job = plan->jobs[blockIdx.y];
     const uint8_t *ptr = Gate ? job.gate : job.down;
     const int col = (blockIdx.x*128+threadIdx.x)/Lanes;
+    if (!job.n) return;
     if (!ptr) {
         if (threadIdx.x % Lanes == 0)
             for (int i=0;i<job.n;++i) dst[(Gate ? job.slot[i] : job.route[i])*pitch+col]=0;
@@ -162,9 +168,19 @@ __global__ void __launch_bounds__(128) Q8Rows(const Plan *plan, const float *inp
     constexpr int bytes = Inner/32*34;
     const uint8_t *w = ptr + bytes*(Gate && interleaved ? 2*col : col);
     const int step = Gate ? bytes*(interleaved ? 1 : pitch) : 0;
-    if (job.n == 1) DotRows<1,Gate,Inner,Lanes>(input,dst,w,step,pitch,col,job,topk);
-    else if (job.n == 2) DotRows<2,Gate,Inner,Lanes>(input,dst,w,step,pitch,col,job,topk);
-    else DotRows<4,Gate,Inner,Lanes>(input,dst,w,step,pitch,col,job,topk);
+    // Instantiate the exact number of rows, avoiding padded activation
+    // loads and FMAs for three- and five-row jobs.
+    auto dot = [&](auto n) {
+        DotRows<decltype(n)::value,Gate,Inner,Lanes>(input,dst,w,step,pitch,col,job,topk);
+    };
+    switch (job.n) {
+        case 1: dot(std::integral_constant<int,1>{}); break;
+        case 2: dot(std::integral_constant<int,2>{}); break;
+        case 3: dot(std::integral_constant<int,3>{}); break;
+        case 4: dot(std::integral_constant<int,4>{}); break;
+        case 5: dot(std::integral_constant<int,5>{}); break;
+        case JobRows: dot(std::integral_constant<int,JobRows>{}); break;
+    }
 }
 
 __global__ void SumQ8(const float *partial, void *dst, const float *scores, int hidden, int topk,

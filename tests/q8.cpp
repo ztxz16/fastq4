@@ -274,8 +274,7 @@ void smallK(int gateType, int downType) {
     Q4CudaReleaseMoeGGUFResident(&a);
 }
 
-// A single record reused across both warps with masked-out routes and a
-// partial final job. Exercise both a table and the staged cache layout.
+// Exercise masked routes and partial jobs in both resident and staged layouts.
 void verify(int inner, bool staged) {
     constexpr int hidden=2048, rows=8, topk=8, routes=rows*topk;
     const int down=2*inner*hidden/32;
@@ -289,10 +288,22 @@ void verify(int inner, bool staged) {
     std::vector<int> ids(routes, 0), order(routes);
     for (int i=0; i<rows; ++i) std::fill_n(x.data()+i*hidden, hidden, (i+1)/8.f);
     for (int i=0; i<routes; ++i) order[i] = staged ? routes-1-i : i;
-    ids[0] = ids[31] = ids[34] = -1;
     Buffer<Block> weight(w);
-    Buffer<const uint8_t*> table(std::vector<const uint8_t*>{
-        reinterpret_cast<uint8_t *>(weight.ptr), reinterpret_cast<uint8_t *>(weight.ptr+down)});
+    // Cover all job sizes with a shared reference weight. The last expert
+    // also spans both warps. Staged routes all refer to the same cache slot.
+    constexpr int experts = 6;
+    std::vector<const uint8_t *> records(2*experts);
+    for (int e=0; e<experts; ++e) {
+        records[2*e] = reinterpret_cast<uint8_t *>(weight.ptr);
+        records[2*e+1] = reinterpret_cast<uint8_t *>(weight.ptr+down);
+    }
+    if (!staged) {
+        auto first = ids.begin()+1;
+        for (int e=0; e<experts-1; ++e) first = std::fill_n(first, e+1, e);
+        std::fill(first, ids.end(), experts-1);
+    }
+    ids[0] = ids[31] = ids[34] = -1;
+    Buffer<const uint8_t*> table(records);
     Buffer<int> slots(ids), map(order), live(std::vector<int>{routes-2});
     Buffer<float> in(x), gate(routes*inner), out(y), s(scores);
     const size_t size = q4_gguf_moe::VectorScratch(rows, topk, hidden);
@@ -306,7 +317,7 @@ void verify(int inner, bool staged) {
     v.numaGateType = v.numaDownType = GGML_TYPE_Q8_0;
     v.preserveMissing = true;
     q4_gguf_moe::VectorBatch batch{in.ptr, gate.ptr, staged ? nullptr : out.ptr, staged ? out.ptr : nullptr,
-        slots.ptr, s.ptr, rows, topk, hidden, inner, scratch.ptr, size, table.ptr, 1};
+        slots.ptr, s.ptr, rows, topk, hidden, inner, scratch.ptr, size, table.ptr, experts};
     batch.rows++;
     assert(!q4_gguf_moe::VectorProject(batch, staged ? &v : nullptr));
     batch.rows--;
