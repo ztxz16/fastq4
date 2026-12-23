@@ -2221,8 +2221,9 @@ namespace q4core {
 
     bool Qwen4ExpModel::PrefixSnapshot::MatchesPrefix(
             const std::vector<int> &input, const std::vector<ResponseContext::PrefixImage> &images) const {
-        if (tokens.size() != (size_t)cachedLen || tokens.size() > input.size() ||
-            state.hasMultimodalInput != !images.empty()) return false;
+        if (tokens.size() != (size_t)cachedLen || tokens.size() > input.size()) return false;
+        // A later image cannot affect a causal text prefix. Compare only
+        // complete media covered by this checkpoint, including their offsets.
         const auto end = std::lower_bound(images.begin(), images.end(), cachedLen,
             [](const auto &image, int boundary) { return image.first < boundary; });
         return std::equal(images.begin(), end, state.prefixImages.begin(), state.prefixImages.end()) &&
@@ -2379,12 +2380,26 @@ namespace q4core {
         return false;
     }
 
+    int Qwen4ExpModel::MediaPrefixBoundary(const RequestState &state) const {
+        if (state.prefixImages.empty()) return 0;
+        // A shared lane would require another host KV copy. Hybrid text
+        // also needs a host mirror absent from the direct media index.
+        if (kvMemConfig.enabled && (maxBatch != 1 || executionMode != ExecutionMode::Gpu ||
+                !SupportsDirectQsaIndex() || RecurrentPrefixMaxRecords(1) < kInplaceKvMemRecords ||
+                RecurrentPrefixMaxPerRequest() < kInplaceKvMemRecords)) return 0;
+        // Leave room for the template wrapper to change on image removal.
+        return std::max(0, state.prefixImages.front().first - std::max(2, GetPageLen()));
+    }
+
     bool Qwen4ExpModel::ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength, bool outputEnd) const {
         cachedLen = int(state.processedTokens.size());
-        if (cachedLen <= 0 || cachedLen < state.mediaEnd || (state.hasMultimodalInput && state.prefixImages.empty()) ||
+        if (cachedLen <= 0 || (state.hasMultimodalInput && state.prefixImages.empty()) ||
             (int)pastKeyValues.size() < block_cnt || !CanRecordPrefixSnapshot()) return false;
+        // Never publish a partial image or an intermediate video timestamp.
+        const bool beforeMedia = cachedLen < state.mediaEnd;
+        if (beforeMedia && cachedLen != MediaPrefixBoundary(state)) return false;
         const int delta = cachedLen - state.lastPrefixSnapshotLen;
         // A long first question may be edited rather than extended. Preserve
         // its preceding full block too, without making another prefill cut.
@@ -2397,7 +2412,7 @@ namespace q4core {
                               delta <= 0 || cachedLen > promptLength || state.hasMultimodalInput)) return false;
         if (kvMemConfig.enabled) {
             if (!state.causalServingCache || !servingCache) return false;
-            if (!outputEnd && !Qwen4PromptEndpoint(cachedLen, promptLength)) {
+            if (!beforeMedia && !outputEnd && !Qwen4PromptEndpoint(cachedLen, promptLength)) {
                 // Extending the last message replaces its closing tokens. Use
                 // one existing chunk boundary at least a page before the end.
                 // Shared lanes would need another full host KV copy.
@@ -2409,7 +2424,7 @@ namespace q4core {
             }
         }
         if (delta == 1 && cachedLen == promptLength && state.prefixPromptLength == promptLength) return false;
-        if (!beforeFirstTurn && delta < RecurrentPrefixInterval(GetPageLen()) &&
+        if (!beforeMedia && !beforeFirstTurn && delta < RecurrentPrefixInterval(GetPageLen()) &&
             !(delta > 0 && (outputEnd || cachedLen == state.sharedPromptBoundary || Qwen4PromptEndpoint(cachedLen, promptLength))) &&
             !(state.hasMultimodalInput && !state.lastPrefixSnapshotLen)) return false;
 
@@ -2494,11 +2509,26 @@ namespace q4core {
         };
         if (fits()) return true;
 
+        // An image edit rewinds farther than the latest prompt/answer pair.
+        // Prefer the closest matching pre-image state within the existing
+        // budget. Always let a new prompt supersede it under pressure.
+        const PrefixSnapshot *mediaBase = nullptr;
+        if (!next.state.prefixImages.empty() && maxRecords >= kInplaceKvMemRecords) {
+            const int first = next.state.prefixImages.front().first;
+            for (const auto &item : prefixSnapshots) {
+                if (item->cachedLen <= first && (!mediaBase || item->cachedLen > mediaBase->cachedLen) &&
+                    item->MatchesPrefix(next.tokens, next.state.prefixImages)) mediaBase = item.get();
+            }
+        }
         struct Victim { size_t index; Priority priority; bool unrelated; long long timestamp; };
         std::vector<Victim> victims;
         for (size_t i = 0; i < prefixSnapshots.size(); ++i) {
             const auto &item = prefixSnapshots[i];
             if (item.use_count() != 1) continue;
+            if (item.get() == mediaBase) {
+                if (update.promptEnd) victims.push_back({i, Priority::LatestPrompt, true, item->timestamp});
+                continue;
+            }
             // Rewind already discarded divergent positions. Retire the previous
             // turn on this same backing before evicting another lane's tail.
             bool sameLane = inplace;
@@ -2905,8 +2935,12 @@ namespace q4core {
         saved.denseGraphWidth = state.denseGraphWidth;
         saved.hasMultimodalInput = state.hasMultimodalInput;
         saved.scalarMediaDecode = state.scalarMediaDecode;
-        saved.prefixImages = state.prefixImages;
-        saved.mediaEnd = state.mediaEnd;
+        // Keep the actual position layout but never bind a text boundary
+        // to pixels that have not entered attention yet.
+        if (cachedLen >= state.mediaEnd) {
+            saved.prefixImages = state.prefixImages;
+            saved.mediaEnd = state.mediaEnd;
+        }
         if (state.mtpState) {
             saved.mtpState = CloneMtpPrefixState(*state.mtpState, cachedLen);
             if (!saved.mtpState) return;
@@ -3120,7 +3154,7 @@ namespace q4core {
         auto *key = &context->pastKeyValues.front().first;
         if (!ClaimKvMemPrefixLane(key, snapshot)) return false;
         const bool restored = RestorePrefixSnapshot(context->pastKeyValues, context->generationConfig, snapshot,
-            kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0);
+            kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0, !context->prefixImages.empty());
         // A larger reservation can invalidate an otherwise matching checkpoint.
         // Never publish a partially rewound lane to another request.
         if (!restored) ReleaseKvMemPrefixLane(key, true);
@@ -3130,9 +3164,9 @@ namespace q4core {
     bool Qwen4ExpModel::RestorePrefixSnapshot(
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
-            const std::shared_ptr<PrefixSnapshot> &snapshot, int requestTokens) {
+            const std::shared_ptr<PrefixSnapshot> &snapshot, int requestTokens, bool hasMedia) {
         CudaPrefillReservationScope reservation(&prefillReservation);
-        if (snapshot == nullptr ||
+        if (snapshot == nullptr || (!hasMedia && !snapshot->state.prefixImages.empty()) ||
             bool(snapshot->tiered) != kvMemConfig.enabled ||
             snapshot->cachedLen <= 0 ||
             (int)snapshot->layers.size() < this->block_cnt ||
@@ -3329,9 +3363,9 @@ namespace q4core {
                 this->prefixRequestCounter = 1;
             }
         }
-        // A restored suffix may contain another image. Restore the native three-axis
-        // layout before appending any of its visual positions.
-        SetMediaDecodePositions(restored, false);
+        // Choose the destination layout once, including on every TP rank.
+        // A pre-image checkpoint can serve either text or another attachment.
+        SetPositionLayout(restored, hasMedia ? PositionLayout::Media : PositionLayout::Text);
         restored.lastPrefixSnapshotLen = snapshot->cachedLen;
         {
             std::lock_guard<std::mutex> guard(this->stateMutex);

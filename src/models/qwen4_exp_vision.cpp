@@ -1224,23 +1224,49 @@ namespace q4core {
             DataType::FLOAT32, {3, sequence}, expanded));
     }
 
-    void Qwen4ExpModel::SetMediaDecodePositions(RequestState &state, bool scalar) {
-        if (!state.hasMultimodalInput || state.scalarMediaDecode == scalar) return;
+    void Qwen4ExpModel::SetPositionLayout(RequestState &state, PositionLayout layout) {
+        const bool media = layout != PositionLayout::Text;
+        const bool threeAxes = layout == PositionLayout::Media;
+        const bool convertTail = state.UsesMediaPositions() != threeAxes;
+        if (!convertTail && state.hasMultimodalInput == media) return;
+
+        // Only a text prefix can cross the text/media boundary. Host QSA
+        // stores interleaved T/H/W throughout a media request, even after
+        // its device tail was compacted for decode.
+        if (state.hasMultimodalInput != media) {
+            for (auto &item : state.indexerPositions) {
+                auto &positions = item.second;
+                if (media) {
+                    const size_t rows = positions.size();
+                    positions.resize(rows * 3);
+                    for (size_t i = rows; i > 0; --i) {
+                        const float position = positions[i - 1];
+                        std::fill_n(positions.data() + 3 * (i - 1), 3, position);
+                    }
+                } else {
+                    for (size_t i = 0; i < positions.size() / 3; ++i) positions[i] = positions[3 * i];
+                    positions.resize(positions.size() / 3);
+                }
+            }
+        }
+        state.hasMultimodalInput = media;
+        state.scalarMediaDecode = layout == PositionLayout::CompactMedia;
         if (auto &mtp = state.mtpState) {
             if (mtp->targetCheckpoint.transfer) mtp->targetCheckpoint.transfer->Synchronize();
             mtp->targetCheckpointPrepared = false;
             mtp->targetCheckpoint.request.indexerTailPositionTensors.clear();
             if (mtp->hasDeferredTargetHidden && !mtp->deferredPosition.empty()) {
                 const int pos = mtp->deferredPosition.back();
-                mtp->deferredPosition.assign(scalar ? 1 : 3, pos);
+                mtp->deferredPosition.assign(threeAxes ? 3 : 1, pos);
             }
-            SetMediaDecodePositions(mtp->attentionState, scalar);
+            SetPositionLayout(mtp->attentionState, layout);
         }
+        if (!convertTail) return;
         for (auto &item : state.indexerTailPositionTensors) {
             auto &tail = item.second;
             if (!tail || tail->dims.empty()) continue;
             const int rows = tail->dims.front();
-            const int oldAxes = scalar ? 3 : 1, newAxes = scalar ? 1 : 3;
+            const int oldAxes = threeAxes ? 1 : 3, newAxes = threeAxes ? 3 : 1;
             auto shape = [rows](int axes) {
                 return axes == 1 ? std::vector<int>{rows} : std::vector<int>{rows, axes};
             };
@@ -1264,7 +1290,6 @@ namespace q4core {
             }
             tail = std::move(next);
         }
-        state.scalarMediaDecode = scalar;
     }
 
     bool Qwen4ExpModel::PrepareMediaDecode(ResponseContext &context, Data &position) {
@@ -1322,9 +1347,9 @@ namespace q4core {
                     if (it == requests.end() || !canCompact(it->second)) return false;
                     states.push_back(&it->second);
                 }
-                tp.RunRanks([&](int r) { SetMediaDecodePositions(*states[r], true); });
+                tp.RunRanks([&](int r) { SetPositionLayout(*states[r], PositionLayout::CompactMedia); });
             } else if (!canCompact(state)) return false;
-            SetMediaDecodePositions(state, true);
+            SetPositionLayout(state, PositionLayout::CompactMedia);
         }
         *reinterpret_cast<float *>(position.cpuData) += *reinterpret_cast<const float *>(offset->cpuData);
         return true;
@@ -1469,8 +1494,12 @@ namespace q4core {
         // TP transfers ownership of the embedding table to its ranks during loading.
         auto &embeddingOwner = threadTpState ? *threadTpState->ranks.front() : *this;
         Data &weight = embeddingOwner.weight[languagePrefix + "embed_tokens.weight"];
+        // A nearby restored checkpoint already covers this edit.
+        const int gap = CanRecordPrefixSnapshot() ? MediaPrefixBoundary(*requestState) - restored : 0;
+        const int mediaCut = gap >= std::max(2, GetPageLen()) ? gap : 0;
         for (int start = 0; start < length;) {
             int end = std::min(start + chunk, length);
+            if (start < mediaCut) end = std::min(end, mediaCut);
             // Never split a visual item to create the last-token boundary.
             if (PrefixCacheEnabled() && !requestState->prefixImages.empty() && end == length &&
                 end - start > 1 && restored + end - 1 >= requestState->mediaEnd) --end;

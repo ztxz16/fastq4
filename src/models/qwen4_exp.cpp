@@ -781,7 +781,7 @@ namespace q4core {
                 auto &cache = rank == 0 ? context->pastKeyValues : entry->ranks[rank];
                 restored = tp.ranks[rank]->RestorePrefixSnapshot(
                     cache, context->generationConfig, snapshot->ranks[rank],
-                    kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0);
+                    kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0, !context->prefixImages.empty());
                 // Rank workers run on different per-thread streams.
                 Q4CudaSyncCurrentThreadStream();
                 if (!restored) break;

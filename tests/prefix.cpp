@@ -22,8 +22,8 @@ static int turnMarker(const std::string &directory) {
 int main(int argc, char **argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool pressure = mode == "pressure", aligned = mode == "aligned";
-    const bool turns = mode == "turns", tiered = mode == "tiered";
-    assert(argc == 2 || (argc == 3 && (pressure || aligned || turns || tiered || mode == "shared")) ||
+    const bool turns = mode == "turns", tiered = mode == "tiered", media = mode == "tp2-media";
+    assert(argc == 2 || (argc == 3 && (pressure || aligned || turns || tiered || media || mode == "shared")) ||
            (argc == 4 && tiered));
     const int marker = turns ? turnMarker(argv[1]) : -1;
     assert(!turns || marker >= 0);
@@ -32,7 +32,17 @@ int main(int argc, char **argv) {
     plan.model = argv[1];
     plan.tokenizer = argc == 4 ? argv[3] : argv[1];
     plan.automatic = plan.prefix = true;
-    if (argc >= 3) {
+    if (media) {
+        plan.automatic = false;
+        plan.tp = 2;
+        plan.patches = 1024;
+        plan.resident = 8192;
+        plan.kv = "fp8";
+        plan.gpuRatio = .98f;
+        plan.tune = "off";
+        plan.mtp = 7;
+        plan.min_p = "auto";
+    } else if (argc >= 3) {
         plan.batch = 2;
         // The turn test keeps both the endpoint and a spare full block.
         plan.context = (pressure || turns || tiered) ? 65536 : 4096;
@@ -56,8 +66,9 @@ int main(int argc, char **argv) {
     std::vector<int> answer;
     std::vector<int> prompt(1200);
     for (int i = 0; i < 1200; ++i) prompt[i] = 100 + i;
+    fastq4::Images images;
     auto run = [&] {
-        int h = engine->launch(prompt, s);
+        int h = engine->launch(prompt, s, images);
         assert(h >= 0);
         int ids[32], stats[3]{}, count = 0, n;
         answer.clear();
@@ -69,7 +80,34 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "prefix test cached=%d\n", stats[0]);
         return stats[0];
     };
-    if (tiered) {
+    if (media) {
+        std::ifstream stream(plan.model + "/config.json");
+        std::string json(std::istreambuf_iterator<char>{stream}, {}), error;
+        auto config = json11::Json::parse(json, error);
+        assert(error.empty() && config["image_token_id"].is_number());
+        s.top_k = 20;
+        assert(run() == 0);
+        const int text = int(prompt.size());
+        auto &image = images.emplace_back();
+        image.width = image.height = 256;
+        image.gridW = image.gridH = 16;
+        image.rgb.assign(image.width * image.height * 3, 0);
+        prompt.push_back(config["vision_start_token_id"].int_value());
+        prompt.insert(prompt.end(), image.patches() / 4, config["image_token_id"].int_value());
+        prompt.push_back(config["vision_end_token_id"].int_value());
+        prompt.insert(prompt.end(), 12, 20);
+        int hit = run();
+        assert(hit > 0 && hit <= text);
+        assert(run() == int(prompt.size()) - 1);
+        // Same dimensions and token IDs, different content.
+        std::fill(image.rgb.begin(), image.rgb.end(), 255);
+        hit = run();
+        assert(hit > 0 && hit <= text);
+        images.clear();
+        prompt.resize(text);
+        prompt.push_back(21);
+        assert(run() > 0);
+    } else if (tiered) {
         constexpr int length = 34816;
         prompt.assign(length, 22);
         assert(run() == 0);

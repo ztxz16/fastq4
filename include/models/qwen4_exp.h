@@ -1093,7 +1093,8 @@ namespace q4core {
             const std::map<int, int> &qsaLengths,
             RequestRuntimeCheckpoint &checkpoint,
             Qwen4RuntimeTensorCopies *pendingCopies = nullptr);
-        static void SetMediaDecodePositions(RequestState &state, bool scalar);
+        enum class PositionLayout { Text, Media, CompactMedia };
+        static void SetPositionLayout(RequestState &state, PositionLayout layout);
         bool PrepareMediaDecode(std::vector<std::pair<Data, Data>> &cache,
             const std::map<std::string, std::vector<Data *>> &media, Data &position);
         bool TruncateMultimodalHostQsa(RequestState &state, int layer, int length);
@@ -1277,6 +1278,7 @@ namespace q4core {
         void RetireKvMemSuffix(int length);
         bool ClaimKvMemPrefixLane(const Data *key, const std::shared_ptr<PrefixSnapshot> &snapshot);
         void ReleaseKvMemPrefixLane(const Data *key, bool discard);
+        int MediaPrefixBoundary(const RequestState &state) const;
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength = 0, bool outputEnd = false) const;
@@ -1303,7 +1305,8 @@ namespace q4core {
         bool RestorePrefixSnapshot(
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
-            const std::shared_ptr<PrefixSnapshot> &snapshot, int reservation = 0);
+            const std::shared_ptr<PrefixSnapshot> &snapshot, int reservation = 0,
+            bool hasMedia = false);
 
         void DumpTensorIfRequested(const std::string &name, const Data &data) const;
 
