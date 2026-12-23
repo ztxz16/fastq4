@@ -883,6 +883,16 @@ __device__ __forceinline__ uint4 LoadSharedFp8(
     return word;
 }
 
+// On SM70, TP1 verification streams the row-major FP16 weights used by prefill.
+// Router and W13 stream only full tiles. W2 also streams partial tiles.
+template <int kInter, bool CanStream = true>
+__device__ __forceinline__ uint4 LoadMoeRowMajorU4(const uint4 *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if constexpr (kInter == 512 && CanStream) return LoadGlobalCsU4(p);
+#endif
+    return __ldg(p);
+}
+
 // 64 split-K router CTAs plus shared expert W13, SwiGLU and exact FP32 Top-8.
 template <int kInter = 128, typename InputT = half, bool FullTile = false, bool PackFp8 = false, bool Fp8Up = false,
           bool Tiled = false>
@@ -1009,7 +1019,8 @@ void Qwen4FusedRouterSharedKernel(
             if constexpr (Fp8Up) return LoadSharedFp8(sharedUp, sharedMarlin, channel, kBase + step * 32);
             else if constexpr (Tiled)
                 return LoadGlobalCsU4(sharedGateUpW + (sCta * 128 + warp * 16 + step) * 32 + lane);
-            else return __ldg(sharedGateUpW + channel * 256 + kBase / 8 + step * 4);
+            else return LoadMoeRowMajorU4<kInter, FullTile>(
+                sharedGateUpW + channel * 256 + kBase / 8 + step * 4);
         };
 #if QWEN4_VERIFY_MMA
         float frag[4]={};
@@ -1092,7 +1103,7 @@ void Qwen4FusedRouterSharedKernel(
                               routerW + (colBase + rLane) * 256 + sBegin * 4 + qp;
     auto readRouter = [&](int step) {
         if constexpr (Tiled) return LoadGlobalCsU4(wp + step * 32);
-        else return __ldg(wp + step * 4);
+        else return LoadMoeRowMajorU4<kInter, FullTile>(wp + step * 4);
     };
 #if QWEN4_VERIFY_MMA
         float frag[4]={};
@@ -2738,11 +2749,12 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                 w3 = LoadSharedFp8(sharedW, sharedMarlin, colBase + col, k + 24);
             } else {
 #endif
-                const half *wRow = sharedDownW + size_t(colBase + col) * kInter + k;
-                w0 = __ldg(reinterpret_cast<const uint4 *>(wRow + 0));
-                w1 = __ldg(reinterpret_cast<const uint4 *>(wRow + 8));
-                w2 = __ldg(reinterpret_cast<const uint4 *>(wRow + 16));
-                w3 = __ldg(reinterpret_cast<const uint4 *>(wRow + 24));
+                const auto *wRow = reinterpret_cast<const uint4 *>(
+                    sharedDownW + size_t(colBase + col) * kInter + k);
+                w0 = LoadMoeRowMajorU4<kInter>(wRow);
+                w1 = LoadMoeRowMajorU4<kInter>(wRow + 1);
+                w2 = LoadMoeRowMajorU4<kInter>(wRow + 2);
+                w3 = LoadMoeRowMajorU4<kInter>(wRow + 3);
             }
             uint4 a = make_uint4(0, 0, 0, 0), b = make_uint4(0, 0, 0, 0);
             uint4 c = make_uint4(0, 0, 0, 0), d = make_uint4(0, 0, 0, 0);
