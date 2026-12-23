@@ -20,20 +20,28 @@ static int turnMarker(const std::string &directory) {
 }
 
 int main(int argc, char **argv) {
-    const bool pressure = argc == 3 && std::string(argv[2]) == "pressure";
-    const bool aligned = argc == 3 && std::string(argv[2]) == "aligned";
-    const bool turns = argc == 3 && std::string(argv[2]) == "turns";
-    assert(argc == 2 || pressure || aligned || turns || (argc == 3 && std::string(argv[2]) == "shared"));
+    const std::string mode = argc >= 3 ? argv[2] : "";
+    const bool pressure = mode == "pressure", aligned = mode == "aligned";
+    const bool turns = mode == "turns", tiered = mode == "tiered";
+    assert(argc == 2 || (argc == 3 && (pressure || aligned || turns || tiered || mode == "shared")) ||
+           (argc == 4 && tiered));
     const int marker = turns ? turnMarker(argv[1]) : -1;
     assert(!turns || marker >= 0);
     fastq4::Plan plan;
     plan.strictMemory = false;
-    plan.model = plan.tokenizer = argv[1];
+    plan.model = argv[1];
+    plan.tokenizer = argc == 4 ? argv[3] : argv[1];
     plan.automatic = plan.prefix = true;
-    if (argc == 3) {
+    if (argc >= 3) {
         plan.batch = 2;
         // The turn test keeps both the endpoint and a spare full block.
-        plan.context = (pressure || turns) ? 65536 : 4096;
+        plan.context = (pressure || turns || tiered) ? 65536 : 4096;
+    }
+    if (tiered) {
+        // Fit recurrent state, but not a separate copy of the long KV.
+        setenv("FASTQ4_PREFIX_CACHE_SNAPSHOT_MAX_MB", "320", 1);
+        plan.resident = 8192;
+        plan.kv = "fp8";
     }
     plan.alignedPrefix = aligned;
     plan.turnPrefill = turns;
@@ -61,7 +69,30 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "prefix test cached=%d\n", stats[0]);
         return stats[0];
     };
-    if (turns) {
+    if (tiered) {
+        constexpr int length = 34816;
+        prompt.assign(length, 22);
+        assert(run() == 0);
+        prompt.resize(length + 257, 23);
+        assert(run() == length - 1);
+        const auto extended = answer;
+        assert(run() == int(prompt.size()) - 1 && answer == extended);
+        // Rewind before the changed suffix. Its old endpoint is no longer valid.
+        prompt[length] = 24;
+        assert(run() == length - 1);
+        prompt[length] = 23;
+        assert(run() == length - 1);
+        // Exceed the borrowed allocation. Rebuild once and reuse the new one.
+        prompt.resize(prompt.size() + 2 * plan.chunk, 25);
+        assert(run() == 0 && run() == int(prompt.size()) - 1);
+        // A shorter private checkpoint remains usable if the longest one cannot grow.
+        prompt.assign(512, 26);
+        assert(run() == 0);
+        prompt.resize(length, 27);
+        assert(run() == 511);
+        prompt.resize(length + 2 * plan.chunk, 28);
+        assert(run() == 511);
+    } else if (turns) {
         // With free slots a long first message also keeps a complete block
         // before the editable tail. Under pressure the endpoint takes priority.
         prompt.assign(plan.chunk + 300, 22);
@@ -110,7 +141,7 @@ int main(int argc, char **argv) {
         assert(run() == 0 && first.size() == answer.size());
         const auto fresh = answer;
         assert(run() == 1024 && fresh == answer);
-    } else if (argc == 3 && !pressure) {
+    } else if (mode == "shared") {
         // Each history fits the per-request context, but their sum exceeds it.
         // Neither history should evict the other from the shared page pool.
         for (int expected : {0, 2999}) {

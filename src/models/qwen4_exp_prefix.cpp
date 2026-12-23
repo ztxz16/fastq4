@@ -536,8 +536,8 @@ namespace q4core {
 
     // Dense cache copies cannot describe KVMem: cudaData contains only the
     // resident slots. An exclusive serving lane can rewind its original backing.
-    // Shared pools retain the current backing until a fork or capacity change
-    // requires an independent copy. Charge that copy at publication time.
+    // Shared pools normally budget a copy for forks. Larger checkpoints may
+    // only borrow an idle backing and must be evicted instead of copied.
     struct Qwen4ExpModel::KvMemPrefix {
         struct Layer {
             int id, device, heads;
@@ -566,9 +566,24 @@ namespace q4core {
         std::vector<Layer> layers;
         uint64_t bytes = 0;
         int lane = -1;
+        bool borrowed = false;
 
         const Qwen4KvMem *SharedBacking() const {
             return lane < 0 && !layers.empty() ? layers.front().backing.get() : nullptr;
+        }
+
+        bool CanReuse(const Qwen4ExpModel &model, int reservation) const {
+            if (!reservation || !SharedBacking()) return false;
+            const int lookahead = model.KvMemLookahead();
+            const int minimum = reservation + lookahead;
+            const int maximum = model.KvMemBackingTokens(reservation) + lookahead + Qwen4KvMem::pageTokens - 1;
+            const int blocks = borrowed ? model.KvMemIndexBlocks(reservation) : 0;
+            for (const auto &layer : layers) {
+                if (!layer.backing || layer.backing->capacity < minimum || layer.backing->capacity > maximum)
+                    return false;
+                if (borrowed && Qwen4AxisCapacity(*layer.index, 0) < blocks) return false;
+            }
+            return true;
         }
 
         bool Save(Qwen4ExpModel &model, const std::vector<std::pair<Data, Data>> &kv,
@@ -606,7 +621,7 @@ namespace q4core {
                     bytes += size_t(count) * width * sizeof(float);
                     if (layer.mirror) bytes += size_t(complete) * (width + 1) * sizeof(float);
                 }
-                return bytes <= limit;
+                return true;
             };
             for (int i = 0; i < model.block_cnt; ++i)
                 if (!model.IsLinearAttentionLayer(i) && !add(i, kv[i].first, kv[i].second, state, length))
@@ -622,8 +637,16 @@ namespace q4core {
             }
 
             const bool retain = model.KvMemBackingSlack(model.kvMemConfig) > 0 && model.UsesDirectKvMemIndex(state);
-            // Validate the complete checkpoint against the per-rank limit
-            // before allocating any host copies. Never copy a resident slot.
+            if (bytes > limit) {
+                // Both the KV and the direct index are already budgeted in the
+                // shared pool. Keep their references, never a second payload.
+                if (!retain || std::any_of(layers.begin(), layers.end(),
+                    [](const auto &layer) { return !layer.index || layer.mirror; })) return false;
+                bytes = 0;
+                borrowed = true;
+                return true;
+            }
+            // These snapshots can pay for a private copy on a later fork.
             for (auto &layer : layers) {
                 const int rows = length - (layer.id == model.block_cnt);
                 Qwen4CudaDeviceGuard guard({layer.device});
@@ -666,17 +689,19 @@ namespace q4core {
                 const int rows = length - draft, count = rows / ratio;
                 Qwen4CudaDeviceGuard guard({layer.device});
                 auto &index = s.indexerBlockKeyTensors[layer.id];
-                if (layer.backing && (model.maxBatch == 1 || lane >= 0)) {
-                    auto &current = layer.backing->prefixIndex;
+                if (layer.backing && (model.maxBatch == 1 || lane >= 0 || borrowed)) {
+                    auto current = borrowed ? layer.index : layer.backing->prefixIndex;
                     if (count && !model.UsesDirectKvMemIndex(s) &&
                         (!layer.mirror || !layer.mirror->Covers(count * ratio, width))) return false;
                     if (layer.backing->capacity < reservation + model.KvMemLookahead() ||
                         (count && (!current || current->dims.size() != 2 || current->dims[0] < count))) return false;
                     layer.backing->Attach(key, value, layer.backing);
                     if (current) current->Resize({count, width});
-                    if (reservation > Qwen4KvMem::deviceIndexTokens)
+                    if (!borrowed && reservation > Qwen4KvMem::deviceIndexTokens) {
                         current = model.AllocateKvMemIndex(layer.id, layer.device, reservation, current);
-                    index = current;
+                        layer.backing->prefixIndex = current;
+                    }
+                    index = std::move(current);
                     if (layer.mirror) {
                         s.indexerHostMirrorTransfers[layer.id] = layer.mirror;
                         layer.mirror->Rollback(count * ratio);
@@ -728,11 +753,17 @@ namespace q4core {
     // valid rows, even when two checkpoints have different lengths.
     void Qwen4ExpModel::PrepareSharedKvPrefixLocked(
             const std::shared_ptr<PrefixSnapshot> &hit, int reservation) {
-        const auto *reuse = hit && hit->tiered ? hit->tiered->SharedBacking() : nullptr;
-        if (reuse && (!reservation || reuse->capacity < reservation + KvMemLookahead() ||
-                      reuse->capacity > KvMemBackingTokens(reservation) + KvMemLookahead() +
-                                        Qwen4KvMem::pageTokens - 1))
-            reuse = nullptr;
+        const auto *selected = hit ? hit->tiered.get() : nullptr;
+        const auto *reuse = selected && (selected->borrowed || selected->CanReuse(*this, reservation))
+            ? selected->SharedBacking() : nullptr;
+        // A borrowed record cannot be materialized. Rewinding a retained
+        // backing also invalidates any later checkpoints on that backing.
+        prefixSnapshots.erase(std::remove_if(prefixSnapshots.begin(), prefixSnapshots.end(),
+            [&](const auto &s) {
+                if (!s->tiered) return false;
+                if (reuse && s->tiered->SharedBacking() == reuse) return s->cachedLen > hit->cachedLen;
+                return s->tiered->borrowed;
+            }), prefixSnapshots.end());
         for (const auto &item : prefixSnapshots) {
             auto *prefix = item->tiered.get();
             if (!prefix || !prefix->SharedBacking() || prefix->SharedBacking() == reuse) continue;
@@ -744,12 +775,6 @@ namespace q4core {
             }
             for (auto &layer : prefix->layers) layer.Materialize();
         }
-        if (!reuse) return;
-        // Rewinding this backing invalidates later positions, not other sessions.
-        prefixSnapshots.erase(std::remove_if(prefixSnapshots.begin(), prefixSnapshots.end(),
-            [&](const auto &s) {
-                return s->tiered && s->tiered->SharedBacking() == reuse && s->cachedLen > hit->cachedLen;
-            }), prefixSnapshots.end());
     }
 
     void Qwen4ExpModel::DiscardFailedKvPrefix(const std::vector<std::pair<Data, Data>> &kv) {
@@ -2201,13 +2226,18 @@ namespace q4core {
     Qwen4ExpModel::FindPrefixSnapshotLocked(
             const std::vector<int> &tokens,
             int maxCachedLen,
-            int exactLen, const std::vector<ResponseContext::PrefixImage> &images) const {
+            int exactLen, const std::vector<ResponseContext::PrefixImage> &images,
+            std::optional<int> reservation) const {
         std::shared_ptr<PrefixSnapshot> best;
         for (const auto &snapshot : this->prefixSnapshots) {
             if (!snapshot || snapshot->cachedLen <= 0 || snapshot->cachedLen > maxCachedLen ||
                 (exactLen >= 0 && snapshot->cachedLen != exactLen) || !snapshot->MatchesPrefix(tokens, images)) {
                 continue;
             }
+            // Publication checks only for duplicates. Admission also needs
+            // usable storage. A zero reservation means another lane is busy.
+            if (reservation && snapshot->tiered && snapshot->tiered->borrowed &&
+                !snapshot->tiered->CanReuse(*this, *reservation)) continue;
             if (best == nullptr || snapshot->cachedLen > best->cachedLen ||
                 (snapshot->cachedLen == best->cachedLen &&
                  snapshot->timestamp > best->timestamp)) {
@@ -2221,7 +2251,7 @@ namespace q4core {
     Qwen4ExpModel::FindCommonPrefixSnapshot(
             const std::vector<Qwen4ExpModel *> &models,
             const std::vector<int> &tokens, int maxCachedLen,
-            const std::vector<ResponseContext::PrefixImage> &images) {
+            const std::vector<ResponseContext::PrefixImage> &images, int reservation) {
         if (models.empty()) return nullptr;
         std::vector<std::unique_lock<std::mutex>> locks;
         for (auto *model : models) locks.emplace_back(model->prefixCacheMutex);
@@ -2231,13 +2261,13 @@ namespace q4core {
         // the prompt until all ranks have the exact same prefix; try an older
         // common boundary if the longest candidate is incomplete.
         while (maxCachedLen > 0) {
-            auto first = models[0]->FindPrefixSnapshotLocked(tokens, maxCachedLen, -1, images);
+            auto first = models[0]->FindPrefixSnapshotLocked(tokens, maxCachedLen, -1, images, reservation);
             if (!first) return nullptr;
             shards.clear();
             shards.push_back(first);
             for (size_t rank = 1; rank < models.size(); ++rank) {
                 auto shard = models[rank]->FindPrefixSnapshotLocked(
-                    tokens, first->cachedLen, first->cachedLen, images);
+                    tokens, first->cachedLen, first->cachedLen, images, reservation);
                 if (!shard) break;
                 shards.push_back(shard);
             }
@@ -3005,7 +3035,8 @@ namespace q4core {
             std::lock_guard<std::mutex> guard(threadTpState->forwardMutex);
             std::vector<Qwen4ExpModel *> models;
             for (auto &rank : threadTpState->ranks) models.push_back(rank.get());
-            if (lookup) snapshot = FindCommonPrefixSnapshot(models, inputTokens, (int)inputTokens.size() - 1, images);
+            if (lookup) snapshot = FindCommonPrefixSnapshot(
+                models, inputTokens, (int)inputTokens.size() - 1, images, reservation);
             if (shared) {
                 // Each rank owns independent host planes and device storage.
                 // Join the copies before admitting the request or restoring a hit.
@@ -3021,13 +3052,13 @@ namespace q4core {
                 // The last prompt token must still produce logits on an exact repeat.
                 const int limit = int(inputTokens.size()) - 1;
                 snapshot = FindPrefixSnapshotLocked(
-                    inputTokens, alignedPrefix ? std::min(stablePrefix, limit) : limit, -1, images);
+                    inputTokens, alignedPrefix ? std::min(stablePrefix, limit) : limit, -1, images, reservation);
                 // Exact repeats need only the logits row. For a short greedy
                 // edit, replay the same tail as a fresh prefill if available.
                 if (stablePrefix > 0 && snapshot && snapshot->cachedLen > stablePrefix &&
                     snapshot->cachedLen < int(inputTokens.size()) - 1 &&
                     snapshot->priority != PrefixSnapshot::Priority::DecodeEnd) {
-                    auto boundary = FindPrefixSnapshotLocked(inputTokens, stablePrefix, stablePrefix, images);
+                    auto boundary = FindPrefixSnapshotLocked(inputTokens, stablePrefix, stablePrefix, images, reservation);
                     if (boundary && boundary->priority == PrefixSnapshot::Priority::SharedPrompt)
                         snapshot = std::move(boundary);
                 }

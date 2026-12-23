@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -1256,11 +1257,12 @@ namespace q4core {
 
         std::shared_ptr<PrefixSnapshot> FindPrefixSnapshotLocked(
             const std::vector<int> &tokens, int maxCachedLen,
-            int exactLen = -1, const std::vector<ResponseContext::PrefixImage> &images = {}) const;
+            int exactLen, const std::vector<ResponseContext::PrefixImage> &images,
+            std::optional<int> reservation = std::nullopt) const;
         static std::shared_ptr<PrefixSnapshot> FindCommonPrefixSnapshot(
             const std::vector<Qwen4ExpModel *> &models,
             const std::vector<int> &tokens, int maxCachedLen,
-            const std::vector<ResponseContext::PrefixImage> &images = {});
+            const std::vector<ResponseContext::PrefixImage> &images, int reservation);
         bool FindHistoryForRequest(std::vector<int> &tokens, int &cacheLen,
                                    const std::vector<ResponseContext::PrefixImage> &images, int stablePrefix = 0,
                                    const ResponseContext *request = nullptr);
