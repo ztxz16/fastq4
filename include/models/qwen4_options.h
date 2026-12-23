@@ -8,5 +8,6 @@ struct Qwen4Options {
     int mtp = 0, block = 0;
     float minP = 0.f; // -1 selects adaptive verification.
     bool strict = false, prefix = false;
+    bool dspine2 = false;
 };
 }

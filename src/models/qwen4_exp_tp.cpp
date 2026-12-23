@@ -817,17 +817,17 @@ namespace q4core {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
             const size_t draftRows = size_t(std::max(1, maxBatch)) * tp.dflashLookahead;
-            if ((devices.size() == 2 || devices.size() == 4) && qwen4::DecodeFusion::Current().peerTransport()) {
+            if (!engineOptions.dspine2 && (devices.size() == 2 || devices.size() == 4) && qwen4::DecodeFusion::Current().peerTransport()) {
                 tp2DraftHead = qwen4::TryInitPeerDraftHead(
                     devices, draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
             }
-            if (!tp2DraftHead && devices.size() == 2) {
+            if (!engineOptions.dspine2 && !tp2DraftHead && devices.size() == 2) {
                 tp2DraftHead = Q4InitTP2DraftHead(
                     devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
             }
             tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead, devices);
-            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp_head=%d, world=%zu).\n",
-                        devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0, devices.size());
+            std::printf("[Qwen4 TP] %s bound on rank 0 (cuda:%d, lookahead=%d, tp_head=%d, world=%zu).\n",
+                        engineOptions.dspine2 ? "DSpine2" : "DFlash2", devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0, devices.size());
             std::fflush(stdout);
         }
         std::map<int, int> compactLayerCounts;
@@ -1003,7 +1003,8 @@ namespace q4core {
             }
             std::printf("[Qwen4 DP2/EP2] DFlash2 on both attention owners, lookahead=%d.\n", tp.dflashLookahead);
         } else if (tp.hasDFlash && tp.ranks[0]->dflash) {
-            tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0]);
+            tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0],
+                engineOptions.dspine2 ? &tp.ranks[1]->weight.weight.at("lm_head.weight") : nullptr);
             if (tp2DraftHead) {
                 std::vector<Data*> headShards;
                 headShards.reserve(devices.size());

@@ -462,8 +462,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                 const int scoreRows = owner ? servingCache->verifyLookahead + 1 : int(plannedRows);
                 if (!TargetWorkspace::Bind(scores, ws.scores[owner][capacity], FLOAT32, device,
                         scoreRows, owner ? 0 : start, {a.rows, capacity}) ||
-                    !TargetWorkspace::Bind(indices, ws.selected, INT32, device,
-                        int(plannedRows), start, {a.rows, selected})) return false;
+                    !(dflash && dflash->CapturesIndices(layer)
+                        ? prepareGraphWs2D(indices, INT32, a.rows, selected)
+                        : TargetWorkspace::Bind(indices, ws.selected, INT32, device,
+                            int(plannedRows), start, {a.rows, selected}))) return false;
             } else if (!prepareGraphWs2D(scores, FLOAT32, a.rows, capacity) ||
                        !prepareGraphWs2D(indices, INT32, a.rows, selected)) return false;
             const int tail = a.previous % indexerCompressRatio;

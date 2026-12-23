@@ -387,7 +387,8 @@ namespace q4core {
         // A single MTP stream reuses the largest verifier's scratch for
         // shorter proposals. Check headroom again before each capture.
         const bool singleMtp = nativeDrafts && maxBatch == 1 && isTp && !residentTp;
-        const size_t minFreeBytes = (hybridMtp || singleMtp) ? (512ULL << 20) :
+        const bool singleSpine = hasDraft && nativeOwner->dflash && nativeOwner->dflash->IsDSpine2();
+        const size_t minFreeBytes = (hybridMtp || singleMtp || singleSpine) ? (512ULL << 20) :
             (stagedDecode ? 1ULL : 4ULL) << 30;
         const int limit = std::min(std::max(1, maxBatch), qwen4::BatchQsaPackCapacity());
         int maxBs = (stagedDecode || hybridMtp) ? 1 : std::min(limit, maxPrecap);
@@ -630,7 +631,7 @@ namespace q4core {
                             (verifyRows - minRows) * int(warmBatches.size()) + prefixes.plannedIndexed);
             const double secs = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t0).count();
-            const char *graphName = hasDraft ? "DFlash2 verify+draft" : "decode";
+            const char *graphName = singleSpine ? "DSpine2 verify" : hasDraft ? "DFlash2 verify+draft" : "decode";
             if (nativeDrafts) graphName = isTp ? "MTP verify" : "MTP verify+draft";
             if (stride > 1) {
                 std::printf("[fastq4] Qwen4 target graph batch stride: %d (intermediate batches use two target calls).\n",

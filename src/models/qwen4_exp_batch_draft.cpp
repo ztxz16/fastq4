@@ -223,6 +223,30 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             window->ObservePrefix(r->state->mtpState->draftPeaks, int(accepted.size()), int(n));
         }
     }
+    if (engineOptions.dspine2) {
+        Q4Check(requests.size() == 1 && requests.front()->verify, "DSpine2 requires a single verification.");
+        qwen4DeferredPleCommit.Flush();
+        auto &r = *requests.front();
+        auto &mtp = *r.state->mtpState;
+        r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output);
+        const int committed = int(r.output.size());
+        FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, true);
+        PublishDSpineState(*r.state, *r.cache);
+        if (dflash) {
+            Qwen4DraftCaptureScope allowDraft;
+            mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, committed, r.output.back(), *r.config, false);
+            if (threadTpOwner) threadTpOwner->sharedProposals = mtp.proposals;
+        }
+        if (threadTpOwner) {
+            threadTpOwner->Barrier();
+            if (threadTpRank > 0) mtp.proposals = threadTpOwner->sharedProposals;
+            threadTpOwner->Barrier();
+        }
+        mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
+        MaybeRecordPrefixSnapshot(*r.cache, *r.state, r.config->input_token_length, r.outputEnd);
+        if (window && threadTpRank <= 0) window->ObserveTime(int(r.accepted.size()), Qwen4DraftClock() - verifyStart);
+        return;
+    }
     auto commitDFlash = [&](BatchedRequest &r) {
         const int committed = int(r.output.size());
         FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);

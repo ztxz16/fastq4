@@ -31,6 +31,7 @@ namespace q4core {
         DataType dpInputType[2] = {};
         bool mtpGpuExperts = false;
         bool hasDFlash = false;
+        const std::vector<std::pair<Data, Data>> *spinePeerCache = nullptr;
         int dflashLookahead = 0;
         bool bf16MoeReduce = false;
         bool bf16PrefillMoeReduce = false;

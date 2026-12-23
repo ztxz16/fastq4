@@ -2,6 +2,7 @@
 #include "qwen4_exp_execution.h"
 #include "utils.h"
 #include "qwen4_exp_qsa.h"
+#include "qwen_dflash_runtime.h"
 #include "qwen4_exp_graph.h"
 #include "models/qwen4_paged_cache.h"
 #include "devices/cpu/alivethreadpool.h"
@@ -1828,6 +1829,8 @@ namespace q4core {
                      previousLength, qsaDeviceCompatibleMask,
                      state, qsaMask, qsaIndices, qsaRawKeyCapture, false,
                      preprojectedAll ? &indexProjected : nullptr);
+        if (dflash && dflash->IsDSpine2() && state.mtpState && state.mtpState->dflashSession)
+            dflash->CaptureIndices(*state.mtpState->dflashSession, stateLayer, qsaIndices);
         indexProjected.FreeSpace();
 
         if (projections) {

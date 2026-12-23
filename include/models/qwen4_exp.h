@@ -1059,6 +1059,7 @@ namespace q4core {
                     const Data *precomputedHalfInput = nullptr);
 
         bool HasDFlashDraft() const;
+        void PublishDSpineState(RequestState &state, std::vector<std::pair<Data, Data>> &pastKeyValues);
         bool HasMtpWeights() const;
         bool MtpSupportsGenerationConfig(
             const GenerationConfig &generationConfig) const;

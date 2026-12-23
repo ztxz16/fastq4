@@ -18,6 +18,7 @@ struct Plan {
     std::string tune, policy, profile;
     float gpuRatio = 0.9f;
     uint64_t kvBytes = 0;
+    bool requireDSpine2 = false;
     bool strictThinking = true;
     bool strictMemory = true, graph = true, prefix = false, automatic = false;
     // Optional strict prefill shape. Unplanned rows use the resident token graph.

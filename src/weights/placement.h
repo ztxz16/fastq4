@@ -1,4 +1,5 @@
 #pragma once
+#include "json11.hpp"
 #include "models/qwen4_options.h"
 #include <cstdint>
 #include <string>
@@ -14,6 +15,7 @@ struct Placement {
     ~Placement();
     Qwen4Options options;
     std::string draftPath;
+    json11::Json draftConfig;
     bool direct = false;
     int peer = -1;
     uint64_t localBudget = 0, mapped = 0;

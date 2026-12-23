@@ -710,7 +710,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         graph->dflashPreValid = false;
         graph->dflashPreRows = 0;
         const bool preAllowedRank = (threadTpRank < 0) || (threadTpRank == 0);
-        bool allVerifyWithDFlash = preAllowedRank && (decodeEmbedding.weight || stagedVerifyGraph) && dflash &&
+        bool allVerifyWithDFlash = preAllowedRank && (decodeEmbedding.weight || stagedVerifyGraph) && dflash && !dflash->IsDSpine2() &&
             !frames.empty() && firstLayer == 0 && endLayer == block_cnt &&
             rows >= 1 && rows <= (threadTpRank < 0 && frames.size() == 1 ? 8 : 64);
         for (size_t i = 0; i < frames.size() && allVerifyWithDFlash; ++i) {
@@ -1278,6 +1278,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         if (layer + 1 == block_cnt) {
             HyperRead(hidden[current],languagePrefix+"hyper_connection_mixer.",finalHidden,nullptr,
                 &mlpOutput,&mlpInjection,&hidden[1-current]);
+            if (dflash && dflash->IsDSpine2()) captureDraftRows(block_cnt, finalHidden);
         } else if (layer + 1 != pleLayer &&
             SelectDeviceFromMap(deviceMap, layer + 1, block_cnt) ==
             SelectDeviceFromMap(deviceMap, layer + 2, block_cnt)) {
@@ -1617,13 +1618,21 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     captureDraftRows(layer, layer == firstLayer || layer == pleLayer ?
                         graph->layers[layer].dflashBoundaryInput : graph->layers[layer - 1].readInput, true);
             }
-            if (dflash && !frames.empty()) {
+            if (dflash->IsDSpine2() && endLayer == block_cnt)
+                captureDraftRows(block_cnt, graph->layers[block_cnt - 1].readInput, true);
+            if (!frames.empty()) {
                 const bool preOkAll = graph->dflashPreValid && graph->dflashPreRows == rows;
                 for (size_t i = 0; i < frames.size(); ++i) {
                     const auto *w = frames[i]->work.get();
                     if (w->verificationCapture && w->requestState && w->requestState->mtpState &&
                         w->requestState->mtpState->dflashSession) {
                         auto &sess = *w->requestState->mtpState->dflashSession;
+                        if (sess.spine) {
+                            const auto &selected = graph->requests[i]->attention.qsaSelectedWorkspaces;
+                            for (const auto &[layer, indices] : selected)
+                                if (layer >= firstLayer && layer < endLayer)
+                                    dflash->CaptureIndices(sess, layer, indices);
+                        }
                         if (preOkAll) dflash->SetPrecomputedAllKv(sess, graph->dflashPreAllKv, graph->dflashPreRows);
                         else dflash->ClearPrecomputedAllKv(sess);
                     }

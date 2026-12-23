@@ -479,7 +479,7 @@ namespace q4core {
             }
         }
         if (weight.dicts.count("dflash.model_path")) {
-            dflash = std::make_unique<QwenDFlashRuntime>(*this, engineOptions.block);
+            dflash = std::make_unique<QwenDFlashRuntime>(*this, engineOptions.block, engineOptions.dspine2);
         }
 
     }
@@ -1074,7 +1074,8 @@ namespace q4core {
 
     void Qwen4ExpModel::PrepareMappedEmbedding(const std::vector<int> &devices) {
         if (devices.empty() || embeddingRegistration || GetCudaEmbedding() || GetLowMemMode() ||
-            !GetBackendOptions().cudaGraph || Q4CudaGraphIsCapturingFast()) return;
+            (!GetBackendOptions().cudaGraph && !(threadTpState && engineOptions.dspine2)) ||
+            Q4CudaGraphIsCapturingFast()) return;
         const auto name = languagePrefix + "embed_tokens.weight";
         auto found = weight.weight.find(name);
         if (found == weight.weight.end()) return;
@@ -1129,6 +1130,9 @@ namespace q4core {
             return;
         }
 
+        // The first target GEMV may repack a GGUF vocabulary in place.
+        if (dflash && dflash->IsDSpine2() && !threadTpState && threadTpRank < 0 && engineOptions.tp == 1)
+            dflash->EnsureBound(*this, Q4CudaGetDevice());
         this->weights.assign(this->block_cnt, {});
         this->biass.assign(this->block_cnt, {});
         this->qsaKeyNormValues.clear();

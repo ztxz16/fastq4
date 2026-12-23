@@ -2876,14 +2876,15 @@ namespace q4core {
         static_cast<Qwen4ExpModel *>(model)->engineOptions = placement->options;
         const auto &path = placement->draftPath;
         if (path.empty()) return;
-        std::string error;
-        const auto config = json11::Json::parse(ReadAllFile(path + "config.json"), error);
-        Q4Check(error.empty(), "Failed to parse DFlash config.json.");
-        const auto &arch = config["architectures"].array_items();
-        Q4Check(std::any_of(arch.begin(), arch.end(), [](const auto &v) {
-            return v.string_value() == "DFlash2DraftModel";
-        }), "The draft checkpoint is not DFlash2DraftModel.");
-        AddDictRecursion(model, "dflash.", config);
+        const auto &config = placement->draftConfig;
+        if (placement->options.dspine2) {
+            Q4Check(config["dspine2_config"]["version"].int_value() == 2 &&
+                    config["block_size"].int_value() == 8 && config["hidden_size"].int_value() == 2048 &&
+                    config["num_hidden_layers"].int_value() == 5 && config["vocab_size"].int_value() == 248320,
+                    "Unsupported DSpine2 configuration (expected Qwen4 b8).");
+        } else {
+            AddDictRecursion(model, "dflash.", config);
+        }
         model->weight.AddDict("dflash.model_path", path);
     }
 
@@ -3033,7 +3034,7 @@ namespace q4core {
         }
 
         ConfigureQwen4(model, placement);
-        if (placement && !placement->draftPath.empty()) {
+        if (placement && !placement->draftPath.empty() && !placement->options.dspine2) {
             if (!externalMtpPath.empty()) throw std::invalid_argument("MTP and DFlash are mutually exclusive");
             std::set<std::string> dflashFiles;
             AddDFlashFiles(placement->draftPath, dflashFiles);
@@ -3731,7 +3732,8 @@ namespace q4core {
                 stFiles.insert(path + it.second.string_value());
             }
         }
-        if (placement && !placement->draftPath.empty()) AddDFlashFiles(placement->draftPath, stFiles);
+        if (placement && !placement->draftPath.empty() && !placement->options.dspine2)
+            AddDFlashFiles(placement->draftPath, stFiles);
         SafeTensors safeTensors(stFiles);
         NormalizeRawNVFP4Scales(path, safeTensors);
         if (placement) {
@@ -3870,7 +3872,7 @@ namespace q4core {
                         // resident block-FP8 head. Keep any explicit draft format.
                         const bool shared = placement && placement->routeCache && format == FP8_E4M3 &&
                             !::q4core::Environment("FASTQ4_DRAFT_QUANT");
-                        if (weightName == "lm_head.weight" && placement && !placement->draftPath.empty() && !shared) {
+                        if (weightName == "lm_head.weight" && placement && !placement->draftPath.empty() && !placement->options.dspine2 && !shared) {
                             // Keep the checkpoint head until the draft prepares its own native or quantized shards.
                             model->weight.AddEmptyWeight(QwenDFlashCheckpointHead, tensor.intShape,
                                                          dataType == BFLOAT16 ? BFLOAT16 : FLOAT16);

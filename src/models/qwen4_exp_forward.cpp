@@ -1508,6 +1508,9 @@ namespace q4core {
                 }
             }
 
+            if (dflash && dflash->IsDSpine2() && !requestState->mtpDisabled &&
+                requestState->mtpState && requestState->mtpState->dflashSession)
+                dflash->Capture(*requestState->mtpState->dflashSession, block_cnt, lastHidden);
             ProjectTargetLogits(lastHidden, logits, allVerificationTokens != nullptr);
             ToDataType(logits, DataType::FLOAT32);
         }

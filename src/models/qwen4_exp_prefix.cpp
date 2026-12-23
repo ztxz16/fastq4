@@ -863,6 +863,9 @@ namespace q4core {
             return true; // Only rank zero owns draft weights and KV.
         if (source.dflashSession) {
             const auto &draft = source.dflashSession->proposal;
+            if (source.dflashSession->spine)
+                return cachedLen > 0 && draft.committedTokens == cachedLen &&
+                       !source.dflashSession->spine->boundary.dims.empty();
             return cachedLen > 0 && draft.committedTokens == cachedLen && !draft.draftKeyValues.empty() &&
                 std::all_of(draft.draftKeyValues.begin(), draft.draftKeyValues.end(), [&](const auto &kv) {
                     return kv.first.dims.size() == 3 && kv.first.dims == kv.second.dims &&
@@ -896,10 +899,14 @@ namespace q4core {
             std::make_shared<MtpRuntimeState>(engineOptions.mtp);
         if (threadTpRank > 0 && threadTpOwner && threadTpOwner->hasDFlash) return cloned;
         if (source.dflashSession) {
-            cloned->dflashSession = std::make_shared<QwenDFlashSession>();
+            cloned->dflashSession = std::make_shared<QwenDFlashSession>(source.dflashSession->spine != nullptr);
             auto &dst = cloned->dflashSession->proposal;
             const auto &src = source.dflashSession->proposal;
             dst.committedTokens = src.committedTokens;
+            if (source.dflashSession->spine) {
+                cloned->dflashSession->spine->boundary.CopyFrom(source.dflashSession->spine->boundary);
+                return cloned;
+            }
             dst.draftKeyValues.resize(src.draftKeyValues.size());
             for (size_t i = 0; i < src.draftKeyValues.size(); ++i) {
                 if (!Qwen4CopyCompactCacheTensor(src.draftKeyValues[i].first, dst.draftKeyValues[i].first) ||

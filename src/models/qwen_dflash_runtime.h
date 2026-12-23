@@ -3,6 +3,7 @@
 #include "core/runtime.h"
 #include "core/generation.h"
 #include "draft.h"
+#include "dspine2.h"
 #include "utils.h"
 #include "cuda_common.cuh"
 #include "devices/cuda/sampling_api.cuh"
@@ -16,11 +17,22 @@ namespace q4core {
         friend struct FastQ4Replay;
     public:
         using Session = DFlashContext;
-        QwenDFlashRuntime(ModelRuntime &target, int block) {
+        QwenDFlashRuntime(ModelRuntime &target, int block, bool dspine2) {
             embed_dim = target.embed_dim;
             block_cnt = target.block_cnt;
             max_positions = target.max_positions;
             weight.dicts = target.weight.dicts;
+            if (dspine2) {
+                Q4Check(block_cnt == 40 && embed_dim == 2048 && (block == 0 || (block >= 2 && block <= 8)),
+                        "DSpine2 b8 requires Qwen4-35B-A3B and a block size in [2,8].");
+                spinePath = weight.dicts.at("dflash.model_path");
+                dflashCheckpointBlockSize = 8;
+                dflashRuntimeBlockSize = block ? block : 8;
+                dflashSelectorTopK = DSpine2::Candidates;
+                // Five HC taps, two GDN convolution boundaries and the final mixer.
+                dflashTargetLayerIds = {19, 23, 27, 31, 33, 35, 37, 39};
+                return;
+            }
             ConfigureDFlash(block);
             Q4Check(std::is_sorted(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) &&
                 std::adjacent_find(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) == dflashTargetLayerIds.end() &&
@@ -39,11 +51,17 @@ namespace q4core {
             }
             return GetTensorMap(external);
         }
+        bool IsDSpine2() const { return !spinePath.empty(); }
+        bool CapturesIndices(int layer) const {
+            return IsDSpine2() && layer >= 23 && layer <= 39 && (layer - 23) % 4 == 0;
+        }
+        void CaptureIndices(QwenDFlashSession &session, int layer, const Data &indices) const;
         using DraftWeights::ReserveDFlashProposalSlots;
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
         using DraftWeights::DFlashCacheBytes;
         using DraftWeights::DFlashWindowReserveBytes;
         long long DraftGraphBytes(int device, bool root, long long vocab, int maxBatch, bool largestFirst) const {
+            if (IsDSpine2()) return 0;
             // Qwen4 runs the draft on the root, with an optional peer vocabulary
             // shard. Use the loaded shard width, including alignment padding.
             long long localVocab = root ? vocab : 0;
@@ -102,7 +120,7 @@ namespace q4core {
         void LaunchSplitPeerDraftRank(int peerDevice) { LaunchDFlashSplitPeerDraftRank(peerDevice); }
         void *GetSplitPeerL0DoneEvent(int peerDevice) const { return GetDFlashSplitPeerL0DoneEvent(peerDevice); }
         void SetSplitPeersLaunched(bool launched) { dflashSplitPeersLaunched = launched; }
-        void BindEmbedding(ModelRuntime &target, int device);
+        void BindEmbedding(ModelRuntime &target, int device, const Data *peerHead = nullptr);
         bool PreparePrecomputeScratch(int device, int rows,
                                       Data &scComb, Data &scProj, Data &scProjBf16,
                                       Data &scCtx, Data &scHalf, Data &scAllKvFp16,
@@ -155,12 +173,39 @@ namespace q4core {
                          std::vector<std::vector<unsigned char>*> &accepteds);
     private:
         bool bound = false;
+        std::string spinePath;
+        std::unique_ptr<DSpine2> spine;
     };
 
     struct QwenDFlashSession {
         QwenDFlashRuntime::Session proposal;
         std::vector<Data> features;
+        std::unique_ptr<DSpineState> spine;
+
+        explicit QwenDFlashSession(bool dspine2) {
+            if (dspine2) spine = std::make_unique<DSpineState>();
+        }
     };
+
+    inline void QwenDFlashRuntime::CaptureIndices(QwenDFlashSession &s, int layer, const Data &indices) const {
+        if (!CapturesIndices(layer)) return;
+        auto &dst = s.spine->indices[(layer - 23) / 4];
+        if (indices.dims.empty()) {
+            dst.FreeSpace();
+            dst.dims.clear();
+        } else {
+            // Prefill commits the whole chunk. Verification may commit any
+            // prefix of its block, so retain all rows only for short blocks.
+            if (indices.dims.size() == 2 && indices.dims[0] > dflashCheckpointBlockSize) {
+                Data last;
+                last.FakeFrom(indices, (size_t)(indices.dims[0] - 1) * indices.dims[1] * indices.unitSize);
+                last.Resize({1, indices.dims[1]});
+                dst.CopyFrom(last);
+            } else {
+                dst.CopyFrom(indices);
+            }
+        }
+    }
 
     inline int QwenDFlashRuntime::DraftableAfterCommit(const std::vector<QwenDFlashSession*> &sessions,
                                                         const std::vector<int> &committed) const {
@@ -213,12 +258,25 @@ namespace q4core {
             dst.multiDeviceData = false;
         } else {
             if (dst.cudaDataBorrowed) dst.FreeSpace();
-            dst.CopyFrom(input);
+            if (IsDSpine2() && input.Count(0) > embed_dim * dflashCheckpointBlockSize) {
+                // Only the GDN convolution taps require a three-token history.
+                const int rows = (layer == 34 || layer == 38) ? 3 : 1;
+                Data tail;
+                tail.FakeFrom(input, (input.Count(0) - rows * embed_dim) * input.unitSize);
+                tail.Resize({rows, embed_dim});
+                dst.CopyFrom(tail);
+            } else {
+                dst.CopyFrom(input);
+            }
         }
     }
 
     inline void QwenDFlashRuntime::EnsureBound(ModelRuntime &target, int device) {
-        if (!bound) {
+        if (bound) return;
+        if (IsDSpine2()) {
+            spine = std::make_unique<DSpine2>(spinePath, device, target.weight.weight.at("lm_head.weight"));
+            BindEmbedding(target, device);
+        } else {
             auto &source = target.weight.weight;
             for (auto it = source.begin(); it != source.end();) {
                 auto current = it++;
@@ -230,14 +288,19 @@ namespace q4core {
             head.ToDevice(CUDA, {device}, true);
             dflashTargetLmHead = &head;
             Q4Check(HasDFlashWeights(), "DFlash draft checkpoint is incomplete.");
-            bound = true;
         }
+        bound = true;
     }
 
     inline void QwenDFlashRuntime::BindForTpRank0(ModelRuntime &parent, int device, bool deferHeadForTp2,
                                                   const std::vector<int> &tpDevices) {
         if (bound) return;
         Q4CudaSetDevice(device);
+        if (IsDSpine2()) {
+            spine = std::make_unique<DSpine2>(spinePath, device, parent.weight.weight.at("lm_head.weight"), tpDevices.at(1));
+            bound = true;
+            return;
+        }
         const bool enableSm70Tp4Mlp =
             deferHeadForTp2 && tpDevices.size() >= 2 && Q4CudaRuntimeArch() == 70 &&
             tpDevices.front() == device;
@@ -315,9 +378,14 @@ namespace q4core {
         bound = true;
     }
 
-    inline void QwenDFlashRuntime::BindEmbedding(ModelRuntime &target, int device) {
+    inline void QwenDFlashRuntime::BindEmbedding(ModelRuntime &target, int device, const Data *peerHead) {
         const std::string name = language_prefix + "embed_tokens.weight";
         Data &owner = target.weight.weight.at(name);
+        if (IsDSpine2()) {
+            Q4CudaSetDevice(device);
+            spine->bindTarget(owner, target.weight.weight.at("lm_head.weight"), peerHead);
+            return;
+        }
         // Host TP ranks borrow the same table. Moving a rank's view to
         // CUDA can release the CPU storage still used by its peers.
         const bool hostLookup = owner.lockInCPU || GetLowMemMode() ||
@@ -367,6 +435,15 @@ namespace q4core {
         const int device = session.features.front().dataDeviceIds.empty() ? Q4CudaGetDevice() :
             session.features.front().dataDeviceIds.front();
         EnsureBound(target, device);
+        if (IsDSpine2()) {
+            auto &q = session.proposal;
+            q.committedTokens += committed;
+            const int width = std::max(0, std::min(Lookahead(), max_positions - q.committedTokens - 1));
+            spine->advance(*session.spine, session.features, committed, anchor, width, config,
+                           q.proposalTokens, q.proposalCandidateIds, q.proposalCandidateProbs);
+            session.features.clear();
+            return q.proposalTokens;
+        }
         AppendDFlashTargetHidden(device, committed, session.proposal, session.features);
         session.features.clear();
         if (anchor >= 0) return RunDFlashDraft(device, {device}, anchor, config, session.proposal, allowDeviceProposal);

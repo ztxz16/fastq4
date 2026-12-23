@@ -175,6 +175,8 @@ if(FASTQ4_TESTS)
     set_tests_properties(cli-help PROPERTIES PASS_REGULAR_EXPRESSION "fastq4 MODEL")
     add_test(NAME cli-conflict COMMAND fastq4 . --prompt hi --mtp 2 --dflash .)
     set_tests_properties(cli-conflict PROPERTIES PASS_REGULAR_EXPRESSION "choose MTP or DFlash2")
+    add_test(NAME cli-draft-conflict COMMAND fastq4 . --prompt hi --dflash . --dspine2 .)
+    set_tests_properties(cli-draft-conflict PROPERTIES PASS_REGULAR_EXPRESSION "choose one external draft")
     set(FASTQ4_TEST_MODEL "" CACHE PATH "Optional Qwen4 checkpoint for tokenizer and GPU smoke tests")
     if(FASTQ4_TEST_MODEL)
         # A short nonuniform prompt routes to many more disk experts than
@@ -208,6 +210,16 @@ if(FASTQ4_TESTS)
         if(FASTQ4_TEST_MTP)
             add_test(NAME strict-mtp COMMAND test_slots "${FASTQ4_TEST_MODEL}" mtp)
             set_tests_properties(strict-mtp PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+        endif()
+        set(FASTQ4_TEST_DSPINE2 "" CACHE PATH "Optional Qwen4 DSpine2 b8 checkpoint for TP2 tests")
+        if(FASTQ4_TEST_DSPINE2)
+            string(REPEAT "word " 4095 spine_prompt)
+            add_test(NAME tp2-dspine2 COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --tp 2
+                --dspine2 "${FASTQ4_TEST_DSPINE2}" --draft-min-p auto --kv fp8
+                --chunk 512 --context 8192 --gpu-ratio 0.98 --prefix --kernel-tune off
+                --temperature 1 --top-k 20 --top-p 0.95 --raw --prompt "${spine_prompt}" --bench 48 --runs 2)
+            set_tests_properties(tp2-dspine2 PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+                PASS_REGULAR_EXPRESSION "run=2 .*cached=[1-9][0-9]* output=48" FAIL_REGULAR_EXPRESSION "denied=[1-9]")
         endif()
         if(FASTQ4_TEST_DRAFT)
             add_test(NAME strict-dflash COMMAND test_slots "${FASTQ4_TEST_MODEL}" "${FASTQ4_TEST_DRAFT}")

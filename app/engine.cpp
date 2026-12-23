@@ -104,15 +104,37 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
                                     "text, device KV and --chunk >= 2");
     auto &layout = state->layout;
     if (p.mtp < 0 || p.mtp > 8 || (!p.draft.empty() && p.mtp))
-        throw std::invalid_argument("choose MTP (0..8 drafts) or DFlash2");
+        throw std::invalid_argument("choose MTP (0..8 drafts) or an external draft");
     if (p.block && (p.draft.empty() || p.block < 2 || p.block > (p.strictMemory ? 8 : 128)))
-        throw std::invalid_argument("invalid DFlash2 block size");
+        throw std::invalid_argument("invalid draft block size");
     if (p.tp < 1 || (p.ep != 1 && !(p.ep == 2 && p.tp == 2)))
         throw std::invalid_argument("invalid TP or EP degree");
     layout.options = {p.tp, p.ep, p.patches, p.mtp, p.block, p.draftThreshold(), p.strictMemory, p.prefix};
     layout.draftPath = p.draft;
     if (!layout.draftPath.empty() && layout.draftPath.back() != '/' && layout.draftPath.back() != '\\')
         layout.draftPath += '/';
+    if (!layout.draftPath.empty()) {
+        layout.draftConfig = readObject(layout.draftPath + "config.json");
+        const auto &arch = layout.draftConfig["architectures"].array_items();
+        auto has = [&](const char *name) {
+            return std::any_of(arch.begin(), arch.end(), [&](const auto &v) { return v.string_value() == name; });
+        };
+        layout.options.dspine2 = has("Qwen4DSpine2DraftModel");
+        if (layout.options.dspine2 == has("DFlash2DraftModel"))
+            throw std::invalid_argument("expected one DFlash2 or Qwen4 DSpine2 draft architecture");
+        if (p.requireDSpine2 && !layout.options.dspine2)
+            throw std::invalid_argument("--dspine2 requires a Qwen4 DSpine2 checkpoint");
+        if (layout.options.dspine2) {
+            if (!p.mtp_file.empty()) throw std::invalid_argument("choose MTP or DSpine2");
+            if (p.block > 8) throw std::invalid_argument("DSpine2 b8 supports blocks up to 8");
+            if (p.strictMemory || p.resident || p.tp > 2 || p.pp != 1 || p.dp != 1 ||
+                p.ep != 1 || p.batch != 1 || p.patches)
+                throw std::invalid_argument("DSpine2 b8 requires --pooled-memory, batch 1, TP1/2, text and device KV");
+            layout.options.block = p.block ? p.block : 8;
+            std::fprintf(stderr, "fastq4 DSpine2 b8: %d drafts, shared target states\n",
+                         layout.options.block - 1);
+        }
+    }
     if (p.strictMemory && (p.batch < 1 || p.tp != 1 || p.pp != 1 || p.dp != 1 || p.ep != 1 ||
             !p.graph || p.moe != "cuda:0" || p.resident ||
             p.patches || p.activation != "fp16"))
@@ -143,7 +165,8 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     if (p.batch >= 8) state->reserve += (p.batch > 16 ? 2560ull : 1280ull) << 20;
     if (p.mtp || !p.draft.empty()) {
         // Per-shape sampling state and the two dense FP32 vocabulary planes.
-        size_t rows = size_t(p.batch) * (p.mtp ? p.mtp + 1 : p.block ? p.block : 16);
+        const int block = layout.options.block ? layout.options.block : 16;
+        const size_t rows = size_t(p.batch) * (p.mtp ? p.mtp + 1 : block);
         state->reserve += (32ull << 20) + rows * 248320 * 2 * sizeof(float);
     }
     if (p.pp > 1 || p.dp > 1) state->reserve += 512ull << 20;
@@ -182,7 +205,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     const bool canMap = p.graph && !p.strictMemory && p.pp == 1 && !layout.direct;
     const bool hostTable = canMap && p.mtp && (p.tp > 1 || p.moe == "cpu");
     layout.allowMappedEmbedding = canMap && p.tp == 1 && gpu && p.draft.empty();
-    SetCudaEmbedding(!hostTable);
+    SetCudaEmbedding(!hostTable && !(layout.options.dspine2 && p.tp > 1));
     SetCudaGraph(p.graph);
     ContextOptions context;
     context.maxLength = p.context;

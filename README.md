@@ -80,6 +80,7 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 | MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 自动调节。 |
 | GGUF 草稿短词表 | 可选的 `FASTQ4_MTP_DRAFT_VOCAB` 指向无文件头的小端 `int32` token ID 数组，ID 需合法且互不重复。适用于 Q8_0 或 Q6_K 词表头，TP 在分片前选取草稿行。目标模型保留完整词表，拒绝采样时短词表外的草稿概率为零。未指定文件时使用完整词表。 |
 | DFlash2 | `--dflash DIR --block 8 --draft-min-p auto`，与 MTP 二选一。显式块长至少为 2，不能超过检查点上限，严格模式最大为 8。接受率依赖输入。 |
+| DSpine2 b8 | `--dspine2 DIR --draft-min-p auto`，自动选择兼容调度。也可用 `--pooled-memory --dflash DIR` 按模型配置识别。块长 2～8，默认 8。 |
 | 合批、前缀、长上下文 | `--batch 8 --prefix --context 65536 --chunk 4096`。`--parallel 8` 在基准测试中同时启动八个请求。`--context` 约束输入加输出。 |
 | KV | `--kv fp16`、`bf16` 或 `fp8`。兼容调度器的设备端共享 KV 池在预热时按可用显存、`--gpu-ratio` 和工作区需求定容，最多容纳 `--batch × --context` 个 token。`--kv-mib` 可进一步限制预算。`--resident 8192` 指定分层 KV 的常驻 token 数，与 `--kv-mib` 互斥。 |
 | CPU 混推 | `--moe cpu --layers 36 --expert-mib 2048` 将最后 36 层的专家放在主机，并给 GPU 专家缓存 2048 MiB。磁盘专家用 `--moe disk`。 |
@@ -93,6 +94,25 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 
 - 启用动态专家缓存时，`--draft-min-p auto` 的拒绝采样路径根据每行条件分布估计多验一行的收益。草稿温度取用户温度的 0.8 倍，目标温度、top-k、top-p 和全词表验证保持不变。日志中的 `window=adaptive` 表示该策略生效。采样结果和消耗的随机数可能变化。
 - 其他严格 DFlash2 拒绝采样路径在 `auto` 下按近期接受量调节。运行至少 6 轮后，平均每轮接受不足 1.6 个草稿时，会把验证窗口暂时缩到最多 6 行。固定阈值使用用户指定的截断规则。
+
+### 腾讯 DSpine2 b8
+
+将 [Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) 放在单独的目录。以下为双卡 FP8 主模型的示例。
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 build/fastq4 "$HOME/models/Qwen4-35B-A3B-FP8" \
+  --tp 2 --dspine2 "$HOME/models/Qwen4-35B-A3B-DSpine2-b8" \
+  --draft-min-p auto --kv fp8 --prefix --chunk 512 --context 8192 --gpu-ratio 0.98 \
+  --temperature 1 --top-k 20 --top-p 0.95 --prompt '用 Python 实现 LRU 缓存'
+```
+
+该草稿读取主模型提交后的 QSA 和 GDN 状态，每轮最多提出 7 个 token。每个位置先筛选 1024 个候选，逐位置修正后保留前 16 个，复用 DFlash2 的温度采样、动态宽度和拒绝采样。主模型按请求的 top-k、top-p 和温度验证。拒绝时使用主模型分布与实际草稿分布之差的正部重新采样。实现参考 [Tencent/DSpine](https://github.com/Tencent/DSpine)，采用原生 CUDA 实现。
+
+当前支持单请求纯文本、单卡或支持双向 CUDA P2P 的 TP2、设备 KV 和前缀缓存。不能与 MTP、KVMem 或多模态组合。默认启用 CUDA Graph，可用 `--no-graph` 关闭。主模型验证和草稿网络分别回放。动态模式下，草稿图按配置的最大宽度执行，再根据本轮的草稿概率决定验证几个 token。
+
+使用默认投影和浮点 embedding。TP2 将 GDN 与 QSA 分配到两张卡并行执行。两张卡均为 SM75、支持 Marlin 且主模型使用 FP16 词表头分片时，默认将草稿的大部分稠密投影、两张核心词表和初筛头压为 NVFP4。初筛仍覆盖全部 248,320 个词，修正后的 1,024 个候选直接用主模型原有的 FP16 权重重排。主模型权重和验证分布保持不变，草稿概率及接受率可能变化。可用 `FASTQ4_DRAFT_QUANT=nvfp4_head` 仅量化初筛头，或用 `FASTQ4_DRAFT_QUANT=off` 关闭草稿量化。
+
+若主模型使用映射的主存 embedding 且显存充足，草稿会在第二张卡上缓存一份词向量表（BF16 约 970 MiB）。双卡 NVFP4 初筛头每卡约占 136 MiB。GGUF 量化词表头会额外展开为 FP16（约 970 MiB）。请按实际显存设置上下文。上例的显存比例仅供双 22 GiB 卡参考。
 
 ### CPU 专家自动分配
 
@@ -152,6 +172,8 @@ CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 ```
 
 开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的编译单元使用 `-O0`，NVCC 支持时额外启用 `-Ofc=max`。测速前请关闭快速编译。QSA 批处理文件保持完整优化，降低优化等级可能导致静态共享内存超限。编译器支持时，QSA、融合解码和 GGUF 专家缓存三个大文件使用 `--split-compile=8`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。权重包含 MTP 时可配置 `-DFASTQ4_TEST_MTP=ON`，另可设置 `-DFASTQ4_TEST_DRAFT=/path/to/Dflash2` 测试外部草稿。无 GPU 时可加 `-E packing` 运行纯主机测试。
+
+双卡测试需要两张可见的 GPU。设置 `-DFASTQ4_TEST_MTP=ON -DFASTQ4_TEST_TP2=ON` 检查关闭前缀缓存时的并发 KVMem 预热与输出边界。设置 `-DFASTQ4_TEST_DSPINE2=/path/to/DSpine2` 检查 DSpine2 的非贪婪采样及前缀复用。重新构建后运行 `CUDA_VISIBLE_DEVICES=0,1 ctest --test-dir build -R '^tp2-' --output-on-failure`。
 
 - `app/` 是命令行、HTTP、分词器和推理接口。改协议不需要编译 CUDA。`app/engine.cpp` 把参数转为后端配置。
 - `src/weights/` 负责放置估算、文件读取、逐张量计划和投影转换。`src/model.cpp` 处理权重映射，模型只保留 Qwen4。不同厂商导出和不匹配布局保留兼容读取。

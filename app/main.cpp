@@ -51,7 +51,8 @@ void help() {
                            (pooled memory, single GPU, text, device KV)
     --mtp N                0..8 drafts (default 0)
     --draft-min-p P        0..1 | auto (adaptive verification)
-    --dflash DIR --block N external draft and block size
+    --dflash DIR --block N external DFlash2 or DSpine2 draft and block size
+    --dspine2 DIR          DSpine2 b8 with pooled memory (batch 1, TP1/2)
     --tp N --ep N --dp N   tensor, expert and attention parallelism
     --pp N                 even split across N GPUs (separate from TP)
     --projection TYPE      auto | fp8 | fp4
@@ -155,7 +156,12 @@ Options parse(int argc, char **argv) {
         else if (k == "--enable-strict-thinking") p.strictThinking = true;
         else if (k == "--mtp") p.mtp = integer(0, 8);
         else if (k == "--draft-min-p") p.min_p = value();
-        else if (k == "--dflash") p.draft = value();
+        else if (k == "--dflash" || k == "--dspine2") {
+            if (!p.draft.empty()) throw std::invalid_argument("choose one external draft checkpoint");
+            p.draft = value();
+            p.requireDSpine2 = k == "--dspine2";
+            if (p.requireDSpine2) pooled = true;
+        }
         else if (k == "--block") p.block = integer(2, 128);
         else if (k == "--mtp-file") p.mtp_file = value();
         else if (k == "--vision") p.vision = value();
@@ -187,13 +193,13 @@ Options parse(int argc, char **argv) {
     if ((o.port && (o.encodeOnly || o.benchmark || !o.ids.empty() || !o.prompt.empty())) ||
         (!o.ids.empty() && (!o.prompt.empty() || o.raw || !o.system.empty())))
         throw std::invalid_argument("choose one input mode");
-    if (p.block && p.draft.empty()) throw std::invalid_argument("--block requires --dflash");
+    if (p.block && p.draft.empty()) throw std::invalid_argument("--block requires --dflash or --dspine2");
     if (s.temperature < 0 || s.top_p <= 0 || s.top_p > 1 || s.repetition <= 0)
         throw std::invalid_argument("invalid sampling parameters");
     if (!explicitK && (sampling || (o.port && !o.benchmark))) s.top_k = 20;
     if (!s.top_k) s.top_k = 248320;
     if (s.temperature == 0) s.top_k = 1;
-    if (!p.draft.empty() && p.mtp) throw std::invalid_argument("choose MTP or DFlash2");
+    if (!p.draft.empty() && p.mtp) throw std::invalid_argument("choose MTP or DFlash2/DSpine2");
     if (p.strictMemory && !o.encodeOnly && p.block > 8)
         throw std::invalid_argument("strict DFlash2 supports blocks up to 8");
     if (p.ngram == "cuda:0") p.ngram = "cuda";

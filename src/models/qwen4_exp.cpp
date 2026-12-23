@@ -1664,6 +1664,24 @@ namespace q4core {
         }
     }
 
+    void Qwen4ExpModel::PublishDSpineState(RequestState &state,
+                                             std::vector<std::pair<Data, Data>> &pastKeyValues) {
+        // Read the accepted prefix only. A deferred verifier may still own
+        // the recurrent update on either rank, including on full acceptance.
+        if (state.deferredLinearCommitted > 0)
+            FlushDeferredLinearCommit(state, pastKeyValues);
+        if (threadTpOwner) {
+            if (threadTpRank == 1) threadTpOwner->spinePeerCache = &pastKeyValues;
+            Q4CudaSyncCurrentThreadStream();
+            threadTpOwner->Barrier();
+        }
+        if (dflash) {
+            auto &s = *state.mtpState->dflashSession->spine;
+            s.cache[0] = &pastKeyValues;
+            s.cache[1] = threadTpOwner ? threadTpOwner->spinePeerCache : nullptr;
+        }
+    }
+
     std::vector<int> Qwen4ExpModel::ForwardBatchInternal(
             int batch,
             const Data &inputIds,
@@ -1854,7 +1872,7 @@ namespace q4core {
         mtp.attentionState.hasMultimodalInput = requestState->hasMultimodalInput;
         mtp.attentionState.scalarMediaDecode = requestState->scalarMediaDecode;
         if (dflash && !mtp.dflashSession) {
-            mtp.dflashSession = std::make_shared<QwenDFlashSession>();
+            mtp.dflashSession = std::make_shared<QwenDFlashSession>(dflash->IsDSpine2());
         }
         auto dataToInts = [](const Data &source) {
             Data cpu;
@@ -1903,6 +1921,7 @@ namespace q4core {
                 auto result = ForwardTarget(batch, inputIds, attentionMask, positionIds, pastKeyValues,
                     generationConfig, lastTokens, retLogits, nullptr, nullptr, nullptr, nullptr,
                     false, false, false, nullptr, false, precomputedEmbedding, prefill);
+                if (engineOptions.dspine2) PublishDSpineState(*requestState, pastKeyValues);
                 if (threadTpOwner && threadTpOwner->hasDFlash) {
                     if (threadTpRank == 0 && dflash) {
                         Qwen4DraftCaptureScope allowDraft;
@@ -2179,7 +2198,8 @@ namespace q4core {
 
         if (threadTpOwner && threadTpOwner->hasDFlash) {
             FinishTargetVerification(candidateIds, candidatePositionIds, candidateTokens, committedInputs,
-                pastKeyValues, *requestState, requestState->servingSlot == nullptr && !dflash);
+                pastKeyValues, *requestState, engineOptions.dspine2 || (requestState->servingSlot == nullptr && !dflash));
+            if (engineOptions.dspine2) PublishDSpineState(*requestState, pastKeyValues);
             if (threadTpRank == 0 && dflash) {
                 Qwen4DraftCaptureScope allowDraft;
                 mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, committedInputs,
@@ -2197,6 +2217,15 @@ namespace q4core {
             threadTpOwner->Barrier();
             if (window && threadTpRank <= 0)
                 window->ObserveTime(verifiedWidth, Qwen4DraftClock() - verifyStart);
+            return {verifiedOutputs.front()};
+        }
+        if (engineOptions.dspine2) {
+            FinishTargetVerification(candidateIds, candidatePositionIds, candidateTokens, committedInputs,
+                pastKeyValues, *requestState, true);
+            PublishDSpineState(*requestState, pastKeyValues);
+            mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, committedInputs,
+                verifiedOutputs.back(), generationConfig, false);
+            finishDFlash();
             return {verifiedOutputs.front()};
         }
         if (dflash) {
