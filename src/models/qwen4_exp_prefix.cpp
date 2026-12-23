@@ -266,7 +266,7 @@ namespace q4core {
     }
 
     // A shared pool cannot afford maxTokens per slot. Reserve one extra
-    // append chunk for KV planes only. Keep the QSA index at its original size.
+    // append chunk for the KV planes and long QSA indices.
     int Qwen4ExpModel::KvMemBackingSlack(const KvMemConfig &config) const {
         if (maxBatch <= 1 || !PrefixCacheEnabled() || executionMode != ExecutionMode::Gpu) return 0;
         // A single GPU with a full pool already reserves exclusive lanes.
@@ -301,25 +301,25 @@ namespace q4core {
     // Each lane rounds its own page tail and carries its own lookup tables.
     // Use the same upper bound at admission and when reserving QSA indices.
     Qwen4ExpModel::KvMemServingBudget Qwen4ExpModel::KvMemServingBytes() const {
-        // Single-lane serving retains its warmup backing. Concurrent requests
-        // obtain private storage on admission, after the allocator is sealed.
-        if (!kvMemConfig.enabled || maxBatch <= 1) return {};
-        const uint64_t backing = CheckKvMemBudget(kvMemConfig);
+        if (!kvMemConfig.enabled) return {};
         const int64_t capacity = KvMemPoolTokens(kvMemConfig);
-        const int slack = KvMemBackingSlack(kvMemConfig);
-        const int lookahead = KvMemLookahead() + slack;
-        const Qwen4KvPoolBudget pool(capacity, maxBatch, lookahead, kvMemConfig.residentTokens);
+        const int lookahead = KvMemLookahead() + KvMemBackingSlack(kvMemConfig);
         const uint64_t tokens = capacity + int64_t(maxBatch) * (lookahead + Qwen4KvMem::pageTokens - 1);
         uint64_t layers = 1; // Include the optional MTP layer, as in CheckKvMemBudget.
         for (int i = 0; i < block_cnt; ++i) layers += !IsLinearAttentionLayer(i);
-        const uint64_t indexTokens = tokens - int64_t(maxBatch) * slack;
-        const uint64_t index = indexTokens / indexerCompressRatio * layers * indexerHeadDim * sizeof(float);
+        const uint64_t index = tokens / indexerCompressRatio * layers * indexerHeadDim * sizeof(float);
         const uint64_t padding = 4096 * layers * maxBatch; // per-layer alignment and pool headers
         KvMemServingBudget bytes;
-        // CheckKvMemBudget counts all KV heads, including TP replication.
-        // Page maps and the compressed index, in contrast, are rank-local.
-        const size_t world = threadTpState ? std::max<size_t>(1, threadTpState->devices.size()) : 1;
-        bytes.pinned = backing + (index + padding) * world;
+        // The pool is sized before TP workers exist. KV is sharded, but
+        // each rank can spill its entire compressed index to host memory.
+        const size_t world = std::max(1, engineOptions.tp);
+        bytes.pinned = (index + padding) * world;
+        // A single lane retains its warmup KV, but long requests can still
+        // need mapped QSA indices on every rank after the pool is sealed.
+        if (maxBatch == 1) return bytes;
+        const uint64_t backing = CheckKvMemBudget(kvMemConfig);
+        const Qwen4KvPoolBudget pool(capacity, maxBatch, lookahead, kvMemConfig.residentTokens);
+        bytes.pinned += backing;
         bytes.device = (backing / tokens / world) * pool.hotTokens + layers * pool.mapBytes + padding;
         if (PrefixCacheEnabled()) {
             // Shared lanes copy prefixes to pageable memory. A new snapshot
@@ -348,8 +348,9 @@ namespace q4core {
             const int64_t pool = KvMemPoolTokens(kvMemConfig);
             const int64_t slots = maxBatch;
             const int lookahead = KvMemLookahead();
-            const Qwen4KvPoolBudget budget(pool, slots, lookahead + KvMemBackingSlack(kvMemConfig), kvMemConfig.residentTokens);
-            const int64_t blocks = (pool + slots * (lookahead + indexerCompressRatio - 1)) /
+            const int extra = lookahead + KvMemBackingSlack(kvMemConfig);
+            const Qwen4KvPoolBudget budget(pool, slots, extra, kvMemConfig.residentTokens);
+            const int64_t blocks = (pool + slots * (extra + indexerCompressRatio - 1)) /
                                    indexerCompressRatio;
             // Each per-request index is aligned independently by CudaWorkspace.
             constexpr int64_t alignment = 256;
@@ -501,7 +502,8 @@ namespace q4core {
 
     std::shared_ptr<Data> Qwen4ExpModel::AllocateKvMemIndex(
             int layer, int device, int tokens, const std::shared_ptr<Data> &previous) {
-        const int blocks = KvMemIndexBlocks(tokens);
+        const int blocks = KvMemIndexBlocks(maxBatch > 1 && tokens > Qwen4KvMem::deviceIndexTokens
+            ? KvMemBackingTokens(tokens) : tokens);
         const int capacity = previous ? Qwen4AxisCapacity(*previous, 0) : 0;
         const int owner = KvMemIndexOwner(layer, tokens);
         const bool local = owner < 0 || owner == threadTpRank;
@@ -518,7 +520,12 @@ namespace q4core {
             next = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, indexerHeadDim, prefillReservation, arena, slot);
         }
         if (!next && capacity >= blocks) return previous;
-        if (!next) next = Qwen4KvMem::CreateIndex(device, blocks, indexerHeadDim);
+        // One fixed host slot per layer avoids allocating the old and new
+        // mapped indices together when a single-lane prefix grows.
+        if (!next) {
+            const int hostBlocks = maxBatch == 1 ? std::max(blocks, KvMemIndexBlocks(kvMemConfig.maxTokens)) : blocks;
+            next = Qwen4KvMem::CreateIndex(device, hostBlocks, indexerHeadDim);
+        }
         if (previous && previous->dims[0]) {
             Qwen4KvMem::StageIndex(*previous, next->cudaData);
             Q4CudaSyncCurrentThreadStream();

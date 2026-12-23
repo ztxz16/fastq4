@@ -735,7 +735,7 @@ namespace q4core {
         // Each request rounds its own host allocation to four-token pages.
         const uint64_t tokens = pool + slots * (drafts + 3);
         // TP can replicate a KV head when there are more ranks than heads.
-        const int heads = threadTpState ? std::max(num_key_value_heads, int(threadTpState->devices.size())) : num_key_value_heads;
+        const int heads = std::max(num_key_value_heads, engineOptions.tp);
         const auto rowBytes = GetDataBytes(kvCacheDataType, heads, head_dim);
         if (rowBytes > config.hostBytes / 2 / layers / tokens)
             throw std::invalid_argument("Qwen4 KVMem host budget cannot back target and MTP KV");
