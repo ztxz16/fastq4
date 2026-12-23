@@ -18,9 +18,33 @@
 namespace {
 using namespace fastq4::memory;
 using fastq4::memory::detail::Header;
+// Spread small allocations across independent lists. A thread remembers
+// only a preference, never ownership. Lists remain reachable after it exits.
+constexpr unsigned smallMax = 11; // 2 KiB including header and alignment
+constexpr unsigned shardCount = 32;
+unsigned preferredShard() noexcept {
+    static std::atomic<unsigned> next{0};
+    static thread_local const unsigned shard =
+        next.fetch_add(1, std::memory_order_relaxed) % shardCount;
+    return shard;
+}
 struct alignas(64) Bin {
     std::mutex lock;
-    Header *head = nullptr;
+    std::atomic<Header *> head{nullptr};
+
+    Header *pop() noexcept {
+        // Skip empty peers without locking. Only dereference under the lock.
+        if (!head.load(std::memory_order_relaxed)) return nullptr;
+        std::lock_guard<std::mutex> guard(lock);
+        Header *p = head.load(std::memory_order_relaxed);
+        if (p) head.store(p->next, std::memory_order_relaxed);
+        return p;
+    }
+    void push(Header *p) noexcept {
+        std::lock_guard<std::mutex> guard(lock);
+        p->next = head.load(std::memory_order_relaxed);
+        head.store(p, std::memory_order_relaxed);
+    }
 };
 enum class Mode { loading, pooled, strict };
 struct Storage {
@@ -29,6 +53,21 @@ struct Storage {
     size_t capacity = 0;
     std::atomic<size_t> used{0}, high{0}, cursor{0}, count{0}, blocked{0};
     Bin bins[40];
+    Bin small[smallMax + 1][shardCount];
+
+    Header *take(unsigned index) noexcept {
+        if (index > smallMax) return bins[index].pop();
+        const unsigned start = preferredShard();
+        // Reuse blocks freed by any thread before growing the fixed pool.
+        for (unsigned i = 0; i < shardCount; ++i) {
+            if (auto *p = small[index][(start + i) % shardCount].pop()) return p;
+        }
+        return nullptr;
+    }
+    void put(unsigned index, Header *p) noexcept {
+        if (index > smallMax) bins[index].push(p);
+        else small[index][preferredShard()].push(p);
+    }
 };
 Storage storage;
 // Resolve the actual driver once. Only the instruction immediately calling
@@ -60,13 +99,7 @@ void *borrow(size_t n, size_t alignment) noexcept {
     const unsigned index = detail::binIndex(n + (alignment - 16));
     if (index >= 40) denied("host size", n);
     size_t size = detail::binBytes(index);
-    auto &bin = storage.bins[index];
-    Header *raw;
-    {
-        std::lock_guard<std::mutex> lock(bin.lock);
-        raw = bin.head;
-        if (raw) bin.head = raw->next;
-    }
+    Header *raw = storage.take(index);
     if (!raw) {
         size_t offset = storage.cursor.fetch_add(size, std::memory_order_relaxed);
         if (size > storage.capacity || offset > storage.capacity - size)
@@ -93,10 +126,7 @@ void release(void *p) noexcept {
     auto index = h->index;
     auto *raw = reinterpret_cast<Header *>(uintptr_t(h) - h->extra);
     storage.used.fetch_sub(detail::binBytes(index), std::memory_order_relaxed);
-    auto &bin = storage.bins[index];
-    std::lock_guard<std::mutex> lock(bin.lock);
-    raw->next = bin.head;
-    bin.head = raw;
+    storage.put(index, raw);
 }
 void *allocate(size_t n, size_t alignment = 16) {
     auto mode = storage.mode.load(std::memory_order_acquire);

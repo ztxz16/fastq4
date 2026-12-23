@@ -14,7 +14,45 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Fill the pool exactly. A different thread returns every block and exits.
+// There is no space to grow if any free list becomes unreachable.
+static void crossThreadReuse() {
+    void *blocks[512];
+    std::atomic<bool> ready{false};
+    std::thread worker([&] {
+        while (!ready.load()) std::this_thread::yield();
+        for (auto *p : blocks) ::operator delete(p);
+    });
+    fastq4::memory::seal(1u << 20);
+    for (auto &p : blocks) p = ::operator new(2000);
+    auto full = fastq4::memory::stats();
+    assert(full.used == full.capacity && full.committed == full.capacity);
+    ready = true;
+    worker.join();
+    assert(fastq4::memory::stats().used == 0);
+    for (auto &p : blocks) {
+        p = ::operator new(1792, std::align_val_t(256));
+        assert(reinterpret_cast<uintptr_t>(p) % 256 == 0);
+        *static_cast<void **>(p) = &p;
+    }
+    for (auto &p : blocks) {
+        assert(*static_cast<void **>(p) == &p);
+        ::operator delete(p, std::align_val_t(256));
+    }
+    auto s = fastq4::memory::stats();
+    assert(s.used == 0 && !s.denied && s.committed == full.committed);
+}
+
 int main() {
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        crossThreadReuse();
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     dies("duplicate seal", []{fastq4::memory::seal(1u<<20);});
     dies("pinned reserve", []{fastq4::memory::pin(4096);});
     dies("malloc", []{sink = malloc(1);});
