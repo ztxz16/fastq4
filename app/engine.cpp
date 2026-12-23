@@ -15,6 +15,9 @@
 #include <unistd.h>
 #include "kernel_registry.h"
 #include "json11.hpp"
+#include <array>
+#include <cstring>
+#include <dlfcn.h>
 
 // Defined beside the paged attention workspace so no FlashInfer headers
 // enter the frontend build.
@@ -393,6 +396,33 @@ void Engine::warm() {
     if (state->layout.options.strict) memory::sealStrict();
     else memory::seal(state->hostBytes);
 }
+
+// Media is optional. Keep text serving independent of OpenSSL, and fail
+// closed (no media cache keys) when its one-shot SHA-256 is unavailable.
+static bool mediaKey(const Image &image, std::vector<int> &keys) {
+    using Digest = unsigned char *(*)(const unsigned char *, size_t, unsigned char *);
+    static const auto sha256 = []() -> Digest {
+        for (auto name : {"libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"}) {
+            void *lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+            if (!lib) continue;
+            if (auto fn = dlsym(lib, "SHA256")) return reinterpret_cast<Digest>(fn);
+            dlclose(lib);
+        }
+        return nullptr;
+    }();
+    // The engine owns a single processor/model. The sampled RGB buffer
+    // determines the exact FP32 input. Video timestamps are also tokenized.
+    static_assert(sizeof(int) == 4);
+    std::array<int, 13> record{image.frames, image.height, image.width, image.gridH, image.gridW};
+    if (!sha256 || !sha256(image.rgb.data(), image.rgb.size(),
+                           reinterpret_cast<unsigned char *>(record.data() + 5))) return false;
+    std::array<int, 8> key;
+    if (!sha256(reinterpret_cast<const unsigned char *>(record.data()), sizeof(record),
+                reinterpret_cast<unsigned char *>(key.data()))) return false;
+    keys.insert(keys.end(), key.begin(), key.end());
+    return true;
+}
+
 int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images &images) {
     if (state->replay) return images.empty() ? state->replay->launch(tokens, s) : -1;
     GenerationConfig cfg;
@@ -407,7 +437,8 @@ int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images
     if (images.empty()) return state->model->LaunchResponseTokens(tokens, cfg);
     std::map<std::string, std::vector<Data *>> inputs;
     std::vector<std::unique_ptr<Data>> holders;
-    std::vector<float> imageGrid, videoGrid;
+    std::vector<int> imageGrid, videoGrid, imageKeys, videoKeys;
+    bool keyed = state->layout.options.prefix;
     for (auto &image : images) {
         std::vector<int> shape{image.height, image.width, 3};
         if (image.frames) shape.insert(shape.begin(),image.frames);
@@ -421,15 +452,22 @@ int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images
         inputs[image.frames ? "video_frames" : "image_frames"].push_back(rgb.get());
         holders.push_back(std::move(rgb));
         auto &grid = image.frames ? videoGrid : imageGrid;
-        grid.insert(grid.end(), {float(image.frames ? (image.frames+1)/2 : 1), float(image.gridH), float(image.gridW)});
+        grid.insert(grid.end(), {image.frames ? (image.frames+1)/2 : 1, image.gridH, image.gridW});
+        if (keyed) keyed = mediaKey(image, image.frames ? videoKeys : imageKeys);
     }
-    auto addGrid = [&](const char *name, const std::vector<float> &grid) {
-        if (grid.empty()) return;
-        holders.emplace_back(new Data(FLOAT32, {int(grid.size()/3), 3}, grid));
+    auto addMatrix = [&](const char *name, const std::vector<int> &values, int cols) {
+        if (values.empty()) return;
+        holders.emplace_back(new Data(INT32, {int(values.size()/cols), cols}));
+        holders.back()->Allocate();
+        std::memcpy(holders.back()->cpuData, values.data(), values.size() * sizeof(int));
         inputs[name] = {holders.back().get()};
     };
-    addGrid("image_grid_thw",imageGrid);
-    addGrid("video_grid_thw",videoGrid);
+    addMatrix("image_grid_thw", imageGrid, 3);
+    addMatrix("video_grid_thw", videoGrid, 3);
+    if (keyed) {
+        addMatrix("image_cache_keys", imageKeys, 8);
+        addMatrix("video_cache_keys", videoKeys, 8);
+    }
     int id = state->model->LaunchResponseTokens(tokens, cfg, inputs);
     if (id >= 0) for (auto &ptr : holders) ptr.release(); // owned by ResponseContext
     return id;
