@@ -1016,7 +1016,7 @@ namespace q4core {
         }
     };
 
-    static std::string DraftQuantMode() {
+    std::string DraftQuantMode() {
         const char *setting = ::q4core::Environment("FASTQ4_DRAFT_QUANT");
         // Conversion sites retain their device, model and dtype checks.
         // An explicit off (or empty value) preserves the original draft weights.

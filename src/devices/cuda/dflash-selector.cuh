@@ -1,3 +1,5 @@
+#include "dflash-draw.cuh"
+
 // Each possible predecessor scores the next position independently. Keep the
 // rank-order FP32 additions of the host selector, including its initial logit.
 namespace {
@@ -43,8 +45,6 @@ __global__ void DFlashSelectPath(const float2 * __restrict__ candidates, const f
     request += blockIdx.x;
     const int lane = threadIdx.x;
     const float temp = request->temperature;
-    const bool greedy = (temp == 0.f);
-    const bool unitTemp = (temp == 1.f);
     const int vocab = request->vocab;
     int *candIds = request->candidateIds;
     float *probs = request->probabilities;
@@ -57,60 +57,10 @@ __global__ void DFlashSelectPath(const float2 * __restrict__ candidates, const f
         const int i = pos * topK + lane;
         const int id = lane < topK ? int(__ldg(&candidates[i].x)) : 0;
         float s = lane < topK ? __ldg(&scores[(pos * topK + prev) * topK + lane]) : -CUDART_INF_F;
-        if (!greedy && !unitTemp) s = __fdiv_rn(s, temp);
-        float best = s;
-#pragma unroll
-        for (int offset = 16; offset; offset >>= 1)
-            best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, offset));
         float prob;
         bool validScore;
-        if (greedy) {
-            // The host selector breaks equal scores in candidate order.
-            prev = __ffs(__ballot_sync(0xffffffffu, lane < topK && s == best)) - 1;
-            validScore = prev >= 0 && isfinite(best);
-            if (!validScore) prev = 0;
-            prob = lane == prev ? 1.f : 0.f;
-        } else {
-            prob = lane < topK ? expf(s - best) : 0.f;
-            sProb[lane] = prob;
-            __syncwarp();
-            float sum = 0.f;
-            if (lane == 0) {
-                if (topK == 16) {
-#pragma unroll
-                    for (int c = 0; c < 16; ++c) sum = __fadd_rn(sum, sProb[c]);
-                } else {
-                    for (int c = 0; c < topK; ++c) sum = __fadd_rn(sum, sProb[c]);
-                }
-            }
-            sum = __shfl_sync(0xffffffffu, sum, 0);
-            validScore = isfinite(sum) && sum > 0.f;
-            prob = __fmul_rn(prob, __fdiv_rn(1.f, sum));
-            sProb[lane] = prob;
-            __syncwarp();
-            if (request->greedyConfidence) {
-                prev = __ffs(__ballot_sync(0xffffffffu, lane < topK && s == best)) - 1;
-                if (prev < 0) { prev = 0; validScore = false; }
-            } else if (lane == 0) {
-                float cumulative = 0.f;
-                int chosen = topK - 1;
-                const float u = request->uniforms[pos];
-                if (topK == 16) {
-#pragma unroll
-                    for (int c = 0; c < 16; ++c) {
-                        cumulative = __fadd_rn(cumulative, sProb[c]);
-                        if (u < cumulative) { chosen = c; break; }
-                    }
-                } else {
-                    for (int c = 0; c < topK; ++c) {
-                        cumulative = __fadd_rn(cumulative, sProb[c]);
-                        if (u < cumulative) { chosen = c; break; }
-                    }
-                }
-                prev = chosen;
-            }
-            prev = __shfl_sync(0xffffffffu, prev, 0);
-        }
+        const float draw = temp > 0.f && !request->greedyConfidence ? request->uniforms[pos] : 0.f;
+        prev = q4core::dflash::SelectCandidate(s, topK, temp, draw, request->greedyConfidence, sProb, prob, validScore);
         // Never use a malformed top-k ID as an embedding or codebook address.
         // The verifier reports this request error with its existing acceptance readback.
         const bool invalid = __any_sync(0xffffffffu, unsigned(id) >= unsigned(vocab)) ||

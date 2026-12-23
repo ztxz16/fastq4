@@ -438,6 +438,31 @@ bool Q4CudaNvfp4MarlinEnabled(bool defaultEnabled) {
     return Nvfp4PrefillEnvFlag("FASTQ4_CUDA_NVFP4_MARLIN", defaultEnabled);
 }
 
+bool q4_sm75::PackDraft(const half *source, void *packed, int columns, int inner) {
+    using namespace q4core;
+    int aligned, device, sms;
+    if (!GetNvfp4MarlinPackedOutputDim(columns, aligned) || aligned != columns ||
+        !Q4CudaMarlinNVFP4Supported(columns, inner) ||
+        cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) return false;
+    Data input(FLOAT16, {columns, inner}, CUDA, const_cast<half *>(source)), tmp;
+    input.dataDeviceIds = {device};
+    if (!Q4CudaQuantizeLinearWeightNVFP4Block16(input, tmp) ||
+        !EnsureNvfp4MarlinOnDevice(tmp, inner, columns, columns)) return false;
+    int *locks;
+    float *scale, *unused;
+    if (!GetNvfp4MarlinTailPointers(tmp, inner, columns, sms, 0, locks, scale, unused)) return false;
+    const size_t bytes = size_t(columns) * inner / 16 * 9;
+    const auto stream = cudaStreamPerThread;
+    if (cudaMemcpyAsync(packed, tmp.cudaData, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(static_cast<char *>(packed) + bytes, scale, sizeof(float),
+                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    Q4CudaForceFree(tmp.cudaData);
+    tmp.cudaData = nullptr;
+    return true;
+}
+
 extern "C" bool Q4CudaHasNVFP4MarlinLayout(
         const q4core::Data &weight) {
     return HasNvfp4MarlinOnDevice(weight);

@@ -10,6 +10,7 @@
 #include "cuda_common.cuh"
 #include "devices/cuda/linear_api.cuh"
 #include "sm75-linear.cuh"
+#include "devices/cuda/nvfp4-prefill.h"
 #include "devices/cuda/dflash-graph.h"
 #include <cuda_bf16.h>
 #include "../models/qwen4-kernel-image.cuh"
@@ -647,7 +648,7 @@ __device__ __forceinline__ uint32_t LoadDraftPair(const half *src) {
     return *reinterpret_cast<const uint32_t *>(&pair);
 }
 
-template <int NT, int K_WARPS, int SPLIT_K, bool Finish = false, bool Bf16 = false, bool Gather = false, bool Gate = false>
+template <int NT, int K_WARPS, int SPLIT_K, bool Finish = false, bool Bf16 = false, bool Gather = false, bool Gate = false, bool ShardedHead = false, bool Grouped = false>
 __global__ __launch_bounds__(K_WARPS * (Gate ? 64 : 32))
 void Sm75Nvfp4MarlinDirectSw4Kernel(
         const half * __restrict__ X,
@@ -662,6 +663,14 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
     constexpr int BM = NT * 8;
     constexpr int THREADS = K_WARPS * 32;
 
+    // Same input, independent matrices and scales. Each z-plane owns
+    // its split workspace. Output scatter is handled by the final reduction.
+    if constexpr (Grouped) {
+        const half *base = features.data[blockIdx.z];
+        W = reinterpret_cast<const uint32_t *>(base);
+        S = reinterpret_cast<const uint8_t *>(base) + size_t(N) * K / 2;
+        scratch += size_t(blockIdx.z) * SPLIT_K * M * N;
+    }
     const int side = Gate ? threadIdx.x / THREADS : 0;
     const int tile64 = blockIdx.x + side * gridDim.x;
     const int skIdx = (SPLIT_K > 1) ? blockIdx.y : 0;
@@ -756,7 +765,7 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
         }
     }
 
-    const float gs = __ldg(globalScale);
+    const float gs = Grouped ? 1.f : __ldg(globalScale);
     if constexpr (K_WARPS == 1 && SPLIT_K == 1) {
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
@@ -821,7 +830,7 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
                     float sum = 0.0f;
 #pragma unroll
                     for (int k = 0; k < K_WARPS; ++k) sum += red[k][nLoc][tok];
-                    size_t off = (size_t)tok * N + nBase + s * 16 + nLoc;
+                    size_t off = (size_t)tok * (ShardedHead ? 2 * N : N) + nBase + s * 16 + nLoc;
                     if constexpr (SPLIT_K == 1) {
                         C[off] = __float2half_rn(sum * gs);
                     } else {
@@ -1059,6 +1068,73 @@ static float *MarlinReductionWorkspace(int device, int sms) {
 }
 
 }  // namespace
+
+template<int Splits>
+static __global__ void FinishDraftGroup(const float *partials, q4_sm75::DraftGroup group,
+                                        int count, int scaleOffset) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, z = blockIdx.y;
+    if (i >= count) return;
+    const auto *scale = reinterpret_cast<const float *>(
+        reinterpret_cast<const uint8_t *>(group.weight[z]) + scaleOffset);
+    const float v = q4_sm75::SumSplits<Splits>(partials + z * Splits * count, count, i);
+    group.output[z][i] = __float2half_rn(v * __ldg(scale));
+}
+
+void q4_sm75::DraftGroupGemm(const half *input, DraftGroup group, float *partials,
+                             int groups, int rows, int columns, int inner) {
+    DraftFeatures sources{};
+    for (int i = 0; i < groups; ++i) sources.data[i] = group.weight[i];
+    const int count = rows * columns;
+    auto launch = [&](auto split) {
+        constexpr int sk = decltype(split)::value;
+        Sm75Nvfp4MarlinDirectSw4Kernel<1, 4, sk, false, false, false, false, false, true>
+            <<<dim3(columns / 64, sk, groups), 128, 0, cudaStreamPerThread>>>(
+                input, nullptr, nullptr, nullptr, nullptr, partials, rows, columns, inner, nullptr, sources);
+        FinishDraftGroup<sk><<<dim3((count + 255) / 256, groups), 256, 0, cudaStreamPerThread>>>(
+            partials, group, count, columns * inner / 16 * 9);
+    };
+    if (groups * columns >= 6144) launch(std::integral_constant<int, 2>{});
+    else if (groups * columns >= 1536) launch(std::integral_constant<int, 4>{});
+    else launch(std::integral_constant<int, 8>{});
+}
+
+bool q4_sm75::CanPackDraft() {
+    return Q4CudaRuntimeArch() == 75 && Q4CudaNvfp4MarlinEnabled(true) &&
+           Qwen4HasKernelImage<Sm75Nvfp4MarlinDirectSw4Kernel<1, 4, 1>, 75>() &&
+           Q4CudaMarlinNVFP4Supported(2048, 2048);
+}
+
+void q4_sm75::DraftGemm(const half *input, const void *packed, half *output, float *partials,
+                        int rows, int columns, int inner, bool shardedHead) {
+    const auto *w = static_cast<const uint32_t *>(packed);
+    const size_t count = size_t(columns) * inner;
+    const auto *s = static_cast<const uint8_t *>(packed) + count / 2;
+    const auto *gs = reinterpret_cast<const float *>(s + count / 16);
+    const auto stream = cudaStreamPerThread;
+    if (shardedHead) {
+        // Each rank writes half the columns directly into the shared score matrix.
+        Sm75Nvfp4MarlinDirectSw4Kernel<1, 2, 1, false, false, false, false, true>
+            <<<columns / 64, 64, 0, stream>>>(input, w, s, gs, output, nullptr, rows, columns, inner, nullptr, {});
+        return;
+    }
+    auto launch = [&](auto split) {
+        constexpr int sk = decltype(split)::value;
+        if (rows <= 8)
+            Sm75Nvfp4MarlinDirectSw4Kernel<1, 4, sk><<<dim3(columns / 64, sk), 128, 0, stream>>>(
+                input, w, s, gs, output, partials, rows, columns, inner, nullptr, {});
+        else
+            Sm75Nvfp4MarlinDirectSw4Kernel<2, 4, sk><<<dim3(columns / 64, sk), 128, 0, stream>>>(
+                input, w, s, gs, output, partials, rows, columns, inner, nullptr, {});
+        if constexpr (sk > 1) {
+            const int size = rows * columns;
+            Sm75Nvfp4Finish<sk><<<(size + 255) / 256, 256, 0, stream>>>(partials, gs, output, size);
+        }
+    };
+    if (columns >= 8192) launch(std::integral_constant<int, 1>{});
+    else if (columns >= 6144) launch(std::integral_constant<int, 2>{});
+    else if (inner >= 6144 || columns <= 512) launch(std::integral_constant<int, 8>{});
+    else launch(std::integral_constant<int, 4>{});
+}
 
 bool q4_sm75::TryNvfp4DraftHead(const half *input, const uint32_t *weight,
                                     const uint8_t *scales, const float *globalScale,

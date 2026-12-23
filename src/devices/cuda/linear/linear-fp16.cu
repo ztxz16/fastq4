@@ -4128,13 +4128,13 @@ __device__ __forceinline__ void Sm75ScatterHalf(
 // Supports both MultiLinear direct scatter (SCATTER=true, eliminating packedOut
 // and Q4SplitPackedRowsHalfVec8Kernel) and single contiguous Linear
 // (SCATTER=false, e.g. out_proj 2048x2048).
-template <int NT, int N_WARPS, int SUBS_W, int K_WARPS, bool SCATTER>
+template <int NT, int N_WARPS, int SUBS_W, int K_WARPS, bool SCATTER, bool Grouped = false>
 __global__ __launch_bounds__(N_WARPS * K_WARPS * 32)
 void Sm75Fp16NoSmemKernel(
         const half * __restrict__ X,
         const half * __restrict__ W,
         half * __restrict__ outContig,
-        Sm75MultiLinearScatterSpec spec,
+        std::conditional_t<Grouped, q4_sm75::DraftGroup, Sm75MultiLinearScatterSpec> spec,
         int M, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int BN = N_WARPS * SUBS_W * 16;
@@ -4142,6 +4142,10 @@ void Sm75Fp16NoSmemKernel(
     constexpr int THREADS = N_WARPS * K_WARPS * 32;
     const int nBase = blockIdx.x * BN;
     if (nBase >= N) return;
+    if constexpr (Grouped) {
+        W = spec.weight[blockIdx.y];
+        outContig = spec.output[blockIdx.y];
+    }
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -4281,6 +4285,30 @@ static bool TrySm75MultiLinear(const HalfMultiLinearCase &op, const half *weight
     if (op.total == 4608) return launch(LaunchSm75HalfLinear<3, 1, 2, 4, true>);
     if (op.rows <= 24) return launch(LaunchSm75HalfLinear<3, 2, 2, 2, true>);
     return launch(LaunchSm75HalfLinear<4, 2, 2, 2, true>);
+}
+#endif
+
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+bool q4_sm75::TryDraftGroup(const half *x, DraftGroup group, int count, int rows, int columns, int inner) {
+    constexpr auto kernel = Sm75Fp16NoSmemKernel<1, 1, 1, 4, false, true>;
+    if (rows < 1 || rows > 8 || inner % 32 || count < 2 || count > 5 ||
+        Q4CudaRuntimeArch() != 75 || !Qwen4HasKernelImage<kernel, 75>() || (uintptr_t(x) & 15)) return false;
+    for (int i = 0; i < count; ++i) if (uintptr_t(group.weight[i]) & 15) return false;
+    kernel<<<dim3((columns + 15) / 16, count), 128, 0, cudaStreamPerThread>>>(
+        x, nullptr, nullptr, group, rows, columns, inner);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool q4_sm75::TryDraftLinear(const half *x, const half *w, half *y, int rows, int columns, int inner) {
+    if (rows > 0 && rows <= 16 && inner % 32 == 0 && Q4CudaRuntimeArch() == 75 &&
+        ((uintptr_t(x) | uintptr_t(w)) & 15) == 0) {
+        if (rows > 8)
+            return LaunchSm75HalfLinear<2, 1, 1, 4, false>(x, w, y, {}, rows, columns, inner);
+        if (columns >= 4096)
+            return LaunchSm75HalfLinear<1, 1, 2, 4, false>(x, w, y, {}, rows, columns, inner);
+        return LaunchSm75HalfLinear<1, 1, 1, 4, false>(x, w, y, {}, rows, columns, inner);
+    }
+    return false;
 }
 #endif
 
