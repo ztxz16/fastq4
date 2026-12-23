@@ -237,6 +237,17 @@ if(FASTQ4_TESTS)
             --resident 8192 --context 32768 --parallel 2 --prefix --chunk 2048
             --effort off --prompt "${small_chunk_prompt}" --bench 8 --runs 2)
         set_tests_properties(tiered-concurrent PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" TIMEOUT 300 RUN_SERIAL TRUE)
+        option(FASTQ4_TEST_TP2 "Run two-GPU tests with the target checkpoint" OFF)
+        if(FASTQ4_TEST_MTP AND FASTQ4_TEST_TP2)
+            # The four-token worker warmup can finish in the first verified
+            # block. A last, unused MTP proposal would exceed request-owned KV.
+            add_test(NAME tp2-tiered-mtp-no-prefix COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --pooled-memory
+                --tp 2 --parallel 2 --context 65536 --resident 8192 --kv fp8 --chunk 512 --gpu-ratio 0.99
+                --mtp 7 --draft-min-p auto --temperature 1 --top-k 20 --top-p 0.95 --kernel-tune off
+                --raw --prompt "${small_chunk_prompt}" --bench 32)
+            set_tests_properties(tp2-tiered-mtp-no-prefix PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+                PASS_REGULAR_EXPRESSION "batch=2 .*output=64" FAIL_REGULAR_EXPRESSION "denied=[1-9]")
+        endif()
         add_test(NAME inference COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --effort off --prompt "你好" --bench 8 --runs 2 --prefix --pooled-memory)
         set_tests_properties(inference PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0" TIMEOUT 300)
     endif()

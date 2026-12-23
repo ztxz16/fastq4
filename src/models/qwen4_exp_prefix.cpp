@@ -2329,9 +2329,6 @@ namespace q4core {
         return chunk > 0 ? limit / chunk * chunk : 0;
     }
 
-    // One exclusive lane can rewind the same KV backing. Keep a chunk before
-    // the chat template tail as well as the prompt and decode boundaries.
-
     // A length-L target has not consumed the token sampled from its last row.
     // Stop there even when verification accepted more rows in the same round.
     bool Qwen4ExpModel::IsDecodeEnd(const GenerationConfig &config, int length, int token) const {
@@ -2358,7 +2355,13 @@ namespace q4core {
         output.assign(draft.begin(), draft.begin() + n);
         output.push_back(verified[n]);
 
-        if (!config.causalServingCache || config.input_token_length <= 0 || !CanRecordPrefixSnapshot()) return false;
+        if (!config.causalServingCache || config.input_token_length <= 0) return false;
+        // Per-request KVMem backing covers the output budget plus one speculative
+        // window. Even without snapshots, stop before drafting past the final row.
+        const bool boundedMtp = kvMemConfig.enabled && maxBatch > 1 && engineOptions.mtp > 0 &&
+            config.output_token_limit > 0 && !autoWarmupRunning.load() &&
+            !(servingCache && servingCache->preCapturingRows);
+        if (!boundedMtp && !CanRecordPrefixSnapshot()) return false;
         const int previous = mtp.targetCheckpoint.keyLengths[kvCacheId];
         for (size_t i = 0; i < output.size(); ++i) {
             if (IsDecodeEnd(config, previous + int(i) + 1, output[i])) {

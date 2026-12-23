@@ -666,7 +666,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
             r.tokens = r.output;
             r.positions.resize(committed);
-            if (save) {
+            if (save && CanRecordPrefixSnapshot()) {
                 r.hidden.Resize({1, committed, r.hidden.dims.back()});
                 RecordMtpBoundary(*r.cache, *r.state, *r.config, r.hidden, r.tokens, r.positions, r.outputEnd);
             }
