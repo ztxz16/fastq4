@@ -478,7 +478,7 @@ void FastQ4Replay::openTable() {
     int64_t end = 0;
     if (row.empty()) throw std::runtime_error("invalid PLE row size");
     for (auto &p : table.diskWeightParts) {
-        int fd = open(p.fileName.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd = fastq4::io::openRead(p.fileName);
         if (fd < 0 || p.bytes % row.size()) throw std::runtime_error("invalid disk PLE part");
         end += p.bytes / row.size();
         parts.push_back({fd, p.fileOffset, end});

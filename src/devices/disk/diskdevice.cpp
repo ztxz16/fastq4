@@ -26,15 +26,13 @@
 #include <cstdlib>
 #include <deque>
 #include <exception>
-#include <fcntl.h>
+#include "../../weights/file.h"
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
-#include <sys/mman.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #if defined(__linux__) && defined(__GLIBC__)
@@ -154,10 +152,10 @@ namespace q4core {
     public:
         ~DiskFileCache() {
             for (auto &it : fds) {
-                close(it.second);
+                fastq4::io::closeRead(it.second);
             }
             for (auto &it : directFds) {
-                close(it.second);
+                fastq4::io::closeRead(it.second);
             }
         }
 
@@ -177,7 +175,7 @@ namespace q4core {
                 return it->second;
             }
             int fd;
-            do { fd = open(fileName.c_str(), flags); } while (fd < 0 && errno == EINTR);
+            do { fd = fastq4::io::openRead(fileName, flags); } while (fd < 0 && errno == EINTR);
             if (fd < 0) {
                 const int err = errno;
                 DiskReadFailure(kind, "Disk device can't open weight file: " + fileName +
@@ -201,7 +199,7 @@ namespace q4core {
     class DiskDirectScratch {
     public:
         ~DiskDirectScratch() {
-            free(buffer);
+            DiskAlignedFree(buffer);
         }
 
         uint8_t *Acquire(size_t bytes) {
@@ -209,11 +207,11 @@ namespace q4core {
                 return nullptr;
             }
             if (bytes > capacity) {
-                free(buffer);
+                DiskAlignedFree(buffer);
                 buffer = nullptr;
                 capacity = 0;
-                void *ptr = nullptr;
-                if (posix_memalign(&ptr, 4096, bytes) != 0) {
+                void *ptr = DiskAlignedAlloc(bytes, 4096);
+                if (!ptr) {
                     return nullptr;
                 }
                 buffer = (uint8_t*)ptr;
@@ -243,7 +241,7 @@ namespace q4core {
             if (part.fileOffset < 0 || offset > part.bytes || !bytes || bytes > part.bytes - offset)
                 DiskReadFailure(kind, "Disk direct read range is invalid: " + part.fileName);
             const uint64_t alignment = 4096;
-            const uint64_t maxFileOffset = (uint64_t)std::numeric_limits<off_t>::max();
+            const uint64_t maxFileOffset = (uint64_t)std::numeric_limits<int64_t>::max();
             if (uint64_t(part.fileOffset) > maxFileOffset || offset > maxFileOffset - part.fileOffset ||
                 bytes > maxFileOffset - part.fileOffset - offset)
                 DiskReadFailure(kind, "Disk direct read file offset is too large: " + part.fileName);
@@ -261,16 +259,16 @@ namespace q4core {
             } else if (buffer != nullptr) {
                 usesScratch = true;
             } else {
-                void *ptr = nullptr;
-                if (posix_memalign(&ptr, alignment, bufferBytes) != 0 || !ptr)
+                void *ptr = DiskAlignedAlloc(bufferBytes, alignment);
+                if (!ptr)
                     DiskReadFailure(kind, "Disk direct read buffer allocation failed.");
                 buffer = (uint8_t*)ptr;
             }
 
             size_t done = 0;
             while (done < requiredBytes) {
-                ssize_t ret = pread(fd, buffer + done, bufferBytes - done,
-                                    (off_t)(alignedOffset + done));
+                auto ret = fastq4::io::readAt(fd, buffer + done, bufferBytes - done,
+                                    (int64_t)(alignedOffset + done));
                 if (ret < 0 && errno == EINTR) continue;
                 if (ret <= 0) {
                     const int err = ret < 0 ? errno : 0;
@@ -299,7 +297,7 @@ namespace q4core {
             if (usesScratch) {
                 diskDirectScratch.Release();
             } else if (!usesExternalBuffer) {
-                free(buffer);
+                DiskAlignedFree(buffer);
             }
             buffer = nullptr;
         }
@@ -329,16 +327,15 @@ namespace q4core {
             uint8_t *buffer = nullptr;
             size_t capacity = 0;
             bool inUse = false;
-            ~Scratch() { if (buffer) munmap(buffer, capacity); }
+            ~Scratch() { if (buffer) DiskFreePages(buffer, capacity); }
             uint8_t *Acquire(size_t bytes) {
                 if (!bytes || inUse) return nullptr;
                 if (bytes > capacity) {
-                    if (buffer) munmap(buffer, capacity);
+                    if (buffer) DiskFreePages(buffer, capacity);
                     buffer = nullptr;
                     capacity = 0;
-                    void *ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                    if (ptr == MAP_FAILED) return nullptr;
+                    void *ptr = DiskMapPages(bytes);
+                    if (!ptr) return nullptr;
                     buffer = (uint8_t*)ptr;
                     capacity = bytes;
                 }
@@ -359,7 +356,7 @@ namespace q4core {
                 for (const Data *weight : {&gate, &down}) {
                     for (const auto &part : weight->diskWeightParts) {
                         if (part.fileOffset >= 0 && part.bytes && part.bytes <= limit &&
-                            part.bytes <= uint64_t(std::numeric_limits<off_t>::max()) -
+                            part.bytes <= uint64_t(std::numeric_limits<int64_t>::max()) -
                                 uint64_t(part.fileOffset)) parts.push_back(part);
                     }
                 }
@@ -411,7 +408,7 @@ namespace q4core {
     static void ReadDiskPartRange(const DiskWeightPart &part, uint64_t offset,
                                   uint64_t bytes, uint8_t *dst, DiskReadKind kind = DiskReadKind::Weight,
                                   int cachedFd = -1) {
-        const uint64_t maxOffset = std::numeric_limits<off_t>::max();
+        const uint64_t maxOffset = std::numeric_limits<int64_t>::max();
         if (offset > part.bytes || bytes > part.bytes - offset || part.fileOffset < 0 ||
             uint64_t(part.fileOffset) > maxOffset || offset > maxOffset - part.fileOffset ||
             bytes > maxOffset - part.fileOffset - offset)
@@ -428,7 +425,7 @@ namespace q4core {
         const int fd = cachedFd >= 0 ? cachedFd : GetDiskFileCache().Get(part.fileName, false, kind);
         uint64_t done = 0;
         while (done < bytes) {
-            ssize_t ret = pread(fd, dst + done, bytes - done,
+            auto ret = fastq4::io::readAt(fd, dst + done, bytes - done,
                                 part.fileOffset + offset + done);
             if (ret < 0 && errno == EINTR) continue;
             if (ret <= 0) {
@@ -466,7 +463,7 @@ namespace q4core {
             const int fd = GetDiskFileCache().Get(part.fileName);
             if (fd < 0) return false;
             for (size_t done = 0; done < part.bytes;) {
-                const auto n = pread(fd, destination + offset + done, part.bytes - done,
+                const auto n = fastq4::io::readAt(fd, destination + offset + done, part.bytes - done,
                                          part.fileOffset + done);
                 if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) return false;
@@ -575,11 +572,6 @@ namespace q4core {
         return *pool;
     }
 
-    static size_t DiskHostPageSize() {
-        static const long bytes = sysconf(_SC_PAGESIZE);
-        return bytes > 0 ? static_cast<size_t>(bytes) : 4096;
-    }
-
     static size_t DiskGGUFAllocationBytes(uint64_t payload) {
         constexpr size_t padding = 2 * 4096;
         const size_t page = DiskHostPageSize();
@@ -597,8 +589,8 @@ namespace q4core {
             // Unpooled large records return pages directly, without leaving
             // megabytes in glibc arenas for a later global malloc_trim scan.
             // mmap already provides the alignment needed by direct I/O.
-            void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) throw std::bad_alloc();
+            void *p = DiskMapPages(bytes);
+            if (!p) throw std::bad_alloc();
             DiskWeightMappingCounters::maps.fetch_add(1, std::memory_order_relaxed);
 #ifdef MADV_NOHUGEPAGE
             // Cache misses and GPU demotions allocate on the decode path.
@@ -635,7 +627,7 @@ namespace q4core {
     static void ReadDiskPartToAlignedStorage(const DiskWeightPart &part, uint8_t *dst, bool preservePrefix) {
         constexpr size_t alignment = 4096;
         Q4Check(part.fileOffset >= 0 && part.bytes <=
-            (uint64_t)std::numeric_limits<off_t>::max() - (uint64_t)part.fileOffset,
+            (uint64_t)std::numeric_limits<int64_t>::max() - (uint64_t)part.fileOffset,
             "Disk expert aligned read range is invalid.\n");
         const size_t sourcePrefix = (uint64_t)part.fileOffset % alignment;
         const size_t prefix = (uintptr_t)dst % alignment;
@@ -646,7 +638,7 @@ namespace q4core {
         const int fd = GetDiskFileCache().Get(part.fileName, true);
         size_t done = 0;
         while (done < required) {
-            ssize_t ret = pread(fd, dst - prefix + done, alignedBytes - done,
+            auto ret = fastq4::io::readAt(fd, dst - prefix + done, alignedBytes - done,
                 part.fileOffset - sourcePrefix + done);
             if (ret < 0 && errno == EINTR) continue;
             Q4Check(ret > 0, "Disk expert aligned read failed: " + part.fileName + "\n");
@@ -930,15 +922,14 @@ namespace q4core {
                             fileOffset >= 0 && bytes > 0,
                             "Disk Linear mmap range is invalid: " + part.fileName + "\n");
             int fd = GetDiskFileCache().Get(part.fileName);
-            const size_t pageSize = DiskHostPageSize();
+            const size_t pageSize = fastq4::io::mappingAlignment();
             uint64_t alignedOffset = (uint64_t)fileOffset / pageSize * pageSize;
             size_t delta = (size_t)((uint64_t)fileOffset - alignedOffset);
             Q4Check(bytes <= std::numeric_limits<size_t>::max() - delta,
                             "Disk Linear mmap range is too large.\n");
             mappedBytes = (size_t)bytes + delta;
-            mapped = mmap(nullptr, mappedBytes, PROT_READ, MAP_PRIVATE, fd, (off_t)alignedOffset);
-            if (mapped == MAP_FAILED) {
-                mapped = nullptr;
+            mapped = fastq4::io::mapReadOnly(fd, alignedOffset, mappedBytes);
+            if (!mapped) {
                 mappedBytes = 0;
                 return;
             }
@@ -952,7 +943,7 @@ namespace q4core {
             if (mapped == nullptr) {
                 return;
             }
-            munmap(mapped, mappedBytes);
+            fastq4::io::unmap(mapped, mappedBytes);
         }
 
         uint8_t *Get() const {
@@ -969,8 +960,10 @@ namespace q4core {
         if (DiskDirectIoEnabled() || bytes == 0 || offset > part.bytes || bytes > part.bytes - offset) {
             return;
         }
+#ifndef _WIN32
         int fd = GetDiskFileCache().Get(part.fileName);
         posix_fadvise(fd, (off_t)(part.fileOffset + offset), (off_t)bytes, POSIX_FADV_WILLNEED);
+#endif
     }
 
     static size_t DiskPartRows(const DiskWeightPart &part) {

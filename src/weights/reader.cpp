@@ -4,14 +4,11 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
+#include "file.h"
 #include <map>
 #include <mutex>
 #include <stdexcept>
-#include <sys/stat.h>
-#include <sys/mman.h>
 #include <thread>
-#include <unistd.h>
 
 namespace fastq4::io {
 namespace {
@@ -22,7 +19,7 @@ void check(cudaError_t rc) {
 struct File {
     int fd = -1;
     uint64_t size = 0;
-    ~File() { if (fd >= 0) close(fd); }
+    ~File() { if (fd >= 0) closeRead(fd); }
 };
 struct Block {
     int fd;
@@ -53,7 +50,7 @@ struct Slot {
         }
         auto target = direct ? static_cast<char *>(first.destination) : buffer;
         for (uint64_t pos = b.offset; pos < b.end;) {
-            auto size = pread(b.fd, target + (pos - b.offset), b.end - pos, pos);
+            auto size = readAt(b.fd, target + (pos - b.offset), b.end - pos, pos);
             if (size < 0 && errno == EINTR) continue;
             if (size <= 0) throw std::runtime_error("short read: " + parts[b.begin].path);
             pos += size;
@@ -77,6 +74,7 @@ void read(std::vector<Slice> &parts, int workers, int device) {
         const auto p = parts[i];
         if (!p.destination || !p.size || p.offset + p.size < p.offset)
             throw std::invalid_argument("invalid slice: " + p.path);
+#ifndef _WIN32
         // Advise only fully contained, aligned regions, once per original
         // CPU table, before the first parallel read faults in the pages.
         constexpr uintptr_t page = 2u << 20;
@@ -89,6 +87,7 @@ void read(std::vector<Slice> &parts, int workers, int device) {
             auto end = (base + p.size) & ~(page - 1);
             if (end > start) madvise(reinterpret_cast<void *>(start), end - start, MADV_HUGEPAGE);
         }
+#endif
         if (p.size > window) {
             parts[i].size = window;
             parts.push_back({p.path, p.offset + window, p.size - window,
@@ -104,11 +103,11 @@ void read(std::vector<Slice> &parts, int workers, int device) {
         const auto &p = parts[i];
         auto &f = files[p.path];
         if (f.fd < 0) {
-            f.fd = open(p.path.c_str(), O_RDONLY | O_CLOEXEC);
-            struct stat st{};
-            if (f.fd < 0 || fstat(f.fd, &st) || st.st_size < 0)
+            f.fd = openRead(p.path);
+            const auto length = f.fd < 0 ? -1 : fileBytes(f.fd);
+            if (length < 0)
                 throw std::runtime_error("cannot open: " + p.path);
-            f.size = st.st_size;
+            f.size = length;
         }
         auto end = p.offset + p.size;
         if (end > f.size) throw std::runtime_error("slice exceeds EOF: " + p.path);

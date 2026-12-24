@@ -6,9 +6,49 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#ifdef _WIN32
+#include <malloc.h>
+#include <windows.h>
+#else
+#include <cstdlib>
 #include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace q4core {
+// VirtualFree(MEM_RELEASE) requires exactly the original allocation base.
+// Only POSIX mappings support page-range splitting and adjacent coalescing.
+#ifdef _WIN32
+constexpr bool diskCanSplitMappings = false;
+inline void *DiskAlignedAlloc(size_t bytes, size_t alignment) { return _aligned_malloc(bytes, alignment); }
+inline void DiskAlignedFree(void *ptr) { _aligned_free(ptr); }
+inline size_t DiskHostPageSize() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+}
+inline void *DiskMapPages(size_t bytes) {
+    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+inline void DiskFreePages(void *ptr, size_t) { VirtualFree(ptr, 0, MEM_RELEASE); }
+#else
+constexpr bool diskCanSplitMappings = true;
+inline void *DiskAlignedAlloc(size_t bytes, size_t alignment) {
+    void *ptr = nullptr;
+    return posix_memalign(&ptr, alignment, bytes) ? nullptr : ptr;
+}
+inline void DiskAlignedFree(void *ptr) { std::free(ptr); }
+inline size_t DiskHostPageSize() {
+    static const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? size_t(page) : 4096;
+}
+inline void *DiskMapPages(size_t bytes) {
+    auto *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+}
+inline void DiskFreePages(void *ptr, size_t bytes) { munmap(ptr, bytes); }
+#endif
+
 struct DiskWeightMappingCounters {
     inline static std::atomic<uint64_t> maps{0}, unmaps{0};
 };
@@ -17,7 +57,7 @@ struct DiskWeightDeleter {
     size_t mappedBytes = 0;
     void operator()(uint8_t *p) const {
         if (mappedBytes) {
-            munmap(p, mappedBytes);
+            DiskFreePages(p, mappedBytes);
             DiskWeightMappingCounters::unmaps.fetch_add(1, std::memory_order_relaxed);
         } else delete[] p;
     }
@@ -55,7 +95,7 @@ public:
         Buffer *best = nullptr;
         for (auto &b : buffers) {
             if (!b.data || bool(b.data.get_deleter().mappedBytes) != mapped ||
-                    (mapped ? b.bytes < required : b.bytes != required)) continue;
+                    (mapped && diskCanSplitMappings ? b.bytes < required : b.bytes != required)) continue;
             if (!best || b.bytes < best->bytes) best = &b;
         }
         if (!best) { ++allocations; return nullptr; }
@@ -79,7 +119,7 @@ public:
         if (!data || !allocated || allocated > (16ULL << 20) || allocated > limit) return false;
         std::lock_guard<std::mutex> lock(mutex);
         TrimTo(limit - allocated);
-        if (data.get_deleter().mappedBytes) {
+        if (diskCanSplitMappings && data.get_deleter().mappedBytes) {
             // Join only free adjacent ranges. Live readers never participate.
             // Bound a coalesced eviction unit to the original per-buffer cap.
             bool joined;

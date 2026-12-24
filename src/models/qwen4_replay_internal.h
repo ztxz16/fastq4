@@ -17,8 +17,10 @@
 #include "devices/cuda/fastq4-verify.h"
 #include "devices/cuda/fastq4-state.h"
 #include "utils/dflash_sampling.h"
-#include <fcntl.h>
-#include <unistd.h>
+#include "../weights/file.h"
+#ifdef _WIN32
+#include <process.h>
+#endif
 #include <cuda_runtime.h>
 
 cudaError_t fastq4Filter(const float *, float *, int, const uint8_t *, int);
@@ -145,7 +147,7 @@ struct FastQ4Replay {
     int rejectFlash(const float *logits, int n, int *out);
     void proposeFlash(int count);
     ~FastQ4Replay();
-    struct Part { int fd; off_t offset; int64_t end; };
+    struct Part { int fd; int64_t offset; int64_t end; };
     struct Sampling {
         uint64_t seed, offset;
         int k, ids[64], answer;

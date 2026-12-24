@@ -6,7 +6,9 @@
 #include "moe_cache_config.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
+#ifdef __linux__
 #include <sys/mman.h>
+#endif
 #include <thread>
 #include <cstdio>
 #include <stdexcept>
@@ -29,16 +31,20 @@ Placement::~Placement() {
     if (peer >= 0) cudaSetDevice(peer);
     for (auto &s : backing) {
         if (peer >= 0) cudaFree(s.owner);
+#ifdef __linux__
         else if (s.registered) {
             cudaHostUnregister(s.owner);
             munmap(s.owner, s.bytes);
-        } else cudaFreeHost(s.owner);
+        }
+#endif
+        else cudaFreeHost(s.owner);
     }
     cudaSetDevice(original);
 }
 // Fault in disjoint, huge-page-aligned regions concurrently before CUDA
 // pins the pages. Fall back to ordinary mapped allocation on unsupported hosts.
 static bool mapSlab(Placement::Slab &s) {
+#ifdef __linux__
     auto *p = mmap(nullptr, s.bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     if (madvise(p, s.bytes, MADV_HUGEPAGE) == 0) {
@@ -72,6 +78,7 @@ static bool mapSlab(Placement::Slab &s) {
         cudaGetLastError();
     }
     munmap(p, s.bytes);
+#endif
     return false;
 }
 void *Placement::place(uint64_t bytes, void *&deviceAddress) {

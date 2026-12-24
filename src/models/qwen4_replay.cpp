@@ -72,7 +72,7 @@ int FastQ4Replay::match(const std::vector<int> &ids) const {
 }
 
 FastQ4Replay::~FastQ4Replay() {
-    for (auto &p : parts) close(p.fd);
+    for (auto &p : parts) fastq4::io::closeRead(p.fd);
     if (hostMask) cudaFreeHost(hostMask);
     if (flashInput) cudaFreeHost(flashInput);
     if (specInput) cudaFreeHost(specInput);
@@ -100,7 +100,7 @@ void FastQ4Replay::gather(int token, float *dst, int prev, int before, std::vect
         if (it != parts.begin()) index -= (it-1)->end;
         size_t done = 0;
         while (done < buf.size()) {
-            ssize_t n = pread(it->fd, buf.data()+done, buf.size()-done,
+            auto n = fastq4::io::readAt(it->fd, buf.data()+done, buf.size()-done,
                               it->offset + index*buf.size()+done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) fail("short PLE read");
