@@ -46,7 +46,10 @@
 #include "devices/cpu/computeutils.h"
 
 #include <cuda_runtime.h>
-#include <nccl.h>
+#include "collectives.h"
+#ifdef _WIN32
+#include <future>
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 // support tensor core
 #include "mma.h"
@@ -2285,6 +2288,7 @@ static std::unique_ptr<q4core::NcclSubmitRendezvous> g_ncclSubmitRendezvous;
 static std::unique_ptr<q4core::TP2WHT6AllReduce> g_tp2WHT6AllReduce;
 static std::map<int, std::unique_ptr<q4core::TP2MlpPipeline>> g_tp2MlpPipelines;
 
+#ifndef _WIN32
 struct Q4NcclGraphPeerComms {
     int devices[2] = {-1, -1};
     ncclComm_t comms[2] = {nullptr, nullptr};
@@ -2297,6 +2301,7 @@ struct Q4NcclGraphPeerComms {
 static std::mutex g_ncclGraphPeerMutex;
 static std::map<std::pair<int, int>, Q4NcclGraphPeerComms>
     g_ncclGraphPeerComms;
+#endif
 static std::mutex g_cudaPeerAccessMutex;
 static std::map<std::vector<int>, bool> g_cudaPeerAccessStates;
 
@@ -2481,7 +2486,29 @@ static bool Q4NcclSelfTest(const std::vector<int> &devices) {
              cudaOk(cudaMalloc(&buffers[i], count * sizeof(float)), "allocate", devices[i]) &&
              cudaOk(cudaMemcpy(buffers[i], host.data(), count * sizeof(float),
                                cudaMemcpyHostToDevice), "upload", devices[i]);
+#ifdef _WIN32
+        // Each worker below has a different per-thread default stream.
+        if (ok) ok = cudaOk(cudaStreamSynchronize(cudaStreamPerThread), "finish upload", devices[i]);
+#endif
     }
+#ifdef _WIN32
+    // The Windows transport completes eagerly on the submitting rank's stream.
+    if (ok) {
+        std::vector<std::future<bool>> workers;
+        for (int i = 0; i < numGPUs; ++i) {
+            auto comm = g_ncclComms.at(devices[i]);
+            workers.emplace_back(std::async(std::launch::async, [&, i, comm] {
+                if (!cudaOk(cudaSetDevice(devices[i]), "select device", devices[i])) {
+                    ncclCommAbort(comm);
+                    return false;
+                }
+                return ncclOk(ncclAllReduce(buffers[i], buffers[i], count, ncclFloat, ncclSum,
+                                            comm, cudaStreamPerThread), "all-reduce", devices[i]);
+            }));
+        }
+        for (auto &worker : workers) ok = worker.get() && ok;
+    }
+#else
     if (ok && ncclOk(ncclGroupStart(), "group start", -1)) {
         // One host thread submits all ranks: grouping is required even for
         // older NCCL versions, otherwise the first rank may wait for peers.
@@ -2498,6 +2525,7 @@ static bool Q4NcclSelfTest(const std::vector<int> &devices) {
         ok = false;
     }
 
+#endif
     // CUDA synchronization alone can wait forever on an NCCL async error.
     // Poll every outstanding rank so a failure on any peer is noticed early.
     std::vector<bool> complete(numGPUs, false);
@@ -2628,6 +2656,8 @@ bool Q4InitNccl(const std::vector<int>& devices) {
 
     g_ncclInitialized = true;
     g_ncclWorldSize = numGPUs;
+#ifndef _WIN32
+    // The eager Windows backend already synchronizes participating streams.
     // Every multi-rank TP group meets around NCCL submission: even-rank
     // collectives also fall back to NCCL for large tensors, and a rank
     // entering the next GEMM/allocator while a peer is still submitting can
@@ -2636,13 +2666,16 @@ bool Q4InitNccl(const std::vector<int>& devices) {
     if (numGPUs > 1) {
         g_ncclSubmitRendezvous.reset(new q4core::NcclSubmitRendezvous(numGPUs));
     }
+#endif
     // Initialize the optional graph-safe small all-reduce before any captured
     // collective.  Failure is non-fatal: Q4NcclAllReduce keeps NCCL as
     // the established fallback.
     Q4CudaCustomAllReduceInit(uniqueDevices);
+#ifndef _WIN32
     // 通知 CUDA 分配器：NCCL 已激活。此后真实 cudaMalloc 前会先排空在途集合通信，
     // 避免 cudaMalloc 与 NCCL 主机 proxy 争用 CUDA 驱动锁导致的跨 rank 死锁。
     Q4CudaSetNcclActive(true);
+#endif
     auto enabled = [](const char *name) {
         const char *value = ::q4core::Environment(name);
         return value && std::strcmp(value, "1") == 0;
@@ -2683,10 +2716,18 @@ bool Q4InitNccl(const std::vector<int>& devices) {
             }
         }
     }
+#ifdef _WIN32
+    printf("[fastq4] Windows TP ready for %d devices (custom CUDA reductions and host staging).\n", numGPUs);
+#else
     printf("NCCL Initialized for %d devices.\n", numGPUs);
+#endif
     return true;
 }
 
+#ifdef _WIN32
+bool Q4InitNcclGraphPeer(int, int) { return false; }
+bool Q4NcclGraphPeerCopy(int, void *, int, const void *, size_t) { return false; }
+#else
 bool Q4InitNcclGraphPeer(int srcDevice, int dstDevice) {
     if (srcDevice < 0 || dstDevice < 0) {
         return false;
@@ -2843,6 +2884,8 @@ bool Q4NcclGraphPeerCopy(int dstDevice, void *dst,
     }
     return ok;
 }
+
+#endif
 
 ncclComm_t GetNcclComm(int deviceId) {
     if (g_ncclComms.find(deviceId) != g_ncclComms.end()) {
@@ -5455,6 +5498,9 @@ static void Q4NcclAllReduceImpl(void* data, void* dest, int count,
 }
 
 void Q4NcclAbort(const char *reason) {
+#ifdef _WIN32
+    for (const auto &entry : g_ncclComms) ncclCommAbort(entry.second);
+#endif
     if (g_ncclSubmitRendezvous) g_ncclSubmitRendezvous->Abort(reason);
 }
 
@@ -5560,6 +5606,10 @@ bool Q4NcclAllGatherVInplace(void *data, const std::vector<int> &counts,
         Q4CudaSetThreadError();
         return false;
     }
+#ifdef _WIN32
+    return Q4NcclSubmitGatherScatter("AllGatherV", (int)total, dataType, deviceId,
+        [&](cudaStream_t stream) { return Q4WinAllGatherV(data, counts, type, comm, stream); });
+#else
     const int rank = owner->second;
     const size_t unit = Q4NcclDataTypeBytes(dataType);
     size_t localOffset = 0;
@@ -5587,6 +5637,7 @@ bool Q4NcclAllGatherVInplace(void *data, const std::vector<int> &counts,
             auto status = ncclGroupEnd();
             return result == ncclSuccess ? status : result;
         });
+#endif
 }
 
 bool Q4NcclReduceScatter(const void* data, void* dest, int count,

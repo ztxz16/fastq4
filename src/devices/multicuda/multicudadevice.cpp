@@ -1,3 +1,6 @@
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#endif
 //
 // Created by huangyuyang on 8/2/24.
 //

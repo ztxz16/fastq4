@@ -4,7 +4,7 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <nccl.h>
+#include "collectives.h"
 #include <algorithm>
 #include <cstdio>
 #include "devices/multicuda/tp2wht6allreduce.cuh"

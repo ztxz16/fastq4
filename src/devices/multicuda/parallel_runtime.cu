@@ -5,7 +5,7 @@
 #include "executor.h"
 #include "cuda_common.cuh"
 #include <cuda_runtime.h>
-#include <nccl.h>
+#include "collectives.h"
 #include <atomic>
 #include <cstring>
 #include <cstdio>
