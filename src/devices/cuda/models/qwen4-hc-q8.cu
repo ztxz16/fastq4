@@ -3,6 +3,7 @@
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "qwen4-hc-repack-sm75.cuh"
 #include "devices/cuda/fp8-fused.h"
+#include "devices/cuda/linear_api.cuh"
 #include "devices/cuda/cuda-launch.cuh"
 #include "devices/cuda/cuda-device-scope.h"
 #define GGML_COMMON_DECL_CUDA
@@ -11,7 +12,6 @@
 #ifdef FASTQ4_ENABLE_CUTLASS_FP8
 #include <cuda_fp8.h>
 #include "devices/cuda/cuda_common.cuh"
-#include "devices/cuda/linear_api.cuh"
 #include "devices/cuda/tensor_ops.cuh"
 #include "devices/cuda/qwen4_ops.cuh"
 #endif

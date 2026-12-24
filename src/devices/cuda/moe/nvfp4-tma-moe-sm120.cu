@@ -474,7 +474,16 @@ struct TmaSmem {
 template <class C, bool Packed = false>
 __global__ __launch_bounds__(C::threads, C::atomicDown ? 1 : C::blocks_per_sm)
 void TmaNvfp4MoeKernel(
+#ifdef _MSC_VER
+        // MSVC cannot pass the 128-byte-aligned host aggregate by value.
+        const __grid_constant__ CUtensorMap aCodesMap,
+        const __grid_constant__ CUtensorMap bCodesMap,
+        const __grid_constant__ CUtensorMap aScalesMap,
+        const __grid_constant__ CUtensorMap bScalesMap,
+        const uint8_t *const *packedExperts,
+#else
         const __grid_constant__ TmaMaps maps, const uint8_t *const *packedExperts,
+#endif
         RouteGroups g,
         const float *__restrict__ gateGlobal,
         const float *__restrict__ upGlobal,
@@ -484,6 +493,12 @@ void TmaNvfp4MoeKernel(
         uint8_t *__restrict__ prodScales,
         float *__restrict__ outF32,
         float swigluLimit, int firstFeature, int tokens, RecordLayout records) {
+#ifdef _MSC_VER
+    // Keep references to the grid constants. A local descriptor copy is not a TMA address.
+    const struct {
+        const CUtensorMap &aCodes, &bCodes, &aScales, &bScales;
+    } maps{aCodesMap, bCodesMap, aScalesMap, bScalesMap};
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     extern __shared__ __align__(1024) uint8_t smemRaw[];
     auto &tile = *reinterpret_cast<TmaSmem<C> *>(smemRaw);
@@ -975,7 +990,12 @@ static bool LaunchTmaStage(
     }
     for (int first = 0; first < C::rows; first += width) {
         LaunchMoePdl(TmaNvfp4MoeKernel<C, Packed>, dim3(grid), dim3(C::threads), size_t(smem), stream, true,
-            maps, packedExperts, g, gGlob, uGlob, rowSc, scores, prodCodes, prodScales, (C::gate || C::atomicDown) ? outF32 : partials, limit, first, tokens, records);
+#ifdef _MSC_VER
+            maps.aCodes, maps.bCodes, maps.aScales, maps.bScales,
+#else
+            maps,
+#endif
+            packedExperts, g, gGlob, uGlob, rowSc, scores, prodCodes, prodScales, (C::gate || C::atomicDown) ? outF32 : partials, limit, first, tokens, records);
         if constexpr (!C::gate && !C::atomicDown) {
             WriteExpertOutput<C><<<(tokens * (width / 4) + 255) / 256, 256, 0, stream>>>(
                 reinterpret_cast<const float4 *>(partials), reinterpret_cast<float4 *>(outF32), first, tokens, shared, gate);

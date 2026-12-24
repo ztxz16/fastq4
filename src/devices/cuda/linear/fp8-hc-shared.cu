@@ -535,7 +535,7 @@ static bool RunFp8HcPipeline(
                 constexpr int BT = decltype(blkTypeTag)::value;
                 if (width == 2048) {
                     auto launchNorm = [&](auto pack) {
-                        Fp8HcCombineNorm2048Kernel<HB, BT, decltype(pack)::value><<<dim3(cnt * groups), 256, 0, stream>>>(
+                        Fp8HcCombineNorm2048Kernel<decltype(hasBlkTag)::value, decltype(blkTypeTag)::value, decltype(pack)::value><<<dim3(cnt * groups), 256, 0, stream>>>(
                             reinterpret_cast<const float4 *>(inTile), blkTile, prevInjTile,
                             reinterpret_cast<const float4 *>(norm->cudaData), reinterpret_cast<float4 *>(resTile),
                             reinterpret_cast<float4 *>(normFPtr), cnt, groups, eps, static_cast<FloatTile *>(tcScratch));
@@ -610,13 +610,13 @@ static bool RunFp8HcPipeline(
             const int tiles = (cnt + R - 1) / R;
             const dim3 downGrid(rank + (inject ? groups : 0), tiles);
             auto launchDown = [&](auto tag) {
-                Fp8HcDownInject<R, decltype(tag)::value><<<downGrid, 128, 0, stream>>>(
+                Fp8HcDownInject<decltype(rowTag)::value, decltype(tag)::value><<<downGrid, 128, 0, stream>>>(
                     normTileF, downWeight, injectWeight, lowRank, injTile, groups, cnt);
             };
             if (downMarlin) launchDown(std::true_type{});
             else launchDown(std::false_type{});
             auto launchUp = [&](auto *out, auto tag) {
-                Fp8HcUpMix<R, std::remove_pointer_t<decltype(out)>, decltype(tag)::value>
+                Fp8HcUpMix<decltype(rowTag)::value, std::remove_pointer_t<decltype(out)>, decltype(tag)::value>
                     <<<dim3(width, tiles), 128, 0, stream>>>(normTileF, lowRank, upWeight,
                         out + size_t(first) * width, width, cnt);
             };

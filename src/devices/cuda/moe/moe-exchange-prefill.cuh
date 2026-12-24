@@ -65,7 +65,7 @@ void RunCanonicalExchangePrefill(OffloadGroup &group, DeviceCache &cache, int ta
     auto &x = *group.exchange;
     const auto &l = group.LayerLayout(table);
     const int experts = l.experts, base = table * experts;
-    Data index(INT32, ids.dims), score(FLOAT32, scores.dims);
+    Data index(q4core::INT32, ids.dims), score(FLOAT32, scores.dims);
     index.Allocate(false); score.Allocate(false);
     x.prefillHomes.resize(experts);
     const auto stream = cudaStreamPerThread;

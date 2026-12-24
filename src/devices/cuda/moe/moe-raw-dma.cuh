@@ -97,7 +97,7 @@ struct RawExpertDmaSource {
             unsigned idle = 0;
             auto last = std::chrono::steady_clock::now();
             while (!stopping.load(std::memory_order_acquire)) {
-                if (!__atomic_load_n(&host->published, __ATOMIC_ACQUIRE)) {
+                if (!q4core::cuda::LoadHostSignal(&host->published)) {
                     if (++idle == 512) {
                         idle = 0;
                         const auto quiet = std::chrono::steady_clock::now() - last;
@@ -139,8 +139,8 @@ struct RawExpertDmaSource {
                     error.store(int(status), std::memory_order_release);
                 }
                 last = std::chrono::steady_clock::now();
-                __atomic_store_n(&host->published, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&host->ready, 1u, __ATOMIC_RELEASE);
+                q4core::cuda::StoreHostSignal(&host->published, 0u);
+                q4core::cuda::StoreHostSignal(&host->ready, 1u);
             }
         });
         while (!initialized.load(std::memory_order_acquire)) std::this_thread::yield();

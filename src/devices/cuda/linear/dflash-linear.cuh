@@ -316,7 +316,7 @@ bool Q4CudaDFlashPackSm70(const q4core::Data &w, q4core::Data &p) {
         cudaGetLastError();
     if (probe != cudaSuccess || (attributes.ptxVersion != 70 && attributes.ptxVersion != 120))
         return false;
-    p.dataType = INT8;
+    p.dataType = q4core::INT8;
     p.UpdateUnitSize();
     p.dataDevice = DataDevice::CUDA;
     p.dataDeviceIds = w.dataDeviceIds;
@@ -350,7 +350,7 @@ bool Q4CudaDFlashProjectSm70(const q4core::Data &x, const q4core::Data &p, const
         x.dataDeviceIds != p.dataDeviceIds || x.strides.size() != x.dims.size())
         return false;
     const int k = w.dims[1], n = w.dims[0];
-    if (k < 128 || k % 128 || n <= 0 || n % 32 || p.dataType != INT8 || p.dims.size() != 1 ||
+    if (k < 128 || k % 128 || n <= 0 || n % 32 || p.dataType != q4core::INT8 || p.dims.size() != 1 ||
         size_t(p.dims[0]) != size_t(n) * (k + sizeof(float)))
         return false;
     size_t stride = 1;
@@ -451,7 +451,7 @@ bool Q4CudaDFlashProjectSwigluSm70(const q4core::Data &x, const q4core::Data &p,
         x.dataDeviceIds != p.dataDeviceIds || x.strides.size() != x.dims.size())
         return false;
     const int k = w.dims[1], n = w.dims[0];
-    if (k < 256 || (k % 256) != 0 || n <= 0 || (n % 64) != 0 || p.dataType != INT8 || p.dims.size() != 1 ||
+    if (k < 256 || (k % 256) != 0 || n <= 0 || (n % 64) != 0 || p.dataType != q4core::INT8 || p.dims.size() != 1 ||
         size_t(p.dims[0]) != size_t(n) * (k + sizeof(float)))
         return false;
     size_t stride = 1;

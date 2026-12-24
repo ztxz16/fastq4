@@ -42,6 +42,12 @@ template <int MODE, int WN> __device__ __forceinline__ int weightrow(int local, 
 struct Descriptors {
     alignas(128) CUtensorMap a, b;
 };
+#ifdef _MSC_VER
+// MSVC rejects by-value host stubs for 128-byte aligned aggregates.
+struct TileMaps { const CUtensorMap &a, &b; };
+#else
+using TileMaps = Descriptors;
+#endif
 __device__ __forceinline__ void tmaload(void *dst, const CUtensorMap *desc, int x, int y, uint64_t *bar) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, "
                  "{%2,%3}], [%4];" ::"r"(smem(dst)),
@@ -65,7 +71,7 @@ __device__ __forceinline__ void bulk(void *dst, const void *src, unsigned bytes,
                  : "memory");
 }
 template <int BM, int BN, int MODE, bool TAIL>
-__device__ __forceinline__ void loadtile(uint8_t *shared, const Descriptors &desc, uint64_t *bar, int tile,
+__device__ __forceinline__ void loadtile(uint8_t *shared, const TileMaps &desc, uint64_t *bar, int tile,
                                          int K, int N, int startM, int startN, uint8_t *asbase,
                                          const uint8_t *AS, const uint8_t *BS, int validRows) {
     constexpr int blocks = MODE == 1 ? 2 : (BN + 127) / 128;
@@ -93,10 +99,17 @@ __device__ __forceinline__ void loadtile(uint8_t *shared, const Descriptors &des
     }
 }
 template <int BM, int BN, int WARPS, int STAGES, int MODE, bool TAIL, int N = MODE == 1 ? 34816 : 5120>
-__global__ __launch_bounds__(WARPS * 32 + 128,
-                             1) void kernel(const __grid_constant__ Descriptors desc,
-                                            const uint8_t *AS, const uint8_t *BS, const float *GX,
-                                            const float *GW, const half *R, half *Y, int M) {
+__global__ __launch_bounds__(WARPS * 32 + 128, 1) void kernel(
+#ifdef _MSC_VER
+        const __grid_constant__ CUtensorMap mapA, const __grid_constant__ CUtensorMap mapB,
+#else
+        const __grid_constant__ Descriptors desc,
+#endif
+        const uint8_t *AS, const uint8_t *BS, const float *GX,
+        const float *GW, const half *R, half *Y, int M) {
+#ifdef _MSC_VER
+    const TileMaps desc{mapA, mapB};
+#endif
     constexpr int K = MODE == 1 ? 5120 : 17408;
     // Each gate/up warp accumulates matching halves of both projections.
     // Four warp columns reduce the number of live weight fragments per warp.
@@ -314,7 +327,11 @@ static bool Run(const uint8_t *x, const uint8_t *xs, const uint8_t *w, const uin
     if (!encode(&desc.a, x, k / 2, m, 256) || !encode(&desc.b, w, k / 2, n, mode == 1 ? 64 : 128))
         return false;
     const half *residual = mode == 2 ? y : nullptr;
+#ifdef _MSC_VER
+    void *args[] = {&desc.a, &desc.b, &xs, &ws, &gx, &gw, &residual, &y, &m};
+#else
     void *args[] = {&desc, &xs, &ws, &gx, &gw, &residual, &y, &m};
+#endif
     auto error = cudaLaunchKernel(Function(mode, m % 256 != 0, n), dim3(1 + (m - 1) / 256, n / 128), dim3(384),
                                   args, SharedBytes(mode), cudaStreamPerThread);
     if (error != cudaSuccess)

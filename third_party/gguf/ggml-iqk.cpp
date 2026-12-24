@@ -527,8 +527,17 @@ static inline __m256i iq_values(const IQInput<Group32> *y, int block, int group)
         return _mm256_loadu_si256((const __m256i *)(y[block].qs + 32*group));
 }
 
+static inline float iq_scale_f32(uint16_t bits) {
+#ifdef _MSC_VER
+    // MSVC has the packed F16C conversion but lacks the scalar intrinsic.
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits)));
+#else
+    return _cvtsh_ss(bits);
+#endif
+}
+
 static inline __m256 iq_add(__m256 acc, __m256i dot, __m256 dx, const block_q8_1 *y, int b, int g) {
-    auto scale = _mm256_mul_ps(dx, _mm256_set1_ps(_cvtsh_ss(y[8*b + g].d)));
+    auto scale = _mm256_mul_ps(dx, _mm256_set1_ps(iq_scale_f32(y[8*b + g].d)));
     return _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(dot), acc);
 }
 
@@ -622,7 +631,7 @@ static void mul_mat_iq2_s_native_impl(int n, const void *vx, size_t bx,
                         pair1 = _mm256_maddubs_epi16(q1, _mm256_sub_epi8(_mm256_xor_si256(s1, a1), s1));
                     }
                     if constexpr (Group32) {
-                        const auto dx = _mm256_set1_ps(_cvtsh_ss(x[b].d));
+                        const auto dx = _mm256_set1_ps(iq_scale_f32(x[b].d));
                         acc[iy] = iq_add(acc[iy], _mm256_madd_epi16(pair0, scale0), dx, y[iy], b, g);
                         acc[iy] = iq_add(acc[iy], _mm256_madd_epi16(pair1, scale1), dx, y[iy], b, g + 1);
                     } else if constexpr (nrc_y <= 2) {
@@ -751,7 +760,7 @@ static void mul_mat_iq3_s_native_impl(int n, const void *vx, size_t bx,
                     }
                     const auto v0 = _mm256_madd_epi16(p0, scale0), v1 = _mm256_madd_epi16(p1, scale1);
                     if constexpr (Group32) {
-                        const auto dx = _mm256_set1_ps(_cvtsh_ss(x[b].d));
+                        const auto dx = _mm256_set1_ps(iq_scale_f32(x[b].d));
                         accum[t] = iq_add(accum[t], v0, dx, y[t], b, g);
                         accum[t] = iq_add(accum[t], v1, dx, y[t], b, g + 1);
                     } else if constexpr (Inputs <= 2) {
@@ -858,7 +867,7 @@ static void mul_mat_iq4_xs_native_impl(int n, const void *vx, size_t bx,
                     const auto p0 = _mm256_maddubs_epi16(_mm256_abs_epi8(a0), _mm256_sign_epi8(q0, a0));
                     const auto p1 = _mm256_maddubs_epi16(_mm256_abs_epi8(a1), _mm256_sign_epi8(q1, a1));
                     if constexpr (Group32) {
-                        const auto dx = _mm256_set1_ps(_cvtsh_ss(x[b].d));
+                        const auto dx = _mm256_set1_ps(iq_scale_f32(x[b].d));
                         accum[t] = iq_add(accum[t], _mm256_madd_epi16(p0, s0), dx, y[t], b, g);
                         accum[t] = iq_add(accum[t], _mm256_madd_epi16(p1, s1), dx, y[t], b, g + 1);
                     } else {
@@ -1912,7 +1921,7 @@ static void mul_mat_iq1_m_q8_1(int n, const void *vx, size_t bx, const DataInfo 
             memcpy(sc, x[b].scales, sizeof(sc));
             uint16_t d = (sc[0] >> 12) | ((sc[1] >> 8) & 0xf0) |
                          ((sc[2] >> 4) & 0xf00) | (sc[3] & 0xf000);
-            const auto dx = _mm256_set1_ps(_cvtsh_ss(d) * IQ1M_DELTA);
+            const auto dx = _mm256_set1_ps(iq_scale_f32(d) * IQ1M_DELTA);
             for (int g = 0; g < 8; ++g) {
                 uint64_t grid[4], offset[4];
                 for (int j = 0; j < 4; ++j) {

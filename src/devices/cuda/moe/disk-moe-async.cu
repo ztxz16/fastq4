@@ -1,3 +1,4 @@
+#include "devices/cuda/cuda-host-upload.h"
 #include "cuda-disk-moe-async.h"
 #include "cuda_common.cuh"
 #include "devices/cuda/moe_api.cuh"
@@ -171,14 +172,14 @@ std::unique_ptr<Q4CudaDiskMoeAsync> Q4CudaDiskMoeAsync::Create(
     return std::unique_ptr<Q4CudaDiskMoeAsync>(new Q4CudaDiskMoeAsync(std::move(p)));
 }
 const uint8_t **Q4CudaDiskMoeAsync::Records(int layer){return reinterpret_cast<const uint8_t **>(impl->Row(layer)+impl->recordsOffset);}
-unsigned Q4CudaDiskMoeAsync::Published(int layer)const{return __atomic_load_n(&impl->Control(layer)->published,__ATOMIC_ACQUIRE);}
-bool Q4CudaDiskMoeAsync::Failed()const{return __atomic_load_n(&impl->Control(0)->failed,__ATOMIC_ACQUIRE)!=0;}
-void Q4CudaDiskMoeAsync::ResetFailure(){__atomic_store_n(&impl->Control(0)->failed,0u,__ATOMIC_RELEASE);}
+unsigned Q4CudaDiskMoeAsync::Published(int layer)const{return q4core::cuda::LoadHostSignal(&impl->Control(layer)->published);}
+bool Q4CudaDiskMoeAsync::Failed()const{return q4core::cuda::LoadHostSignal(&impl->Control(0)->failed)!=0;}
+void Q4CudaDiskMoeAsync::ResetFailure(){q4core::cuda::StoreHostSignal(&impl->Control(0)->failed, 0u);}
 Q4CudaDiskMoeAsync::HostRequest Q4CudaDiskMoeAsync::Request(int layer)const{
     auto *c=impl->Control(layer);auto *row=impl->Row(layer);
     return {reinterpret_cast<float *>(row+impl->inputOffset),c->ids,c->scores,c->gpu,reinterpret_cast<float *>(row+impl->outputOffset)};
 }
-void Q4CudaDiskMoeAsync::Complete(int layer,unsigned sequence){__atomic_store_n(&impl->Control(layer)->completed,sequence,__ATOMIC_RELEASE);}
+void Q4CudaDiskMoeAsync::Complete(int layer,unsigned sequence){q4core::cuda::StoreHostSignal(&impl->Control(layer)->completed, sequence);}
 bool Q4CudaDiskMoeAsync::CanRun(int layer,const q4core::Data &input,const q4core::Data &index,
         const q4core::Data &score,const q4core::Data &output)const{
     if(layer<0 || layer>=int(impl->layers.size()) || input.dataType!=q4core::FLOAT32 ||

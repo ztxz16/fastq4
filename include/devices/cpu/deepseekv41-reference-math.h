@@ -7,7 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 
 namespace q4core {
     // Fixed eight-lane, four-way cascade reduction, following PyTorch's CPU
@@ -88,6 +90,9 @@ namespace q4core {
             const char *path = ::q4core::Environment("FASTQ4_DEEPSEEK_V41_BLAS_LIBRARY");
             if (!path || !*path)
                 return;
+#ifdef _WIN32
+            throw std::runtime_error("Optional V4.1 reference provider requires a POSIX dynamic loader");
+#else
             void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
             if (!handle)
                 throw std::runtime_error(std::string("Cannot load V4.1 reference math provider: ") + dlerror());
@@ -99,6 +104,7 @@ namespace q4core {
             log1p = reinterpret_cast<Unary>(dlsym(handle, "Sleef_log1pf8_u10avx2"));
 #endif
             sqrt = reinterpret_cast<decltype(sqrt)>(dlsym(handle, "vmsSqrt"));
+#endif
         }
         float Exp(float value) const {
 #if (defined(__AVX512F__) || defined(__AVX2__)) && !defined(_WIN32)

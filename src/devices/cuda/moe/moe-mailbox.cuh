@@ -329,7 +329,7 @@ struct MailboxMoe {
                         for (auto &slots : host->slots)
                             std::fill_n(slots, topk, -1);
                         std::fill_n(hostOutput, topk * hidden, 0.f);
-                        __atomic_store_n(&host->computed, request.sequence, __ATOMIC_RELEASE);
+                        q4core::cuda::StoreHostSignal(&host->computed, request.sequence);
                         uploadsSubmitted = request.sequence;
                         complete.notify_all();
                     }
@@ -347,7 +347,7 @@ struct MailboxMoe {
         const auto &layout = group.LayerLayout(q.table);
         const auto start = std::chrono::steady_clock::now();
         unsigned polls = 0;
-        while (__atomic_load_n(&host->published, __ATOMIC_ACQUIRE) != q.sequence) {
+        while (q4core::cuda::LoadHostSignal(&host->published) != q.sequence) {
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
 #endif
@@ -460,7 +460,7 @@ struct MailboxMoe {
             cost.ObserveDecodeCpu(cpuCount, elapsed);
         } else
             upload();
-        __atomic_store_n(&host->computed, q.sequence, __ATOMIC_RELEASE);
+        q4core::cuda::StoreHostSignal(&host->computed, q.sequence);
     }
 };
 
@@ -474,7 +474,7 @@ bool TryMailboxMoe(OffloadGroup &group, DeviceCache &origin, int table, const q4
         !group.expertDevices.empty() || !devices || devices->size() != 2 || (*devices)[0] == (*devices)[1] ||
         input.dims.size() != 2 || input.dims[0] != 1 || input.dims[1] != l.hidden || input.dataType != BFLOAT16 ||
         index.dims.size() != 2 || index.dims[0] != 1 || index.dims != score.dims || index.dims[1] < 1 ||
-        index.dims[1] > 16 || index.dataType != INT32 || score.dataType != FLOAT32 || index.dataDevice != CUDA ||
+        index.dims[1] > 16 || index.dataType != q4core::INT32 || score.dataType != FLOAT32 || index.dataDevice != CUDA ||
         score.dataDevice != CUDA || !index.cudaData || !score.cudaData || !PackedCacheRows(index) ||
         !PackedCacheRows(score) || !origin.frequencyActive)
         return false;

@@ -6799,7 +6799,7 @@ bool Q4CudaTryBlock16MoeAddShared(
     if (!Q4CudaCanTryNvfp4MoeAddShared(input, weights, count) ||
         shared.dataType != FLOAT32 || shared.dims != input.dims ||
         index.dims.size() != 2 || score.dims != index.dims || index.dims[0] != input.dims[0] ||
-        index.dims[1] <= 0 || index.dims[1] > 16 || index.dataType != INT32 || score.dataType != FLOAT32) return false;
+        index.dims[1] <= 0 || index.dims[1] > 16 || index.dataType != q4core::INT32 || score.dataType != FLOAT32) return false;
     for (const Data *tensor : {&input, &index, &score, &shared}) {
         if (tensor->dataDevice != CUDA || !tensor->cudaData || tensor->multiDeviceData ||
             tensor->dataDeviceIds != input.dataDeviceIds || tensor->strides.size() != 2 ||
@@ -6845,7 +6845,7 @@ bool Q4CudaTryMarlinPrefillCombineRows(const q4core::Data &input, const q4core::
     if (index.dims.size() != 2 || !Q4CudaCanShareMarlinPrefillInput(weights, count, index.Count(0)) ||
         (input.dataType != FLOAT32 && input.dataType != FLOAT16) ||
         shared.dataType != (sharedGate ? FLOAT16 : FLOAT32) || input.dims.size() != 2 || shared.dims != input.dims ||
-        index.dataType != INT32 || score.dataType != FLOAT32 || index.dims != score.dims ||
+        index.dataType != q4core::INT32 || score.dataType != FLOAT32 || index.dims != score.dims ||
         index.dims[0] != input.dims[0] || index.dims[1] <= 0 ||
         index.dims[1] > 16 || input.dims[1] % 4 || input.dataDeviceIds.size() != 1 ||
         input.dataDeviceIds.front() != Q4CudaGetDevice() ||
@@ -6899,7 +6899,7 @@ bool Q4CudaTryNvfp4MarlinAddShared(const q4core::Data &input, const q4core::Data
         shared.dataType != FLOAT32 || input.dims.size() != 2 || shared.dims != input.dims ||
         input.dims[0] < 1 || input.dims[0] > 64 || input.dims[1] % 4 != 0 ||
         index.dims.size() != 2 || score.dims != index.dims || index.dims[0] != input.dims[0] ||
-        index.dims[1] <= 0 || index.dims[1] > 16 || index.dataType != INT32 || score.dataType != FLOAT32 ||
+        index.dims[1] <= 0 || index.dims[1] > 16 || index.dataType != q4core::INT32 || score.dataType != FLOAT32 ||
         count < 4 || count % 2 != 0 || !weights || weights[0] || weights[1] || !weights[2] ||
         weights[2]->dataType != NVFP4_BLOCK_16_E4M3 ||
         input.dataDeviceIds.size() != 1 || input.dataDeviceIds.front() != Q4CudaGetDevice() ||
@@ -6934,7 +6934,7 @@ bool Q4CudaTryNvfp4MarlinAddGatedSharedHalf(
         sharedGate.Count(0) != uint64_t(input.dims[0]) ||
         input.dims[0] < 128 || (input.dims[1] & 7) != 0 ||
         index.dims.size() != 2 || score.dims != index.dims || index.dims[0] != input.dims[0] ||
-        index.dims[1] <= 0 || index.dims[1] > 16 || index.dataType != INT32 || score.dataType != FLOAT32 ||
+        index.dims[1] <= 0 || index.dims[1] > 16 || index.dataType != q4core::INT32 || score.dataType != FLOAT32 ||
         count < 4 || count % 2 != 0 || !weights || weights[0] || weights[1] || !weights[2] ||
         weights[2]->dataType != NVFP4_BLOCK_16_E4M3 ||
         input.dataDeviceIds.size() != 1 || input.dataDeviceIds.front() != Q4CudaGetDevice() ||

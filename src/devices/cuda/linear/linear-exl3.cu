@@ -363,7 +363,7 @@ bool Q4CudaExl3Moe(const q4core::Data &input, q4core::Data &output,
         weights[0] || !weights[2] || weights[2]->dataType != EXL3 || weights[2]->dims.size()!=2 ||
         input.dataDevice != DataDevice::CUDA || !input.cudaData ||
         index.dataDevice != DataDevice::CUDA || score.dataDevice != DataDevice::CUDA ||
-        index.dataType != INT32 || score.dataType != FLOAT32 ||
+        index.dataType != q4core::INT32 || score.dataType != FLOAT32 ||
         index.dims.size()!=2 || index.dims[0]!=input.dims[0] || score.dims!=index.dims ||
         !index.cudaData || !score.cudaData ||
         index.dataDeviceIds!=input.dataDeviceIds || score.dataDeviceIds!=input.dataDeviceIds) return false;

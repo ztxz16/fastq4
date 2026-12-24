@@ -6,8 +6,12 @@
 
 namespace q4_gguf_mmq {
 #include "mmq.cuh"
+#ifdef _MSC_VER
+#include "gguf-mmq-iq1.cuh"
+#else
 // Defined only in the IQ1 instantiation unit; other types discard the call.
 static void ensure_iq1s_grid(cudaStream_t stream);
+#endif
 
 template <ggml_type type, int mmq_x, int nwarps, bool need_check, typename OutputType = float>
 static __global__ void __launch_bounds__(nwarps * WARP_SIZE, 1) mul_mat_q_xy(

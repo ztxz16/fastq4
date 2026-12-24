@@ -4704,7 +4704,7 @@ void *Q4CudaMallocModelWeightGrouped(size_t size, const std::string &name,
                 &base, slabBytes, id, poolView, __FILE__, __LINE__);
         }
         if (cudaSuccess != state) {
-            printf("Error: CUDA error when allocating model weight slab %lu MB memory! maybe there's no enough memory left on device.",
+            printf("Error: CUDA error when allocating model weight slab %zu MB memory! maybe there's no enough memory left on device.",
                    slabBytes >> 20);
             checkCudaErrors("", state);
             return nullptr;
@@ -7150,7 +7150,7 @@ static void CopyBetweenDevices(int dstId, void *dst, int srcId, void *src, size_
     if (dst == nullptr || src == nullptr) {
         char buffer[512];
         snprintf(buffer, sizeof(buffer),
-                 "Error: CUDA copy Between GPUs got null pointer. dstId = %d, srcId = %d, dst = %p, src = %p, size = %lu.\n",
+                 "Error: CUDA copy Between GPUs got null pointer. dstId = %d, srcId = %d, dst = %p, src = %p, size = %zu.\n",
                  dstId, srcId, dst, src, size);
         q4core::Q4Error(std::string(buffer));
         return;
@@ -7268,7 +7268,7 @@ static void CopyBetweenDevices(int dstId, void *dst, int srcId, void *src, size_
     }
     if (state != cudaSuccess) {
         printf("Error: CUDA copy Between GPUs failed in %s. dstId = %d, srcId = %d, "
-               "dst = %p, src = %p, size = %lu, canPeerAccess = %d.\n",
+               "dst = %p, src = %p, size = %zu, canPeerAccess = %d.\n",
                failedStage, dstId, srcId, dst, src, size, canPeerAccess);
         fflush(stdout);
     }
@@ -8978,7 +8978,7 @@ static bool TryLaunchQ4RMSNormDecode(const T *input, const float *weight, T *out
         return true;
     }
     if constexpr (ReleaseDependent) return false;
-    if (!__is_same(T, half) || channels != 5120 || it->second == 0) return false;
+    if (!std::is_same_v<T, half> || channels != 5120 || it->second == 0) return false;
     // The register-cached row avoids reloading the row and the second barrier of
     // the 1024-thread kernel during small SM120 verification batches.
     if (outer > 8 && (outer > it->second / 2 || Q4CudaRuntimeArch() != 120)) return false;
@@ -9850,7 +9850,7 @@ bool Q4RecurrentGatedDeltaRuleBFloat16Slots(
     for (const Data *data : {&norm, &aLog, &dtBias}) {
         if (!Q4GdnResidentContiguous(*data, FLOAT32, device)) return false;
     }
-    if (!Q4GdnResidentContiguous(slotIds, INT32, device) || slotIds.Count(0) != (uint64_t)batch ||
+    if (!Q4GdnResidentContiguous(slotIds, q4core::INT32, device) || slotIds.Count(0) != (uint64_t)batch ||
         statePool.dims.size() != 4 || statePool.dims[0] < batch ||
         statePool.dims[1] != valueHeads || statePool.dims[2] != 128 || statePool.dims[3] != 128 ||
         conv.dims.back() != (2 * keyHeads + valueHeads) * 128 ||
@@ -9930,7 +9930,7 @@ bool Q4CudaBFloat16ConvSiluSlots(
     if (!Q4GdnResidentContiguous(pool, BFLOAT16, device) ||
         !Q4GdnResidentContiguous(input, BFLOAT16, device) ||
         !Q4GdnResidentContiguous(weight, FLOAT32, device) ||
-        !Q4GdnResidentContiguous(slots, INT32, device) || slots.Count(0) != (uint64_t)batch ||
+        !Q4GdnResidentContiguous(slots, q4core::INT32, device) || slots.Count(0) != (uint64_t)batch ||
         pool.dims.size() != 4 || pool.dims[0] < batch || pool.dims[1] != 1 || pool.dims[3] != 4) return false;
     const int channels = pool.dims[2];
     if (input.dims != std::vector<int>({batch, channels, 1}) ||
@@ -11562,7 +11562,7 @@ __device__ __noinline__ void Q4WriteLegacyNormalizedLogitsTop8Parallel64(
     constexpr int TOPK = 8;
     constexpr float NEG_INF = -1.0e30f;
     if (tid < THREADS) {
-        float k[4] = {-1.0e100f, -1.0e100f, -1.0e100f, -1.0e100f};
+        float k[4] = {-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F};
         int id[4] = {-1, -1, -1, -1};
 #pragma unroll
         for (int part = 0; part < 4; ++part) {
@@ -11583,7 +11583,7 @@ __device__ __noinline__ void Q4WriteLegacyNormalizedLogitsTop8Parallel64(
 #pragma unroll
         for (int r = 0; r < 4; ++r) { legacyKeys[base + r] = k[r]; legacyIds[base + r] = id[r]; }
 #pragma unroll
-        for (int r = 4; r < TOPK; ++r) { legacyKeys[base + r] = -1.0e100f; legacyIds[base + r] = -1; }
+        for (int r = 4; r < TOPK; ++r) { legacyKeys[base + r] = -CUDART_INF_F; legacyIds[base + r] = -1; }
     }
     __syncthreads();
     if (tid < 32) {
@@ -11749,7 +11749,7 @@ __device__ __noinline__ void Q4Router256Top8LegacyTieFallback(
         const int sel = lane + halfIdx * 32;
 #pragma unroll
         for (int rank = 0; rank < TOPK; ++rank) {
-            cKey[halfIdx][rank] = -1.0e100f;
+            cKey[halfIdx][rank] = -CUDART_INF_F;
             cId[halfIdx][rank] = -1;
         }
 #pragma unroll

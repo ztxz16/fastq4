@@ -2506,7 +2506,7 @@ bool Q4CudaQwen4SelectBlocks(const q4core::Data &scores,
         scores.dims[1] != 1 || scores.dims[2] <= 0 || selectedK <= 0 ||
         compressRatio <= 0 || queryStart < 0 ||
         (queryStart + 1) / compressRatio > scores.dims[2]) return false;
-    selected.dataType = INT32;
+    selected.dataType = q4core::INT32;
     selected.UpdateUnitSize();
     selected.Resize({1, selectedK});
     selected.ToDevice(DataDevice::CUDA, scores.dataDeviceIds, false);
@@ -2520,17 +2520,17 @@ bool Q4CudaQwen4ExpandSelectedBlocks(const q4core::Data &selected,
         int keyLength, int queryStart, int compressRatio, q4core::Data &indices,
         const q4core::Data *pageTable, int pageLen) {
     using namespace q4core;
-    if (selected.dataDevice != DataDevice::CUDA || selected.dataType != INT32 ||
+    if (selected.dataDevice != DataDevice::CUDA || selected.dataType != q4core::INT32 ||
         !selected.cudaData || selected.dims.size() != 2 || selected.dims[0] <= 0 ||
         selected.dims[1] <= 0 || compressRatio <= 0 || queryStart < 0 ||
         (int64_t)queryStart + selected.dims[0] > keyLength) return false;
     if (pageTable != nullptr && (pageLen <= 0 ||
-        pageTable->dataDevice != DataDevice::CUDA || pageTable->dataType != INT32 ||
+        pageTable->dataDevice != DataDevice::CUDA || pageTable->dataType != q4core::INT32 ||
         !pageTable->cudaData || pageTable->Count(0) < (uint64_t)(keyLength + pageLen - 1) / pageLen ||
         pageTable->dataDeviceIds != selected.dataDeviceIds)) return false;
     const int rows = selected.dims[0], count = selected.dims[1];
     const int width = count * compressRatio + compressRatio - 1;
-    indices.dataType = INT32;
+    indices.dataType = q4core::INT32;
     indices.Resize({rows, width});
     indices.ToDevice(DataDevice::CUDA, selected.dataDeviceIds, false);
     indices.Allocate(false);
@@ -2548,18 +2548,18 @@ bool Q4CudaHybridDsaSelect(const q4core::Data &scores, const q4core::Data &posit
     using namespace q4core;
     if (scores.dataDevice != DataDevice::CUDA || scores.dataType != FLOAT32 || !scores.cudaData ||
         scores.dims.size() != 3 || scores.dims[0] != 1 || scores.dims[1] != 1 || scores.dims[2] < 512 ||
-        position.dataDevice != DataDevice::CUDA || position.dataType != INT32 || !position.cudaData ||
+        position.dataDevice != DataDevice::CUDA || position.dataType != q4core::INT32 || !position.cudaData ||
         position.Count(0) != 1 || position.dataDeviceIds != scores.dataDeviceIds ||
-        pageTable.dataDevice != DataDevice::CUDA || pageTable.dataType != INT32 || !pageTable.cudaData ||
+        pageTable.dataDevice != DataDevice::CUDA || pageTable.dataType != q4core::INT32 || !pageTable.cudaData ||
         pageTable.dataDeviceIds != scores.dataDeviceIds || pageLen <= 0) return false;
-    Data selected(INT32);
+    Data selected(q4core::INT32);
     selected.Resize({1, 512});
     selected.ToDevice(DataDevice::CUDA, scores.dataDeviceIds, false);
     selected.Allocate(false);
     const auto *meta = (const int32_t *)position.cudaData;
     if (!Qwen4SelectBlocksRaw((const float*)scores.cudaData, (int32_t*)selected.cudaData,
             1, scores.dims[2], 512, -2, 4, meta)) return false;
-    indices.dataType = INT32;
+    indices.dataType = q4core::INT32;
     indices.UpdateUnitSize();
     indices.Resize({1, 2051});
     indices.ToDevice(DataDevice::CUDA, scores.dataDeviceIds, false);

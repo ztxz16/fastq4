@@ -2,7 +2,9 @@
 // Created by huangyuyang on 6/13/23.
 //
 
+#ifndef _USE_MATH_DEFINES
 #define _USE_MATH_DEFINES
+#endif
 #include "core/runtime.h"
 #include "core/environment.h"
 #include "core/pages.h"
@@ -4390,7 +4392,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                 std::vector<float> weightRow(embSize);
                 for (int i = 0; i < inputLen; i++) {
                     int token = getToken(i);
-#if defined(_WIN32) or defined(_WIN64)
+#if defined(_WIN32)
                     _fseeki64(fi, (long long)token * embSize * sizeof(float) + weight.filePos, 0);
 #else
                     fseek(fi, (long long)token * embSize * sizeof(float) + weight.filePos, 0);
@@ -4402,7 +4404,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                 std::vector<uint16_t> weightRow(embSize);
                 for (int i = 0; i < inputLen; i++) {
                     int token = getToken(i);
-#if defined(_WIN32) or defined(_WIN64)
+#if defined(_WIN32)
                     _fseeki64(fi, (long long)token * embSize * sizeof(uint16_t) + weight.filePos, 0);
 #else
                     fseek(fi, (long long)token * embSize * sizeof(uint16_t) + weight.filePos, 0);
@@ -4483,7 +4485,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             uint8_t *outputData = (uint8_t *) output.cpuData;
             for (int i = 0; i < inputLen; i++) {
                 int token = (int) (inputData[i] + 1e-9);
-#if defined(_WIN32) or defined(_WIN64)
+#if defined(_WIN32)
                 _fseeki64(fi, (long long)token * embSize * unitSize + weight.filePos, 0);
 #else
                 fseek(fi, (long long)token * embSize * unitSize + weight.filePos, 0);

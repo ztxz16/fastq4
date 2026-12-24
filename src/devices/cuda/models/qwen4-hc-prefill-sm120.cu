@@ -1257,7 +1257,7 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
                 }
                 auto finish = [&](auto *out) {
                     using Out = std::remove_pointer_t<decltype(out)>;
-                    LaunchHcPdl(HcFp8UpMixThin<Out, MT>, dim3(N / 16, mBlocks), dim3(128), 0, stream, true,
+                    LaunchHcPdl(HcFp8UpMixThin<Out, decltype(mtTag)::value>, dim3(N / 16, mBlocks), dim3(128), 0, stream, true,
                         lowRank, static_cast<const uint8_t *>(upWeight.cudaData), normH,
                         out + size_t(first) * N, upScales, cnt,
                         mixedHalfPtr ? mixedHalfPtr + size_t(first) * N : nullptr);

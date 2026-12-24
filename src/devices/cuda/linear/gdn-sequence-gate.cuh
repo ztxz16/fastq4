@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 #include "gdn-head-norm.cuh"
 #include <cooperative_groups.h>
 
@@ -45,7 +46,7 @@ static __global__ void SequenceGate128(const half *conv, const half *ba, const f
     const int row = rank * 64 + tid / 4, col = (tid % 4) * 8;
     const int stride = (2 * keyHeads + valueHeads) * 128;
     half *state, *destination;
-    if constexpr (__is_same(State, SequenceStateTable)) {
+    if constexpr (std::is_same_v<State, SequenceStateTable>) {
         const int b = blockIdx.y;
         const size_t token = size_t(b) * steps;
         conv += token * stride;
@@ -111,7 +112,7 @@ static __global__ void SequenceGate128(const half *conv, const half *ba, const f
                 values[j].values[i] = __float2half_rn(updated);
                 sumQ[i] += updated * qs[t][col + 32 * j + i];
             }
-            if constexpr (!__is_same(State, SequenceStateTable)) {
+            if constexpr (!std::is_same_v<State, SequenceStateTable>) {
                 if ((!RecordUpdates || t == 0) && t < MaxSteps - 1 && snapshots.state[t])
                     *reinterpret_cast<StatePack *>(snapshots.state[t] + start + 32 * j) = values[j];
             }

@@ -1,5 +1,6 @@
 #pragma once
 #include "json11.hpp"
+#include <mutex>
 #include "kernel-benchmark.cuh"
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_reduce.cuh>

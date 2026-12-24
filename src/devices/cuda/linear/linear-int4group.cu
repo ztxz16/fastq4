@@ -9,6 +9,9 @@
 #include "devices/cuda/awq-sm70.cuh"
 
 #include <cmath>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <cuda_bf16.h>
 #include <type_traits>
 #include <unordered_map>

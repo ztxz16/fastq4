@@ -1,3 +1,4 @@
+#include <type_traits>
 #include "core/environment.h"
 #include "devices/cuda/linear_policy.cuh"
 #include "cutlass-dispatch.h"
@@ -306,7 +307,7 @@ __global__ void Q4QuantizeLinearWeightNVFP4Block16Kernel(
                 const float decoded = int4.useZeroPoint
                     ? params.x * (q - params.y) : params.x * q + params.y;
                 value = __half2float(__float2half_rn(decoded));
-            } else if constexpr (__is_same(T, uint8_t)) {
+            } else if constexpr (std::is_same_v<T, uint8_t>) {
                 __nv_fp8_e4m3 code;
                 code.__x = input[(size_t)sourceRow * columns + column];
                 value = float(code) * rowScales[sourceRow];
@@ -1295,7 +1296,7 @@ static bool CanRunQ4RowFP8(const T *input, const uint8_t *weight, const T *outpu
         return false;
     if (batch > 1) {
         if (N > 65536 && batch != 8 &&
-            (!__is_same(T, half) || !(q4core::fp8small::UseSm75Mma(device) ||
+            (!std::is_same_v<T, half> || !(q4core::fp8small::UseSm75Mma(device) ||
                                       (batch > 8 && q4core::fp8small::IsSm120(device)))))
             return false;
         return q4core::fp8small::CanRun<T>(device, K, N, batch);
@@ -1317,7 +1318,7 @@ static bool CanRunQ4RowFP8(const T *input, const uint8_t *weight, const T *outpu
 template <class T>
 static bool TryQ4RowFP8(T *input, uint8_t *weight, T *output, T *bias, float *scales, int batch, int K,
                              int N, int blockM, int blockK) {
-    if constexpr (__is_same(T, half)) {
+    if constexpr (std::is_same_v<T, half>) {
         int device = 0;
         if (batch == 1 && K % 256 == 0 && cudaGetDevice(&device) == cudaSuccess &&
             q4core::fp8small::UseSm75Mma(device) &&

@@ -3872,7 +3872,7 @@ bool TryFusedDecodeMoe(
             const auto *rawDown = SharedFp8 ? nullptr : static_cast<const half *>(sharedDownWeight.cudaData);
             auto launch = [&](auto send, auto policy) {
                 Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, 256, decltype(send)::value, 2,
-                                                       decltype(policy)::value, false, true, SharedFp8>
+                                                       decltype(policy)::value, false, true, decltype(sharedTag)::value>
                     <<<dim3(64, 1, 5), 128, 0, stream>>>(
                         routedAct, sharedAct, slots.down, rawDown, nullptr, meta, w2Ws,
                         static_cast<half *>(output.cudaData), peers, rows, slots.downScales, sharedDown, downMarlin);
@@ -7625,6 +7625,12 @@ bool TryFusedDecodeHyperMix(
         }
     }
     if (peerReady) {
+#ifdef _MSC_VER
+        auto launchPeerHyperMix = [&]<bool HB, bool HO, bool HI, bool AP>(
+                std::bool_constant<HB>, std::bool_constant<HO>, std::bool_constant<HI>, std::bool_constant<AP>) {
+            if (sentPeers.worldSize == 2) {
+                DispatchSm70Reduction([&]<bool Ordered>(std::bool_constant<Ordered>) {
+#else
         auto launchPeerHyperMix = [&](auto hbTag, auto hoTag, auto hiTag, auto apTag) {
             constexpr bool HB = decltype(hbTag)::value;
             constexpr bool HO = decltype(hoTag)::value;
@@ -7633,6 +7639,7 @@ bool TryFusedDecodeHyperMix(
             if (sentPeers.worldSize == 2) {
                 DispatchSm70Reduction([&](auto policy) {
                     constexpr bool Ordered = decltype(policy)::value;
+#endif
                     auto dispatch = [&](auto *out, auto packed) {
                         using T = std::remove_pointer_t<decltype(out)>;
                         Qwen4Sm70FusedHyperMixTp2Kernel<HB, HO, HI, AP, T, Ordered, decltype(packed)::value>
@@ -7732,12 +7739,18 @@ bool TryFusedDecodeHyperMix(
                 return true;
         }
 #endif
+#ifdef _MSC_VER
+        auto launchLocal = [&]<bool HB, bool HO, bool HI>(
+                std::bool_constant<HB>, std::bool_constant<HO>, std::bool_constant<HI>, const auto *block) {
+            DispatchSm70Reduction([&]<bool Ordered>(std::bool_constant<Ordered>) {
+#else
         auto launchLocal = [&](auto hbTag, auto hoTag, auto hiTag, const auto *block) {
             constexpr bool HB = decltype(hbTag)::value;
             constexpr bool HO = decltype(hoTag)::value;
             constexpr bool HI = decltype(hiTag)::value;
             DispatchSm70Reduction([&](auto policy) {
                 constexpr bool Ordered = decltype(policy)::value;
+#endif
                 using Block = std::remove_cv_t<std::remove_pointer_t<decltype(block)>>;
                 if constexpr (HB && HI && !Ordered && std::is_same_v<Block, half>) {
                     if (arch == 70 && hcPacked && rows == 8 && mixedType == FLOAT16 && (!HO || tiledOutput)) {

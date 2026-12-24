@@ -24,7 +24,7 @@ bool RunExl3CachedPrefill(const q4core::Data &input, const q4core::Data &index,
     if (input.dataDevice != CUDA || input.dataType != BFLOAT16 || !input.cudaData ||
         !PackedCacheRows(input) || index.dims.size() != 2 || index.dims != score.dims ||
         index.dims[0] != rows || index.dims[1] < 1 || index.dims[1] > kMaxTopK ||
-        index.dataType != INT32 || score.dataType != FLOAT32 ||
+        index.dataType != q4core::INT32 || score.dataType != FLOAT32 ||
         !PackedCacheRows(index) || !PackedCacheRows(score)) return false;
     cudaStreamCaptureStatus capture;
     if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
@@ -74,7 +74,7 @@ bool RunExl3CachedPrefill(const q4core::Data &input, const q4core::Data &index,
         gatherRows.insert(gatherRows.end(),bins[e].begin(),bins[e].end());
         gatherScales.insert(gatherScales.end(),binScales[e].begin(),binScales[e].end());
     }
-    Data rowIds(INT32,{int(gatherRows.size())}), routeScales(FLOAT32,{int(gatherScales.size())});
+    Data rowIds(q4core::INT32,{int(gatherRows.size())}), routeScales(FLOAT32,{int(gatherScales.size())});
     rowIds.Allocate(false); routeScales.Allocate(false);
     std::memcpy(rowIds.cpuData,gatherRows.data(),gatherRows.size()*sizeof(int32_t));
     std::memcpy(routeScales.cpuData,gatherScales.data(),gatherScales.size()*sizeof(float));

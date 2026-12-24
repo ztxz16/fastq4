@@ -974,7 +974,7 @@ bool Q4CudaQwen4CausalPrefill(const q4core::Data &query, const q4core::Data &key
 #else
     using namespace q4core;
     if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
-        indices.dataType != INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
+        indices.dataType != q4core::INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
         value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 ||
         query.dims[0] != key.dims[0] * groups || query.dims[2] != key.dims[2] ||
         query.dims[1] != indices.dims[0] || query.dims[2] <= 0 || query.dims[2] > 256 ||
@@ -1012,12 +1012,12 @@ bool Q4CudaQwen4CausalPrefill(const q4core::Data &query, const q4core::Data &key
             static_cast<const half *>(query.cudaData) + size_t(start) * dim,
             size_t(rows) * dim * 2, size_t(n) * dim * 2, heads,
             cudaMemcpyDeviceToDevice, stream) == cudaSuccess, "QSA query slice failed");
-        Data selected(INT32, {n, width}, CUDA,
+        Data selected(q4core::INT32, {n, width}, CUDA,
             static_cast<int32_t *>(indices.cudaData) + size_t(start) * width);
         selected.cudaDataBorrowed = true;
         selected.dataDeviceIds = {device};
         if (part == 0) {
-            Data prefixIds(INT32, {1, denseContextLimit});
+            Data prefixIds(q4core::INT32, {1, denseContextLimit});
             allocate(prefixIds);
             Qwen4FillArangeKernel<<<(denseContextLimit + 255) / 256, 256, 0, stream>>>(
                 static_cast<int32_t *>(prefixIds.cudaData), denseContextLimit);
@@ -1060,7 +1060,7 @@ bool Q4CudaQwen4GatedSparsePrefill(const q4core::Data &query, const q4core::Data
     if (arch < 80 || (!q4core::FastQ4FixedPrefillCapture() && Q4CudaGraphIsCapturingFast()) ||
         query.dims.size() != 3 || key.dims.size() != 3 || value.dims != key.dims ||
         indices.dims.size() != 2 || !validTypes ||
-        indices.dataType != INT32 ||
+        indices.dataType != q4core::INT32 ||
         !key.isPagedKVCache || !value.isPagedKVCache || key.kvMemCache || value.kvMemCache ||
         !key.pagedKVCacheData || !value.pagedKVCacheData || key.pageLen <= 0 || key.pageLen != value.pageLen ||
         !Qwen4AttentionCudaData(query, device) || !Qwen4AttentionCudaData(gate, device) ||
@@ -1583,7 +1583,7 @@ bool q4core::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, const
                 if (tileSource) tileSource->StageSelected(ids, count * width, key, value);
                 // Slice the row pointers but keep the original stride between heads.
                 const size_t offset = size_t(first) * dim;
-                Qwen4SparseFlashSm70<isFp8><<<dim3(count, int(headTiles)), 256, 0, cudaStreamPerThread>>>(
+                Qwen4SparseFlashSm70<decltype(fp8Tag)::value><<<dim3(count, int(headTiles)), 256, 0, cudaStreamPerThread>>>(
                     static_cast<const half *>(query.cudaData) + offset, prefillKey, prefillValue,
                     ids, static_cast<half *>(output.cudaData) + offset,
                     rows, heads, groups, key.dims[1], width, key.strides[0], value.strides[0],
@@ -1808,7 +1808,7 @@ bool q4core::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, const
             const dim3 bulkGrid((pitch + 255) / 256, n, qkGrid.z);
             if constexpr (resolvedPages) {
                 auto runQK = [&](auto compact) {
-                    Qwen4BulkQKAsync<decltype(compact)::value, packed><<<bulkGrid, 128, 0, cudaStreamPerThread>>>(
+                    Qwen4BulkQKAsync<decltype(compact)::value, decltype(fp8Tag)::value><<<bulkGrid, 128, 0, cudaStreamPerThread>>>(
                         static_cast<const half *>(query.cudaData), keyData, keyIds,
                         static_cast<half *>(scores.cudaData), rows, heads, groups, pitch,
                         start, roundedScale, address, width);
@@ -1870,7 +1870,7 @@ bool Q4CudaQwen4SparseDecode(const q4core::Data &query, const q4core::Data &key,
 #else
     using namespace q4core;
     if (query.dataType != FLOAT16 || (key.dataType != FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType != key.dataType ||
-        indices.dataType != INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
+        indices.dataType != q4core::INT32 || query.dims.size() != 3 || key.dims.size() != 3 ||
         value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 || groups > 32 ||
         int64_t(query.dims[0]) != int64_t(key.dims[0]) * groups || query.dims[1] != 1 ||
         indices.dims[0] != 1 || query.dims[2] != key.dims[2] || query.dims[2] <= 0 ||
@@ -1942,7 +1942,7 @@ static bool Qwen4SparseBatchSupported(const q4core::Data &query,const q4core::Da
 #else
     using namespace q4core;
     if(query.dataType!=FLOAT16 || (key.dataType!=FLOAT16 && !Qwen4IsQuantizedKV(key.dataType)) || value.dataType!=key.dataType ||
-       indices.dataType!=INT32 || query.dims.size()!=3 || key.dims.size()!=3 ||
+       indices.dataType!=q4core::INT32 || query.dims.size()!=3 || key.dims.size()!=3 ||
        value.dims!=key.dims || indices.dims.size()!=2 || groups<=0 || groups>32 ||
        int64_t(query.dims[0])!=int64_t(key.dims[0])*groups || query.dims[1]<=0 ||
        indices.dims[0]!=query.dims[1] || query.dims[2]!=key.dims[2] ||

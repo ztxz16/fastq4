@@ -380,11 +380,10 @@ static void Matrix(int type, const uint8_t *const *weights, int part, Workspace 
     const int tiles = w.capacity / kTile;
     const int width = part ? q4_moe_soa_sm75::kDModel : 2*inter;
     auto launch = [&](auto tag) {
-        constexpr ggml_type ty = decltype(tag)::value;
         auto bucket = [&](auto size, const int *tasks, int blocks) {
             constexpr int rows = decltype(size)::value;
             constexpr int channels = rows == 128 ? 128 : 64;
-            SoaMma128<ty, rows><<<dim3(width / channels, blocks), 4 * channels, 0, stream>>>(
+            SoaMma128<decltype(tag)::value, rows><<<dim3(width / channels, blocks), 4 * channels, 0, stream>>>(
                 weights, w.quantized, out, w.counts, w.offsets, tasks, w.tileMeta, part,
                 part ? w.capacity : w.inputRows, part ? nullptr : w.groupRoutes, inter, streamOrder);
         };

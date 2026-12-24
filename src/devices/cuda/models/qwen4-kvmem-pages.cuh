@@ -85,10 +85,10 @@ namespace {
             metrics[1] += loaded;
         }
         for (int i = blockIdx.x; i < loaded; i += gridDim.x) {
-            const bool near = planned && i >= cold;
-            const int index = near ? i - cold : i, front = counts[near ? 3 : 1];
+            const bool useNearSlot = planned && i >= cold;
+            const int index = useNearSlot ? i - cold : i, front = counts[useNearSlot ? 3 : 1];
             const int page = misses[i];
-            const int slot = (near ? nearby : available)[index < front ? index : slots - 1 - (index - front)];
+            const int slot = (useNearSlot ? nearby : available)[index < front ? index : slots - 1 - (index - front)];
             for (int j = threadIdx.x; j < vectors; j += blockDim.x) {
                 deviceKey[size_t(slot) * vectors + j] = hostKey[size_t(page) * vectors + j];
                 deviceValue[size_t(slot) * vectors + j] = hostValue[size_t(page) * vectors + j];

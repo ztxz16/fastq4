@@ -100,11 +100,13 @@ bool Q4CudaLinearShared(const q4core::Data &input,
     return Q4CudaExl3LinearShared(input, weights, outputs, count);
 }
 
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #ifndef FASTQ4_SOURCE_DIR
 #define FASTQ4_SOURCE_DIR "."

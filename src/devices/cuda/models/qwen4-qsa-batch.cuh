@@ -3999,7 +3999,7 @@ bool Q4CudaQwen4QSABatchGraph(
         }
         const auto &tailCapacity = r.tailKeys->expansionDims.empty() ? r.tailKeys->dims : r.tailKeys->expansionDims;
         const auto &positionCapacity = r.tailPositions->expansionDims.empty() ? r.tailPositions->dims : r.tailPositions->expansionDims;
-        if (!onDevice(*r.meta,INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected,INT32) ||
+        if (!onDevice(*r.meta,q4core::INT32) || r.meta->Count(0) < 1 || !onDevice(*r.selected,q4core::INT32) ||
             !dense(*r.positions) || r.positions->Count(0) != r.rows ||
             !dense(*r.scores) || !dense(*r.selected) ||
             tailCapacity.size() != 2 || tailCapacity[0] < ratio || tailCapacity[1] != indexDim ||
@@ -4043,7 +4043,7 @@ bool Q4CudaQwen4QSABatchGraph(
         return r.rows == 1 && r.meta->Count(0) == Q4Qwen4PagedDecodeMeta::words &&
             r.key->isPagedKVCache && r.key->pageLen % ratio == 0 && r.key->pageIndex == r.value->pageIndex;
     }) && Q4CudaFlashInferSupported();
-    if (pagedBatchMeta && (!onDevice(*pagedBatchMeta, INT32) || !dense(*pagedBatchMeta) ||
+    if (pagedBatchMeta && (!onDevice(*pagedBatchMeta, q4core::INT32) || !dense(*pagedBatchMeta) ||
         pagedBatchMeta->Count(0) < uint64_t(rows) * Q4Qwen4PagedDecodeMeta::batchStride)) return false;
     const int width = budget + ratio - 1;
     const auto kvType = requests.front().key->dataType;
@@ -4066,7 +4066,7 @@ bool Q4CudaQwen4QSABatchGraph(
     const bool tune = !tiered && actType == FLOAT16 && kvType == FLOAT16 && kernels::Enabled();
     const int splits = QsaScratchSplits(width, heads / keyHeads, kvType, allowTC && !tune);
     Data query(actType,{rows,heads,headDim}), indexQuery(actType,{rows,indexHeads,indexDim}),
-        indices(INT32,{rows,pagedDecode ? budget/ratio+1 : width}), scratch(FLOAT32,{rows,splits,heads,headDim+2});
+        indices(q4core::INT32,{rows,pagedDecode ? budget/ratio+1 : width}), scratch(FLOAT32,{rows,splits,heads,headDim+2});
     output.dataType = actType;output.UpdateUnitSize();output.Resize({1,rows,heads*headDim});
     for (Data *d : {&query,&indexQuery,&indices,&scratch,&output}) {
         if (pagedDecode && d == &scratch) continue;
@@ -4074,7 +4074,7 @@ bool Q4CudaQwen4QSABatchGraph(
     }
     Geometry g{heads,keyHeads,headDim,indexHeads,indexDim,ratio,budget,rotaryDim,theta,eps,pagedDecode};
     if (tiered && !exchange.receive) BindTieredSelector(g, scratch, rows, capacity);
-    Data table(INT32);
+    Data table(q4core::INT32);
     std::vector<DecodeRequests> decode;
     if (pagedDecode && pagedBatchMeta) {
         static_assert(sizeof(Request) % sizeof(int32_t) == 0);
@@ -4470,7 +4470,7 @@ bool RunQsaBatchGraphIndirect(const std::vector<Q4CudaQwen4QSARequest> &requests
                 constexpr auto type = decltype(cacheType)::value;
                 prepareDense(std::false_type{}, std::bool_constant<type != FLOAT16>{});
                 auto attend = [&](auto splits) {
-                    Sm70QsaDenseAttnMerge256<IndirectRequests, decltype(splits)::value, type>
+                    Sm70QsaDenseAttnMerge256<IndirectRequests, decltype(splits)::value, decltype(cacheType)::value>
                         <<<dim3(splitCount, heads, rows), 256, 0, cudaStreamPerThread>>>(
                             indirectPacks.front(), g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
                             (float *)partials.cudaData, rowCounters, (half *)output.cudaData);

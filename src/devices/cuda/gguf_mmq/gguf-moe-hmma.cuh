@@ -626,8 +626,8 @@ static void DispatchFusedHmmaProj(int type, const uint8_t *const *weights, int p
         if (p.Ensure()) pool = &p;
     }
     auto runType = [&](auto typeTag) {
-        constexpr ggml_type T = decltype(typeTag)::value;
         auto runMode = [&](auto dgTag, auto swTag) {
+            constexpr ggml_type T = decltype(typeTag)::value;
             constexpr bool DG = decltype(dgTag)::value;
             constexpr bool SW = decltype(swTag)::value;
             if (!pool) {

@@ -1771,9 +1771,9 @@ inline bool LaunchPersistentSliceMoe(
     const int32_t *indices, const float *scores, const block_q8_1 *x_tok,
     float clamp_limit, float *partials, float *output, int rows, cudaStream_t st) {
     auto launch = [&](auto gate, auto down) {
-        constexpr int G = decltype(gate)::value;
-        constexpr int D = decltype(down)::value;
         auto run = [&](auto policy) {
+            constexpr int G = decltype(gate)::value;
+            constexpr int D = decltype(down)::value;
             constexpr bool ordered = decltype(policy)::value;
             float *dest = ordered ? partials : output;
             if (rows == 1) {

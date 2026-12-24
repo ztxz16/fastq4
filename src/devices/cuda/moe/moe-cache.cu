@@ -1,3 +1,4 @@
+#include "devices/cuda/cuda-host-upload.h"
 #include "utils/hybrid_expert_order.h"
 #include "core/environment.h"
 #include "core/operators.h"
@@ -4895,7 +4896,7 @@ static bool RunCompleteNativeCache(OffloadGroup &group, DeviceCache &cache, int 
         input.dims.size() != 2 || input.dims[0] < 1 || input.dims[1] != layout.hidden ||
         index.dims.size() != 2 || index.dims[0] != input.dims[0] || index.dims != score.dims ||
         index.dims[1] < 1 || index.dims[1] > kMaxTopK ||
-        index.dataDevice != CUDA || index.dataType != INT32 || score.dataDevice != CUDA ||
+        index.dataDevice != CUDA || index.dataType != q4core::INT32 || score.dataDevice != CUDA ||
         score.dataType != FLOAT32 || !input.cudaData || !index.cudaData || !score.cudaData ||
         !PackedCacheRows(input) || !PackedCacheRows(index) || !PackedCacheRows(score)) return false;
     auto aliases = [&](const Data &source) {
@@ -4919,8 +4920,8 @@ static bool RunCompleteNativeCache(OffloadGroup &group, DeviceCache &cache, int 
     const int routes = int(routeCount);
     Data quantized, gate, partial, slots, routeMap, order, sorting;
     allocate(quantized, BFLOAT16, {rows, hidden}); allocate(gate, BFLOAT16, {routes, layout.inter});
-    allocate(partial, FLOAT32, {routes, hidden}); allocate(slots, INT32, {routes});
-    allocate(routeMap, INT32, {routes}); allocate(order, INT32, {routes});
+    allocate(partial, FLOAT32, {routes, hidden}); allocate(slots, q4core::INT32, {routes});
+    allocate(routeMap, q4core::INT32, {routes}); allocate(order, q4core::INT32, {routes});
     InitCompleteNativeRouteOrder<<<(routes + 255) / 256, 256, 0, cudaStreamPerThread>>>(
         static_cast<int32_t *>(order.cudaData), routes);
     size_t sortBytes = 0;
@@ -4932,7 +4933,7 @@ static bool RunCompleteNativeCache(OffloadGroup &group, DeviceCache &cache, int 
     };
     checkCudaErrors("Complete MoE route sort workspace", sort(nullptr));
     if (sortBytes > INT_MAX) return false;
-    allocate(sorting, INT8, {int(sortBytes)});
+    allocate(sorting, q4core::INT8, {int(sortBytes)});
     checkCudaErrors("Complete MoE route sort", sort(sorting.cudaData));
     BindCompleteNativeRouteSlots<<<(routes + 255) / 256, 256, 0, cudaStreamPerThread>>>(
         static_cast<int32_t *>(slots.cudaData), cache.keyToSlot, table * layout.experts, layout.experts, routes);
@@ -5056,7 +5057,7 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
         work.ready = PackedCacheRows(index) && PackedCacheRows(score) &&
             index.dims[0] == work.rows && index.dims == score.dims &&
             index.dims[1] > 0 && index.dims[1] <= kMaxTopK &&
-            index.dataDevice == DataDevice::CUDA && index.dataType == INT32 && index.cudaData &&
+            index.dataDevice == DataDevice::CUDA && index.dataType == q4core::INT32 && index.cudaData &&
             score.dataDevice == DataDevice::CUDA && score.dataType == FLOAT32 && score.cudaData;
         if (work.ready) {
             work.topk = index.dims[1];
@@ -5159,11 +5160,11 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
         tensor.ToDevice(DataDevice::CUDA, {device}, false);
         tensor.Allocate(false);
     };
-    allocate(work.ids, INT32, {rows, topk});
-    if (!batchExperts) allocate(work.selected, INT32, {rows, topk});
+    allocate(work.ids, q4core::INT32, {rows, topk});
+    if (!batchExperts) allocate(work.selected, q4core::INT32, {rows, topk});
     allocate(work.scores, FLOAT32, {rows, topk});
-    allocate(work.owners, INT32, {rows, topk});
-    allocate(work.lookup, INT32, {2 * maxRoutes});
+    allocate(work.owners, q4core::INT32, {rows, topk});
+    allocate(work.lookup, q4core::INT32, {2 * maxRoutes});
     if (rank != routingRank) {
         std::copy(root.Scores(), root.Scores() + routes, work.Scores());
         std::copy(root.Indices(), root.Indices() + routes, work.Indices());
@@ -5360,15 +5361,15 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
             stagedOffsets[i + 1] = at;
         }
         // The final slot holds a dynamic resident count for graph replay.
-        allocate(work.batchSlots, INT32, {maxRoutes + 1});
-        allocate(work.batchRoutes, INT32, {routes});
+        allocate(work.batchSlots, q4core::INT32, {maxRoutes + 1});
+        allocate(work.batchRoutes, q4core::INT32, {routes});
         const size_t bytes = v41Batch
             ? Q4CudaMoeGGUFCacheWorkspaceBytes(hidden, layout.inter)
             : Q4CudaMoeGGUFCacheBatchWorkspaceBytes(hidden, layout.inter, rows, topk);
         if (groupedEnabled && !layout.planarMxfp4) {
             const size_t rawBytes = size_t(routes) * 2 * layout.inter * sizeof(uint16_t);
-            allocate(work.batchWorkspace, INT8, {int(std::max(bytes, rawBytes))});
-        } else if (batchGGUF && bytes) allocate(work.batchWorkspace, INT8, {int(bytes)});
+            allocate(work.batchWorkspace, q4core::INT8, {int(std::max(bytes, rawBytes))});
+        } else if (batchGGUF && bytes) allocate(work.batchWorkspace, q4core::INT8, {int(bytes)});
     }
     const int admissionSlots = work.cache ? work.cache->MinimumSlots(work.table) : 0;
     work.admitted = candidate >= 0 && admissionSlots >= topk && cpuCount + stagedRoutes > 0;
@@ -6229,7 +6230,7 @@ static bool PureV41BatchSupported(const OffloadLayout &layout,
         input.dims[1] != layout.hidden || !PackedCacheRows(index) || !PackedCacheRows(score) ||
         index.dims[0] != input.dims[0] || index.dims != score.dims ||
         index.dims[1] < 1 || index.dims[1] > kMaxTopK ||
-        index.dataDevice != CUDA || index.dataType != INT32 || !index.cudaData ||
+        index.dataDevice != CUDA || index.dataType != q4core::INT32 || !index.cudaData ||
         score.dataDevice != CUDA || score.dataType != FLOAT32 || !score.cudaData ||
         &output == &input || &output == &index || &output == &score) return false;
     if (layout.weightType != DATA_GGUF_FORMAT && layout.weightType != NVFP4_BLOCK_32_E8M0 &&
@@ -6268,10 +6269,10 @@ static void AllocatePureV41Batch(PureBatchWorkspace &work, const OffloadLayout &
     if (layout.weightType != EXL3) allocate(work.quantized, BFLOAT16, {capacity, hidden});
     allocate(work.gate, BFLOAT16, {capacityRoutes, layout.inter});
     allocate(work.partial, FLOAT32, {capacityRoutes, hidden});
-    allocate(work.slots, INT32, {capacityRoutes});
-    allocate(work.routeMap, INT32, {capacityRoutes});
+    allocate(work.slots, q4core::INT32, {capacityRoutes});
+    allocate(work.routeMap, q4core::INT32, {capacityRoutes});
     if (layout.weightType == NVFP4_BLOCK_32_E8M0 && !layout.planarMxfp4)
-        allocate(work.scratch, INT8, {capacityRoutes * 2 * layout.inter * int(sizeof(uint16_t))});
+        allocate(work.scratch, q4core::INT8, {capacityRoutes * 2 * layout.inter * int(sizeof(uint16_t))});
 }
 
 static void LaunchPureV41Batch(OffloadGroup &group, DeviceCache &cache, int table,

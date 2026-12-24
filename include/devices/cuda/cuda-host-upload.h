@@ -272,7 +272,7 @@ public:
             work_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
             if (stopping_) return;
             auto job = std::find_if(jobs_.begin(), jobs_.end(), [](const Job &j) {
-                return __atomic_load_n(&j.signal->consumed, __ATOMIC_ACQUIRE) == j.generation - 1;
+                return q4core::cuda::LoadHostSignal(&j.signal->consumed) == j.generation - 1;
             });
             if (job == jobs_.end()) {
                 lock.unlock(); std::this_thread::yield(); lock.lock(); continue;
@@ -281,7 +281,7 @@ public:
             jobs_.erase(job); space_.notify_one();
             lock.unlock();
             copies_->Copy(copy.destination, copy.source, copy.bytes);
-            __atomic_store_n(&copy.signal->ready, copy.generation, __ATOMIC_RELEASE);
+            q4core::cuda::StoreHostSignal(&copy.signal->ready, copy.generation);
             lock.lock();
         }
     }) {}
@@ -373,7 +373,7 @@ public:
             if (consumed != CUDA_SUCCESS || recorded != cudaSuccess) {
                 const auto completed = cudaStreamSynchronize(stream);
                 if (completed == cudaSuccess)
-                    __atomic_store_n(&s.host->consumed, generation, __ATOMIC_RELEASE);
+                    q4core::cuda::StoreHostSignal(&s.host->consumed, generation);
                 if (status == cudaSuccess) status = completed != cudaSuccess ? completed :
                     recorded != cudaSuccess ? recorded : cudaErrorUnknown;
             }

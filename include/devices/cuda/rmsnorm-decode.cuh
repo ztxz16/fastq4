@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -16,7 +17,7 @@ template <class T, bool SplitOutput = false, int FixedChannels = 5120, int PairB
           bool ReleaseDependent = false>
 __global__ __launch_bounds__(Threads) void Kernel(const T *input, const float *weight, T *output, float eps,
                                                  int channels = 5120) {
-    static_assert(__is_same(T, half) || __is_same(T, __nv_bfloat16));
+    static_assert(std::is_same_v<T, half> || std::is_same_v<T, __nv_bfloat16>);
 #if CUDART_VERSION >= 12000 && __CUDA_ARCH__ >= 900
     if constexpr (ReleaseDependent) cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -59,7 +60,7 @@ __global__ __launch_bounds__(Threads) void Kernel(const T *input, const float *w
                     weights[g][j] = reinterpret_cast<const float2 *>(weight)[pair];
                 }
                 float2 value;
-                if constexpr (__is_same(T, half))
+                if constexpr (std::is_same_v<T, half>)
                     value = __half22float2(*reinterpret_cast<half2 *>(&packed));
                 else
                     value = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 *>(&packed));
@@ -101,13 +102,13 @@ __global__ __launch_bounds__(Threads) void Kernel(const T *input, const float *w
             int pair = SplitOutput ? tilePair : tid + g * B + j * LegacyThreads;
             if (SplitOutput ? ownsPair : pair < D / 2) {
                 float2 value;
-                if constexpr (__is_same(T, half))
+                if constexpr (std::is_same_v<T, half>)
                     value = __half22float2(*reinterpret_cast<half2 *>(&values[g][j]));
                 else
                     value = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 *>(&values[g][j]));
                 float a = (value.x * scale) * weights[g][j].x;
                 float b = (value.y * scale) * weights[g][j].y;
-                if constexpr (__is_same(T, half))
+                if constexpr (std::is_same_v<T, half>)
                     reinterpret_cast<half2 *>(output)[pair] = __floats2half2_rn(a, b);
                 else
                     reinterpret_cast<__nv_bfloat162 *>(output)[pair] = __floats2bfloat162_rn(a, b);

@@ -508,7 +508,7 @@ struct NativeMoeMailbox {
                 unsigned polls = 0;
                 const double deadline = HybridNowUs() + 30000000;
                 bool canceled = false;
-                while (!__atomic_load_n(&box.published, __ATOMIC_ACQUIRE)) {
+                while (!q4core::cuda::LoadHostSignal(&box.published)) {
                     if (full && launchCanceled.load(std::memory_order_acquire)) {
                         canceled = true;
                         break;
@@ -529,7 +529,7 @@ struct NativeMoeMailbox {
                 const auto &layout = group.LayerLayout(w.table);
                 if (w.rows > 1) {
                     RunBatch(w, r.phase, layout);
-                    __atomic_store_n(&box.computed, 1u, __ATOMIC_RELEASE);
+                    q4core::cuda::StoreHostSignal(&box.computed, 1u);
                     continue;
                 }
                 int hits = 0, activeRoutes = 0;
@@ -611,10 +611,10 @@ struct NativeMoeMailbox {
                 // thread. Invalid output is never returned as a successful step.
                 box.cpuHasWork = 0;
                 std::fill_n(w.hostData + w.rows * w.hidden, w.routes * w.hidden, 0.0f);
-                if (w.rows > 1 && !__atomic_load_n(&box.planned, __ATOMIC_ACQUIRE)) {
+                if (w.rows > 1 && !q4core::cuda::LoadHostSignal(&box.planned)) {
                     std::fill_n(box.staged(), w.routes, -1); std::fill_n(box.gpu(), w.routes, -1);
                     box.stagedCount = 0;
-                    __atomic_store_n(&box.planned, 1u, __ATOMIC_RELEASE);
+                    q4core::cuda::StoreHostSignal(&box.planned, 1u);
                 }
                 if (!full) {
                     std::fill_n(box.gpu(), w.topk, -1); std::fill_n(box.staged(), w.topk, -1);
@@ -624,7 +624,7 @@ struct NativeMoeMailbox {
                     w.submitted.store(true, std::memory_order_release);
                 }
             }
-            __atomic_store_n(&box.computed, 1u, __ATOMIC_RELEASE);
+            q4core::cuda::StoreHostSignal(&box.computed, 1u);
         }
     }
     double RunExchangeCpu(Layer &w, const OffloadLayout &layout, int cpuRoutes) {
@@ -727,7 +727,7 @@ struct NativeMoeMailbox {
         box.stagedCount = w.staged;
         // The CPU producer publishes a complete immutable plan and submits no
         // CUDA work. The graph can already execute shared and resident experts.
-        __atomic_store_n(&box.planned, 1u, __ATOMIC_RELEASE);
+        q4core::cuda::StoreHostSignal(&box.planned, 1u);
         if (cache.keepDecodeHeat) {
             // Each extra verifier row hitting the same expert also avoids
             // CPU work. Count the reuse, but still deduplicate within a row.
@@ -1281,10 +1281,10 @@ struct NativeMoeMailbox {
                 auto &w = *layer;
                 if (w.pure) continue;
                 w.host->cpuHasWork = 0;
-                __atomic_store_n(&w.host->published, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&w.host->computed, 0u, __ATOMIC_RELEASE);
+                q4core::cuda::StoreHostSignal(&w.host->published, 0u);
+                q4core::cuda::StoreHostSignal(&w.host->computed, 0u);
                 if (w.rows > 1) {
-                    __atomic_store_n(&w.host->planned, 0u, __ATOMIC_RELEASE);
+                    q4core::cuda::StoreHostSignal(&w.host->planned, 0u);
                 } else {
                     for (int hits = 0; hits <= w.topk; ++hits)
                         w.host->stagedByHits[hits] = w.cost.SelectDecodeMisses(w.topk - hits, hits);
