@@ -10,6 +10,7 @@
 #include <climits>
 #include "qwen4_exp.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
+#include "devices/cuda/qwen4-compact-head.h"
 #include "devices/cuda/cuda-gguf-projections.h"
 #include "qwen4_exp_execution.h"
 #include "qwen4_exp_graph.h"
@@ -1381,29 +1382,29 @@ namespace q4core {
         // executor has already placed a pure-CUDA lm_head on its final GPU.
         // Delay quantization until now rather than inspecting the still-lazy
         // model weight during PrepareWeights().
-        Data &lmHead = this->weight["lm_head.weight"];
-        if (lmHead.dataDevice != DataDevice::CUDA ||
-            lmHead.cudaData == nullptr || lmHead.dims.size() != 2 ||
-            (lmHead.dataType != DataType::FLOAT16 &&
-             lmHead.dataType != DataType::BFLOAT16) ||
-            lmHead.dataDeviceIds.empty()) {
-            this->mtpDraftLmHeadAttempted = true;
-            return;
-        }
-        const int previousDevice = Q4CudaGetDevice();
-        Q4CudaSetDevice(lmHead.dataDeviceIds[0]);
-        const bool useNvfp4 = Q4CudaMarlinNVFP4Supported(
-            lmHead.dims[0], lmHead.dims[1]);
-        if (previousDevice >= 0 &&
-            previousDevice != lmHead.dataDeviceIds[0]) {
-            Q4CudaSetDevice(previousDevice);
+        mtpDraftLmHeadAttempted = true;
+        Data &lmHead = weight["lm_head.weight"];
+        if (lmHead.dataDevice != CUDA || !lmHead.cudaData || lmHead.dims.size() != 2 ||
+            (lmHead.dataType != FLOAT16 && lmHead.dataType != BFLOAT16) ||
+            lmHead.dataDeviceIds.empty() || qwen4::IsCompactHead(lmHead)) return;
+
+        bool useNvfp4;
+        {
+            CudaDeviceScope guard(lmHead.dataDeviceIds);
+            if (engineOptions.allowsTp2Mtp3Fusion() && threadTpRank >= 0 && threadTpOwner &&
+                !threadTpOwner->hybrid.hostMoe && !dflash && dataType == FLOAT16 &&
+                lmHead.dataType == FLOAT16 && lmHead.dims[0] == 124160 && lmHead.dims[1] == 2048 &&
+                !weights.empty() && weights[0].size() > 2 && weights[0][2] &&
+                weights[0][2]->dataType == FP8_E4M3 && Q4CudaRuntimeArch() == 70) {
+                // Share the verifier shard even if in-place packing is disabled or declined.
+                if (threadTpOwner->parallelPrefill)
+                    qwen4::PrewarmVoltaMtpHead(lmHead, lmHead.dataDeviceIds.front());
+                return;
+            }
+            useNvfp4 = Q4CudaMarlinNVFP4Supported(lmHead.dims[0], lmHead.dims[1]);
         }
         if ((!useNvfp4 && !Qwen4EnvFlagEnabled("FASTQ4_MTP_FP8_DRAFT_HEAD", true)) ||
-            lmHead.dims[1] % (useNvfp4 ? 16 : 128) != 0) {
-            this->mtpDraftLmHeadAttempted = true;
-            return;
-        }
-        this->mtpDraftLmHeadAttempted = true;
+            lmHead.dims[1] % (useNvfp4 ? 16 : 128) != 0) return;
         const bool quantized = useNvfp4
             ? Q4CudaQuantizeLinearWeightNVFP4Block16(
                   lmHead, this->mtpDraftLmHeadWeight)

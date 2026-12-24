@@ -9,5 +9,9 @@ struct Qwen4Options {
     float minP = 0.f; // -1 selects adaptive verification.
     bool strict = false, prefix = false;
     bool dspine2 = false;
+
+    bool allowsTp2Mtp3Fusion() const noexcept {
+        return tp == 2 && mtp == 3 && minP == 0.f && !strict;
+    }
 };
 }

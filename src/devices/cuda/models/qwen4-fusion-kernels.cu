@@ -21,6 +21,7 @@
 #include "devices/cuda/cuda-moe-activation.h"
 #include "devices/cuda/fp16-mma884.cuh"
 #include "devices/cuda/fp8-sm70.cuh"
+#include "devices/cuda/fp4-unpack.cuh"
 #include "devices/cuda/splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/multicuda/multicuda.cuh"
@@ -2370,8 +2371,13 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         Sm70HyperMixPeerBuffers sent,
         int rows, float *const *blockScales = nullptr,
         fp8_fused::FloatProjectionWeight sharedW = {}, bool sharedMarlin = false) {
-    static_assert((!Fp8 && !std::is_same_v<Table, HalfExpertTable>) || (kInter == 512 && !Ordered && !ArDirectPush));
+    static_assert((!Fp8 && !std::is_same_v<Table, HalfExpertTable>) ||
+                  (kInter == 512 && !Ordered && !ArDirectPush) || (Fp8 && kInter == 256 && !Ordered));
 #if QWEN4_LOCAL_FUSION_IMAGE
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700
+    // FP8 with a 256-column shard uses Volta m8n8k4 exclusively.
+    if constexpr (Fp8 && kInter == 256) return;
+#endif
     constexpr int kHidden = 2048;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int kSlices = 5;
@@ -2459,7 +2465,8 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         if constexpr (std::is_same_v<Table, HalfExpertTable>) {
             mma16816::halfExpert<kInter, 4>(frag, sDownPtrs[u], colTile, x, split);
         } else if constexpr (Fp8) {
-            mma16816::fp8Expert<kInter, 4>(frag, sDownPtrs[u], sScales[u], colTile, x, split);
+            if constexpr (kInter == 512)
+                mma16816::fp8Expert<kInter, 4>(frag, sDownPtrs[u], sScales[u], colTile, x, split);
         } else {
             mma16816::expert<kInter,kHidden,4>(frag,sDownPtrs[u],colTile,x,split);
         }
@@ -2575,6 +2582,27 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                         float &dst = sOut[split][tok][lane / 4 + 8 * j];
                         dst = fmaf(score, __half2float(__float2half_rn(sum[j / 2][j % 2 * 2 + r])), dst);
                     }
+                }
+            }
+            __syncwarp();
+        }
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    } else if constexpr (Fp8) {
+        for (int u = firstExpert; u < numUnique; u += stride) {
+            const int start = sUniqueOffsets[u];
+            const int count = sUniqueOffsets[u + 1] - start;
+            const int route = start + (owner < count ? owner : 0);
+            float acc[8] = {};
+            Sm70Fp8ExpertTile<kInter>(sDownPtrs[u], sScales[u], routedAct + size_t(route) * kInter,
+                                     colTile, col, split, acc);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int row = r0 + (j & 2);
+                if (row < count) {
+                    const int at = start + row;
+                    float &dst = sOut[split][sRouteTokens[at]][baseC + (j & 5)];
+                    dst = fmaf(sRouteScores[at], acc[j], dst);
                 }
             }
             __syncwarp();
@@ -3187,7 +3215,7 @@ static const uint4 *Sm70TileData(const Data &w, int device, Sm70Tile kind, int s
         cudaGetLastError();
         return nullptr;
     }
-    std::unique_ptr<void, decltype(&cudaFree)> storage(dst, cudaFree);
+    std::unique_ptr<void, decltype(&Q4CudaCheckedFree)> storage(dst, Q4CudaCheckedFree);
     if (!fill(dst, stream) || cudaStreamSynchronize(stream) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
@@ -3677,7 +3705,9 @@ bool TryFusedDecodeMoe(
     const int hidden = input.dims[1];
     const int inter = expertWeights[3]->dims[1];
     const bool fastInterOk = (hidden == 2048 && (inter == 128 || ((grouped || blockFp8) && (inter == 256 || inter == 512))));
-    if ((dense || fp8) && (arch != 120 || !inputIsHalf || wantDirectPush ||
+    const bool voltaFp8 = arch == 70 && fp8 && inputIsHalf && fp16Output && !Sm70StrictReduction() &&
+        rows >= 2 && rows <= 8 && hidden == 2048 && inter == 256;
+    if ((dense || fp8) && !voltaFp8 && (arch != 120 || !inputIsHalf || wantDirectPush ||
                 hidden != 2048 || inter != 512)) return false;
     if (!FitsMoeTiles(rows)) return false;
     const int tiles = (rows + 7) / 8;
@@ -3765,8 +3795,14 @@ bool TryFusedDecodeMoe(
         if (!GetLocalHalfSlots(expertWeights, expertWeightCount, device, &gateHalf, &downHalf))
             return false;
     } else if (fp8) {
-        if (!GetLocalFp8Slots(expertWeights, expertWeightCount, device, slots))
-            return false;
+        if (voltaFp8) {
+            if (expertWeights[2]->dims != std::vector<int>({2 * inter, hidden}) ||
+                expertWeights[3]->dims[0] != hidden || expertWeights[3]->dataType != FP8_E4M3 ||
+                expertWeights[2]->dataDeviceIds != input.dataDeviceIds || expertWeights[3]->dataDeviceIds != input.dataDeviceIds ||
+                !GetCudaVectorizedFp8MoeSlots(expertWeights, expertWeightCount, slots) ||
+                slots.gateBlockM != 128 || slots.gateBlockK != 128 ||
+                slots.downBlockM != 128 || slots.downBlockK != 128) return false;
+        } else if (!GetLocalFp8Slots(expertWeights, expertWeightCount, device, slots)) return false;
         gateWeights = slots.gate;
         downWeights = slots.down;
     } else if (!blockFp8 && !Q4CudaGetSm70Nvfp4ExpertTables(expertWeights, expertWeightCount, hidden, inter, gateWeights, downWeights, mapped)) {
@@ -3902,6 +3938,9 @@ bool TryFusedDecodeMoe(
         } else if (dense) {
             Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<512, 4><<<w13Grid, 256, 0, stream>>>(
                 gateHalf, xHalfPtr, w2Ws->zeroRow2048, meta, routedAct);
+        } else if (voltaFp8) {
+            Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<256, 4, true><<<w13Grid, 256, 0, stream>>>(
+                gateWeights, xHalfPtr, w2Ws->zeroRow2048, meta, routedAct, slots.gateScales);
         } else if (fp8) {
             Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<512, 4, true><<<w13Grid, 256, 0, stream>>>(
                 gateWeights, xHalfPtr, w2Ws->zeroRow2048, meta, routedAct, slots.gateScales);
@@ -3958,24 +3997,26 @@ bool TryFusedDecodeMoe(
                 constexpr bool Ordered = decltype(policy)::value;
                 constexpr int kI = decltype(interTag)::value;
                 if (fp16Output) {
-                    if (!dense && !Fp8 && wantDirectPush && (reinterpret_cast<uintptr_t>(output.cudaData) & 15) == 0 &&
-                        GetSm70HyperMixPeerBuffers(device, sentPeers)) {
-                        if (sentPeers.worldSize == 2) {
-                            Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 2, Ordered><<<groupedGrid, 128, 0, stream>>>(
-                                routedAct, sharedAct, downWeights, sdOrig, downTile,
-                                meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows, nullptr, sharedDown, downMarlin);
-                        } else {
-                            Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 4, Ordered><<<groupedGrid, 128, 0, stream>>>(
-                                routedAct, sharedAct, downWeights, sdOrig, downTile,
-                                meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows, nullptr, sharedDown, downMarlin);
+                    // Only the two-rank Volta path pushes FP8 expert results directly.
+                    if constexpr (!Fp8 || kI == 256) {
+                        if (!dense && wantDirectPush && (reinterpret_cast<uintptr_t>(output.cudaData) & 15) == 0 &&
+                            GetSm70HyperMixPeerBuffers(device, sentPeers) && (!Fp8 || sentPeers.worldSize == 2)) {
+                            auto push = [&](auto world) {
+                                Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, decltype(world)::value, Ordered, Fp8>
+                                    <<<groupedGrid, 128, 0, stream>>>(routedAct, sharedAct, downWeights, sdOrig,
+                                        downTile, meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers,
+                                        rows, Fp8 ? slots.downScales : nullptr, sharedDown, downMarlin);
+                            };
+                            if (sentPeers.worldSize == 2) push(std::integral_constant<int, 2>{});
+                            else if constexpr (!Fp8) push(std::integral_constant<int, 4>{});
+                            gSm70W2Prepushed = true;
+                            gSm70W2PrepushedRows = rows;
+                            return;
                         }
-                        gSm70W2Prepushed = true;
-                        gSm70W2PrepushedRows = rows;
-                    } else {
-                        Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, false, 4, Ordered, Fp8><<<groupedGrid, 128, 0, stream>>>(
-                            routedAct, sharedAct, table, sdOrig, downTile,
-                            meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows, slots.downScales, sharedDown, downMarlin);
                     }
+                    Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, false, 4, Ordered, Fp8><<<groupedGrid, 128, 0, stream>>>(
+                        routedAct, sharedAct, table, sdOrig, downTile,
+                        meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows, slots.downScales, sharedDown, downMarlin);
                 } else {
                     Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<float, kI, false, 4, Ordered, Fp8><<<groupedGrid, 128, 0, stream>>>(
                         routedAct, sharedAct, table, sdOrig, downTile,
@@ -3995,6 +4036,8 @@ bool TryFusedDecodeMoe(
                 else launch(static_cast<float *>(output.cudaData));
             } else if (dense) {
                 launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::false_type{}, downHalf);
+            } else if (voltaFp8) {
+                launchW2E4M3(std::integral_constant<int, 256>{}, std::false_type{}, std::true_type{}, downWeights);
             } else if (fp8) {
                 launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::true_type{}, downWeights);
             } else {
@@ -5033,6 +5076,18 @@ __device__ __forceinline__ void Sm70HyperMixOutProj(
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[i] = fmaf(part[i], scale, acc[i]);
         }
+    } else if (Fp8K == 2048 && outProjK == 2048) {
+        // TP2 FP16 projection. Each warp consumes 128 consecutive K
+        // elements, keeping the same per-warp MMA and CTA reduction order.
+        const auto *w = opWeight + (bid * 32 + qp * 8 + rLane) * 256 + warp * 16;
+        const auto *x = validRow ? reinterpret_cast<const uint4 *>(blockInput) + rLane * 256 + warp * 16 : nullptr;
+#pragma unroll 4
+        for (int i = 0; i < 16; ++i) {
+            const uint4 a = validRow ? __ldg(x + i) : uint4{};
+            const uint4 v = __ldcs(w + i);
+            fp16_mma884::Mma884(acc, a.x, a.y, v.x, v.y);
+            fp16_mma884::Mma884(acc, a.z, a.w, v.z, v.w);
+        }
     } else {
         const int stepsPerWarp = outProjK >> 7; // K / 128
         const uint4 *wWarp = opWeight + (bid * 32 + qp * 8 + rLane) * (outProjK / 8) + warp * stepsPerWarp;
@@ -5884,7 +5939,20 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
             FetchHyperPair(wdArr, wdBase, lane, 1024);
         }
     };
-    if constexpr (direct) loadDown();
+    // Start reading the packed mixer while the peer publishes its
+    // attention projection. Leave the peer protocol and fences unchanged.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr bool voltaPrefetch = Packed && HasOutProj && !Ordered;
+#else
+    constexpr bool voltaPrefetch = false;
+#endif
+    constexpr bool prefetch = direct || voltaPrefetch;
+    if constexpr (prefetch) loadDown();
+    float prev = 0.f;
+    if constexpr (voltaPrefetch && HasBlock) {
+        if (warp >= 8 && warp - 8 < rows)
+            prev = __ldg(prevInjection + (warp - 8) * 4 + (lane >> 3));
+    }
 
     // Phase 1: 1-peer Ex1 + hyperInput + normWeight overlap
     if constexpr (HasBlock) {
@@ -5939,7 +6007,7 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         const int g = lane >> 3;
         const int v4 = lane & 7;
         if constexpr (HasBlock) {
-            const float inj = prevInjection[rr * 4 + g];
+            const float inj = voltaPrefetch ? prev : prevInjection[rr * 4 + g];
             const auto &eb = HasOutProj ? smem.p0.ex1Buf : smem.p2.ex1Buf;
             const half2 *b0 = reinterpret_cast<const half2 *>(&eb[1][rr * 4]) + v4 * 2;
             const half2 *b1 = reinterpret_cast<const half2 *>(&eb[0][rr * 4]) + v4 * 2;
@@ -5977,7 +6045,7 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
     {
         const int tileD = warp >> 2;
         const int stream = warp & 3;
-        if constexpr (!direct) loadDown();
+        if constexpr (!prefetch) loadDown();
         float acc[8] = {};
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
@@ -6073,7 +6141,7 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         }
     };
     // Overlap the up weights with the cross-CTA fold and peer exchange.
-    if constexpr (direct) loadUp(warp < 8);
+    if constexpr (prefetch) loadUp(warp < 8);
 
     if (tid == 0) {
         FenceGpuSm70();
@@ -6171,7 +6239,7 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
     }
 
     // Phase 2.6: Poll loraDirect. Other paths fetch the first up tile here.
-    if (!direct && warp >= 8) loadUp(0);
+    if (!prefetch && warp >= 8) loadUp(0);
     if (bid == 0) {
         if (warp < 8) {
             uint4 lv = make_uint4(0u, 0u, 0u, 0u);
@@ -6215,7 +6283,7 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
     {
         const int ht = (warp < 8) ? 1 : 0;
         const int kGroup = warp & 7;
-        if (!direct && ht) loadUp(1);
+        if (!prefetch && ht) loadUp(1);
         float uAcc[8] = {};
 #pragma unroll
         for (int st = 0; st < 4; ++st) {
@@ -7162,7 +7230,7 @@ static void PrepareSm70Projection(const Data &w, int device, int width) {
         cudaGetLastError();
         return;
     }
-    std::unique_ptr<void, decltype(&cudaFree)> scratch(tmp, cudaFree);
+    std::unique_ptr<void, decltype(&Q4CudaCheckedFree)> scratch(tmp, Q4CudaCheckedFree);
     auto &registry = sm75::Layouts();
     std::lock_guard<std::mutex> lock(registry.mutex);
     if (registry.packed.count(w.cudaData)) return;
@@ -9379,7 +9447,7 @@ bool TryFusedDecodeProjections(
         if (rows == 8) launch(std::true_type{}, std::false_type{}, fp8Weights, std::true_type{});
         else launch(std::false_type{}, std::false_type{}, fp8Weights, std::false_type{});
     } else if (convSpec) launch(std::true_type{}, std::true_type{}, wPtrs, std::true_type{});
-    else if (K == 2048 && arch == 75) {
+    else if (K == 2048 && (arch == 70 || arch == 75)) {
         if (rows == 8) launch(std::true_type{}, std::false_type{}, wPtrs, std::true_type{});
         else launch(std::false_type{}, std::false_type{}, wPtrs, std::true_type{});
     } else launch(std::false_type{}, std::false_type{}, wPtrs, std::false_type{});
@@ -13095,7 +13163,6 @@ struct BoundedHeadMetadata {
     half *scPack = nullptr;
     float *errNorm = nullptr;
     BoundedHeadScratch *scratch = nullptr;
-    uint4 *tiles = nullptr;
 };
 
 __device__ __forceinline__ uint64_t PackBoundedUbKey(float val, int tok) {
@@ -13114,6 +13181,29 @@ __device__ __forceinline__ int UnpackBoundedUbTok(uint64_t key) {
     return 0x7fffffff - int(uint32_t(key & 0xffffffffull));
 }
 
+__device__ __forceinline__ uint64_t HeadWarpBest(uint64_t best) {
+#pragma unroll
+    for (int step = 16; step; step >>= 1) {
+        const uint64_t other = __shfl_xor_sync(0xffffffffu, best, step);
+        best = best > other ? best : other;
+    }
+    return best;
+}
+
+__global__ void Qwen4VoltaDraftTop1Kernel(const BoundedHeadScratch *src, float *out) {
+    uint64_t best = 0;
+    for (int i = threadIdx.x; i < 160; i += 32) {
+        const auto candidate = src->top8[0][i][0];
+        const uint64_t key = PackBoundedUbKey(candidate.score, candidate.token);
+        best = best > key ? best : key;
+    }
+    best = HeadWarpBest(best);
+    if (!threadIdx.x) {
+        out[0] = float(UnpackBoundedUbTok(best));
+        out[1] = UnpackBoundedUbVal(best);
+    }
+}
+
 // Row-major heads reconstruct Q8 in registers. Compact heads read those
 // same bytes directly. Both layouts use the same bounds and exact rescore.
 // For the Volta quad-pair layout, see 1Cat-vLLM's fp8_qpn8_sm70.cu and
@@ -13126,7 +13216,6 @@ __global__ void ComputeHeadBoundsKernel(
         float * __restrict__ invScales,
         half * __restrict__ scPack,
         float * __restrict__ errNormOut,
-        uint4 * __restrict__ tiles,
         int V) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -13157,34 +13246,15 @@ __global__ void ComputeHeadBoundsKernel(
     invScales[(size_t(tile) * 32 + kStep) * 8 + rLane] = invSc;
     float err2 = 0.0f;
 #pragma unroll
-    for (int qp = 0; qp < 4; ++qp) {
-        const half2 *h0 = reinterpret_cast<const half2 *>(&rBuf[qp * 2]);
-        const half2 *h1 = reinterpret_cast<const half2 *>(&rBuf[qp * 2 + 1]);
-        uint32_t packed[4];
+    for (int i = 0; i < 8; ++i) {
+        const half *values = reinterpret_cast<const half *>(&rBuf[i]);
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const half2 ha = (g < 2) ? h0[g * 2] : h1[(g - 2) * 2];
-            const half2 hb = (g < 2) ? h0[g * 2 + 1] : h1[(g - 2) * 2 + 1];
-            const float2 fa = __half22float2(ha);
-            const float2 fb = __half22float2(hb);
-            auto qf = [&](float v) {
-                int qi = __float2int_rn(v * invSc);
-                qi = max(-127, min(127, qi));
-                const half rep128 = __hmul(__int2half_rn(qi), sc128);
-                const float diff = v - __half2float(rep128) * (1.0f / 128.0f);
-                err2 = fmaf(diff, diff, err2);
-                return uint32_t(qi + 128);
-            };
-            const auto a = qf(fa.x);
-            const auto b = qf(fa.y);
-            const auto c = qf(fb.x);
-            const auto d = qf(fb.y);
-            packed[g] = a | (b << 8) | (c << 16) | (d << 24);
-        }
-        if (tiles) {
-            const int laneMma = (rLane & 3) | ((rLane & 4) << 2) | (qp << 2);
-            tiles[(size_t(tile) * 32 + kStep) * 32 + laneMma] =
-                make_uint4(packed[0], packed[1], packed[2], packed[3]);
+        for (int j = 0; j < 8; ++j) {
+            const float v = __half2float(values[j]);
+            const int qi = max(-127, min(127, __float2int_rn(v * invSc)));
+            const half rep128 = __hmul(__int2half_rn(qi), sc128);
+            const float diff = v - __half2float(rep128) * (1.0f / 128.0f);
+            err2 = fmaf(diff, diff, err2);
         }
     }
 #pragma unroll
@@ -13202,7 +13272,7 @@ __device__ __forceinline__ half2 BoundedHeadInputPair(float a, float b) {
 #endif
 }
 
-template<bool Compact, bool Tiled = false>
+template<bool Compact, int Bits = 0, bool Draft = false>
 __global__ __launch_bounds__(256, 2)
 void Qwen4BoundedHeadStage1Kernel(
         const float * __restrict__ xFp32,
@@ -13276,20 +13346,30 @@ void Qwen4BoundedHeadStage1Kernel(
         if (tile < numTiles && colBase < V) {
             float acc[8] = {};
             const int channel = min(colBase + rLane, V - 1);
-            const half *w = Tiled ? nullptr : weights + size_t(channel) * 2048 + qp * 16;
-            const half * __restrict__ scTile = scPack + size_t(tile) * 32 * 8 + rLane;
+            const half *w = weights + size_t(channel) * kHeadWidth + qp * 16;
+            const half * __restrict__ scTile = Bits ? nullptr : scPack + size_t(tile) * 32 * 8 + rLane;
             const half * __restrict__ sXRow = &sX[rLane][qp * 16];
 #pragma unroll 4
             for (int ks = 0; ks < 32; ++ks) {
-                const uint16_t scCur = LoadGlobalCsU16(reinterpret_cast<const uint16_t *>(scTile + ks * 8));
-                const half2 sc2 = __half2half2(*reinterpret_cast<const half *>(&scCur));
                 const uint4 a0 = *reinterpret_cast<const uint4 *>(sXRow + ks * 64);
                 const uint4 a1 = *reinterpret_cast<const uint4 *>(sXRow + ks * 64 + 8);
+#if !QWEN4_VERIFY_MMA
+                if constexpr (Bits) {
+                    const auto *block = reinterpret_cast<const uint8_t *>(weights) + size_t(tile) * 2 * kHeadTile;
+                    const half *scales = Bits == 4 ? scPack + size_t(tile) * kHeadGroups : nullptr;
+                    const uint4 b0 = ReadHeadTile<Bits, Draft>(block, scales, ks * 32 + lane, 0);
+                    const uint4 b1 = ReadHeadTile<Bits, Draft>(block, scales, ks * 32 + lane, 1);
+                    fp16_mma884::Mma884(acc, a0.x, a0.y, b0.x, b0.y);
+                    fp16_mma884::Mma884(acc, a0.z, a0.w, b0.z, b0.w);
+                    fp16_mma884::Mma884(acc, a1.x, a1.y, b1.x, b1.y);
+                    fp16_mma884::Mma884(acc, a1.z, a1.w, b1.z, b1.w);
+                    continue;
+                }
+#endif
+                const uint16_t scCur = LoadGlobalCsU16(reinterpret_cast<const uint16_t *>(scTile + ks * 8));
+                const half2 sc2 = __half2half2(*reinterpret_cast<const half *>(&scCur));
                 uint4 qCur{};
-                if constexpr (Tiled) {
-                    const auto *tiles = reinterpret_cast<const uint4 *>(weights);
-                    qCur = LoadGlobalCsU4(tiles + (size_t(tile) * 32 + ks) * 32 + lane);
-                } else if constexpr (Compact) {
+                if constexpr (Compact) {
                     const auto *bytes = reinterpret_cast<const uint8_t *>(weights);
                     qCur = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(
                         bytes + size_t(channel) * kHeadWidth + qp * 16 + ks * 64));
@@ -13377,7 +13457,8 @@ void Qwen4BoundedHeadStage1Kernel(
                     const int gCol = colBase + cc;
                     float ub = -1e30f;
                     if (gCol < V) {
-                        ub = fmaf(acc[i], (1.0f / 128.0f), sXNorm[rr] * __ldg(errNorm + gCol));
+                        if constexpr (Draft) ub = acc[i];
+                        else ub = fmaf(acc[i], Bits ? 1.f : (1.f / 128.f), sXNorm[rr] * __ldg(errNorm + gCol));
                     }
                     sPassUb[rr][warp * 8 + cc] = ub;
                 }
@@ -13401,30 +13482,42 @@ void Qwen4BoundedHeadStage1Kernel(
             const int c1 = sPassCol[lane + 32];
             uint64_t k0 = (c0 < V) ? PackBoundedUbKey(sPassUb[r][lane], c0) : 0ull;
             uint64_t k1 = (c1 < V) ? PackBoundedUbKey(sPassUb[r][lane + 32], c1) : 0ull;
-            const uint64_t minRun = __shfl_sync(0xffffffffu, myRun, 8);
-            if (__any_sync(0xffffffffu, k0 > minRun || k1 > minRun)) {
-                uint64_t k2 = (lane < 9) ? myRun : 0ull;
-                if (k1 > k0) { const uint64_t t = k0; k0 = k1; k1 = t; }
-                if (k2 > k1) { const uint64_t t = k1; k1 = k2; k2 = t; }
-                if (k1 > k0) { const uint64_t t = k0; k0 = k1; k1 = t; }
-                uint64_t newRun = 0ull;
+            if constexpr (Draft) {
+                myRun = myRun > k0 ? myRun : k0;
+                myRun = myRun > k1 ? myRun : k1;
+            } else {
+                const uint64_t minRun = __shfl_sync(0xffffffffu, myRun, 8);
+                if (__any_sync(0xffffffffu, k0 > minRun || k1 > minRun)) {
+                    uint64_t k2 = (lane < 9) ? myRun : 0ull;
+                    if (k1 > k0) { const uint64_t t = k0; k0 = k1; k1 = t; }
+                    if (k2 > k1) { const uint64_t t = k1; k1 = k2; k2 = t; }
+                    if (k1 > k0) { const uint64_t t = k0; k0 = k1; k1 = t; }
+                    uint64_t newRun = 0ull;
 #pragma unroll
-                for (int s = 0; s < 9; ++s) {
-                    uint64_t wK = k0;
+                    for (int s = 0; s < 9; ++s) {
+                        uint64_t wK = k0;
 #pragma unroll
-                    for (int d = 16; d > 0; d >>= 1) {
-                        const uint64_t oK = __shfl_xor_sync(0xffffffffu, wK, d);
-                        if (oK > wK) wK = oK;
+                        for (int d = 16; d > 0; d >>= 1) {
+                            const uint64_t oK = __shfl_xor_sync(0xffffffffu, wK, d);
+                            if (oK > wK) wK = oK;
+                        }
+                        if (k0 == wK) { k0 = k1; k1 = k2; k2 = 0ull; }
+                        if (lane == s) newRun = wK;
                     }
-                    if (k0 == wK) { k0 = k1; k1 = k2; k2 = 0ull; }
-                    if (lane == s) newRun = wK;
+                    myRun = newRun;
                 }
-                myRun = newRun;
             }
         }
         __syncthreads();
     }
 
+    if constexpr (Draft) {
+        if (warp == 0) {
+            myRun = HeadWarpBest(myRun);
+            if (lane == 0) out->top8[0][bid][0] = {UnpackBoundedUbVal(myRun), UnpackBoundedUbTok(myRun)};
+        }
+        return;
+    }
     if (warp < rows) {
         if (lane < 8) {
             out->top8[warp][bid][lane] = (myRun != 0ull)
@@ -13435,6 +13528,43 @@ void Qwen4BoundedHeadStage1Kernel(
         }
     }
 #endif
+}
+
+// Match the FP32 x FP16 vocabulary GEMV. Each lane holds pairs of
+// adjacent virtual threads from the original 256-thread compensated tree.
+__device__ __forceinline__ float VoltaHeadDot(CompactHead head, int token, const float *x) {
+    const int lane = threadIdx.x & 31;
+    float sum[4][2] = {}, corr[4][2] = {};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int k = i * 256 + lane * 8;
+        const uint4 raw = LoadHeadEight(head, token, k);
+        const auto *w = reinterpret_cast<const half2 *>(&raw);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float4 a = __ldg(reinterpret_cast<const float4 *>(x + k + j * 4));
+            const float2 b = __half22float2(w[2 * j]), c = __half22float2(w[2 * j + 1]);
+            float v = a.x * b.x;
+            v = fmaf(a.y, b.y, v);
+            v = fmaf(a.z, c.x, v);
+            sum[i & 3][j] += fmaf(a.w, c.y, v);
+        }
+    }
+    auto add = [](float &v, float &err, float rhs) {
+        const float y = rhs - err, next = v + y;
+        err = (next - v) - y;
+        v = next;
+    };
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        add(sum[0][j], corr[0][j], sum[2][j]);
+        add(sum[1][j], corr[1][j], sum[3][j]);
+        add(sum[0][j], corr[0][j], sum[1][j]);
+#pragma unroll
+        for (int d = 16; d >= 1; d >>= 1)
+            add(sum[0][j], corr[0][j], __shfl_down_sync(0xffffffffu, sum[0][j], d));
+    }
+    return sum[0][0] + (sum[0][1] - corr[0][0]);
 }
 
 __global__ __launch_bounds__(256, 3)
@@ -13549,7 +13679,9 @@ void Qwen4BoundedHeadStage2Kernel(
     for (int idx = warp; idx < kPerSlice; idx += 8) {
         const int tok = sCandTok[idx];
         float dot = -1e30f;
-        if (tok >= 0 && tok < V) {
+        if (tok >= 0 && tok < V && compact.draftBits) {
+            dot = VoltaHeadDot(compact, tok, xFp32 + size_t(row) * 2048);
+        } else if (tok >= 0 && tok < V) {
             const half * __restrict__ wRow = wFp16 + size_t(tok) * 2048;
             float acc = 0.0f;
 #pragma unroll 4
@@ -13705,30 +13837,33 @@ void Qwen4BoundedHeadStage2Kernel(
 #endif
 }
 
-static BoundedHeadMetadata GetBoundedHeadMetadata(const Data &weight, int vocab, int device, bool prewarm = false) {
+static BoundedHeadMetadata GetBoundedHeadMetadata(const Data &weight, int vocab, int device, bool prewarm = false,
+                                                  int draftBits = 0) {
     if (!weight.cudaData || weight.isFake || weight.cudaDataBorrowed || vocab < 64 ||
         device < 0 || device >= 8) return {};
-    auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
-    const size_t tiles = (size_t(vocab) + 7) / 8;
-    const size_t invBytes = align256(tiles * 32 * 8 * sizeof(float));
-    const size_t scaleBytes = align256(tiles * 32 * 8 * sizeof(half));
-    const size_t errorBytes = align256(size_t(vocab) * sizeof(float));
-    const size_t totalBytes = invBytes + scaleBytes + errorBytes + align256(sizeof(BoundedHeadScratch));
-    auto view = [&](void *storage, bool tiled) {
-        auto *base = static_cast<uint8_t *>(storage);
-        return BoundedHeadMetadata{
-            reinterpret_cast<float *>(base), reinterpret_cast<half *>(base + invBytes),
-            reinterpret_cast<float *>(base + invBytes + scaleBytes),
-            reinterpret_cast<BoundedHeadScratch *>(base + invBytes + scaleBytes + errorBytes),
-            tiled ? reinterpret_cast<uint4 *>(base + totalBytes) : nullptr};
-    };
     std::lock_guard<std::mutex> guard(headSetupMutex);
     auto &state = weight.cudaHeadStorage;
+    if (state && state->metadata) draftBits = state->draftBits;
+    auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
+    const size_t tiles = (size_t(vocab) + 7) / 8;
+    const size_t invBytes = draftBits ? 0 : align256(tiles * 32 * 8 * sizeof(float));
+    const size_t groups = draftBits == 4 ? kHeadGroups : (draftBits == 8 ? 0 : 32 * 8);
+    const size_t scaleBytes = align256(tiles * groups * sizeof(half));
+    const size_t errorBytes = align256(size_t(vocab) * sizeof(float));
+    const size_t totalBytes = invBytes + scaleBytes + errorBytes + align256(sizeof(BoundedHeadScratch));
+    auto view = [&](void *storage) {
+        auto *base = static_cast<uint8_t *>(storage);
+        return BoundedHeadMetadata{
+            invBytes ? reinterpret_cast<float *>(base) : nullptr,
+            scaleBytes ? reinterpret_cast<half *>(base + invBytes) : nullptr,
+            reinterpret_cast<float *>(base + invBytes + scaleBytes),
+            reinterpret_cast<BoundedHeadScratch *>(base + invBytes + scaleBytes + errorBytes)};
+    };
     if (state && state->metadata) {
         if (state->device != device || state->source != weight.cudaData || state->vocab != vocab)
             throw std::runtime_error("Qwen4 head allocation changed without retiring its metadata");
         if (CapturingHead()) state->captured = true;
-        return view(state->metadata, state->tiled);
+        return view(state->metadata);
     }
     // Installation is an eager, one-time operation. Never mutate a layout in
     // graph capture or if a previously captured graph uses the dense pointer.
@@ -13736,42 +13871,56 @@ static BoundedHeadMetadata GetBoundedHeadMetadata(const Data &weight, int vocab,
     if (!state) state = std::make_shared<CudaHeadStorage>();
     ScopedRelaxedCaptureMode relaxed;
     CudaDeviceScope scope({device});
-    // Only opt-in SM70 graphs get a coalesced Q8 screening copy.
-    // Keep the authoritative FP16 rows for rescoring and draft projection.
-    const bool largeLocalHead = prewarm && vocab >= 65536 && state.use_count() == 1 && HeadCandidate(weight);
-    bool tiled = Sm70GraphLayouts(device) && (largeLocalHead || Sm70PeerLayouts(device)) &&
-                 weight.isModelWeight && !weight.cudaWorkspace &&
-                 !weight.multiDeviceData && !weight.IsRepacked && vocab % 8 == 0 &&
-                 weight.dataDeviceIds == std::vector<int>{device};
-    const size_t tileBytes = size_t(vocab) * kHeadWidth;
+    const bool canPack = prewarm && !state->captured && state.use_count() == 1 &&
+        (Q4CudaRuntimeArch() == 89 || Q4CudaRuntimeArch() == 70) && HeadCandidate(weight);
+    if (draftBits && !canPack) return {};
+
     void *buffer = nullptr;
-    if (tiled && cudaMalloc(&buffer, totalBytes + tileBytes) != cudaSuccess) {
-        cudaGetLastError();
-        tiled = false;
-    }
-    if (!tiled && cudaMalloc(&buffer, totalBytes) != cudaSuccess) {
+    if (cudaMalloc(&buffer, totalBytes) != cudaSuccess) {
         cudaGetLastError();
         return {};
     }
-    std::unique_ptr<void, decltype(&cudaFree)> storage(buffer, cudaFree);
-    auto out = view(buffer, tiled);
+    std::unique_ptr<void, decltype(&Q4CudaCheckedFree)> storage(buffer, Q4CudaCheckedFree);
+    auto out = view(buffer);
     const auto stream = cudaStreamPerThread;
     if (cudaMemsetAsync(out.scratch, 0, sizeof(BoundedHeadScratch), stream) != cudaSuccess) return {};
-    ComputeHeadBoundsKernel<<<tiles, 256, 0, stream>>>(
-        static_cast<const half *>(weight.cudaData), out.invScales, out.scPack, out.errNorm, out.tiles, vocab);
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) return {};
-    cudaFuncSetAttribute(Qwen4BoundedHeadStage1Kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    if (cudaGetLastError() != cudaSuccess) return {};
-    const bool compact = !tiled && prewarm && !state->captured && state.use_count() == 1 &&
-        (Q4CudaRuntimeArch() == 89 || Q4CudaRuntimeArch() == 70) && HeadCandidate(weight) &&
-        TryPackHead(weight, out.scPack, out.invScales, stream);
+    bool compact = false;
+    if (draftBits) {
+        auto prepare = [&](auto bits) {
+            constexpr int Bits = decltype(bits)::value;
+            auto *src = static_cast<half *>(weight.cudaData);
+            // Scratch is zeroed above and is reset before the first graph replay.
+            auto *invalid = reinterpret_cast<unsigned *>(out.scratch);
+            PackVoltaHeadKernel<Bits, false><<<tiles, 256, 0, stream>>>(src, out.scPack, out.errNorm, invalid);
+            unsigned bad = 0;
+            if (cudaGetLastError() != cudaSuccess ||
+                cudaMemcpyAsync(&bad, invalid, sizeof(bad), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess)
+                throw std::runtime_error("Failed to validate Volta draft vocabulary");
+            if (bad) return false;
+            PackVoltaHeadKernel<Bits, true><<<tiles, 256, 0, stream>>>(src, out.scPack, out.errNorm, nullptr);
+            if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess)
+                throw std::runtime_error("Failed to install Volta draft vocabulary");
+            return true;
+        };
+        compact = draftBits == 4 ? prepare(std::integral_constant<int, 4>{}) : prepare(std::integral_constant<int, 8>{});
+        if (!compact) return {};
+        std::fprintf(stderr, "[fastq4] SM70 MTP cuda:%d shared FP%d draft, exact FP16 verification\n", device, draftBits);
+    } else {
+        ComputeHeadBoundsKernel<<<tiles, 256, 0, stream>>>(
+            static_cast<const half *>(weight.cudaData), out.invScales, out.scPack, out.errNorm, vocab);
+        if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) return {};
+        cudaFuncSetAttribute(Qwen4BoundedHeadStage1Kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        if (cudaGetLastError() != cudaSuccess) return {};
+        compact = canPack && TryPackHead(weight, out.scPack, out.invScales, stream);
+    }
+    state->draftBits = draftBits;
     state->device = device;
     state->source = weight.cudaData;
     state->vocab = vocab;
     state->scales = out.scPack;
     state->metadata = storage.release();
     state->compact = compact;
-    state->tiled = tiled;
     return out;
 }
 
@@ -13871,8 +14020,6 @@ bool TrySyncPeerProposals(
 bool IsBoundedHeadEnabled() {
     static const bool enabled = []() {
         const char *value = ::q4core::Environment("FASTQ4_QWEN4_BOUNDED_HEAD");
-        // An explicit 0 must override an older launcher's SM70 setting.
-        if (!value) value = ::q4core::Environment("FASTQ4_SM70_BOUNDED_HEAD");
         return value && std::atoi(value) != 0;
     }();
     return enabled;
@@ -13886,19 +14033,28 @@ void PrewarmBoundedHead(const Data &weight, int deviceId) {
     GetBoundedHeadMetadata(weight, weight.dims[0], deviceId, true);
 }
 
-bool TryBoundedExactHeadTopK(
+void PrewarmVoltaMtpHead(const Data &weight, int deviceId) {
+    const int bits = VoltaDraftBits(::q4core::Environment("FASTQ4_DRAFT_QUANT"));
+    if (!bits || Q4CudaRuntimeArch() != 70 || !DecodeFusion::Current().hasLocalKernels() ||
+        !HeadCandidate(weight) || weight.dataDeviceIds.front() != deviceId) return;
+    GetBoundedHeadMetadata(weight, weight.dims.front(), deviceId, true, bits);
+}
+
+static bool RunBoundedHead(
         const Data &hidden,
         const Data &weight,
         void *outCandidates,
         int rows,
         int vocabShard,
         int certK,
-        int deviceId) {
-    if (!IsBoundedHeadEnabled()) return false;
+        int deviceId,
+        float *draftTop) {
+    const int bits = weight.cudaHeadStorage ? weight.cudaHeadStorage->draftBits : 0;
+    if (!bits && (draftTop || !IsBoundedHeadEnabled())) return false;
     // Once wider GEMMs are enabled, do not rescan the head in eight-row tiles.
     if (PreferWideVerifyGemm(rows)) return false;
     if (!DecodeFusion::Current().hasLocalKernels()) return false;
-    if (!outCandidates || rows < 1 || (rows > 8 && Q4CudaRuntimeArch() != 120) || vocabShard < 128 || certK < 1 || certK > 64) return false;
+    if ((!outCandidates && !draftTop) || rows < 1 || (rows > 8 && Q4CudaRuntimeArch() != 120) || vocabShard < 128 || certK < 1 || certK > 64) return false;
     if (hidden.dataDevice != CUDA || hidden.dataType != FLOAT32 || !hidden.cudaData ||
         weight.dataDevice != CUDA || weight.dataType != FLOAT16 || !weight.cudaData ||
         weight.dims.size() != 2 || weight.dims[0] != vocabShard || weight.dims[1] != 2048 ||
@@ -13908,7 +14064,7 @@ bool TryBoundedExactHeadTopK(
     const auto *wPtr = static_cast<const half *>(weight.cudaData);
     if ((uintptr_t(xPtr) & 15) || (uintptr_t(wPtr) & 15)) return false;
     const auto pack = GetBoundedHeadMetadata(weight, vocabShard, deviceId);
-    if (!pack.invScales) return false;
+    if (!pack.scratch) return false;
     cudaStream_t stream = cudaStreamPerThread;
     const int tiles = (rows + 7) / 8;
     auto *scratch = tiles > 1 ? VerifyTiles<BoundedHeadScratch>(deviceId, tiles) : pack.scratch;
@@ -13918,16 +14074,39 @@ bool TryBoundedExactHeadTopK(
         Qwen4BoundedHeadStage1Kernel<decltype(packed)::value><<<dim3(tiles, 160), 256, 0, stream>>>(
             xPtr, wPtr, pack.invScales, pack.scPack, pack.errNorm, scratch, rows, vocabShard);
     };
-    if (pack.tiles) {
-        Qwen4BoundedHeadStage1Kernel<false, true><<<dim3(tiles, 160), 256, 0, stream>>>(
-            xPtr, reinterpret_cast<const half *>(pack.tiles), nullptr, pack.scPack, pack.errNorm,
-            scratch, rows, vocabShard);
+    if (bits) {
+        auto launch = [&](auto format) {
+            constexpr int Bits = decltype(format)::value;
+            if (draftTop) {
+                Qwen4BoundedHeadStage1Kernel<false, Bits, true><<<dim3(1, 160), 256, 0, stream>>>(
+                    xPtr, wPtr, nullptr, pack.scPack, nullptr, scratch, 1, vocabShard);
+                Qwen4VoltaDraftTop1Kernel<<<1, 32, 0, stream>>>(scratch, draftTop);
+            } else {
+                Qwen4BoundedHeadStage1Kernel<false, Bits><<<dim3(tiles, 160), 256, 0, stream>>>(
+                    xPtr, wPtr, nullptr, pack.scPack, pack.errNorm, scratch, rows, vocabShard);
+            }
+        };
+        if (bits == 4) launch(std::integral_constant<int, 4>{});
+        else launch(std::integral_constant<int, 8>{});
+        if (draftTop) return cudaPeekAtLastError() == cudaSuccess;
     } else if (compact) screen(std::true_type{});
     else screen(std::false_type{});
     Qwen4BoundedHeadStage2Kernel<<<rows * 16, 256, 0, stream>>>(
         compact ? PackedRows(weight) : CompactHead{}, xPtr, wPtr, scratch,
         static_cast<BoundedHeadCandidate *>(outCandidates), rows, vocabShard);
     return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool TryBoundedExactHeadTopK(const Data &hidden, const Data &weight, void *outCandidates,
+                             int rows, int vocabShard, int certK, int deviceId) {
+    return RunBoundedHead(hidden, weight, outCandidates, rows, vocabShard, certK, deviceId, nullptr);
+}
+
+bool TryVoltaMtpGreedy(const Data &hidden, const Data &weight, float *top, int deviceId) {
+    // Only the draft can use an uncertified proposal. The target still checks
+    // every omitted-logit bound and materializes full logits if necessary.
+    return top && weight.dims.size() == 2 &&
+        RunBoundedHead(hidden, weight, nullptr, 1, weight.dims.front(), 1, deviceId, top);
 }
 
 void PreparePeerDecodeWorkspace(int deviceId) {

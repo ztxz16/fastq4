@@ -8,7 +8,7 @@ struct CudaHeadStorage {
     void *metadata = nullptr;
     const half *scales = nullptr;
     bool compact = false;
-    bool tiled = false;
+    int draftBits = 0;
     bool captured = false;
 
     ~CudaHeadStorage() {
@@ -35,6 +35,7 @@ struct CompactHead {
     uint32_t *offset;
     uint16_t *escapes;
     const half *scales;
+    int draftBits = 0;
 };
 
 static CompactHead HeadLayout(void *base, int vocab, const half *scales) {
@@ -64,6 +65,8 @@ __device__ __forceinline__ unsigned HeadPrefix(unsigned n) {
     }
     return n;
 }
+
+#include "qwen4-volta-head.cuh"
 
 __global__ void PackHeadKernel(const half *src, CompactHead dst, const float *inverse,
                                unsigned *count, unsigned capacity) {
@@ -99,6 +102,13 @@ __global__ void PackHeadKernel(const half *src, CompactHead dst, const float *in
 }
 
 __device__ __forceinline__ uint4 LoadHeadEight(const CompactHead &p, int row, int k) {
+    if (p.draftBits) {
+        const auto *tile = p.q + size_t(row / 8) * (2 * kHeadTile);
+        const int group = HeadGroup(row, k), part = (k >> 3) & 1;
+        if (p.draftBits == 4)
+            return ReadHeadTile<4, false>(tile, p.scales + (row / 8) * kHeadGroups, group, part);
+        return ReadHeadTile<8, false>(tile, nullptr, group, part);
+    }
     const int index = row * kHeadWidth + k;
     const uint2 q8 = __ldg(reinterpret_cast<const uint2 *>(p.q + index));
     const unsigned delta = __ldg(p.delta + index / 8);
@@ -148,7 +158,7 @@ static bool TryPackHead(const Data &weight, const half *scales, const float *inv
         return false;
     }
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-    std::unique_ptr<void, decltype(&cudaFree)> scratch(staging, cudaFree);
+    std::unique_ptr<void, decltype(&Q4CudaCheckedFree)> scratch(staging, Q4CudaCheckedFree);
     const auto dst = HeadLayout(staging, vocab, scales);
     auto *count = reinterpret_cast<unsigned *>(dst.q + bytes);
     const unsigned capacity = unsigned(reinterpret_cast<uint16_t *>(count) - dst.escapes);
@@ -184,6 +194,8 @@ static bool CapturingHead() {
 
 static CompactHead PackedRows(const Data &weight) {
     const auto &state = *weight.cudaHeadStorage;
+    if (state.draftBits)
+        return {static_cast<uint8_t *>(state.source), nullptr, nullptr, nullptr, state.scales, state.draftBits};
     return HeadLayout(state.source, state.vocab, state.scales);
 }
 
@@ -229,7 +241,7 @@ void RestoreCompactHead(const Data &weight) {
         void *tmp = nullptr;
         const auto status = cudaMalloc(&tmp, bytes);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-        std::unique_ptr<void, decltype(&cudaFree)> scratch(tmp, cudaFree);
+        std::unique_ptr<void, decltype(&Q4CudaCheckedFree)> scratch(tmp, Q4CudaCheckedFree);
         CopyCompactHead(weight, tmp);
         if (cudaMemcpyAsync(weight.cudaData, tmp, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread) != cudaSuccess ||
             cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)

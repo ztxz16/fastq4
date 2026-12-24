@@ -5896,6 +5896,15 @@ void Q4Sm75SharedGateUpSwiglu1Kernel(
 template <int PART, bool GATED = false>
 static void LaunchQ4GemmFp32Fp16SmallRows(
         float *input, half *weight, float *output, float *bias, int m, int k, const float *gate = nullptr) {
+    // Volta vocabulary projections: unroll both K iterations while retaining
+    // the compensated FP32 reduction and the original FP16 head.
+    if constexpr (!GATED && (PART == 4 || PART == 8)) {
+        if (m == 2048 && k >= 32768 && Q4CudaRuntimeArch() == 70) {
+            Q4GemvFp32Fp16Kernel2MultiRow<256, PART, 2048>
+                <<<k, 256>>>(input, weight, output, bias, m, k);
+            return;
+        }
+    }
     if (PART >= 2 && PART <= 8 && Q4CudaRuntimeArch() == 120 &&
         m >= 256 && (m % 256) == 0 && k >= 128 &&
         ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0) {

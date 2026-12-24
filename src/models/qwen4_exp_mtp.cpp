@@ -13,6 +13,7 @@
 #include <climits>
 #include "qwen4_exp.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
+#include "devices/cuda/qwen4-compact-head.h"
 #include "devices/cuda/cuda-gguf-projections.h"
 #include "utils/dflash_sampling.h"
 #include "utils/adaptive_draft.h"
@@ -580,7 +581,7 @@ namespace q4core {
                 throw std::runtime_error("invalid MTP prefill view");
             mtpPositionIds.FakeFrom(*fixedPositions, 0);
             mtpPositionIds.Resize({1,sequence});
-        } else mtpPositionIds.CopyFrom(Data(DataType::FLOAT32, {axes, sequence}, positionValues));
+        }
 
         MtpDraftCudaGraphState::Segment *draftGraphSegment = nullptr;
         std::unique_lock<std::mutex> draftGraphLock;
@@ -646,6 +647,24 @@ namespace q4core {
             }
         }
 
+        // Both ranks must enter prefix capture together. parallelPrefill is
+        // negotiated across devices and is only available on Volta.
+        const bool voltaChain = draftGraphSegment && deviceSampling && !state.sampleProposal &&
+            threadTpRank >= 0 && threadTpOwner && threadTpOwner->parallelPrefill &&
+            !threadTpOwner->hybrid.hostMoe && !hybridDraftGraph && !fullHybridGraph &&
+            engineOptions.allowsTp2Mtp3Fusion();
+        // Queue the positions behind the preceding draft without waiting for
+        // its vocabulary projection on the host. The snapshot owns the upload
+        // bytes, even when this call returns before the stream reaches them.
+        if (!fixedPositions) {
+            if (voltaChain && Qwen4PrepareDecodeGraphWorkspace(
+                    mtpPositionIds, FLOAT32, {axes, sequence}, state.draftGraphState->device)) {
+                Q4CudaCopyMtpHostInput(mtpPositionIds.cudaData, positionValues.data(),
+                                       positionValues.size() * sizeof(float));
+            } else {
+                mtpPositionIds.CopyFrom(Data(FLOAT32, {axes, sequence}, positionValues));
+            }
+        }
         Data inputEmbeds;
         const Data &embeddingWeight = this->weight[languagePrefix + "embed_tokens.weight"];
         if (draftGraphSegment && fullHybridGraph && !embeddingMutex &&
@@ -684,22 +703,22 @@ namespace q4core {
         // the target model. Stable copies let the pure projection/hyperconnection
         // prefix replay independently of attention's changing KV metadata.
         MtpDraftCudaGraphState::Segment *prefixSegment = nullptr;
-        if (draftGraphSegment && threadTpRank < 0 && !hybridDraftGraph) {
+        if (draftGraphSegment && (threadTpRank < 0 || voltaChain) && !hybridDraftGraph) {
             const int key = sequence + 4 * (deviceSampling ? sampledTokenOffset + 1 : 0);
             auto &prefix = state.draftGraphState->segments[key];
             const int device = state.draftGraphState->device;
             // CPU embedding lookup is also supported. Its small upload belongs
             // outside capture, before the prefix's stable device input copy.
             inputEmbeds.ToDevice(DataDevice::CUDA, std::vector<int>{device});
-            if (Qwen4PrepareDecodeGraphTensor(prefix.sourceEmbeds, inputEmbeds, device) &&
-                Qwen4PrepareDecodeGraphTensor(prefix.sourceHidden, targetHiddenStates, device)) {
+            if (ThreadTpAllTrue(Qwen4PrepareDecodeGraphTensor(prefix.sourceEmbeds, inputEmbeds, device) &&
+                                Qwen4PrepareDecodeGraphTensor(prefix.sourceHidden, targetHiddenStates, device))) {
                 const std::vector<uint64_t> signature = {
                     (uint64_t)(uintptr_t)prefix.sourceEmbeds.cudaData,
                     (uint64_t)(uintptr_t)prefix.sourceHidden.cudaData,
                     (uint64_t)prefix.sourceEmbeds.dataType,
                     (uint64_t)prefix.sourceHidden.dataType,
                     prefix.sourceEmbeds.Count(0), prefix.sourceHidden.Count(0)};
-                if (prefix.inputSignature != signature) {
+                if (!ThreadTpAllTrue(prefix.inputSignature == signature)) {
                     state.draftGraphState->DestroySegment(*draftGraphSegment);
                     state.draftGraphState->DestroySegment(prefix);
                     prefix.projectedHidden.FreeSpace();
@@ -754,8 +773,8 @@ namespace q4core {
         };
         if (prefixSegment) {
             const bool wasCaptured = prefixSegment->captured;
-            state.draftGraphState->RunPrefix(*prefixSegment, runPrefix,
-                !state.attentionState.decodeGraphsFrozen);
+            const bool allowCapture = !wasCaptured && ThreadTpAllTrue(!state.attentionState.decodeGraphsFrozen);
+            state.draftGraphState->RunPrefix(*prefixSegment, runPrefix, allowCapture, voltaChain ? this : nullptr);
             if (!wasCaptured && prefixSegment->captured) {
                 // Capturing this prefix reserves its temporary pool buffers.
                 // Warm the tail again with those reservations in place before
@@ -900,11 +919,19 @@ namespace q4core {
             }
 
             if (!useDraftSubset) PrepareMtpDraftLmHeadWeight();
-            ProjectMtpDraftLogits(sampleHidden, useDraftSubset, logits);
+            bool haveTop = false;
+            if (deviceSampling && threadTpRank >= 0 && !state.sampleProposal && !useDraftSubset) {
+                const auto &head = this->weight["lm_head.weight"];
+                const int device = threadTpOwner->devices[threadTpRank];
+                haveTop = qwen4::IsCompactHead(head) &&
+                    Qwen4PrepareDecodeGraphWorkspace(top, FLOAT32, {1, 2}, device) &&
+                    qwen4::TryVoltaMtpGreedy(sampleHidden, head, static_cast<float *>(top.cudaData), device);
+            }
+            if (!haveTop) ProjectMtpDraftLogits(sampleHidden, useDraftSubset, logits);
             // Capture only the shard logits. Each replay gets a fresh global draw.
             if (state.sampleProposal) return true;
-            if (deviceSampling && logits.dataDevice == DataDevice::CUDA &&
-                logits.dataType == DataType::FLOAT32 && logits.cudaData != nullptr) {
+            if (haveTop || (deviceSampling && logits.dataDevice == DataDevice::CUDA &&
+                logits.dataType == DataType::FLOAT32 && logits.cudaData != nullptr)) {
                 int *sampledId = reinterpret_cast<int *>(
                     sampledTokenIds->cudaData) + sampledTokenOffset;
                 float *sampledValue = reinterpret_cast<float *>(
@@ -912,7 +939,7 @@ namespace q4core {
                 if (threadTpRank >= 0) {
                     auto &tp = *threadTpOwner;
                     const int device = tp.devices[threadTpRank];
-                    TopK(logits, top, 1);
+                    if (!haveTop) TopK(logits, top, 1);
                     Q4Check(Qwen4PrepareDecodeGraphWorkspace(
                         tpCandidates, DataType::FLOAT32,
                         {(int)tp.devices.size(), 2}, device),

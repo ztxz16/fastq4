@@ -11,6 +11,7 @@
 #include "devices/cuda/linear_api.cuh"
 #include "devices/cuda/moe_api.cuh"
 #include "devices/cuda/awq-sm70.cuh"
+#include "devices/cuda/fp8-sm70.cuh"
 #include "core/tensor.h"
 #include <thread>
 
@@ -110,12 +111,17 @@ __device__ __forceinline__ void Q4MoeFp8Accumulate4Legacy(
 template <>
 __device__ __forceinline__ void Q4MoeFp8Accumulate4Legacy<half>(
         const half *A, int offset, uint32_t bytes, float scale, float &sum) {
+#if __CUDA_ARCH__ == 700
+    half2 values01, values23;
+    q4core::fp8sm70::fp8_decode_quad(bytes, values01, values23);
+#else
     __half2 values01 = make_half2(
         __short_as_half((((bytes >> 0) & 0x80) << 8) | (((bytes >> 0) & 0x7F) << 7)),
         __short_as_half((((bytes >> 8) & 0x80) << 8) | (((bytes >> 8) & 0x7F) << 7)));
     __half2 values23 = make_half2(
         __short_as_half((((bytes >> 16) & 0x80) << 8) | (((bytes >> 16) & 0x7F) << 7)),
         __short_as_half((((bytes >> 24) & 0x80) << 8) | (((bytes >> 24) & 0x7F) << 7)));
+#endif
     const __half2 *input = reinterpret_cast<const __half2*>(A + offset);
 #if (CUDART_VERSION < 12000) || defined(CUDA_NO_TENSOR_CORE)
     sum += (__half2float(input[0].x) * __half2float(values01.x) +
@@ -1842,8 +1848,11 @@ __global__ __launch_bounds__(256) void Q4GemvTypedFP8E4M3TopKDownReduceIndexedWa
             int offset0 = base + lane * 4, offset1 = base + (lane + 32) * 4;
             Q4MoeFp8Accumulate4Legacy(expertInput, offset0,
                                            *(const uint32_t*)(baseWeight + offset0), rowScales[offset0 / BLOCK], sum0);
-            Q4MoeFp8Accumulate4Legacy(expertInput, offset1,
-                                           *(const uint32_t*)(baseWeight + offset1), rowScales[offset1 / BLOCK], sum1);
+            // A 128-column shard has only the first 32 four-element groups.
+            if constexpr (INTER > BLOCK) {
+                Q4MoeFp8Accumulate4Legacy(expertInput, offset1,
+                                         *(const uint32_t*)(baseWeight + offset1), rowScales[offset1 / BLOCK], sum1);
+            }
         }
         float sum = sum0 + sum1;
 #pragma unroll
@@ -6359,6 +6368,26 @@ static bool Q4CudaTypedMergeMOEFP8E4M3SmallBatchIndexed(const q4core::Data &inpu
     T *cudaInput = (T*)Q4CudaPrepareInput(input);
     T *cudaW1 = (T*)Q4CudaPrepareOutput(w1);
     T *cudaOutput = (T*)Q4CudaPrepareOutput(output);
+
+    // Volta verification: one warp per row with the original 64-lane reduction order.
+    if constexpr (std::is_same_v<T, half>) {
+        if (batch <= 8 && topk == 8 && hidden == 2048 && (inter == 128 || inter == 256 || inter == 512) &&
+            table->gateBlockM == 128 && table->gateBlockK == 128 &&
+            table->downBlockM == 128 && table->downBlockK == 128 && Q4CudaRuntimeArch() == 70) {
+            auto launch = [&](auto width) {
+                constexpr int N = decltype(width)::value;
+                Q4GemvTypedFP8E4M3TopKSwigluIndexedWarpKernel<half, N, true>
+                    <<<dim3(N / 8, batch * topk), 256>>>(cudaInput, indices, table->gateWeights, table->gateScales, cudaW1);
+                Q4GemvTypedFP8E4M3TopKDownReduceIndexedWarpKernel<half, N, true>
+                    <<<dim3(hidden / 8, batch), 256>>>(cudaW1, indices, table->downWeights, table->downScales, cudaOutput, scores);
+            };
+            if (inter == 128) launch(std::integral_constant<int, 128>{});
+            else if (inter == 256) launch(std::integral_constant<int, 256>{});
+            else launch(std::integral_constant<int, 512>{});
+            Q4CudaFinishInput(input, cudaInput);
+            return true;
+        }
+    }
 
     LaunchQ4GemmTypedFP8E4M3SmallBatchTopKSwigluIndexed(cudaInput, indices, table->gateWeights, table->gateScales, cudaW1,
                                                              batch, topk, hidden, inter, table->gateBlockM, table->gateBlockK);

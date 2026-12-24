@@ -80,6 +80,7 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 | NVFP4 | SM120 下识别到 NVFP4 时默认投影用 FP8、预填充用 Ordered。`--projection fp8 --precision w4a4` 启用快速路径。另有 `--precision w4a8`。 |
 | FP8 或 GGUF | FP8 直接传模型目录。GGUF 传文件或分片首文件，并给 `--tokenizer DIR`。Q4_K_M 在严格模式下可能缺少常驻图，已验证可用 `--pooled-memory` 加载并使用 DFlash2。可用 `--mtp-file FILE`、`--vision FILE` 加载配套权重。 |
 | MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 自动调节。 |
+| 双 V100 的 MTP | Qwen4-35B-A3B-FP8 在双卡并行预填充、GPU 专家、FP16 激活、非严格模式和 `--mtp 3 --draft-min-p 0` 下，`--projection fp8` 启用分块 FP8 注意力投影。单请求贪心草稿词表默认用 FP4 E2M1，每 16 个值共享一个 FP16 缩放因子。设 `FASTQ4_DRAFT_QUANT=fp8` 切换到 FP8 E4M3，设为 `off` 关闭量化。草稿和验证共用一份词表，验证恢复原 FP16 权重。无法无损打包时保留原布局。 |
 | GGUF 草稿短词表 | 可选的 `FASTQ4_MTP_DRAFT_VOCAB` 指向无文件头的小端 `int32` token ID 数组，ID 需合法且互不重复。适用于 Q8_0 或 Q6_K 词表头，TP 在分片前选取草稿行。目标模型保留完整词表，拒绝采样时短词表外的草稿概率为零。未指定文件时使用完整词表。 |
 | DFlash2 | `--dflash DIR --block 8 --draft-min-p auto`，与 MTP 二选一。显式块长至少为 2，不能超过检查点上限，严格模式最大为 8。接受率依赖输入。 |
 | DSpine2 b8 | `--dspine2 DIR --draft-min-p auto`，自动选择兼容调度。也可用 `--pooled-memory --dflash DIR` 按模型配置识别。块长 2～8，默认 8。 |

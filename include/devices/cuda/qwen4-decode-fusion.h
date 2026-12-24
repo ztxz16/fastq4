@@ -249,6 +249,8 @@ bool TryShardedPle(
 // Slot 63 carries this rank's upper bound for omitted logits. The host checks the global top-k
 // threshold against these bounds and falls back to the full head when it cannot certify the result.
 bool IsBoundedHeadEnabled();
+void PrewarmVoltaMtpHead(const Data &weight, int deviceId);
+bool TryVoltaMtpGreedy(const Data &hidden, const Data &weight, float *top, int deviceId);
 void PrewarmBoundedHead(const Data &weight, int deviceId);
 bool TryBoundedExactHeadTopK(
     const Data &hidden,

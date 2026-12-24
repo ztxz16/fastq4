@@ -3818,6 +3818,10 @@ namespace q4core {
         std::map<std::pair<std::string, std::string>, DataType> projectionFormats;
         Data *draftSourceHead = nullptr;
         const auto halfProjection = model->GetHalfProjectionFilter(projectionType);
+        // Fixed Volta MTP shares the original head between draft and verifier.
+        // Keep the other half-layout fusions at checkpoint precision too.
+        const bool voltaMtpAttention = halfProjection && placement && placement->draftPath.empty() &&
+            placement->options.allowsTp2Mtp3Fusion();
         model->weight.weight.reserve(tensorMap.size());
         for (auto &tensorName : tensors) {
             auto &tensor = safeTensors.items.at(tensorName);
@@ -3863,7 +3867,11 @@ namespace q4core {
                     dataType = DataType::INT32PARAM;
                 }
                 if (projectionType != DATA_AUTO_NONE) {
-                    const auto format = SelectDenseProjectionFormat(tensor, weightName, it.second, projectionType);
+                    const bool needsHalf = halfProjection && halfProjection(weightName);
+                    const bool keepOriginal = voltaMtpAttention && (weightName == "lm_head.weight" ||
+                        (needsHalf && !StringEndWith(weightName, ".mlp.gate.weight")));
+                    const auto format = keepOriginal ? DATA_AUTO_NONE :
+                        SelectDenseProjectionFormat(tensor, weightName, it.second, projectionType);
                     if (format != DATA_AUTO_NONE) {
                         if (tensor.bytes != (uint64_t)tensor.intShape[0] * tensor.intShape[1] * sizeof(uint16_t))
                             throw std::runtime_error("Invalid projection weight size: " + weightName);
@@ -3879,7 +3887,7 @@ namespace q4core {
                             draftSourceHead = &model->weight.weight.at(QwenDFlashCheckpointHead);
                         }
                         // Keep the requested quantization even when the consumer uses a half layout.
-                        const bool halfLayout = format == projectionType && halfProjection && halfProjection(weightName);
+                        const bool halfLayout = format == projectionType && needsHalf;
                         dataType = it.second == FLOAT16 || halfLayout ? FLOAT16 : format;
                     }
                 }

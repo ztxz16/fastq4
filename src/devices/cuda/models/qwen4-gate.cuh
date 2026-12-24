@@ -1,5 +1,6 @@
 #pragma once
 #include "qwen4-route.cuh"
+#include "devices/cuda/fp8-sm70.cuh"
 #include "../linear/nvfp4-gate-s884.cuh"
 #include "devices/cuda/mma16816.cuh"
 
@@ -103,6 +104,59 @@ struct HalfExpertTable {
     const uint8_t *ptrs[256];
     __device__ const uint8_t *operator[](int id) const { return ptrs[id]; }
 };
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+// Each Volta quad pair owns eight output columns. One warp reads a 32x32
+// row-major tile once for all active routes of this expert. Fold the E4M3
+// exponent correction into the per-block scale after the FP32 MMA sum.
+template<int K>
+__device__ __forceinline__ void Sm70Fp8ExpertTile(
+        const uint8_t *weight, const float *scales, const half *input,
+        int tile, int col, int split, float (&acc)[8]) {
+    constexpr int blocks = K / 128;
+    const auto *w = weight + size_t(tile * 32 + col) * K + split * 32;
+    const auto *s = scales + (tile / 4) * blocks;
+#pragma unroll 2
+    for (int block = 0; block < blocks; ++block) {
+        const auto *p = reinterpret_cast<const uint4 *>(w + block * 128);
+        uint4 a, b;
+        if constexpr (K == 2048) {
+            // Adjacent lanes own adjacent rows. Read both halves of the
+            // same 32-byte sector together, then exchange the inner halves.
+            const int odd = threadIdx.x & 1;
+            const auto *pair = p - odd * (K / 16 - 1);
+            const uint4 lo = __ldcs(pair), hi = __ldcs(pair + K / 16);
+            uint4 other = odd ? lo : hi;
+            other.x = __shfl_xor_sync(0xffffffffu, other.x, 1);
+            other.y = __shfl_xor_sync(0xffffffffu, other.y, 1);
+            other.z = __shfl_xor_sync(0xffffffffu, other.z, 1);
+            other.w = __shfl_xor_sync(0xffffffffu, other.w, 1);
+            a = odd ? other : lo;
+            b = odd ? hi : other;
+        } else {
+            a = __ldcs(p);
+            b = __ldcs(p + 1);
+        }
+        const uint32_t bytes[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        const auto *x = reinterpret_cast<const uint4 *>(input + block * 128 + split * 32);
+        const uint4 values[4] = {__ldg(x), __ldg(x + 1), __ldg(x + 2), __ldg(x + 3)};
+        float part[8] = {};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            half2 lo, hi;
+            fp8sm70::fp8_decode_quad(bytes[j], lo, hi);
+            unsigned l, h;
+            memcpy(&l, &lo, sizeof(l));
+            memcpy(&h, &hi, sizeof(h));
+            const uint4 v = values[j / 2];
+            s884gate::Accumulate((j & 1) ? make_uint2(v.z, v.w) : make_uint2(v.x, v.y), l, h, part);
+        }
+        const float scale = __ldg(s + block) * 256.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = fmaf(part[j], scale, acc[j]);
+    }
+}
+#endif
 
 template <int kInter = 128, int kSplitWarps = 8, bool Fp8 = false, typename Table = uint8_t **,
           int Span = 4, bool SharedFp8 = false>
@@ -217,63 +271,73 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
     constexpr int kPairGroups = 64;
     const int owner = (lane & 3) + ((lane & 16) >> 2);
     const int col = (lane & 12) * 2 + owner;
-    const uint4 * __restrict__ words128 =
-        reinterpret_cast<const uint4 *>(basePtr) + size_t(tile) * kPairGroups * 32 + col;
-    const uint16_t * __restrict__ scales16 =
-        reinterpret_cast<const uint16_t *>(basePtr + size_t(kN) * kHidden / 2) + size_t(tile) * kPairGroups * 32 + col;
-    const float * __restrict__ globalPerTile =
-        reinterpret_cast<const float *>(basePtr + size_t(kN) * kHidden / 2 + size_t(kN) * (kHidden / 16));
-    const half2 gPow8 = __float2half2_rn(__ldg(globalPerTile + tile) * 256.0f);
-    const half2 kPow14 = __float2half2_rn(16384.0f);
-
-    const half * __restrict__ xHalfRow =
-        (owner < cnt) ? (xHalfBase + size_t(meta->routeTokens[start + owner]) * kHidden) : zeroRow;
-
     float acc[8] = {};
-    uint4 w0 = LoadGlobalCsU4(words128 + split * 32);
-    uint16_t s0 = LoadGlobalCsU16(scales16 + split * 32);
-    const int kOff0 = split * 32;
-    uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0));
-    uint4 b0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 8));
-    uint4 c0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 16));
-    uint4 d0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 24));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if constexpr (Fp8) {
+        static_assert(kSplitWarps == 4);
+        const int token = meta->routeTokens[start + (owner < cnt ? owner : 0)];
+        Sm70Fp8ExpertTile<kHidden>(basePtr, blockScales[expertId], xHalfBase + size_t(token) * kHidden,
+                                  tile, col, split, acc);
+    } else
+#endif
+    {
+        const uint4 * __restrict__ words128 =
+            reinterpret_cast<const uint4 *>(basePtr) + size_t(tile) * kPairGroups * 32 + col;
+        const uint16_t * __restrict__ scales16 =
+            reinterpret_cast<const uint16_t *>(basePtr + size_t(kN) * kHidden / 2) + size_t(tile) * kPairGroups * 32 + col;
+        const float * __restrict__ globalPerTile =
+            reinterpret_cast<const float *>(basePtr + size_t(kN) * kHidden / 2 + size_t(kN) * (kHidden / 16));
+        const half2 gPow8 = __float2half2_rn(__ldg(globalPerTile + tile) * 256.0f);
+        const half2 kPow14 = __float2half2_rn(16384.0f);
+
+        const half * __restrict__ xHalfRow =
+            (owner < cnt) ? (xHalfBase + size_t(meta->routeTokens[start + owner]) * kHidden) : zeroRow;
+
+        uint4 w0 = LoadGlobalCsU4(words128 + split * 32);
+        uint16_t s0 = LoadGlobalCsU16(scales16 + split * 32);
+        const int kOff0 = split * 32;
+        uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0));
+        uint4 b0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 8));
+        uint4 c0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 16));
+        uint4 d0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 24));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
 #pragma unroll 1
 #else
 #pragma unroll 2
 #endif
-    for (int it = 0; it < (kPairGroups / kSplitWarps) - 1; ++it) {
-        const int pg = split + (it + 1) * kSplitWarps;
-        const uint4 w1 = LoadGlobalCsU4(words128 + pg * 32);
-        const uint16_t s1 = LoadGlobalCsU16(scales16 + pg * 32);
-        const int kOff1 = pg * 32;
-        const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1));
-        const uint4 b1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 8));
-        const uint4 c1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 16));
-        const uint4 d1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 24));
-        half2 scA, scB;
-        Decode2E4M3Scale14(s0, gPow8, kPow14, scA, scB);
-        s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
-        s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
-        s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
-        s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
-        s884gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
-        s884gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
-        s884gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
-        s884gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
-        w0 = w1; s0 = s1; a0 = a1; b0 = b1; c0 = c1; d0 = d1;
-    }
-    {
-        half2 scA, scB;
-        Decode2E4M3Scale14(s0, gPow8, kPow14, scA, scB);
-        s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
-        s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
-        s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
-        s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
-        s884gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
-        s884gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
-        s884gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
-        s884gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
+        for (int it = 0; it < (kPairGroups / kSplitWarps) - 1; ++it) {
+            const int pg = split + (it + 1) * kSplitWarps;
+            const uint4 w1 = LoadGlobalCsU4(words128 + pg * 32);
+            const uint16_t s1 = LoadGlobalCsU16(scales16 + pg * 32);
+            const int kOff1 = pg * 32;
+            const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1));
+            const uint4 b1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 8));
+            const uint4 c1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 16));
+            const uint4 d1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 24));
+            half2 scA, scB;
+            Decode2E4M3Scale14(s0, gPow8, kPow14, scA, scB);
+            s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
+            s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
+            s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
+            s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
+            s884gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
+            s884gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
+            s884gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
+            s884gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
+            w0 = w1; s0 = s1; a0 = a1; b0 = b1; c0 = c1; d0 = d1;
+        }
+        {
+            half2 scA, scB;
+            Decode2E4M3Scale14(s0, gPow8, kPow14, scA, scB);
+            s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
+            s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
+            s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
+            s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
+            s884gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
+            s884gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
+            s884gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
+            s884gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
+        }
     }
 
     __shared__ float partial[2][kSplitWarps][8][32];
