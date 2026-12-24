@@ -147,15 +147,41 @@ fastq4 "$MODEL" --prompt "请说明归并排序的稳定性。" --context 9216 -
 
 兼容模式的 CPU 专家可配合推测解码使用。DFlash2 示例为 `--pooled-memory --moe cpu --expert-mib 7552 --ngram cpu --projection fp8 --dflash DIR --block 8 --draft-min-p auto`。具体缓存大小需要按显存预算设置。
 
-### Windows 主机专家后端
+### Windows CUDA 构建
 
-Windows x64 可用 MSVC、Ninja、CMake 和 CUDA Toolkit 构建 `fastq4_host` 静态库及其测试。这里使用单片主存和普通线程池。测试执行 NVFP4 专家预填充，有可用 GPU 时还会验证 CUDA 主存注册与双向传输，日志显示 `cuda=1`。完整模型推理、HTTP 服务和严格内存保护仍需 Linux。
+Windows x64 可用 MSVC、Ninja、CMake 和 CUDA Toolkit 构建 `fastq4_host` 静态库及其测试。这里使用单片主存和普通线程池。测试执行 NVFP4 专家预填充，有可用 GPU 时还会验证 CUDA 主存注册与双向传输，日志显示 `cuda=1`。默认只生成这个库和测试，无需编译 CUDA 内核。
 
 ```powershell
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-host
 ctest --test-dir build-host -V
 ```
+
+启用 `FASTQ4_WINDOWS_ENGINE` 后，Windows 与 Linux 共用 `app/main.cpp` 和推理核心。以下示例面向 SM120，在 x64 MSVC 2022 开发者终端中运行，需 CUDA 12.9、Ninja 和 PCRE2 8 位库。把示例中的库路径换成本机路径。动态链接 PCRE2 时，将对应 DLL 放在 `fastq4.exe` 旁或加入 `PATH`。大型 CUDA 模板编译占用较多内存，建议先用单任务编译。
+
+```powershell
+cmake -S . -B build-win-cli -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTQ4_WINDOWS_ENGINE=ON -DFASTQ4_TESTS=ON -DFASTQ4_SM=120 -DCMAKE_CUDA_ARCHITECTURES=120 -DPCRE2_8=C:/pcre2/lib/pcre2-8.lib
+cmake --build build-win-cli --parallel 1
+ctest --test-dir build-win-cli --output-on-failure
+./build-win-cli/fastq4.exe --help
+```
+
+Windows CLI 默认单卡并使用 `--pooled-memory`。实验性多卡模式二选一，均在单进程内运行。根据实际卡数调整 `CUDA_VISIBLE_DEVICES` 及并行度。多卡模式不能与 `--auto`、`--moe auto` 或 `--gpu-mib` 同用。
+
+* `--pp N` 把连续的层分给 2～8 张 GPU。分块预填充可以流水执行，单请求普通解码仍逐段执行。先用 `--no-graph` 验证，跨卡图回放尚未验证。
+* `--tp N` 把每层张量分给 2～8 张 GPU，自动关闭 CUDA Graph。Qwen4 的查询头数和线性注意力 K、V 头数都要能被 N 整除，KV 头数和 N 需满足其中一个能整除另一个。稠密权重和 KV 缓存放在 GPU 上。
+
+```powershell
+$env:CUDA_VISIBLE_DEVICES = "0,1"
+./build-win-cli/fastq4.exe D:/models/MODEL --tp 2 --raw --prompt "Hello" --max-tokens 16
+./build-win-cli/fastq4.exe D:/models/MODEL --pp 2 --no-graph --raw --prompt "Hello" --max-tokens 16
+```
+
+Windows TP 不依赖 NCCL。优先使用已有的 CUDA 自定义归约和双卡优化。其余通信按每个参与方 1 MiB 的块经主存交换。归约可由 GPU 直接读取映射的锁页缓冲区。锁页或映射不可用时，回退到 CPU 归约，按需为每个参与方另分配 1 MiB 暂存区。主存中转可能限制速度。
+
+`ctest -R windows-collectives -V` 验证 2、4、8 个参与方。可见 GPU 数量足够时每个参与方独占一张卡，否则在同一张卡上用不同线程和流验证通信。当前只在单卡上完成回归，尚未验证 Windows 多卡整模型推理或性能。
+
+主机端使用系统堆，不提供 Linux 的分配拦截与封存保证。严格内存模式、HTTP 服务、EP、DP 和 `--expert-peer` 会报错。Windows 构建未启用 SM120 的 CUTLASS 分块 FP8 和 MXFP8 投影特化。
 
 ## 迭代与测试
 

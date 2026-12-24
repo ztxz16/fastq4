@@ -1,3 +1,6 @@
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include "qwen4_exp_batch_state.h"
 
 namespace q4core {
@@ -173,7 +176,7 @@ namespace {
                 for (int i = 0; !Q4CudaEventComplete(view.readyEvent); ++i) {
                     if (i > 2000000) { Q4CudaEventSynchronize(view.readyEvent); break; }
 #if defined(__x86_64__) || defined(_M_X64)
-                    for (int p = 0; p < 32; ++p) __builtin_ia32_pause();
+                    for (int p = 0; p < 32; ++p) _mm_pause();
 #endif
                 }
             } else {
@@ -1766,7 +1769,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         for (int sp = 0; !Q4CudaEventComplete(graph->inGraphTopKReadyEvent); ++sp) {
                             if (sp > 2000000) { Q4CudaEventSynchronize(graph->inGraphTopKReadyEvent); break; }
 #if defined(__x86_64__) || defined(_M_X64)
-                            for (int p = 0; p < 32; ++p) __builtin_ia32_pause();
+                            for (int p = 0; p < 32; ++p) _mm_pause();
 #endif
                         }
                     } else {

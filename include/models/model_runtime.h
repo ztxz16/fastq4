@@ -53,7 +53,7 @@ namespace q4core {
         // prompt, even when history contains many different checkpoint lengths.
         uint64_t TokenHash(size_t length) {
             Q4Check(length <= tokens.size(), "Prefix fingerprint exceeds query.");
-            constexpr size_t stride = 128;
+            static constexpr size_t stride = 128;
             static const uint64_t factor = [] {
                 uint64_t value = 1;
                 for (size_t i = 0; i < stride; ++i) value *= PagedCacheManager::TokenHashMultiplier;

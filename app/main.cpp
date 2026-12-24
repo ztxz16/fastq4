@@ -8,9 +8,13 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#else
 #include <unistd.h>
-
 size_t fastq4ExternalBorrows();
+#endif
 namespace fastq4 {
 namespace {
 FILE *output = nullptr;
@@ -20,6 +24,9 @@ double seconds() {
 }
 
 void help() {
+#ifdef _WIN32
+    std::puts("Windows uses pooled memory. Experimental --pp 2..8 or --tp 2..8 (TP disables graphs).\nHTTP, strict memory, EP/DP and --expert-peer require Linux.");
+#endif
     std::puts(R"(fastq4 MODEL [--prompt TEXT | --file PATH | --ids PATH | --serve PORT] [options]
     MODEL                  Qwen4 HF directory or GGUF file
     --tokenizer DIR        Qwen4 tokenizer directory (defaults to MODEL for HF)
@@ -35,12 +42,16 @@ void help() {
     --kernel-profile FILE  read measured results, refresh after quick tuning
     --encode-only          print token IDs without loading weights
     --output-ids           print generated IDs instead of text
-    --bench N              force N decoding tokens, report latency and throughput
-    --strict-memory        default, no allocation or pool borrowing after warmup
+    --bench N              force N decoding tokens, report latency and throughput)");
+#ifdef _WIN32
+    std::puts("    --pooled-memory        default, supports CPU MoE, KV offload and model parallelism");
+#else
+    std::puts(R"(    --strict-memory        default, no allocation or pool borrowing after warmup
                            one compute GPU, text, fixed request slots and optional drafts
     --pooled-memory        compatibility scheduler for continuous batching, CPU MoE,
-                           multimodal inputs, KV offload and model parallelism
-    --runs N               repeat the same request(s) without reloading
+                           multimodal inputs, KV offload and model parallelism)");
+#endif
+    std::puts(R"(    --runs N               repeat the same request(s) without reloading
     --parallel N           launch N simultaneous requests in benchmark
     --max-tokens N         stop after N tokens or EOS (default 128)
     --temperature F --top-k N --top-p F --repeat-penalty F
@@ -69,10 +80,12 @@ void help() {
     --expert-mib N         GPU expert cache size
     --resident N           token capacity of resident KV
     --kv-mib N --gpu-ratio F   KV budget and fraction of total GPU memory
-    --mtp-file PATH --vision PATH    GGUF companion files
-    --serve PORT           Chat, Completions, Responses and Messages on 127.0.0.1
+    --mtp-file PATH --vision PATH    GGUF companion files)");
+#ifndef _WIN32
+    std::puts(R"(    --serve PORT           Chat, Completions, Responses and Messages on 127.0.0.1
     --model-name ID        served model ID (default qwen4)
     --bind ADDRESS         explicit IPv4 listen address)");
+#endif
 }
 
 std::string fileContents(const std::string &path) {
@@ -177,6 +190,16 @@ Options parse(int argc, char **argv) {
         else throw std::invalid_argument("unknown option " + k);
     }
     if (explicitStrict && pooled) throw std::invalid_argument("conflicting memory modes");
+#ifdef _WIN32
+    if (explicitStrict || o.port || p.tp > 8 || p.dp != 1 || p.ep != 1 || p.peer >= 0)
+        throw std::invalid_argument("Windows supports pooled CLI with --pp or --tp up to 8 GPUs. "
+                                    "HTTP, strict memory, EP/DP and --expert-peer require Linux.");
+    if (p.tp > 1 && p.graph) {
+        if (!o.encodeOnly) std::fprintf(stderr, "fastq4 Windows TP uses eager communication, disabling CUDA graphs.\n");
+        p.graph = false;
+    }
+    pooled = true;
+#endif
     p.strictMemory = !pooled;
     auto choice = [](const char *key, const std::string &value, std::initializer_list<const char *> allowed) {
         if (std::find(allowed.begin(), allowed.end(), value) == allowed.end())
@@ -317,20 +340,29 @@ void run(const Options &o, Engine &engine, const Tokenizer *tok, const std::vect
 }
 }
 void reportMemory() {
+#ifndef _WIN32
     auto s = memory::stats();
     std::fprintf(stderr, "fastq4 sealed=%d arena_peak=%zu arena_cursor=%zu pool_requests=%zu external=%zu denied=%zu strict=%d driver=%zu\n",
                  int(memory::sealed()), s.peak, s.committed, s.borrows, fastq4ExternalBorrows(), s.denied, int(memory::strict()), memory::driverRequests());
+#endif
 }
 int start(int argc, char **argv) {
     if (argc < 2 || std::string_view(argv[1]) == "--help") { help(); return argc < 2; }
     // Keep the result stream separate from inherited backend diagnostics.
     std::fflush(stdout);
+#ifdef _WIN32
+    int fd = _dup(_fileno(stdout));
+    if (fd < 0 || !(output = _fdopen(fd, "w")) || _dup2(_fileno(stderr), _fileno(stdout)) < 0)
+#else
     int fd = dup(STDOUT_FILENO);
     if (fd < 0 || !(output = fdopen(fd, "w")) || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
+#endif
         throw std::runtime_error("cannot create output stream");
     std::setvbuf(output, nullptr, _IONBF, 0);
     auto o = parse(argc, argv);
+#ifndef _WIN32
     if (o.port && o.plan.strictMemory) return strictService(o);
+#endif
     double start = seconds();
     std::unique_ptr<Tokenizer> tokenizer;
     if (o.ids.empty() || o.port || (!o.benchmark && !o.outputIds))
@@ -356,10 +388,12 @@ int start(int argc, char **argv) {
         std::fprintf(stderr, "fastq4 tokenizer=%.3f load=%.3f warm=%.3f ready=%.3f\n",
                      parsed - start, loaded - parsed, ready - loaded, ready - start);
     };
+#ifndef _WIN32
     if (o.port) {
         serve(o, *engine, *tokenizer, warm);
         return 0;
     }
+#endif
     std::vector<Run> active(o.parallel);
     warm();
     for (int i = 1; i <= o.runs; ++i) run(o, *engine, tokenizer.get(), input, i, active);

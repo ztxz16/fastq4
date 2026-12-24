@@ -59,6 +59,7 @@
 #include "qwen4_exp_helpers.h"
 
 namespace q4core {
+    void Float32ToFloat16(float *, uint16_t *, int);
 
     namespace {
         constexpr uint64_t kSplitMixGamma = 0x9E3779B97F4A7C15ULL;
@@ -756,7 +757,6 @@ namespace q4core {
             Data dense(DataType::FLOAT16, out.dims);
             dense.Allocate();
             // Match GGUF's FP16 import conversion for unaligned TP layouts.
-            extern void Float32ToFloat16(float *, uint16_t *, int);
             Float32ToFloat16(values.data(), (uint16_t *)dense.cpuData, values.size());
             dense.name = out.name;
             dense.isGGUFData = true;

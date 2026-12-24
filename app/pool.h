@@ -1,5 +1,8 @@
 #pragma once
 #include <cstddef>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace fastq4::memory::detail {
 struct alignas(16) Header {
@@ -20,7 +23,14 @@ inline size_t binBytes(unsigned index) noexcept {
 inline unsigned binIndex(size_t payload) noexcept {
     size_t need = payload + sizeof(Header);
     if (need > payloadBin) need = payload > payloadBin ? payload : payloadBin;
+#ifdef _MSC_VER
+    const size_t last = need <= 32 ? 31 : need - 1;
+    unsigned long bit;
+    _BitScanReverse64(&bit, last);
+    return bit + 1;
+#else
     return 64 - __builtin_clzll(need <= 32 ? 31 : need - 1);
+#endif
 }
 inline size_t blockBytes(size_t payload) noexcept {
     return binBytes(binIndex(payload));

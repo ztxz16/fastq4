@@ -9,12 +9,18 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 // Use PCRE2's stable 8-bit ABI. Some CUDA images have only the runtime package.
 extern "C" {
+#if !defined(_WIN32)
 // GNU libunistring provides the NFC normalizer for Qwen2Tokenizer HF files.
 struct unicode_normalization_form;
 extern const unicode_normalization_form uninorm_nfc;
 uint8_t *u8_normalize(const unicode_normalization_form *, const uint8_t *, size_t, uint8_t *, size_t *);
+#endif
 struct pcre2_real_code_8;
 struct pcre2_real_match_data_8;
 struct pcre2_real_general_context_8;
@@ -32,6 +38,27 @@ size_t *pcre2_get_ovector_pointer_8(Match *);
 }
 namespace fastq4 {
 namespace {
+#if defined(_WIN32)
+std::string normalizeText(std::string_view s) {
+    if (s.size() > INT_MAX) throw std::length_error("tokenizer input too long");
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0);
+    std::wstring wide(length, 0);
+    if (!length || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), wide.data(), length))
+        throw std::invalid_argument("invalid UTF-8 input");
+    int capacity = NormalizeString(NormalizationC, wide.data(), length, nullptr, 0);
+    if (capacity <= 0) throw std::invalid_argument("cannot normalize text");
+    std::wstring normalized(capacity, 0);
+    length = NormalizeString(NormalizationC, wide.data(), length, normalized.data(), capacity);
+    if (length <= 0) throw std::invalid_argument("cannot normalize text");
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, normalized.data(), length, nullptr, 0, nullptr, nullptr);
+    std::string result(bytes, 0);
+    if (!bytes || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, normalized.data(), length,
+                                      result.data(), bytes, nullptr, nullptr))
+        throw std::invalid_argument("cannot encode normalized text");
+    return result;
+}
+#endif
+
 std::string base64(const std::string &input) {
     constexpr std::string_view alphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -212,13 +239,22 @@ struct Tokenizer::Impl {
     }
     void append(std::string_view s, std::vector<int> &out) const {
         if (s.empty()) return;
+#if defined(_WIN32)
+        std::string nfc;
+#else
         std::unique_ptr<uint8_t, decltype(&std::free)> nfc(nullptr, std::free);
+#endif
         if (normalize && std::any_of(s.begin(), s.end(), [](unsigned char c) { return c >= 128; })) {
+#if defined(_WIN32)
+            nfc = normalizeText(s);
+            s = nfc;
+#else
             size_t len = 0;
             nfc.reset(u8_normalize(&uninorm_nfc, reinterpret_cast<const uint8_t *>(s.data()),
                                    s.size(), nullptr, &len));
             if (!nfc) throw std::invalid_argument("cannot normalize text");
             s = {reinterpret_cast<const char *>(nfc.get()), len};
+#endif
         }
         std::unique_ptr<Match, decltype(&pcre2_match_data_free_8)> match(
             pcre2_match_data_create_from_pattern_8(regex.get(), context.get()), pcre2_match_data_free_8);

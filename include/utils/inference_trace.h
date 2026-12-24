@@ -25,7 +25,11 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace q4core { namespace inference_trace {
 

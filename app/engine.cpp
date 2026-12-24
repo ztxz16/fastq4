@@ -12,12 +12,16 @@
 #include <stdexcept>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#include <dlfcn.h>
+#endif
 #include "kernel_registry.h"
 #include "json11.hpp"
 #include <array>
 #include <cstring>
-#include <dlfcn.h>
 
 // Defined beside the paged attention workspace so no FlashInfer headers
 // enter the frontend build.
@@ -235,7 +239,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     // Use the companion tokenizer for both turn boundaries and reasoning masks.
     auto cfg = std::filesystem::path(p.tokenizer) / "tokenizer_config.json";
     if ((p.strictThinking || p.turnPrefill) && !p.tokenizer.empty() && std::filesystem::is_regular_file(cfg)) {
-        auto config = readObject(cfg);
+        auto config = readObject(cfg.string());
         m->weight.tokenizer.tokenizerConfig = json11::Json::object{
             {"added_tokens_decoder", config["added_tokens_decoder"]}};
         if (config["added_tokens_decoder"].object_items().empty())
@@ -400,6 +404,10 @@ void Engine::warm() {
 // Media is optional. Keep text serving independent of OpenSSL, and fail
 // closed (no media cache keys) when its one-shot SHA-256 is unavailable.
 static bool mediaKey(const Image &image, std::vector<int> &keys) {
+#ifdef _WIN32
+    // No libcrypto.so loader. Keep media requests out of the prefix cache.
+    return false;
+#else
     using Digest = unsigned char *(*)(const unsigned char *, size_t, unsigned char *);
     static const auto sha256 = []() -> Digest {
         for (auto name : {"libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so"}) {
@@ -421,6 +429,7 @@ static bool mediaKey(const Image &image, std::vector<int> &keys) {
                 reinterpret_cast<unsigned char *>(key.data()))) return false;
     keys.insert(keys.end(), key.begin(), key.end());
     return true;
+#endif
 }
 
 int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images &images) {
@@ -457,7 +466,7 @@ int Engine::launch(const std::vector<int> &tokens, const Sample &s, const Images
     }
     auto addMatrix = [&](const char *name, const std::vector<int> &values, int cols) {
         if (values.empty()) return;
-        holders.emplace_back(new Data(INT32, {int(values.size()/cols), cols}));
+        holders.emplace_back(new Data(q4core::INT32, {int(values.size()/cols), cols}));
         holders.back()->Allocate();
         std::memcpy(holders.back()->cpuData, values.data(), values.size() * sizeof(int));
         inputs[name] = {holders.back().get()};

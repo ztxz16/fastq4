@@ -8,6 +8,26 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#ifdef _WIN32
+#include <cuda_runtime.h>
+#include <cstdio>
+// Only explicit CUDA staging uses the pinned pool below. The Windows CRT
+// heap is not intercepted and must never be reported as sealed.
+namespace fastq4::memory {
+void sealStrict() { throw std::logic_error("Strict memory requires the Linux allocator"); }
+void seal(size_t) {}
+bool strict() noexcept { return false; }
+bool sealed() noexcept { return false; }
+Stats stats() noexcept { return {}; }
+size_t driverRequests() noexcept { return 0; }
+bool driverCaller(const void *) noexcept { return false; }
+[[noreturn]] void denied(const char *name, size_t bytes) noexcept {
+    std::fprintf(stderr, "fastq4: %s (%zu bytes)\n", name, bytes);
+    std::fflush(stderr);
+    std::_Exit(3);
+}
+}
+#else
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cuda_runtime.h>
@@ -250,6 +270,8 @@ FASTQ4_GUARD(void *, pvalloc, (size_t n), (n), n)
 FASTQ4_GUARD(void *, mmap, (void *p, size_t n, int r, int f, int d, off_t o), (p,n,r,f,d,o), n)
 #include "cuda_alloc.inc"
 #undef FASTQ4_GUARD
+
+#endif
 
 namespace fastq4::memory {
 namespace {
