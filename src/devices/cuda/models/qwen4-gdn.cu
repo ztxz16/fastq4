@@ -5229,6 +5229,15 @@ bool LaunchBatchGdnDecodeOutputIndirect(const Data &qkv, const Data &alpha, cons
     return actType == BFLOAT16 ? runTyped(__nv_bfloat16{}) : runTyped(half{});
 }
 
+void WriteBatchGdnRow(void *conv, void *gdn, int lane, const GdnSeqConvRow &c, const GdnSeqCaptureRow &r) {
+    static_cast<Qwen4BatchConv1DItem *>(conv)[lane] = {
+        static_cast<float *>(c.convState->cudaData), static_cast<half *>(c.convCapture->cudaData),
+        c.startRow, c.seqLen};
+    static_cast<Qwen4BatchGdnSeqItem *>(gdn)[lane] = {
+        static_cast<float *>(r.state->cudaData), nullptr, static_cast<float *>(r.updates->cudaData),
+        r.alphaCapture->cudaData, r.betaCapture->cudaData, nullptr, r.startRow, r.seqLen, 0};
+}
+
 bool FillBatchConv1DSpec(void *hostOut, const std::vector<GdnSeqConvRow> &rows,
                          int totalRows, int channels, int device) {
     using namespace q4core;

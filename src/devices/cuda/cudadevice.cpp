@@ -1,3 +1,4 @@
+#include <fastllm_runtime/paths.h>
 #include "core/runtime.h"
 #include "core/environment.h"
 #include "devices/cuda/linear_policy.cuh"
@@ -3126,6 +3127,13 @@ namespace q4core {
                weight.dataType == DataType::NVFP4_BLOCK_32_E8M0;
     }
 
+    static void TrackGgufDispatch(Data **weights, int rows, flrt::paths::Event path) {
+        if (!flrt::paths::enabled || rows <= 1 || !weights || !weights[2] || !weights[3] ||
+            weights[2]->dataType != DATA_GGUF_FORMAT) return;
+        auto iq3 = [](int type) { return type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_XXS_R4; };
+        flrt::paths::moe(true, rows, path, iq3(weights[2]->ggmlType) || iq3(weights[3]->ggmlType));
+    }
+
     void DoCudaMergeMOEFromCPU (Data &input, Data &output, Data &index, Data &score, Data &w1, Data &w2, Data &w3, 
         Data **weights, Data **biass, float sharedScale, bool setZero, const std::unordered_set<int> &experts, bool isCrossSwiglu,
         MoeGateType gateType, bool deepSeekV4Mode, float swigluLimit,
@@ -3198,10 +3206,12 @@ namespace q4core {
                 workspace.ggufWorkspace, output, weights, m, indexData,
                 scoreData, topk, experts, isCrossSwiglu, deepSeekV4Mode,
                 swigluLimit, activationQuantBlock)) {
+            if (m > 0) TrackGgufDispatch(weights, n, flrt::paths::Streamed);
             input.FreeCudaTemporary({}, false);
             return;
         }
         
+        if (m > 0) TrackGgufDispatch(weights, n, flrt::paths::PerExpert);
         std::vector <std::vector <std::pair <int, float> > > expertTasks; // expertTasks[i]代表专家i的task, expertTasks[i][j] = (第j个任务对应的行数， 权重)
         expertTasks.resize(m + 1);
         for (int b = 0; b < batch; b++) {
@@ -4559,6 +4569,7 @@ namespace q4core {
 
                 Q4CudaMemset0(output.cudaData, output.GetBytes());
 
+                if (weightsBatch >= 4) TrackGgufDispatch(weights, batch, flrt::paths::PerExpert);
                 // Visits are ordered by token. Coalesce duplicates so an expert
                 // gathers each token once and never races its own scatter.
                 std::vector<std::vector<std::pair<int, float>>> expertTasks;

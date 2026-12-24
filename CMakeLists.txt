@@ -2,10 +2,12 @@ cmake_minimum_required(VERSION 3.24)
 # Keep the lightweight host library available without NVCC on Windows.
 if(WIN32)
     project(fastq4 LANGUAGES CXX)
+    include(cmake/Runtime.cmake)
     find_package(CUDAToolkit REQUIRED)
     add_library(fastq4_host STATIC src/devices/cpu/threadpool.cpp
         src/devices/numas/host_memory.cpp src/devices/numas/numas.cpp
         src/utils/host_nvfp4_packed.cpp)
+    target_link_libraries(fastq4_host PUBLIC fastllm::host)
     target_compile_features(fastq4_host PUBLIC cxx_std_17)
     target_compile_definitions(fastq4_host PUBLIC NOMINMAX)
     target_include_directories(fastq4_host PUBLIC include PRIVATE include/devices/numas)
@@ -27,6 +29,7 @@ if(WIN32)
     enable_language(CUDA)
 else()
     project(fastq4 LANGUAGES CXX CUDA)
+    include(cmake/Runtime.cmake)
 endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 20)
@@ -82,6 +85,7 @@ if(WIN32)
 else()
     add_library(fastq4core SHARED ${engine} ${kernels})
 endif()
+fastllm_runtime_kernels(fastq4core block16 kv_sparse topk)
 target_include_directories(fastq4core PUBLIC include include/utils include/models include/blocks include/devices/cpu
     include/devices/disk include/devices/cuda include/devices/multicuda include/devices/numas
     third_party/json11 third_party/gguf
@@ -90,7 +94,7 @@ target_include_directories(fastq4core PUBLIC include include/utils include/model
 target_compile_definitions(fastq4core PUBLIC USE_CUDA PRIVATE NDEBUG)
 target_compile_options(fastq4core PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3;--generate-code=arch=compute_${arch},code=sm_${arch};--default-stream=per-thread;--expt-relaxed-constexpr;--expt-extended-lambda;-Xfatbin=-compress-all>)
-target_link_libraries(fastq4core PUBLIC CUDA::cudart Threads::Threads PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver)
+target_link_libraries(fastq4core PUBLIC fastllm::host CUDA::cudart Threads::Threads PRIVATE CUDA::cublasLt CUDA::cublas CUDA::cuda_driver)
 if(NOT WIN32)
     target_compile_options(fastq4core PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-O3;-march=native;-pthread;-ffunction-sections;-fdata-sections>)
@@ -164,6 +168,9 @@ function(fastq4_mapped_expert_test)
     add_test(NAME mapped-experts COMMAND test_mapped_experts)
     set_tests_properties(mapped-experts PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
 endfunction()
+
+string(REGEX MATCH "^[0-9]+" launch_sm "${FASTQ4_SM}")
+set_property(SOURCE app/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS FH_SM="${launch_sm}")
 
 if(WIN32)
     include(cmake/windows.cmake)
@@ -325,7 +332,7 @@ if(FASTQ4_TESTS)
         target_compile_definitions(${target} PRIVATE USE_CUDA)
         target_include_directories(${target} PRIVATE $<TARGET_PROPERTY:fastq4core,INCLUDE_DIRECTORIES>)
         target_link_libraries(${target} PRIVATE CUDA::cudart CUDA::cublasLt CUDA::cublas
-            CUDA::cuda_driver Threads::Threads nccl dl)
+            CUDA::cuda_driver Threads::Threads nccl dl fastllm::host)
         target_link_options(${target} PRIVATE -Wl,--gc-sections)
         fastq4_guard(${target})
     endforeach()
@@ -400,7 +407,7 @@ if(FASTQ4_SM EQUAL 120)
         $<TARGET_PROPERTY:fastq4core,INCLUDE_DIRECTORIES>)
     target_compile_options(gate_record PRIVATE $<TARGET_PROPERTY:fastq4core,COMPILE_OPTIONS>)
     target_link_libraries(gate_record PRIVATE CUDA::cudart CUDA::cublasLt CUDA::cublas
-        CUDA::cuda_driver Threads::Threads nccl dl)
+        CUDA::cuda_driver Threads::Threads nccl dl fastllm::host)
     target_link_options(gate_record PRIVATE -Wl,--gc-sections)
     fastq4_guard(gate_record)
 endif()

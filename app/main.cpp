@@ -1,4 +1,6 @@
 #include "cli.h"
+#include <fastllm_runtime/paths.h>
+#include "launch_policy.h"
 #include "memory.h"
 #include <algorithm>
 #include <chrono>
@@ -33,6 +35,7 @@ void help() {
     --image FILE           JPEG, PNG or PPM, repeat for multiple images
     --video FILE           local video with FFmpeg support, sampled at 2 fps
     --image-patches N      preallocate vision workspace (required for HTTP images)
+    --path-stats           emit CLI execution counters after generation
     --raw                  ordinary text, no chat template
     --system TEXT          system message
     --effort MODE          auto (model default) | off | low | medium | high | xhigh
@@ -67,7 +70,7 @@ void help() {
     --tp N --ep N --dp N   tensor, expert and attention parallelism
     --pp N                 even split across N GPUs (separate from TP)
     --projection TYPE      auto | fp8 | fp4
-    --precision TYPE       auto | fp4 (ordered) | w4a4 | w4a8 | fp8 | fp16 | bf16
+    --precision TYPE       auto | fp4 (ordered) | w4a4 | w4a8 | fp8 (checkpoint) | fp16 | bf16
     --activation TYPE      fp16 | bf16
     --kv TYPE              fp16 | bf16 | fp8
     --ngram DEVICE         disk | cpu | cuda:0
@@ -127,6 +130,7 @@ Options parse(int argc, char **argv) {
         else if (k == "--ids") o.ids = value();
         else if (k == "--image" || k == "--video") pictures.emplace_back(value(), k == "--video");
         else if (k == "--image-patches") p.patches = integer(256,65536);
+        else if (k == "--path-stats") o.pathStats = true;
         else if (k == "--raw") o.raw = true;
         else if (k == "--encode-only") o.encodeOnly = true;
         else if (k == "--output-ids") o.outputIds = true;
@@ -228,7 +232,6 @@ Options parse(int argc, char **argv) {
     if (p.ngram == "cuda:0") p.ngram = "cuda";
     if (p.ngram != "cuda" && p.ngram != "cpu" && p.ngram != "disk")
         throw std::invalid_argument("invalid --ngram device");
-    if (p.moe == "numa" || p.moe == "numas") p.moe = "cpu";
     if (p.moe == "auto") { p.moe = "cuda:0"; p.automatic = true; }
     if (p.moe != "cuda:0" && p.moe != "cpu" && p.moe != "disk")
         throw std::invalid_argument("invalid --moe device");
@@ -360,6 +363,8 @@ int start(int argc, char **argv) {
         throw std::runtime_error("cannot create output stream");
     std::setvbuf(output, nullptr, _IONBF, 0);
     auto o = parse(argc, argv);
+    if (o.pathStats && o.port) throw std::invalid_argument("--path-stats requires CLI inference");
+    if (o.pathStats) flrt_paths_configure(flrt::paths::Verification | flrt::paths::Gdn | flrt::paths::Experts | flrt::paths::Loan);
 #ifndef _WIN32
     if (o.port && o.plan.strictMemory) return strictService(o);
 #endif
@@ -396,14 +401,20 @@ int start(int argc, char **argv) {
 #endif
     std::vector<Run> active(o.parallel);
     warm();
+    if (o.pathStats) flrt_paths_begin();
     for (int i = 1; i <= o.runs; ++i) run(o, *engine, tokenizer.get(), input, i, active);
+    if (o.pathStats) flrt_paths_end();
     reportMemory();
     return 0;
 }
 }
 int main(int argc, char **argv) {
     int rc = 1;
-    try { rc = fastq4::start(argc, argv); }
+    try {
+        fhlaunch::Args launch;
+        if (launch.prepare<fhlaunch::Qwen>(argc,argv)) return 0;
+        rc = fastq4::start(argc, argv);
+    }
     catch (const std::exception &e) { std::fprintf(stderr, "fastq4: %s\n", e.what()); }
     std::fflush(nullptr);
     _exit(rc);

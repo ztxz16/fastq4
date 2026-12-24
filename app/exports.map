@@ -1,1 +1,1 @@
-{ global: _Zn*; _Zd*; __wrap_*; _ZN6fastq4*; _ZNK6fastq4*; local: *; };
+{ global: flrt_paths_*; _Zn*; _Zd*; __wrap_*; _ZN6fastq4*; _ZNK6fastq4*; local: *; };

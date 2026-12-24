@@ -6,6 +6,12 @@ namespace q4core {
 static thread_local bool fixedCapture = false;
 bool FastQ4FixedPrefillCapture() { return fixedCapture; }
 
+struct PrefillCaptureScope {
+    Q4CudaGraphPreparation preparation;
+    PrefillCaptureScope() { fixedCapture = true; }
+    ~PrefillCaptureScope() { fixedCapture = false; }
+};
+
 // Only the eager probe and capture may decline a window. Once launched,
 // a CUDA failure or a change in persistent state is always fatal.
 struct FastQ4Replay::Capture {
@@ -24,11 +30,11 @@ struct FastQ4Replay::Capture {
         active = Q4CudaGraphBeginCapture();
         if (!active) throw std::runtime_error(Q4CudaGraphLastError());
     }
-    void finish(Window &w, Model::ForwardState &f) {
+    void finish(Window &w, std::vector<std::unique_ptr<Model::ForwardState>> &frames) {
         active = false;
         if (!Q4CudaGraphEndCapture(&raw) || !raw)
             throw std::runtime_error(Q4CudaGraphLastError());
-        f.work.reset();
+        frames.clear();
         if (!Q4CudaGraphMemoryPoolEnd(w.pins))
             throw std::runtime_error("cannot retain prefill workspace");
         pool = false;
@@ -111,6 +117,7 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
     m.servingCache->preCapturingRows = 0;
     m.servingCache->preCapturingIndexedQsa = false;
     auto &state = m.requestStates.at(&cache.front().first);
+    request = &state;
     Qwen4PagedAppendBatch pages;
     m.PlanServingPages(pages, cache, state, m.max_positions - previous);
     m.CommitServingPages(pages);
@@ -197,7 +204,7 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
     reset();
     step(1, true);
     if (drafts) {
-        check(fastq4Confidence(logitSource, vocab, device+512, reinterpret_cast<float *>(device)));
+        check(fastq4::confidenceRows(logitSource, vocab, device+512, reinterpret_cast<float *>(device)));
         check(cudaStreamSynchronize(cudaStreamPerThread));
     }
     // Initialize the sampling kernels and the CUDA runtime before sealing.
@@ -215,7 +222,8 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
         reserveBytes(flashMask, ((size_t(vocab) + 511) / 512) * sizeof(unsigned));
         check(cudaMallocHost(&hostMask, flashMask.GetBytes()));
     }
-    verifyTail = mapped && plan == fastq4::PrefillPlan::Serving && flash;
+    verifyTail = drafts && (plan == fastq4::PrefillPlan::Serving || (multi && !flash));
+    if (multi && !flash) queued.reserve(m.max_positions);
     preparePrefill(rows, chunk, plan);
 }
 
@@ -228,15 +236,18 @@ FastQ4Replay::Graph &FastQ4Replay::selectGraph(int phase, int rows, int layout) 
     throw std::runtime_error("missing speculative graph");
 }
 
-void FastQ4Replay::bindQsa(Graph &g, int l, void *table, Data &k, Data &v, Model::RequestState &st, bool indexed) {
-    auto &a = g.requests[0]->attention;
-    int cap, layouts, page;
-    bool tc;
-    std::vector<Q4CudaQwen4QSARequest> r{{
-        &k, &v, st.indexerTailKeyTensors.at(l).get(), st.indexerTailPositionTensors.at(l).get(),
+Q4CudaQwen4QSARequest FastQ4Replay::qsaRow(Graph &g, int lane, int l, Data &k, Data &v, Model::RequestState &st) {
+    auto &a = g.requests[lane]->attention;
+    return {&k, &v, st.indexerTailKeyTensors.at(l).get(), st.indexerTailPositionTensors.at(l).get(),
         st.indexerBlockKeyTensors.at(l).get(), &a.positionIds, &a.decodeMeta,
         &a.qsaScoreWorkspaces.at(l), &a.qsaSelectedWorkspaces.at(l),
-        &a.verification.qsaRawKeys.at(l), g.requests[0]->rows}};
+        &a.verification.qsaRawKeys.at(l), g.requests[lane]->rows};
+}
+
+void FastQ4Replay::bindQsa(Graph &g, int l, void *table, Data &k, Data &v, Model::RequestState &st, bool indexed) {
+    int cap, layouts, page;
+    bool tc;
+    std::vector<Q4CudaQwen4QSARequest> r{qsaRow(g, 0, l, k, v, st)};
     if (!qwen4::FillBatchQsaPack(table, r, m.num_key_value_heads, m.head_dim,
             m.indexerHeadDim, m.indexerCompressRatio, m.indexerBudget, 0,
             cap, layouts, page, tc, indexed))
@@ -289,12 +300,12 @@ void FastQ4Replay::prepareSpeculation(Model::RequestState &state) {
     }
 }
 
-void FastQ4Replay::Binding::bind(Graph &graph) {
+void FastQ4Replay::Binding::bind(Graph &graph, int lane) {
     g = &graph;
     logits = static_cast<const float *>(g->logits.cudaData);
     descriptor = g->indirectSpecUpload.storage.cudaData;
     tokens = g->tokenUpload.storage.cudaData;
-    auto &a = g->requests[0]->attention;
+    auto &a = g->requests[lane]->attention;
     positions = a.positionIds.cudaData;
     meta = a.decodeMeta.cudaData;
 }
@@ -486,17 +497,12 @@ void FastQ4Replay::openTable() {
     if (!end || end != table.dims.at(0)) throw std::runtime_error("incomplete disk PLE table");
 }
 
-void FastQ4Replay::step(int token, bool sample) {
-    if (token < 0 || token >= vocab || position >= m.max_positions) fail("token or position out of range");
-    // The two QSA graphs share KV and GDN state, but have distinct
-    // PLE convolution buffers. Carry the previous output across a switch.
-    auto &g = *graphs[!qwen4::QsaFitsIndexBudget(position, 1, m.indexerBudget)];
-    auto &a = *g.requests.front();
+void FastQ4Replay::stageToken(Graph &g, int lane, int token) {
+    auto &a = *g.requests[lane];
     auto stream = cudaStreamPerThread;
     void *in = a.pleConvHistoryIn.cudaData;
     if (!history) check(cudaMemsetAsync(in, 0, historyBytes, stream));
     else if (history != in) check(cudaMemcpyAsync(in, history, historyBytes, cudaMemcpyDeviceToDevice, stream));
-    history = g.pleHistoryInPlace ? in : a.pleConvHistoryOut.cudaData;
     auto upload = [stream](void *dst, const void *src, size_t n) {
         check(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, stream));
     };
@@ -504,19 +510,31 @@ void FastQ4Replay::step(int token, bool sample) {
     float pos = position;
     std::memcpy(host->packet, &pos, sizeof(pos));
     Graph::FillDecodeMeta(host->packet+1, a.attention.decodeMeta.Count(0) == Q4Qwen4PagedDecodeMeta::words, position, 1, m.indexerBudget, m.indexerCompressRatio);
-    upload(g.tokenUpload.storage.cudaData, &host->token, sizeof(host->token));
-    upload(g.decodeUpload.storage.cudaData, host->packet, sizeof(host->packet));
+    upload(static_cast<int *>(g.tokenUpload.storage.cudaData)+lane, &host->token, sizeof(host->token));
+    upload(static_cast<int *>(g.decodeUpload.storage.cudaData)+lane*Graph::packetWords, host->packet, sizeof(host->packet));
     if (g.usePinnedPle) {
         host->history[0] = p1;
         host->history[1] = p2;
-        upload(g.pleHistoryUpload.storage.cudaData, host->history, sizeof(host->history));
+        upload(static_cast<int *>(g.pleHistoryUpload.storage.cudaData)+2*lane, host->history, sizeof(host->history));
     } else {
         gather(token, reinterpret_cast<float *>(host + 1), p1, p2, row);
-        upload(g.pleEmbeddings.cudaData, host+1, m.pleEmbedDim * sizeof(float));
+        upload(static_cast<float *>(g.pleEmbeddings.cudaData)+lane*m.pleEmbedDim, host+1, m.pleEmbedDim * sizeof(float));
     }
     AdvancePLEHistory(token, m.eosToken, p1, p2);
     ++position;
+}
+
+void FastQ4Replay::step(int token, bool sample) {
+    if (token < 0 || token >= vocab || position >= m.max_positions) fail("token or position out of range");
+    // The two QSA graphs share KV and GDN state, but have distinct
+    // PLE convolution buffers. Carry the previous output across a switch.
+    auto &g = *graphs[!qwen4::QsaFitsIndexBudget(position, 1, m.indexerBudget)];
+    stageToken(g, 0, token);
+    auto stream = cudaStreamPerThread;
+    auto &a = *g.requests.front();
+    history = g.pleHistoryInPlace ? a.pleConvHistoryIn.cudaData : a.pleConvHistoryOut.cudaData;
     check(cudaGraphLaunch(static_cast<cudaGraphExec_t>(g.residentExec), stream));
+    flrt::paths::replay(g.paths);
     if (flash) appendFlash(g.dflashPreAllKv, position-1, 1);
     else if (drafts) copy(target.cudaData, g.LayerScratch(m.block_cnt - 1).residual.cudaData, hiddenBytes);
     if (privateHistory.cudaData) {
@@ -584,39 +602,26 @@ void FastQ4Replay::preparePrefill(int rows, int chunk, fastq4::PrefillPlan plan)
     // Windows execute serially, so only one peak set of graph scratch
     // addresses is needed, even when the tail has a different shape.
     fastq4::shareExpertWorkspace(&windows);
-    Q4CudaGraphScratchGroup group(&windows);
-    Q4CudaGraphPreparation preparation;
-    struct Scope {
-        Scope() { fixedCapture = true; }
-        ~Scope() { fixedCapture = false; }
-    } scope;
+    // All slot graphs run on one stream. Only temporary blocks can alias.
+    Q4CudaGraphScratchGroup group(mapped ? static_cast<const void *>(&windows) : &m);
+    PrefillCaptureScope scope;
     auto addWindow = [&](int start, int n) {
         std::vector<float> pos(n);
         std::iota(pos.begin(), pos.end(), start);
         auto window = std::make_unique<Window>(start, n, pos);
         try {
-            capture(*window, state);
+            capture(*window, {this});
         } catch (const std::runtime_error &error) {
             // Capture has ended and the original page tables are restored.
             // An incomplete graph cannot own live decode state. Keep only
             // the validated prefix and exercise the token path before seal.
-            if (Q4CudaGraphIsCapturing() || Q4CudaGraphMemoryPoolActive())
-                fail("unfinished prefill capture");
-            cudaGetLastError();
-            check(cudaStreamSynchronize(cudaStreamPerThread));
-            checkDecodeState(state);
             window.reset();
-            Q4CudaClearGraphError();
-            Q4CudaClearThreadError();
-            Q4CudaMergeMOEClearGraphUnsafeFallbackFlag();
-            reset();
-            step(1, true);
+            recoverCapture();
             fprintf(stderr, "fastq4 strict prefill fallback start=%d rows=%d reason=%s\n",
                     start, n, error.what());
             return false;
         }
-        // Verify the actual device contents after a warm replay. Reuse
-        // the sampling buffer before sealing (one read per window).
+        // Verify device positions after a warm replay, before sealing.
         if (n > vocab) fail("prefill position capacity");
         std::vector<float> actual(n);
         check(cudaMemcpy(actual.data(), window->positions.cudaData, n * sizeof(float), cudaMemcpyDeviceToHost));
@@ -630,6 +635,25 @@ void FastQ4Replay::preparePrefill(int rows, int chunk, fastq4::PrefillPlan plan)
         const int n = std::min(rows - start, width);
         if (!addWindow(start, n)) break;
         start += n;
+    }
+    if (start && plan == fastq4::PrefillPlan::Serving && !mapped) {
+        // Prefer smaller windows near the start, where most short prompts
+        // end. Keep the total capture budget bounded as context grows.
+        constexpr size_t limit = 24;
+        // Include binary remainders for the first chunk and the common
+        // short prompts. Use any remaining budget for later chunks.
+        for (int n=1024; n>=32 && windows.size()<limit; n/=2) {
+            if (n >= width) continue;
+            const int span = n<256 ? std::min(width,256) : width;
+            for (int offset=0; offset+n<span && windows.size()<limit; offset+=2*n)
+                if (!addWindow(offset,n)) break;
+        }
+        for (int n=1024; n>=256 && windows.size()<limit; n/=2) {
+            for (int base=width; base<rows && windows.size()<limit; base+=width)
+                for (int offset=0; offset+n<width && base+offset+n<rows &&
+                        windows.size()<limit; offset+=2*n)
+                    if (!addWindow(base+offset,n)) break;
+        }
     }
     // A fixed CLI prompt replays exactly the contiguous windows above.
     // Keep the existing alternate sizes for embedded and serving callers.
@@ -655,12 +679,63 @@ void FastQ4Replay::preparePrefill(int rows, int chunk, fastq4::PrefillPlan plan)
             start, windows.size(), width, readers.size());
 }
 
-void FastQ4Replay::capture(Window &w, Model::RequestState &state) {
+void FastQ4Replay::recoverCapture() {
+    if (Q4CudaGraphIsCapturing() || Q4CudaGraphMemoryPoolActive())
+        fail("unfinished prefill capture");
+    cudaGetLastError();
+    check(cudaStreamSynchronize(cudaStreamPerThread));
+    checkDecodeState(*request);
+    Q4CudaClearGraphError();
+    Q4CudaClearThreadError();
+    Q4CudaMergeMOEClearGraphUnsafeFallbackFlag();
+    reset();
+    bind();
+    step(1, true);
+}
+
+void FastQ4Replay::prepareGroup(const std::vector<FastQ4Replay *> &group) {
+    Q4CudaGraphScratchGroup scratch(&m);
+    PrefillCaptureScope scope;
+    for (auto &candidate : windows) {
+        const int rows = candidate->rows;
+        // Very wide MoE calls already saturate the device. Keep the
+        // optional group within the same peak envelope as two windows.
+        if (candidate->start || rows > 2048) continue;
+        size_t freeBytes, totalBytes;
+        check(cudaMemGetInfo(&freeBytes, &totalBytes));
+        if (freeBytes < size_t(rows)*group.size()*256*1024 + (256u << 20)) continue;
+        bool available = true;
+        for (auto *s : group) {
+            if (std::none_of(s->windows.begin(),s->windows.end(),[rows](const auto &w) {
+                    return !w->start && w->rows == rows;
+                })) available = false;
+        }
+        if (!available) continue;
+        std::vector<float> pos(rows);
+        std::iota(pos.begin(),pos.end(),0);
+        auto window = std::make_unique<Window>(0, rows, pos);
+        try {
+            capture(*window, group);
+        } catch (const std::runtime_error &error) {
+            window.reset();
+            for (auto *s : group) s->recoverCapture();
+            fprintf(stderr, "fastq4 strict batch prefill fallback rows=%d reason=%s\n", rows, error.what());
+            break;
+        }
+        packed.emplace_back(std::move(window));
+    }
+    if (!packed.empty()) {
+        peers = group;
+        fprintf(stderr, "fastq4 strict batch prefill slots=%zu graphs=%zu\n", peers.size(), packed.size());
+    }
+}
+
+void FastQ4Replay::capture(Window &w, const std::vector<FastQ4Replay *> &group) {
+    const int batch = int(group.size());
     const int n = w.rows;
     const std::vector<int> tokens(n, 1);
-    Data ids, mask;
-    ids.FakeFrom(inputIds, 0);
-    ids.Resize({1, n});
+    std::vector<Data> inputs(batch);
+    Data mask;
     GenerationConfig cfg;
     cfg.causalServingCache = true;
     cfg.input_token_length = w.start + n;
@@ -678,21 +753,28 @@ void FastQ4Replay::capture(Window &w, Model::RequestState &state) {
             for (auto &v : saved) v.first->pageIndex.swap(v.second);
         }
     } views;
-    for (int l = 0; l < m.block_cnt; ++l) if (!m.IsLinearAttentionLayer(l)) {
-        for (auto *v : {&cache[l].first, &cache[l].second}) {
-            views.saved.emplace_back(v, v->pageIndex);
-            if (w.start + n > int64_t(v->pageIndex.size()) * v->pageLen) fail("prefill page capacity");
-            v->pageIndex.resize((w.start + n - 1) / v->pageLen + 1);
+    for (int i=0; i<batch; ++i) {
+        auto &slot = *group[i];
+        auto &state = *slot.request;
+        auto &cache = slot.cache;
+        inputs[i].FakeFrom(slot.inputIds, 0);
+        inputs[i].Resize({1, n});
+        for (int l = 0; l < m.block_cnt; ++l) if (!m.IsLinearAttentionLayer(l)) {
+            for (auto *v : {&cache[l].first, &cache[l].second}) {
+                views.saved.emplace_back(v, v->pageIndex);
+                if (w.start + n > int64_t(v->pageIndex.size()) * v->pageLen) fail("prefill page capacity");
+                v->pageIndex.resize((w.start + n - 1) / v->pageLen + 1);
+            }
         }
-    }
-    if (drafts && !flash) {
-        for (auto *v : {&state.mtpState->key, &state.mtpState->value}) {
-            views.saved.emplace_back(v, v->pageIndex);
-            // AcquireServingCache includes the draft lookahead even
-            // with zero appended target rows. Every window has >=16 rows.
-            if (w.start + n - 1 > int64_t(v->pageIndex.size()) * v->pageLen)
-                fail("MTP prefill page capacity");
-            v->pageIndex.resize((w.start+n-2)/v->pageLen+1);
+        if (drafts && !flash) {
+            for (auto *v : {&state.mtpState->key, &state.mtpState->value}) {
+                views.saved.emplace_back(v, v->pageIndex);
+                // AcquireServingCache includes the draft lookahead even
+                // with zero appended target rows. Every window has >=16 rows.
+                if (w.start + n - 1 > int64_t(v->pageIndex.size()) * v->pageLen)
+                    fail("MTP prefill page capacity");
+                v->pageIndex.resize((w.start+n-2)/v->pageLen+1);
+            }
         }
     }
     // Reserve persistent outputs before probing transient graph allocations.
@@ -707,139 +789,192 @@ void FastQ4Replay::capture(Window &w, Model::RequestState &state) {
             throw std::runtime_error("DFlash2 prefill workspace");
     }
     for (int pass = 0; pass < 2; ++pass) {
-        // Rewind logical lengths only. Resizing the KV reservation would
-        // release pages already referenced by the resident decode graphs.
-        reset();
-        for (int l = 0; l < m.block_cnt; ++l) if (!m.IsLinearAttentionLayer(l)) {
-            for (auto *v : {&cache[l].first, &cache[l].second}) {
-                v->Resize({v->dims[0], w.start, v->dims[2]});
-                v->lastPageLen = w.start ? (w.start - 1) % v->pageLen + 1 : 0;
+        std::vector<Data> hidden(batch);
+        std::vector<std::unique_ptr<Model::ForwardState>> frames;
+        Data packedInput, packedHalf, packedOutput;
+        for (int i=0; i<batch; ++i) {
+            auto &slot = *group[i];
+            auto &state = *slot.request;
+            auto &cache = slot.cache;
+            // Rewind logical lengths only. Resizing the KV reservation would
+            // release pages already referenced by the resident decode graphs.
+            slot.reset();
+            for (int l = 0; l < m.block_cnt; ++l) if (!m.IsLinearAttentionLayer(l)) {
+                for (auto *v : {&cache[l].first, &cache[l].second}) {
+                    v->Resize({v->dims[0], w.start, v->dims[2]});
+                    v->lastPageLen = w.start ? (w.start - 1) % v->pageLen + 1 : 0;
+                }
             }
-        }
-        const int tail = w.start % m.indexerCompressRatio;
-        for (auto &kv : state.indexerTailKeyTensors) kv.second->Resize({tail, m.indexerHeadDim});
-        for (auto &kv : state.indexerTailPositionTensors) kv.second->Resize({tail});
-        if (drafts && !flash) {
-            auto &d = *state.mtpState;
-            for (auto *v : {&d.key, &d.value}) {
-                v->Resize({v->dims[0],w.start,v->dims[2]});
-                v->lastPageLen = w.start ? (w.start-1)%v->pageLen+1 : 0;
+            const int tail = w.start % m.indexerCompressRatio;
+            for (auto &kv : state.indexerTailKeyTensors) kv.second->Resize({tail, m.indexerHeadDim});
+            for (auto &kv : state.indexerTailPositionTensors) kv.second->Resize({tail});
+            if (drafts && !flash) {
+                auto &d = *state.mtpState;
+                for (auto *v : {&d.key, &d.value}) {
+                    v->Resize({v->dims[0],w.start,v->dims[2]});
+                    v->lastPageLen = w.start ? (w.start-1)%v->pageLen+1 : 0;
+                }
+                d.attentionState.indexerTailKeyTensors.at(m.block_cnt)->Resize({tail,m.indexerHeadDim});
+                d.attentionState.indexerTailPositionTensors.at(m.block_cnt)->Resize({tail});
             }
-            d.attentionState.indexerTailKeyTensors.at(m.block_cnt)->Resize({tail,m.indexerHeadDim});
-            d.attentionState.indexerTailPositionTensors.at(m.block_cnt)->Resize({tail});
+            state.processedTokens.clear();
+            state.previousToken1 = state.previousToken2 = m.eosToken;
+            state.pleConvHistoryIndex = 0;
+            check(cudaMemsetAsync(slot.promptHistory, 0, historyBytes, stream));
+            check(cudaStreamSynchronize(stream));
+            frames.emplace_back(new Model::ForwardState(m, ExecutionMode::Gpu, 1, inputs[i], mask, w.positions, cache, cfg, lastTokens,
+                nullptr, nullptr, nullptr, nullptr, nullptr, false, false, false, &tokens, false, nullptr, nullptr));
+            auto &work = *frames.back()->work;
+            work.fixedPrefill = true;
+            work.pleGraphEmbedding.FakeFrom(slot.ple, 0);
+            work.pleGraphEmbedding.Resize({1, n, m.pleEmbedDim});
         }
-        state.processedTokens.clear();
-        state.previousToken1 = state.previousToken2 = m.eosToken;
-        state.pleConvHistoryIndex = 0;
-        check(cudaMemsetAsync(promptHistory, 0, historyBytes, stream));
-        check(cudaStreamSynchronize(stream));
-        Model::ForwardState f(m, ExecutionMode::Gpu, 1, ids, mask, w.positions, cache, cfg, lastTokens,
-            nullptr, nullptr, nullptr, nullptr, nullptr, false, false, false, &tokens, false, nullptr, nullptr);
-        Data targetHidden;
-        f.work->fixedPrefill = true;
-        if (drafts && !flash) f.work->targetMultiHidden = &targetHidden;
-        f.work->pleGraphEmbedding.FakeFrom(ple, 0);
-        f.work->pleGraphEmbedding.Resize({1, n, m.pleEmbedDim});
         Q4CudaAllocationRecorder record(pass ? nullptr : &requests);
         // End capture before the ForwardState releases any temporaries.
         Capture session;
         Q4CudaMergeMOEClearGraphUnsafeFallbackFlag();
         if (pass) session.begin(requests);
+        flrt::paths::Recipe warmup;
+        flrt::paths::Capture pathCapture(pass ? w.paths : warmup);
         if (mapped) fastq4::resetExpertWorkspace(unsigned(windows.size()));
-        if (hostPinnedIds && !Q4CudaQwen4GatherPinnedPle(m.pinnedPleCtx,
-                static_cast<int *>(pinnedIds.cudaData) + 2, pinnedIds.cudaData, ple.cudaData, n))
-            throw std::runtime_error("pinned PLE gather");
-        f.Prepare();
+        for (int i=0; i<batch; ++i) {
+            auto &slot = *group[i];
+            if (slot.hostPinnedIds && !Q4CudaQwen4GatherPinnedPle(m.pinnedPleCtx,
+                    static_cast<int *>(slot.pinnedIds.cudaData) + 2, slot.pinnedIds.cudaData, slot.ple.cudaData, n))
+                throw std::runtime_error("pinned PLE gather");
+            frames[i]->Prepare();
+        }
         const bool pipeline = mapped && pass && n >= 1024;
         for (int l = 0; l < m.block_cnt; ++l) {
             if (pipeline && m.weights[l].size() == 514 && m.weights[l][2])
                 fastq4::beginExpertPipeline(m.weights[l][2]->cudaData,
                     l+1 < m.block_cnt && m.weights[l+1].size() == 514 && m.weights[l+1][2] ?
                     m.weights[l+1][2]->cudaData : nullptr);
-            if (f.BeginLayer(l) != Model::ForwardState::Continue ||
-                f.RunAttention(l) == Model::ForwardState::Complete) fail("unexpected prefill path");
-            f.RunExperts(l);
-            f.EndLayer(l);
+            for (auto &f : frames) {
+                if (f->BeginLayer(l) != Model::ForwardState::Continue ||
+                    f->RunAttention(l) == Model::ForwardState::Complete) fail("unexpected prefill path");
+            }
+            if (batch == 1) frames.front()->RunExperts(l);
+            else {
+                // Attention stays private. Only row-local experts see a
+                // packed tensor. Its views live through the next attention.
+                auto pack = [&](Data &dst, auto member) {
+                    auto &first = (*frames.front()->work->layerData).*member;
+                    if (!first.cudaData || first.dims.size() != 3 || first.dims[1] != n ||
+                        !Qwen4PrepareDecodeGraphWorkspace(dst, first.dataType, {1,n*batch,first.dims.back()}, 0))
+                        throw std::runtime_error("packed prefill workspace");
+                    for (int i=0; i<batch; ++i) {
+                        auto &src = (*frames[i]->work->layerData).*member;
+                        if (!src.cudaData || src.GetBytes() != first.GetBytes() || src.dataType != first.dataType)
+                            throw std::runtime_error("packed prefill shape");
+                        copy(static_cast<unsigned char *>(dst.cudaData)+i*src.GetBytes(), src.cudaData, src.GetBytes());
+                    }
+                };
+                using Layer = Model::ForwardWorkspace::LayerWorkspace;
+                pack(packedInput, &Layer::mlpInput);
+                const bool half = frames.front()->work->layerData->mlpHalfInput.cudaData;
+                if (half) pack(packedHalf, &Layer::mlpHalfInput);
+                m.RunMoE(l, packedInput, packedOutput, true, nullptr, nullptr, {}, nullptr, half ? &packedHalf : nullptr);
+                for (int i=0; i<batch; ++i)
+                    Qwen4BatchView(frames[i]->work->mlpBlock->output, packedOutput, n*i, n);
+            }
+            // Prompt MTP consumes only the final residual. Intermediate
+            // layers can use the same fused HyperMix as ordinary prefill.
+            for (int i=0; i<batch; ++i) {
+                if (drafts && !flash && l+1 == m.block_cnt)
+                    frames[i]->work->targetMultiHidden = &hidden[i];
+                frames[i]->EndLayer(l);
+            }
             if (pipeline) fastq4::endExpertPipeline();
             if (Q4CudaMergeMOEUsedGraphUnsafeFallback())
                 throw std::runtime_error("host expert routing");
             if (Q4CudaGetThreadError() || Q4CudaGetGraphError())
                 throw std::runtime_error(Q4CudaGraphLastError());
         }
-        f.Finish();
-        if (flash) {
-            if (!mapped && !pass && !flash->PreparePrecomputeScratch(0,n,flashComb,flashProj,
-                    flashBf16,flashCtx,flashHalf,flashKvHalf,flashKv))
-                throw std::runtime_error("DFlash2 prefill workspace");
-            auto &features = state.mtpState->dflashSession->features;
-            for (auto &feature : features) {
-                if (feature.dataType != FLOAT16) ToDataType(feature,FLOAT16);
-            }
-            if (tile == n) {
-                if (!flash->PrecomputeAllKv(0,n,features,flashComb,flashProj,flashBf16,
-                        flashCtx,flashHalf,flashKvHalf,flashKv))
-                    throw std::runtime_error("DFlash2 prefill projection");
-            } else {
-                // The FC and norm are row-local. Publish the complete KV
-                // tensor while reusing the same projection intermediates.
-                const int cols = 2*flash->dflashLayers*flash->dflashKvHeads*128;
-                flashKv.Resize({1,n,cols});
-                for (int first = 0; first < n;) {
-                    // The draft projection writes at least eight rows.
-                    // A tiny remainder must not overrun the output view.
-                    int rows = std::min(tile, n - first);
-                    if (n - first > tile && n - first < tile + 8) rows -= 8;
-                    std::vector<Data> slice(features.size());
-                    for (size_t i=0; i<features.size(); ++i)
-                        Qwen4BatchView(slice[i], features[i], first, rows);
-                    Data out;
-                    Qwen4BatchView(out, flashKv, first, rows);
-                    if (!flash->PrecomputeAllKv(0,rows,slice,flashComb,flashProj,flashBf16,
-                            flashCtx,flashHalf,flashKvHalf,out))
-                        throw std::runtime_error("DFlash2 tiled prefill projection");
-                    first += rows;
-                }
-            }
-            for (auto &v : features) v.FreeSpace();
-        } else if (drafts) {
-            if (!targetHidden.cudaData || targetHidden.GetBytes() != hiddenBytes * n)
-                fail("missing MTP prefill features");
-            // Pair target row t with prompt token t+1. Leave the last
-            // row pending for the next window or the first sampled ID.
-            copy(target.cudaData, static_cast<unsigned char *>(targetHidden.cudaData) +
-                 hiddenBytes * (n-1), hiddenBytes);
-            Data features, shiftedIds;
-            features.FakeFrom(targetHidden, 0);
-            features.Resize({1,n-1,m.hcCount*m.embed_dim});
-            shiftedIds.FakeFrom(inputIds, sizeof(float));
-            shiftedIds.Resize({1,n-1});
-            std::vector<int> at(n-1);
-            std::iota(at.begin(),at.end(),w.start);
-            m.RunMtpDraft(*state.mtpState, features, std::vector<int>(n-1,1), at,
-                          nullptr, false, &shiftedIds, nullptr, nullptr, 0, nullptr, nullptr, &w.positions);
-        }
-        auto &logits = f.work->logits;
-        if (!logits.cudaData || logits.dataType != FLOAT32 || logits.Count(0) != vocab)
-            fail("invalid prefill output");
-        check(cudaMemcpyAsync(promptLogits.cudaData, logits.cudaData, promptLogits.GetBytes(),
-                              cudaMemcpyDeviceToDevice, stream));
-        // PLE can ping-pong once per tile. Always publish at one address
-        // for the next window and for the switch to indexed decode.
-        auto &out = state.pleConvHistoryTensors[state.pleConvHistoryIndex];
-        if (!out || out->GetBytes() != historyBytes || state.pleConvHistoryTensors[0]->cudaData != promptHistory)
-            fail("invalid prefill history");
-        if (out->cudaData != promptHistory)
-            check(cudaMemcpyAsync(promptHistory, out->cudaData, historyBytes, cudaMemcpyDeviceToDevice, stream));
-        // Owned outside ForwardState. Drop this transient before closing
-        // the shared scratch group, just like the model work tensors.
-        targetHidden.FreeSpace();
+        for (int i=0; i<batch; ++i) group[i]->finishWindow(w, *frames[i], hidden[i], pass);
+        packedInput.FreeSpace();
+        packedHalf.FreeSpace();
+        packedOutput.FreeSpace();
         if (pass) {
-            session.finish(w, f);
+            session.finish(w, frames);
             check(cudaGraphLaunch(w.exec, stream));
         }
         check(cudaStreamSynchronize(stream));
-        checkDecodeState(state);
+        for (auto *slot : group) slot->checkDecodeState(*slot->request);
     }
+}
+
+void FastQ4Replay::finishWindow(Window &w, Model::ForwardState &f, Data &targetHidden, int pass) {
+    auto &state = *request;
+    const int n = w.rows, tile = mapped ? std::min(n, 1024) : n;
+    auto stream = cudaStreamPerThread;
+    f.Finish();
+    if (flash) {
+        if (!mapped && !pass && !flash->PreparePrecomputeScratch(0,n,flashComb,flashProj,
+                flashBf16,flashCtx,flashHalf,flashKvHalf,flashKv))
+            throw std::runtime_error("DFlash2 prefill workspace");
+        auto &features = state.mtpState->dflashSession->features;
+        for (auto &feature : features) {
+            if (feature.dataType != FLOAT16) ToDataType(feature,FLOAT16);
+        }
+        if (tile == n) {
+            if (!flash->PrecomputeAllKv(0,n,features,flashComb,flashProj,flashBf16,
+                    flashCtx,flashHalf,flashKvHalf,flashKv))
+                throw std::runtime_error("DFlash2 prefill projection");
+        } else {
+            // The FC and norm are row-local. Publish the complete KV
+            // tensor while reusing the same projection intermediates.
+            const int cols = 2*flash->dflashLayers*flash->dflashKvHeads*128;
+            flashKv.Resize({1,n,cols});
+            for (int first = 0; first < n;) {
+                // The draft projection writes at least eight rows.
+                // A tiny remainder must not overrun the output view.
+                int rows = std::min(tile, n - first);
+                if (n - first > tile && n - first < tile + 8) rows -= 8;
+                std::vector<Data> slice(features.size());
+                for (size_t i=0; i<features.size(); ++i)
+                    Qwen4BatchView(slice[i], features[i], first, rows);
+                Data out;
+                Qwen4BatchView(out, flashKv, first, rows);
+                if (!flash->PrecomputeAllKv(0,rows,slice,flashComb,flashProj,flashBf16,
+                        flashCtx,flashHalf,flashKvHalf,out))
+                    throw std::runtime_error("DFlash2 tiled prefill projection");
+                first += rows;
+            }
+        }
+        for (auto &v : features) v.FreeSpace();
+    } else if (drafts) {
+        if (!targetHidden.cudaData || targetHidden.GetBytes() != hiddenBytes * n)
+            fail("missing MTP prefill features");
+        // Pair target row t with prompt token t+1. Leave the last
+        // row pending for the next window or the first sampled ID.
+        copy(target.cudaData, static_cast<unsigned char *>(targetHidden.cudaData) +
+             hiddenBytes * (n-1), hiddenBytes);
+        Data features, shiftedIds;
+        features.FakeFrom(targetHidden, 0);
+        features.Resize({1,n-1,m.hcCount*m.embed_dim});
+        shiftedIds.FakeFrom(inputIds, sizeof(float));
+        shiftedIds.Resize({1,n-1});
+        std::vector<int> at(n-1);
+        std::iota(at.begin(),at.end(),w.start);
+        m.RunMtpDraft(*state.mtpState, features, std::vector<int>(n-1,1), at,
+                      nullptr, false, &shiftedIds, nullptr, nullptr, 0, nullptr, nullptr, &w.positions);
+    }
+    auto &logits = f.work->logits;
+    if (!logits.cudaData || logits.dataType != FLOAT32 || logits.Count(0) != vocab)
+        fail("invalid prefill output");
+    check(cudaMemcpyAsync(promptLogits.cudaData, logits.cudaData, promptLogits.GetBytes(),
+                          cudaMemcpyDeviceToDevice, stream));
+    // PLE can ping-pong once per tile. Always publish at one address
+    // for the next window and for the switch to indexed decode.
+    auto &out = state.pleConvHistoryTensors[state.pleConvHistoryIndex];
+    if (!out || out->GetBytes() != historyBytes || state.pleConvHistoryTensors[0]->cudaData != promptHistory)
+        fail("invalid prefill history");
+    if (out->cudaData != promptHistory)
+        check(cudaMemcpyAsync(promptHistory, out->cudaData, historyBytes, cudaMemcpyDeviceToDevice, stream));
+    // Owned outside ForwardState. Drop this transient before closing
+    // the shared scratch group, just like the model work tensors.
+    targetHidden.FreeSpace();
 }
 
 void FastQ4Replay::checkDecodeState(const Model::RequestState &state) const {

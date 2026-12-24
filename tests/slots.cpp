@@ -26,6 +26,8 @@ int main(int argc, char **argv) {
     std::vector<int> a(256, 220), b(256, 1);
     std::vector<int> suffix(a);
     suffix.push_back(11);
+    std::vector<int> shortA(23, 87), shortB(19, 45), extended(shortA), owned(shortA);
+    extended.push_back(17);
     auto *engine = new fastq4::Engine(plan);
     engine->warm();
     assert(fastq4::memory::sealed() && fastq4::memory::strict());
@@ -34,15 +36,21 @@ int main(int argc, char **argv) {
     int y = engine->launch(b, s);
     assert(x >= 0 && y >= 0 && x != y);
     assert(engine->launch(a, s) < 0);
+    const auto initial = engine->batchReplays();
     int done[2]{};
     while (done[0]<16 || done[1]<16) {
         for (int i=0; i<2; ++i) if (done[i]<16) {
             int room = 16-done[i];
             int n = engine->fetch(i ? y : x, out[i]+done[i], room, stats);
             assert(n > 0 && n <= room && stats[0] == 0);
+            if (plan.draft.empty() && !done[0] && !done[1]) {
+                assert(engine->batchReplays() == initial+1);
+                assert(engine->replayedPrefillRows() == 256);
+            }
             done[i] += n;
         }
     }
+    if (plan.draft.empty()) assert(engine->batchReplays() > 0);
     assert(!std::equal(out[0], out[0]+16, out[1]));
     assert(engine->fetch(x, tmp, 1, stats) == -1);
     assert(engine->fetch(y, tmp, 1, stats) == -1);
@@ -70,6 +78,71 @@ int main(int argc, char **argv) {
     assert(x >= 0 && engine->fetch(x, tmp, 1, stats)==1 && stats[0]==256);
     assert(engine->fetch(x, tmp, 8, stats)>0);
     engine->cancel(x);
+    if (plan.draft.empty()) {
+        // First handle requests a single ID. The second has queued tokens,
+        // is cancelled without collecting them, and is replaced mid-round.
+        fastq4::Sample greedy;
+        greedy.limit = 13;
+        greedy.force = true;
+        s.limit = 9;
+        s.temperature = .7f;
+        for (float penalty : {1.f, 1.05f}) {
+            s.repetition = penalty;
+            x = engine->launch(a, greedy);
+            y = engine->launch(suffix, s);
+            assert(x >= 0 && y >= 0);
+            assert(engine->fetch(x,tmp,1,stats)==1 && tmp[0]==out[0][0]);
+            assert(engine->fetch(y,tmp,1,stats)==1);
+            const auto before = engine->batchReplays();
+            assert(engine->fetch(x,tmp,1,stats)==1 && tmp[0]==out[0][1]);
+            assert(engine->batchReplays()==before+1);
+            engine->cancel(y);
+            int replacement = engine->launch(b, s);
+            assert(replacement >= 0 && replacement != y);
+            assert(engine->fetch(y,tmp,1,stats)==-1);
+            for (int i=0; i<11; ++i) {
+                if (i < s.limit) assert(engine->fetch(replacement,tmp,1,stats)==1);
+                assert(engine->fetch(x,tmp,1,stats)==1);
+            }
+            assert(engine->fetch(x,tmp,1,stats)==-1);
+            assert(engine->fetch(replacement,tmp,1,stats)==-1);
+        }
+    }
+    if (plan.draft.empty()) {
+        // Cancel before first fetch, reuse both addresses, overwrite the
+        // caller's input, and exercise uneven verifier widths during drain.
+        fastq4::Sample greedy;
+        greedy.limit = 8;
+        greedy.force = true;
+        int abandoned = engine->launch(extended, greedy);
+        assert(abandoned >= 0);
+        engine->cancel(abandoned);
+        x = engine->launch(owned, greedy);
+        std::fill(owned.begin(), owned.end(), 16);
+        y = engine->launch(shortB, greedy);
+        assert(x>=0 && y>=0 && engine->fetch(abandoned,tmp,1,stats) == -1);
+        auto before = engine->batchReplays();
+        assert(engine->fetch(y,tmp,1,stats)==1 && stats[0]==0);
+        assert(engine->batchReplays() > before);
+        assert(engine->fetch(x,tmp,1,stats)==1 && stats[0]==0);
+        int first = tmp[0];
+        engine->cancel(y);
+        int cached = engine->launch(shortA,greedy);
+        assert(cached>=0 && engine->fetch(cached,tmp,1,stats)==1);
+        assert(stats[0]==23 && tmp[0]==first);
+        engine->cancel(cached);
+        engine->cancel(x);
+
+        // Fork a queued prompt before either caller has requested output.
+        x = engine->launch(owned,greedy);
+        y = engine->launch(owned,greedy);
+        assert(x>=0 && y>=0);
+        assert(engine->fetch(y,tmp,1,stats)==1 && stats[0]==23);
+        first = tmp[0];
+        assert(engine->fetch(x,tmp,1,stats)==1 && stats[0]==0 && tmp[0]==first);
+        engine->cancel(x);
+        engine->cancel(y);
+    }
     if (!plan.draft.empty()) {
         // Exercise the compact verifier, its two boundaries and the causal
         // fallback on the same sealed slot, varying the output capacity.

@@ -1,21 +1,13 @@
 #include "reader.h"
-#include <cuda_runtime.h>
-#include <algorithm>
-#include <atomic>
-#include <cerrno>
-#include <cstring>
 #include "file.h"
+#include <fastllm_runtime/placement.h>
+#include <algorithm>
 #include <map>
-#include <mutex>
 #include <stdexcept>
-#include <thread>
 
 namespace fastq4::io {
 namespace {
 constexpr size_t window = 4 << 20;
-void check(cudaError_t rc) {
-    if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
-}
 struct File {
     int fd = -1;
     uint64_t size = 0;
@@ -23,52 +15,14 @@ struct File {
 };
 struct Block {
     int fd;
-    uint64_t offset, end;
-    size_t begin, limit;
-};
-struct Slot {
-    cudaStream_t stream = nullptr;
-    char *buffer = nullptr;
-    void init() {
-        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        check(cudaMallocHost(&buffer, window));
-    }
-    ~Slot() {
-        if (stream) {
-            cudaStreamSynchronize(stream);
-            cudaStreamDestroy(stream);
-        }
-        if (buffer) cudaFreeHost(buffer);
-    }
-    void upload(const Block &b, const std::vector<Slice> &parts) {
-        // A full CPU window is already at its final address. No staging or CUDA call.
-        const auto &first = parts[b.begin];
-        bool direct = !first.device && b.limit == b.begin + 1;
-        if (!direct) {
-            if (!stream) init();
-            else check(cudaStreamSynchronize(stream));
-        }
-        auto target = direct ? static_cast<char *>(first.destination) : buffer;
-        for (uint64_t pos = b.offset; pos < b.end;) {
-            auto size = readAt(b.fd, target + (pos - b.offset), b.end - pos, pos);
-            if (size < 0 && errno == EINTR) continue;
-            if (size <= 0) throw std::runtime_error("short read: " + parts[b.begin].path);
-            pos += size;
-        }
-        if (direct) return;
-        for (auto i = b.begin; i < b.limit; ++i) {
-            const auto &p = parts[i];
-            auto src = buffer + (p.offset - b.offset);
-            if (p.device)
-                check(cudaMemcpyAsync(p.destination, src, p.size, cudaMemcpyHostToDevice, stream));
-            else
-                std::memcpy(p.destination, src, p.size);
-        }
-    }
+    uint64_t offset;
+    size_t bytes, begin, limit;
+    int device;
 };
 }
 void read(std::vector<Slice> &parts, int workers, int device) {
     if (parts.empty()) return;
+    if (workers < 1) throw std::invalid_argument("positive reader count required");
     const size_t original = parts.size();
     for (size_t i = 0; i < parts.size(); ++i) {
         const auto p = parts[i];
@@ -111,48 +65,36 @@ void read(std::vector<Slice> &parts, int workers, int device) {
         }
         auto end = p.offset + p.size;
         if (end > f.size) throw std::runtime_error("slice exceeds EOF: " + p.path);
-        if (!blocks.empty()) {
+        if (p.device && device < 0) throw std::invalid_argument("GPU slice without a device");
+        // Coalesce GPU reads without introducing a staging copy for CPU weights.
+        if (p.device && !blocks.empty()) {
             Block &b = blocks.back();
-            if (f.fd == b.fd && (p.device || parts[b.begin].device) && p.offset <= b.end + 4096 && end - b.offset <= window) {
-                b.end = std::max(b.end, end);
+            if (f.fd == b.fd && b.device == device && p.offset <= b.offset + b.bytes + 4096 &&
+                end - b.offset <= window) {
+                b.bytes = std::max(b.bytes, size_t(end - b.offset));
                 ++b.limit;
                 continue;
             }
         }
-        blocks.push_back({f.fd, p.offset, end, i, i + 1});
+        blocks.push_back({f.fd, p.offset, size_t(p.size), i, i + 1, p.device ? device : -1});
     }
-    const bool gpu = std::any_of(parts.begin(), parts.end(), [](const Slice &p) { return p.device; });
-    std::atomic<size_t> cursor{0};
-    std::mutex errorMutex;
-    std::exception_ptr error;
-    auto run = [&] {
-        try {
-            if (gpu) check(cudaSetDevice(device));
-            Slot slots[2];
-            unsigned cycle = 0;
-            for (;;) {
-                auto index = cursor.fetch_add(1);
-                if (index >= blocks.size()) break;
-                slots[cycle++ & 1].upload(blocks[index], parts);
+    flrt::io::loadByDevice(blocks, workers, [](const Block &b) { return b.device; },
+        [&](const Block &b, flrt::io::UploadWindows *windows) {
+            const auto &first = parts[b.begin];
+            if (!windows) {
+                if (!readExact(b.fd, first.destination, b.bytes, b.offset))
+                    throw std::runtime_error("short read: " + first.path);
+                return;
             }
-            for (auto &slot : slots) if (slot.stream) check(cudaStreamSynchronize(slot.stream));
-        } catch (...) {
-            cursor.store(blocks.size());
-            std::lock_guard<std::mutex> lock(errorMutex);
-            if (!error) error = std::current_exception();
-        }
-    };
-    std::vector<std::thread> pool;
-    try {
-        for (int i = 1; i < std::min<int>(workers, blocks.size()); ++i)
-            pool.emplace_back(run);
-    } catch (...) {
-        cursor.store(blocks.size());
-        for (auto &t : pool) t.join();
-        throw;
-    }
-    run();
-    for (auto &t : pool) t.join();
-    if (error) std::rethrow_exception(error);
+            const auto slot = windows->acquire(b.bytes);
+            if (!readExact(b.fd, slot.data, b.bytes, b.offset))
+                throw std::runtime_error("short read: " + first.path);
+            for (auto i = b.begin; i < b.limit; ++i) {
+                const auto &p = parts[i];
+                auto src = slot.data + (p.offset - b.offset);
+                flrt::io::UploadWindows::check(cudaMemcpyAsync(p.destination, src, p.size,
+                                                   cudaMemcpyHostToDevice, slot.stream));
+            }
+        });
 }
 }

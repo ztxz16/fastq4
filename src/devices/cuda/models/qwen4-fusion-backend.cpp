@@ -1,3 +1,4 @@
+#include <fastllm_runtime/router.h>
 #ifdef FASTQ4_ENABLE_NVFP4_TMA_MOE_SM120
 #include "core/runtime.h"
 #include "core/operators.h"
@@ -222,8 +223,10 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
         input.dataDevice != CUDA || weight.dataDevice != CUDA || input.dims.size() != 2 ||
         weight.dims.size() != 2 || input.dims[1] != weight.dims[1] || weight.dims[0] != 256 ||
         input.dims[0] < 1 || input.dataDeviceIds.size() != 1 ||
-        input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.front() != Q4CudaGetDevice() ||
-        (Q4CudaRuntimeArch() != 120 && Q4CudaRuntimeArch() != 70)) return false;
+        input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.front() != Q4CudaGetDevice()) return false;
+    const int sm = Q4CudaRuntimeArch();
+    if (sm != 120 && sm != 70 &&
+        !flrt::cuda::Router256Top8::supports(sm, input.dims[0], input.dims[1])) return false;
     auto prepare = [&](Data &out, DataType type) {
         out.dataType = type;
         out.UpdateUnitSize();

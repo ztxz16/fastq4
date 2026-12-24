@@ -364,6 +364,7 @@ struct Qwen4ExpModel::BatchGraph {
     void SampleCandidates(const std::vector<ForwardState*> &frames);
     bool reuseLayerScratch = false;
     MtpDraftCudaGraphState recorder;
+    flrt::paths::Recipe paths;
     std::unique_ptr<HostNVFP4Graph> staged;
     HybridMoeGraph complete;
     void *residentExec = nullptr; // Borrowed from recorder until Reset().
@@ -372,7 +373,9 @@ struct Qwen4ExpModel::BatchGraph {
     bool HasSplitPleGraph() const { return residentExec != nullptr && residentExecPart1 != nullptr; }
     bool Replay() {
         if (staged) staged->WakeForReplay();
-        return residentExec ? Q4CudaGraphLaunch(residentExec) : complete.Launch();
+        const bool ok = residentExec ? Q4CudaGraphLaunch(residentExec) : complete.Launch();
+        if (ok) flrt::paths::replay(paths);
+        return ok;
     }
     // Candidate scores are optional. Incompatible requests sample the full
     // logits without changing captured addresses or the graph signature.
@@ -423,7 +426,7 @@ struct Qwen4ExpModel::BatchGraph {
             inGraphTopKReadyEvent = nullptr;
         }
     }
-    void Begin(int warmups = 1) { children.clear(); ready = true; minWarmups = std::max(1, warmups); }
+    void Begin(int warmups = 1) { paths = {}; children.clear(); ready = true; minWarmups = std::max(1, warmups); }
     template<class F> void Dense(int key, F &&body) {
         auto &segment = recorder.segments[key];
         // Rank zero pins scratch on behalf of all TP participants.
@@ -439,6 +442,7 @@ struct Qwen4ExpModel::BatchGraph {
         const void *scratch = reuseLayerScratch && !privateTemps ? family : nullptr;
         if (tieredDraft) scratch = &tpModel->threadTpOwner->draftShards;
         recorder.RunPrefix(segment, body, true, tpModel, minWarmups, scratch);
+        if (flrt::paths::enabled && segment.captured) paths.append(segment.paths);
         ready &= segment.captured;
         if (segment.captured) children.push_back(segment.graph);
     }
@@ -493,6 +497,7 @@ struct Qwen4ExpModel::BatchGraph {
         auto &shared = recorder.segments[key];
         auto sharedBody = [&] { SharedExpert(m, plan, layer); };
         recorder.RunPrefix(shared, sharedBody, true, tpModel, minWarmups);
+        if (flrt::paths::enabled && shared.captured) paths.append(shared.paths);
         if (staged) {
             const int id = plan.deviceLayer;
             Q4Check(staged->Launch(id), "Qwen staged expert launch failed");

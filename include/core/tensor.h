@@ -14,6 +14,8 @@
 #include <new>
 #include <stdexcept>
 
+namespace flrt::kv { struct KvMemConfig; }
+
 namespace q4core {
     struct RopeConfig;
     class Data;
@@ -296,7 +298,7 @@ namespace q4core {
     };
 
     class PagedCacheManager;
-    struct KvMemConfig;
+    using flrt::kv::KvMemConfig;
     class KvMemCache;
 
     class Data {

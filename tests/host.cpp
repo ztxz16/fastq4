@@ -74,9 +74,9 @@ static void testDraftThreshold() {
     }
 }
 static void testPlacement() {
-    assert(HostShardCount(0, 8) == 1 && HostShardCount(1, 8) == 1);
-    assert(HostShardCount(2, 1) == 1 && HostShardCount(2, 8) == 2);
-    assert(HostShardCount(3, 8) == 2 && HostShardCount(8, 4) == 4);
+    assert(flrt::host::shardCount(0, 8) == 1 && flrt::host::shardCount(1, 8) == 1);
+    assert(flrt::host::shardCount(2, 1) == 1 && flrt::host::shardCount(2, 8) == 2);
+    assert(flrt::host::shardCount(3, 8) == 2 && flrt::host::shardCount(8, 4) == 4);
     SetThreads(1);
     SetMoeDeviceMap({{"numa", 1}});
     assert(GetMoeDeviceMap().begin()->first == "cpu");

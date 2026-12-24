@@ -612,6 +612,11 @@ namespace q4core {
                 auto &counts = rows == verifyRows ? full : prefixes;
                 std::vector<int> indexedBatches;
                 for (int bs : warmBatches) {
+                    // Strict replay also needs one single-request graph for every
+                    // narrower width and the final decode row. Leave their LRU
+                    // entries free before considering optional drain batches.
+                    if (engineOptions.strict && nativeDrafts && bs > 1 &&
+                        entries + size_t(rows-minRows) + 1 >= capacity) continue;
                     const bool bothLayouts = canIndex && GraphPolicy::ShortQsa(*nativeOwner, bs, rows);
                     if (bothLayouts) ++counts.plannedIndexed;
                     if (++entries > capacity || !hasFreeHeadroom() || !captureShape(bs)) continue;

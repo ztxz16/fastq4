@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -135,6 +136,48 @@ static void download(void *dst, const void *src, size_t n) {
     assert(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
     assert(cudaMemcpy(dst,src,n,cudaMemcpyDeviceToHost) == cudaSuccess);
 }
+static void batchRows() {
+    constexpr int rows = 4, vocab = 513;
+    float logits[rows][vocab]{};
+    int masks[rows] = {0,1,2,3}, winners[rows]{};
+    uint8_t blocked[vocab]{};
+    blocked[0]=1;
+    blocked[1]=2;
+    for (int i=0; i<rows; ++i) {
+        logits[i][0] = 10.f;
+        logits[i][1] = 9.f;
+        logits[i][2+i] = logits[i][vocab-1] = 8.f;
+    }
+    auto *scores = device<float>(rows*vocab);
+    auto *dBlocked = device<uint8_t>(vocab);
+    auto *dMasks = device<int>(rows);
+    auto *answers = device<int>(rows);
+    auto *scratch = device<float>(rows*512);
+    auto *peaks = device<float>(rows);
+    upload(scores,logits,sizeof(logits));
+    upload(dBlocked,blocked,sizeof(blocked));
+    upload(dMasks,masks,sizeof(masks));
+    assert(greedyRows(scores,vocab,scratch,answers,dBlocked,0,rows,dMasks)==cudaSuccess);
+    download(winners,answers,sizeof(winners));
+    assert(winners[0]==0 && winners[1]==1 && winners[2]==0 && winners[3]==5);
+    assert(filterLogitsRows(scores,scores,vocab,dBlocked,0,rows,dMasks)==cudaSuccess);
+    assert(greedyRows(scores,vocab,scratch,answers,nullptr,0,rows)==cudaSuccess);
+    assert(confidenceRows(scores,vocab,answers,scratch,rows,peaks)==cudaSuccess);
+    float probabilities[rows];
+    download(probabilities,peaks,sizeof(probabilities));
+    int ids[rows];
+    download(ids,answers,sizeof(ids));
+    for (int i=0; i<rows; ++i) {
+        assert(ids[i]==winners[i]);
+        double sum = 0;
+        for (int j=0; j<vocab; ++j) if (!(blocked[j]&masks[i]))
+            sum += std::exp(double(logits[i][j]-logits[i][winners[i]]));
+        assert(std::abs(probabilities[i]-1./sum)<1.e-6);
+    }
+    cudaFree(scores); cudaFree(dBlocked); cudaFree(dMasks);
+    cudaFree(answers); cudaFree(scratch); cudaFree(peaks);
+}
+
 static void candidates() {
     constexpr int n = 8, vocab = 8192;
     std::vector<float> logits(n*vocab,1.f);
@@ -213,6 +256,7 @@ int main() {
     rejection();
     int n=0;
     if (cudaGetDeviceCount(&n)!=cudaSuccess || n==0) return 77;
+    batchRows();
     candidates();
     tails();
     std::puts("DFlash2 rejection, target masks, ties and QSA rollback OK");

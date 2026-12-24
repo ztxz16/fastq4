@@ -4212,6 +4212,25 @@ static bool CanFuseShortQsa(const std::vector<Q4CudaQwen4QSARequest> &requests,
     }
     return true;
 }
+void WriteBatchQsaRow(void *table, int lane, const Q4CudaQwen4QSARequest &r, int rows) {
+    const int cap = r.blocks->expansionDims.size() == 2 ? r.blocks->expansionDims[0] : r.blocks->dims[0];
+    auto &item = static_cast<q4_qsa_batch::Request *>(table)[lane];
+    item = {
+        (half*)Qwen4CachePayload(*r.key), (half*)Qwen4CachePayload(*r.value),
+        (float*)r.tailKeys->cudaData, (float*)r.tailPositions->cudaData, Qwen4IndexPayload(*r.blocks),
+        (const float*)r.positions->cudaData, (const int32_t*)r.meta->cudaData,
+        r.meta->Count(0) > 1 ? (const int32_t*)r.meta->cudaData + 1 : nullptr,
+        (float*)r.scores->cudaData, (int32_t*)r.selected->cudaData,
+        r.rawKeyCapture ? (float*)r.rawKeyCapture->cudaData : nullptr,
+        r.key->strides[0], r.value->strides[0], rows, r.rows, cap,
+        Qwen4GetCacheAddress(*r.key, *r.value), Qwen4IndexMapping(*r.blocks)
+    };
+    if (auto *cache = Qwen4GetKvMem(*r.key)) {
+        item.logicalPages = cache->capacity / Qwen4KvMem::pageTokens;
+        item.residentPages = cache->resident / Qwen4KvMem::pageTokens;
+    }
+}
+
 bool FillBatchQsaPack(void *hostOut, const std::vector<Q4CudaQwen4QSARequest> &requests,
                       int keyHeads, int headDim, int indexDim, int ratio, int budget, int device,
                       int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC, bool forceIndexed) {
@@ -4233,7 +4252,6 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<Q4CudaQwen4QSARequest> &r
         }
         return true;
     };
-    auto *dstItems = static_cast<Request *>(hostOut);
     const bool tiered = requests.front().key && Qwen4GetKvMem(*requests.front().key);
     int itemCount = 0;
     maxCap = 0;
@@ -4267,21 +4285,7 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<Q4CudaQwen4QSARequest> &r
             (r.key->strides[0] % 8 != 0) || (r.value->strides[0] % 8 != 0)) {
             allowTC = false;
         }
-        dstItems[itemCount++] = {
-            (half*)Qwen4CachePayload(*r.key), (half*)Qwen4CachePayload(*r.value),
-            (float*)r.tailKeys->cudaData, (float*)r.tailPositions->cudaData, Qwen4IndexPayload(*r.blocks),
-            (const float*)r.positions->cudaData, (const int32_t*)r.meta->cudaData,
-            r.meta->Count(0) > 1 ? (const int32_t*)r.meta->cudaData + 1 : nullptr,
-            (float*)r.scores->cudaData, (int32_t*)r.selected->cudaData,
-            r.rawKeyCapture ? (float*)r.rawKeyCapture->cudaData : nullptr,
-            r.key->strides[0], r.value->strides[0], rows, r.rows, cap,
-            Qwen4GetCacheAddress(*r.key, *r.value), Qwen4IndexMapping(*r.blocks)
-        };
-        if (auto *cache = Qwen4GetKvMem(*r.key)) {
-            auto &item = dstItems[itemCount - 1];
-            item.logicalPages = cache->capacity / Qwen4KvMem::pageTokens;
-            item.residentPages = cache->resident / Qwen4KvMem::pageTokens;
-        }
+        WriteBatchQsaRow(hostOut, itemCount++, r, rows);
         rows += r.rows;
         maxCap = std::max(maxCap, cap);
         cacheLayouts |= r.key->isPagedKVCache ? 2 : 1;

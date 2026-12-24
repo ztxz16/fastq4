@@ -4,6 +4,7 @@
 #include "tokenizer.h"
 namespace fastq4 {
 struct Options {
+    bool pathStats = false;
     Plan plan;
     Sample sample;
     Images images;

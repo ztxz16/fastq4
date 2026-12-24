@@ -68,14 +68,11 @@ int main() {
         std::vector<std::vector<int>> ids(count);
         for (int n = 0; n < count; ++n) {
             for (auto [id, cpu] : config.numaToCpuDict[n]) {
-                assert(count == 1 ? cpu == -1 : HostCpuNode(cpu) == HostMoeNodes()[n].id);
+                assert(count == 1 ? cpu == -1 : HostCpuNode(cpu) == flrt::host::topology().nodes[n]);
                 ids[n].push_back(id);
             }
             assert(!ids[n].empty());
         }
-#ifdef _WIN32
-        assert(count == 1);
-#endif
         std::vector<const uint8_t*> gate(count), down(count);
         for (int i = 0; i < count; ++i) {
             gate[i] = weights + i * 2 * width / count * stride;

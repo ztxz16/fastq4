@@ -1,3 +1,4 @@
+#include <fastllm_runtime/paths.h>
 // Ordinary GGUF expert records: decode in registers, keeping cache entries packed.
 #include "devices/cuda/linear_policy.cuh"
 #include "json11.hpp"
@@ -1226,6 +1227,12 @@ bool Q4CudaMoeGGUFCacheCompute(const q4core::Data &input, q4core::Data &gate,
     return Q4CudaMoeGGUFCacheComputeStaged(input, gate, output, view, scores, topk, perExpert, {});
 }
 
+// Count only successful multi-row dispatches. A route-indexed kernel is not a grouped MMQ.
+static bool TrackGguf(bool ok, int rows, int gate, int down, flrt::paths::Event path) {
+    return flrt::paths::moe(ok, rows, path, NumaOrdinary(gate) == GGML_TYPE_IQ3_XXS ||
+                            NumaOrdinary(down) == GGML_TYPE_IQ3_XXS);
+}
+
 bool Q4CudaMoeGGUFCacheComputeStaged(const q4core::Data &input, q4core::Data &gate,
         q4core::Data &output, const Q4CudaMoeGGUFCacheView &view,
         const float *scores, int topk, float *perExpert,
@@ -1250,15 +1257,15 @@ bool Q4CudaMoeGGUFCacheComputeStaged(const q4core::Data &input, q4core::Data &ga
         !((uintptr_t(input.cudaData) | uintptr_t(gate.cudaData) | uintptr_t(view.workspace)) & 15) &&
         view.workspaceBytes >= q4_gguf_moe::VectorScratch(input.dims[0], topk, view.hidden) &&
         Q4CudaRuntimeArch() >= 75) {
-        return q4_gguf_moe::VectorProject({static_cast<const float *>(input.cudaData),
+        return TrackGguf(q4_gguf_moe::VectorProject({static_cast<const float *>(input.cudaData),
             static_cast<float *>(gate.cudaData), perExpert ? nullptr : static_cast<float *>(output.cudaData),
             perExpert, view.routeSlots, scores, input.dims[0], topk, view.hidden, view.inter,
-            view.workspace, view.workspaceBytes}, &view, &events);
+            view.workspace, view.workspaceBytes}, &view, &events), input.dims[0], view.gateType, view.downType, flrt::paths::Indexed);
     }
     switch (input.dataType) {
-        case q4core::FLOAT32: return Compute<float>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events);
-        case q4core::FLOAT16: return Compute<half>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events);
-        case q4core::BFLOAT16: return Compute<__nv_bfloat16>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events);
+        case q4core::FLOAT32: return TrackGguf(Compute<float>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events), input.dims[0], view.gateType, view.downType, flrt::paths::Indexed);
+        case q4core::FLOAT16: return TrackGguf(Compute<half>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events), input.dims[0], view.gateType, view.downType, flrt::paths::Indexed);
+        case q4core::BFLOAT16: return TrackGguf(Compute<__nv_bfloat16>(input, gate, output, view, scores, topk, perExpert, view.q8InputPrepared, &events), input.dims[0], view.gateType, view.downType, flrt::paths::Indexed);
         default: return false;
     }
 }
@@ -2330,11 +2337,11 @@ bool q4core::TryGgufRoutedMoe(const Data &input, const Data &router, const Data 
             KBatchPrepareSoaKernel<float, true><<<unsigned(prepGrid), 256, 0, stream>>>(
                 static_cast<const float *>(input.cudaData), qInput, table, idxPtr, grp, outF32, nullptr, branch, rows);
         }
-        return q4_moe_soa_sm75::LaunchPersistentSliceMoe(
+        return TrackGguf(q4_moe_soa_sm75::LaunchPersistentSliceMoe(
             layer->gateType, layer->downType, table, grp, idxPtr, scPtr, qInput, 0.0f,
             ordered ? reinterpret_cast<float *>(static_cast<uint8_t *>(workspace.cudaData) + partialOffset) : nullptr,
             outF32, rows, stream) &&
-            cudaGetLastError() == cudaSuccess;
+            cudaGetLastError() == cudaSuccess, input.dims[0], layer->gateType, layer->downType, flrt::paths::Batched);
     }
     if (rows == 1 && !halfShard) return false;
     const bool paired = gguf_cache_q8::IsIQ2(layer->gateType) && Q4CudaRuntimeArch() == 120 &&
@@ -2360,9 +2367,9 @@ bool q4core::TryGgufRoutedMoe(const Data &input, const Data &router, const Data 
     const kbatch_moe::SharedDown branch{static_cast<const half *>(hidden.cudaData), static_cast<const half *>(w2),
         static_cast<float *>(shared.cudaData), static_cast<const float *>(gates.cudaData), down.dims[1]};
     if (paired)
-        return RunResidentIQ(input, output, view, static_cast<const float *>(scores.cudaData), paired, branch.output, -1, branch);
-    return kbatch_moe::TryRunKBatch<float>(input, output, view, static_cast<const float *>(scores.cudaData),
-                                            rows, 8, true, nullptr, -1, branch);
+        return TrackGguf(RunResidentIQ(input, output, view, static_cast<const float *>(scores.cudaData), paired, branch.output, -1, branch), input.dims[0], layer->gateType, layer->downType, flrt::paths::Batched);
+    return TrackGguf(kbatch_moe::TryRunKBatch<float>(input, output, view, static_cast<const float *>(scores.cudaData),
+                                            rows, 8, true, nullptr, -1, branch), input.dims[0], layer->gateType, layer->downType, flrt::paths::Batched);
 }
 
 // The attention scratch is idle on this stream. Borrow it only outside
@@ -2412,9 +2419,9 @@ bool q4core::TryGgufPrefillWithShared(const Data &input, const Data &index, cons
     if (!bytes || bytes > size_t(INT32_MAX)) return false;
     q4_gguf_moe::AllocateTensor(output, FLOAT16, input.dims, device);
     if (uintptr_t(output.cudaData) & 15) return false;
-    return RunGated(input, output, layer->table, static_cast<const int *>(index.cudaData),
+    return TrackGguf(RunGated(input, output, layer->table, static_cast<const int *>(index.cudaData),
         static_cast<const float *>(score.cudaData), GroupedScratch(workspace, bytes, device),
-        layer->gateType, layer->downType, layer->inter, layer->experts, down, gate);
+        layer->gateType, layer->downType, layer->inter, layer->experts, down, gate), input.dims[0], layer->gateType, layer->downType, flrt::paths::Grouped);
 }
 
 bool q4core::TryGgufExpertsWithShared(const Data &input, const Data &index, const Data &score,
@@ -2434,9 +2441,9 @@ bool q4core::TryGgufExpertsWithShared(const Data &input, const Data &index, cons
     if (!local(input, FLOAT32) || !local(shared, FLOAT32) || !local(index, INT32) ||
         !local(score, FLOAT32) || !local(*weights[2], DATA_GGUF_FORMAT)) return false;
     auto layer = GetResidentLayer(weights, count, device);
-    return layer && TryResidentBatch(input, output, workspace, *layer, static_cast<const int32_t *>(index.cudaData),
+    return layer && TrackGguf(TryResidentBatch(input, output, workspace, *layer, static_cast<const int32_t *>(index.cudaData),
         static_cast<const float *>(score.cudaData), index.dims[1], device,
-        static_cast<const float *>(shared.cudaData), region, halfReduction);
+        static_cast<const float *>(shared.cudaData), region, halfReduction), input.dims[0], layer->gateType, layer->downType, flrt::paths::Batched);
 }
 
 bool Q4CudaPrepareResidentGGUF(q4core::Data **table, int count, int topk) {
@@ -2475,11 +2482,11 @@ bool Q4CudaMergeMOEGGUFResidentIndexed(
             if (bytes && bytes <= size_t(INT32_MAX)) {
                 AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);
                 void *scratch = GroupedScratch(workspace, bytes, device);
-                return RunGrouped(input, gate, output, layer->table, indices, scores, scratch,
-                                  bytes, layer->gateType, layer->downType);
+                return TrackGguf(RunGrouped(input, gate, output, layer->table, indices, scores, scratch,
+                                  bytes, layer->gateType, layer->downType), input.dims[0], layer->gateType, layer->downType, flrt::paths::Grouped);
             }
         }
-        return RunSoaResidentChunks(input, output, workspace, *layer, indices, scores, topk, device);
+        return TrackGguf(RunSoaResidentChunks(input, output, workspace, *layer, indices, scores, topk, device), input.dims[0], layer->gateType, layer->downType, flrt::paths::Batched);
     }
     const int rows = input.dims[0];
     if (rows > 32) {
@@ -2501,9 +2508,9 @@ bool Q4CudaMergeMOEGGUFResidentIndexed(
         else
             AllocateTensor(gate, input.dataType, {1, 1}, device);
         if (chunkRows == rows) {
-            return Q4CudaMoeGGUFGrouped(input, gate, output, layer->table,
+            return TrackGguf(Q4CudaMoeGGUFGrouped(input, gate, output, layer->table,
                 indices, scores, workspace.cudaData, layer->gateType,
-                layer->downType, layer->hidden, layer->inter, layer->experts, topk);
+                layer->downType, layer->hidden, layer->inter, layer->experts, topk), input.dims[0], layer->gateType, layer->downType, flrt::paths::Grouped);
         }
         const size_t elemBytes = input.dataType == q4core::FLOAT32 ? sizeof(float) : sizeof(half);
         for (int first = 0; first < rows; first += chunkRows) {
@@ -2518,9 +2525,10 @@ bool Q4CudaMergeMOEGGUFResidentIndexed(
                     workspace.cudaData, layer->gateType, layer->downType,
                     layer->hidden, layer->inter, layer->experts, topk)) return false;
         }
-        return true;
+        return TrackGguf(true, rows, layer->gateType, layer->downType, flrt::paths::Grouped);
     }
-    if (TryResidentBatch(input, output, workspace, *layer, indices, scores, topk, device)) return true;
+    if (TryResidentBatch(input, output, workspace, *layer, indices, scores, topk, device))
+        return TrackGguf(true, rows, layer->gateType, layer->downType, flrt::paths::Batched);
     const int routes = rows * topk;
     AllocateTensor(gate, input.dataType, {routes, layer->inter}, device);
     AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);
@@ -2532,9 +2540,9 @@ bool Q4CudaMergeMOEGGUFResidentIndexed(
         layer->experts, layer->gateType, layer->downType, layer->hidden, layer->inter,
         bytes ? workspace.cudaData : nullptr, bytes};
     switch (input.dataType) {
-        case q4core::FLOAT32: return Compute<float>(input, gate, output, view, scores, topk);
-        case q4core::FLOAT16: return Compute<half>(input, gate, output, view, scores, topk);
-        case q4core::BFLOAT16: return Compute<__nv_bfloat16>(input, gate, output, view, scores, topk);
+        case q4core::FLOAT32: return TrackGguf(Compute<float>(input, gate, output, view, scores, topk), input.dims[0], layer->gateType, layer->downType, flrt::paths::Indexed);
+        case q4core::FLOAT16: return TrackGguf(Compute<half>(input, gate, output, view, scores, topk), input.dims[0], layer->gateType, layer->downType, flrt::paths::Indexed);
+        case q4core::BFLOAT16: return TrackGguf(Compute<__nv_bfloat16>(input, gate, output, view, scores, topk), input.dims[0], layer->gateType, layer->downType, flrt::paths::Indexed);
         default: return false;
     }
 }

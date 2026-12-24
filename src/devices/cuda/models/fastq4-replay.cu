@@ -61,41 +61,50 @@ __device__ Winner best(Winner a, Winner b) {
 }
 
 template<bool finish>
-__global__ void reduce(const float *logits, int count, Winner *scratch, int *answer, const uint8_t *blocked, int mask) {
+__global__ void reduce(const float *logits, int count, Winner *scratch, int *answer, const uint8_t *blocked, int mask,
+                       const int *masks) {
+    logits += size_t(blockIdx.y)*count;
+    scratch += blockIdx.y*lanes;
+    if (masks) mask = masks[blockIdx.y];
     __shared__ Winner tile[lanes];
     const int i = threadIdx.x;
     Winner w = {-CUDART_INF_F, 0x7fffffff};
     if (finish) w = scratch[i];
     else for (int j = blockIdx.x * lanes + i; j < count; j += lanes * lanes)
-        if (!(blocked[j] & mask)) w = best(w, {logits[j], j});
+        if (!mask || !(blocked[j] & mask)) w = best(w, {logits[j], j});
     tile[i] = w;
     for (int n = lanes / 2; n; n /= 2) {
         __syncthreads();
         if (i < n) tile[i] = best(tile[i], tile[i+n]);
     }
     if (!i) {
-        if (finish) *answer = tile[0].token;
+        if (finish) answer[blockIdx.y] = tile[0].token;
         else scratch[blockIdx.x] = tile[0];
     }
 }
 }
 
-cudaError_t fastq4Greedy(const float *logits, int count, void *scratch, int *answer, const uint8_t *blocked, int mask) {
+cudaError_t fastq4::greedyRows(const float *logits, int count, void *scratch, int *answer, const uint8_t *blocked,
+                         int mask, int rows, const int *masks) {
     static_assert(sizeof(Winner) * lanes <= 2048);
     auto *w = static_cast<Winner *>(scratch);
-    reduce<false><<<lanes, lanes, 0, cudaStreamPerThread>>>(logits, count, w, answer, blocked, mask);
-    reduce<true><<<1, lanes, 0, cudaStreamPerThread>>>(logits, count, w, answer, blocked, mask);
+    reduce<false><<<dim3(lanes,rows), lanes, 0, cudaStreamPerThread>>>(logits, count, w, answer, blocked, mask, masks);
+    reduce<true><<<dim3(1,rows), lanes, 0, cudaStreamPerThread>>>(logits, count, w, answer, blocked, mask, masks);
     return cudaGetLastError();
 }
 
 namespace {
-__global__ void filterLogits(const float *in, float *out, int count, const uint8_t *blocked, int mask) {
+__global__ void filterLogits(const float *in, float *out, int count, const uint8_t *blocked, int mask, const int *masks) {
+    if (masks) mask = masks[blockIdx.y];
+    in += size_t(blockIdx.y)*count;
+    out += size_t(blockIdx.y)*count;
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j < count) out[j] = (blocked[j] & mask) || !isfinite(in[j]) ? -CUDART_INF_F : in[j];
 }
 }
-cudaError_t fastq4Filter(const float *in, float *out, int count, const uint8_t *blocked, int mask) {
-    filterLogits<<<(count+255)/256, 256, 0, cudaStreamPerThread>>>(in, out, count, blocked, mask);
+cudaError_t fastq4::filterLogitsRows(const float *in, float *out, int count, const uint8_t *blocked,
+                         int mask, int rows, const int *masks) {
+    filterLogits<<<dim3((count+255)/256,rows), 256, 0, cudaStreamPerThread>>>(in, out, count, blocked, mask, masks);
     return cudaGetLastError();
 }
 namespace {
@@ -103,7 +112,9 @@ __global__ void confidencePart(const float *logits, int n, const int *answer, fl
     __shared__ float sums[lanes];
     const int t = threadIdx.x;
     float value = 0;
-    const int winner = *answer;
+    logits += size_t(blockIdx.y)*n;
+    partial += blockIdx.y*lanes;
+    const int winner = answer[blockIdx.y];
     const float peak = winner >= 0 && winner < n ? logits[winner] : 0.f;
     for (int j = blockIdx.x * lanes + t; j < n; j += lanes*lanes) value += __expf(logits[j]-peak);
     sums[t] = value;
@@ -113,16 +124,17 @@ __global__ void confidencePart(const float *logits, int n, const int *answer, fl
     }
     if (!t) partial[blockIdx.x] = sums[0];
 }
-__global__ void confidenceFinal(float *sums) {
+__global__ void confidenceFinal(float *sums, float *peaks) {
+    sums += blockIdx.x*lanes;
     for (int i = lanes/2; i; i >>= 1) {
         if (threadIdx.x < i) sums[threadIdx.x] += sums[threadIdx.x + i];
         __syncthreads();
     }
-    if (!threadIdx.x) sums[0] = 1.f/sums[0];
+    if (!threadIdx.x) peaks[blockIdx.x] = 1.f/sums[0];
 }
 }
-cudaError_t fastq4Confidence(const float *logits, int count, int *answer, float *scratch) {
-    confidencePart<<<lanes, lanes, 0, cudaStreamPerThread>>>(logits, count, answer, scratch);
-    confidenceFinal<<<1, lanes, 0, cudaStreamPerThread>>>(scratch);
+cudaError_t fastq4::confidenceRows(const float *logits, int count, int *answer, float *scratch, int rows, float *peaks) {
+    confidencePart<<<dim3(lanes,rows), lanes, 0, cudaStreamPerThread>>>(logits, count, answer, scratch);
+    confidenceFinal<<<rows, lanes, 0, cudaStreamPerThread>>>(scratch, peaks ? peaks : scratch);
     return cudaGetLastError();
 }

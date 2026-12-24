@@ -323,6 +323,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         graphKey.push_back(0);
         graphKey.push_back(attentionDpExpertGroup->dpRows[1 - attentionDpRank]);
     }
+    // A pipeline counts as one verification only if every stage replays.
+    bool allStagesReplayed = true, capturedStage = false;
     Qwen4MtpGdnModeGuard mtpMode(true, independentDecode);
     GgufVerifyScope ggufVerification(allVerifying && frames.size() > 1);
     // Captured pointers never migrate between devices. Each PP stage owns its
@@ -515,7 +517,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 }
             }
             graph->usePackedDiskPle = false;
-            if (!batchPinnedPle && !independentDecode && threadTpRank <= 0 && pleDiskReader && !frames.empty() &&
+            // Strict replay supplies decoded PLE rows and requires a single executable graph.
+            if (!engineOptions.strict && !batchPinnedPle && !independentDecode && threadTpRank <= 0 &&
+                pleDiskReader && !frames.empty() &&
                 int64_t(ngramHeads) * ngramHeadDim == pleEmbedDim) {
                 const std::string pleEmbPrefix = languagePrefix + "layers." + std::to_string(pleLayer) +
                     ".ple.ple_embedding.ngram_embedding.";
@@ -688,7 +692,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         decodeEmbedding.Stage(graph, hidden[0], hcCount, threadTpRank, allowPeerBcast);
         Qwen4WaitDeferredAsyncProposalEvent();
     }
-    if (graph && graph->CanReplay()) {
+    const bool stageReplayed = graph && graph->CanReplay();
+    if (stageReplayed) {
         if (!stagedDecode && !resident) {
             for (int layer = firstLayer; layer < endLayer; ++layer) {
                 auto &table = weights[layer];
@@ -701,12 +706,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             finishPendingDiskPle(false);
             Q4Check(Q4CudaGraphLaunch(graph->residentExecPart1),
                 "Qwen cross-request target graph part1 replay failed");
+            flrt::paths::replay(graph->paths);
         } else {
             finishPendingDiskPle(true);
             Q4Check(graph->Replay(), "Qwen cross-request target graph replay failed");
         }
     } else
     {
+    allStagesReplayed = false;
     bool doPrecomputeDFlash = false;
     bool doTp4DFlashFc = false;
     if (graph) {
@@ -818,10 +825,19 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             ? languagePrefix + "hyper_connection_mixer."
             : languagePrefix + "layers." + std::to_string(layer + 1) + ".attn_hyper_connection.";
     };
+    // The PLE boundary publishes FP32. Fused local layers may publish FP16.
+    // Reusing the same Data across types would reacquire borrowed scratch
+    // during capture and leave it live when the graph is pinned.
+    auto graphMoeOutput = [&](int layer) -> Data & {
+        if (flatWholeGraph && threadTpRank < 0 && attentionDpRank < 0 &&
+            (layer + 1 == pleLayer || (layer + 1 == endLayer && endLayer < block_cnt)))
+            return graph->layers[layer].output;
+        return graph->LayerScratch(layer).output;
+    };
     auto graphTail = [&](int layer, bool deferMoeReduce, bool fuseLocalMoeTailHyperMix) {
         auto *scratch = &graph->LayerScratch(layer);
         auto &next = scratch->afterAttention;
-        auto &mlpOutput = scratch->output;
+        auto &mlpOutput = graphMoeOutput(layer);
         auto &mlpInjection = scratch->injection;
         const bool joinInMixer = fuseLocalMoeTailHyperMix && !scratch->moe.result.sharedOutput.dims.empty();
         if (attentionDpRank < 0 && !joinInMixer) graph->Join(*scratch);
@@ -864,7 +880,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         auto &next = scratch ? scratch->afterAttention : hidden[1-current];
         auto &mlpInput = scratch ? scratch->input : localInput;
         auto &mlpInjection = scratch ? scratch->injection : localInjection;
-        auto &mlpOutput = scratch ? scratch->output : localOutput;
+        auto &mlpOutput = graph ? graphMoeOutput(layer) : localOutput;
         auto *const localExperts = flatWholeGraph && threadTpRank < 0 && attentionDpRank < 0
             ? (resident ? resident->layers[layer] : targetMoePlans[layer].weights) : nullptr;
         // A segmented hybrid graph may replay the attention subgraph but
@@ -1650,8 +1666,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         hidden[0].FreeSpace();
         Qwen4BorrowCudaStorage(hidden[0], graph->LayerScratch(endLayer - 1).residual);
     }
+        if (graph && !stageReplayed && graph->CanReplay()) capturedStage = true;
         firstLayer = endLayer;
     }
+    if (allVerifying && threadTpRank <= 0 && attentionDpRank <= 0)
+        flrt::paths::verification(rows, allStagesReplayed, capturedStage);
     auto *graph = lastGraph;
     resolveMtpInput();
     if (publishKv) publishKv();

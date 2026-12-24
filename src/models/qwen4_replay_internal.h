@@ -1,4 +1,5 @@
 #pragma once
+#include <fastllm_runtime/paths.h>
 
 #include "models/qwen4_exp.h"
 #include "models/qwen4_prefill_capture.h"
@@ -23,10 +24,6 @@
 #endif
 #include <cuda_runtime.h>
 
-cudaError_t fastq4Filter(const float *, float *, int, const uint8_t *, int);
-cudaError_t fastq4Confidence(const float *, int, int *, float *);
-cudaError_t fastq4Greedy(const float *, int, void *, int *, const uint8_t *, int);
-
 namespace q4core {
 struct FastQ4Replay {
     using Model = Qwen4ExpModel;
@@ -40,7 +37,12 @@ struct FastQ4Replay {
     // Only the descriptor table of a resident graph is rebound on a switch.
     int handle = -1, replayedPrefillRows = 0, cached = 0;
     Data descriptors[2], privateHistory, snapshot;
-    std::vector<int> prefixIds;
+    std::vector<int> prefixIds, queued;
+    int remaining() const { return queued.empty() ? 0 : int(queued.size()) - position; }
+    void finishTail(const std::vector<int> &ids);
+    void savePrompt(const std::vector<int> &ids);
+    void finishPrompt(const float *logits);
+
     int prefixLength = 0, prefixP1 = 0, prefixP2 = 0;
     const float *logitSource = nullptr;
     static void copy(void *dst, const void *src, size_t bytes) {
@@ -77,7 +79,7 @@ struct FastQ4Replay {
         const float *logits = nullptr;
         void *descriptor = nullptr, *tokens = nullptr, *positions = nullptr, *meta = nullptr;
         Data table;
-        void bind(Graph &graph);
+        void bind(Graph &graph, int lane=0);
         void replay() const;
     };
     struct Draft : Binding {
@@ -85,6 +87,7 @@ struct FastQ4Replay {
     };
     Draft draftGraph[2][2];
     Graph &selectGraph(int phase, int rows, int layout);
+    Q4CudaQwen4QSARequest qsaRow(Graph &g, int lane, int l, Data &k, Data &v, Model::RequestState &st);
     void bindQsa(Graph &g, int l, void *table, Data &k, Data &v, Model::RequestState &st, bool indexed);
     void prepareSpeculation(Model::RequestState &state);
     const Draft &runDraft(int start, const int *tokens, int n, const void *features);
@@ -113,8 +116,53 @@ struct FastQ4Replay {
     // Prompt tails already supply every input ID. They can use the same
     // causal verification graph without proposing, sampling or rolling back.
     Verification &runVerification(int n, const int *prompt);
-    void commitVerification(Verification &b, int rows, int evaluated);
+    void commitVerification(Verification &b, int rows, int evaluated, bool prompt = false);
+    int promptFeatures(Verification &b, int n);
+    void stageVerification(Verification &b, int n, const int *prompt);
+    int finishVerification(Verification &b, int *out, int n, int evaluated, const int *samples=nullptr);
     int verify(int *out, int n);
+    // Only the submission thread mutates the batch. All temporary storage
+    // is sized before sealing, including partial batches during drain.
+    struct Batch {
+        struct Layout {
+            Graph *graph[2]{};
+            Graph *get(bool indexed) const { return graph[indexed] ? graph[indexed] : graph[1]; }
+        };
+        struct Plan {
+            Layout draft[maxDraft+2], verify[maxDraft+2];
+        };
+        std::vector<Plan> plans;
+        std::vector<FastQ4Replay *> active;
+        std::vector<Verification> lanes;
+        fastq4::VerifyState *entries = nullptr;
+        Data deviceEntries, params, scratch;
+        unsigned char *hostParams = nullptr;
+        size_t scratchBytes = 0;
+        struct Columns {
+            uint64_t *seed, *offset;
+            float *temperature, *p;
+            int *k, *mask, *answer;
+            float *peak;
+            int *penaltyIds;
+            float *factors;
+            Columns(void *base, int rows);
+        };
+        const int *sample(Graph &g, int n);
+        void prepare(FastQ4Replay &first, int count);
+        ~Batch();
+        void advance(FastQ4Replay &first, const std::vector<std::unique_ptr<FastQ4Replay>> &slots);
+        void decode(Graph &g, bool prompt = false);
+        void verify(Graph &g, int n, bool prompt);
+        bool prefill(FastQ4Replay &first, const std::vector<std::unique_ptr<FastQ4Replay>> &slots);
+        void stageDraft(Graph &g, int lane, int rows, int start, const int *tokens, int valid, bool loadHidden);
+        void runDraft(Graph &g);
+        void propose(const Plan &plan, int count);
+        void stage(Graph &g, int lane, int rows);
+    };
+    int ready[maxDraft+1]{}, beginReady = 0, endReady = 0;
+    int batchedRounds = 0;
+    bool needsStep() const { return beginReady == endReady && left && generated; }
+    Model::RequestState *request = nullptr;
 
     int flashWindow = 0, flashHeads = 0, flashMaskToken = 0;
     float flashEps = 0.f;
@@ -194,7 +242,9 @@ struct FastQ4Replay {
     void gather(int token, float *dst, int prev, int before, std::vector<uint8_t> &buf);
     // Preserve prompt logits and speculative rows. Combine duplicate IDs
     // before applying the last-64-token repetition penalty in parallel.
+    int penaltyFactors(int *ids, float *factors, int prefix) const;
     void sampleDevice(const float *logits, int mask);
+    void stageToken(Graph &g, int lane, int token);
     void step(int token, bool sample);
     void selectToken(const float *logits);
     int launch(const std::vector<int> &ids, const fastq4::Sample &s, const FastQ4Replay *source);
@@ -204,6 +254,7 @@ struct FastQ4Replay {
     // of each contiguous window are IDs, PLE rows and the preceding KV state.
     // Use absolute offsets for RoPE, causal masks and compressed QSA tails.
     struct Window {
+        flrt::paths::Recipe paths;
         int start, rows;
         Data positions;
         cudaGraphExec_t exec = nullptr;
@@ -248,7 +299,16 @@ struct FastQ4Replay {
     // or graph-internal allocations. All I/O copies are submitted explicitly.
     static void checkGraph(cudaGraph_t graph);
     void preparePrefill(int rows, int chunk, fastq4::PrefillPlan plan);
-    void capture(Window &w, Model::RequestState &state);
+    std::vector<std::unique_ptr<Window>> packed;
+    std::vector<FastQ4Replay *> peers;
+    void prepareGroup(const std::vector<FastQ4Replay *> &group);
+    bool replayGroup();
+    int firstWindow() const;
+    void recoverCapture();
+    void capture(Window &w, const std::vector<FastQ4Replay *> &group);
+    void finishWindow(Window &w, Model::ForwardState &f, Data &targetHidden, int pass);
+    void runWindows(const std::vector<int> &ids);
+    void uploadPrompt(const std::vector<int> &ids, const Window &w);
     void checkDecodeState(const Model::RequestState &state) const;
     void prefill(const std::vector<int> &ids, const Window &w);
 };

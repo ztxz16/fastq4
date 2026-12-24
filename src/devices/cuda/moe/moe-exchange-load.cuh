@@ -52,7 +52,7 @@ bool StageMoeExchangeWeight(MoeExchangeLoad &load, int layer, int expert, bool d
         load.disabled = true;
         load.downOffset = unit * 2;
         load.stride = AlignUp(3 * unit + 3 * sizeof(float), 128);
-        load.slots = int(RequestedSlots(load.stride, size_t(load.tables) * load.experts,
+        load.slots = int(flrt::memory::recordCount(load.stride, size_t(load.tables) * load.experts,
                                         DeviceCacheBudgetBytes(load.device)));
         if (load.slots < kMaxTopK || !load.plan.Init(load.tables, load.experts, load.slots,
                                                      load.topk, load.limit)) return false;

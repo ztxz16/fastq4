@@ -1,3 +1,4 @@
+#include <fastllm_runtime/paths.h>
 #pragma once
 #include "devices/cuda/moe_capture.h"
 #include "qwen4_exp.h"
@@ -9,6 +10,7 @@
 namespace q4core {
     struct Qwen4ExpModel::MtpDraftCudaGraphState {
         struct Segment {
+            flrt::paths::Recipe paths;
             bool warmed = false;
             bool captured = false;
             bool disabled = false;
@@ -90,7 +92,10 @@ namespace q4core {
                        int minWarmups = 1, const void *serialWorkspace = nullptr) {
             auto agree = [&](bool value) { return tpModel ? tpModel->AgreeGraph(value) : value; };
             if (segment.captured) {
-                if (Q4CudaGraphLaunch(segment.exec)) return;
+                if (Q4CudaGraphLaunch(segment.exec)) {
+                    flrt::paths::replay(segment.paths);
+                    return;
+                }
                 Q4Check(!tpModel, "Qwen TP graph replay failed");
                 DestroySegment(segment);
                 segment.disabled = true;
@@ -144,6 +149,7 @@ namespace q4core {
                 try {
                     Q4CudaSplitKGraphCounters::Scope counters(
                         segment.splitKCounters, Q4CudaSplitKGraphCounters::Scope::Capture);
+                    flrt::paths::Capture capture(segment.paths);
                     compute();
                 } catch (...) { failed = true; }
                 Q4CudaGraphSetParallelMarkersEnabled(previousMarkers);
@@ -175,7 +181,10 @@ namespace q4core {
                 segment.graph = graph;
                 segment.exec = exec;
                 segment.captured = true;
-                if (Q4CudaGraphLaunch(exec)) return;
+                if (Q4CudaGraphLaunch(exec)) {
+                    flrt::paths::replay(segment.paths);
+                    return;
+                }
                 Q4Check(!tpModel, "Qwen TP captured graph launch failed");
             } else {
                 if (exec) Q4CudaGraphExecDestroy(exec);

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+namespace fhv1 { struct Sample; }
 namespace fastq4 {
 struct Plan {
     std::string model, tokenizer, draft, mtp_file, vision, min_p = "0";
@@ -42,8 +43,14 @@ public:
     Engine(const Plan &, bool serving);
     ~Engine();
     void warm();
-    // Number of prompt rows actually executed by multi-row graphs on the last launch.
+    // Prompt rows completed by multi-row graphs for the last launch.
+    // Strict multi-slot prefill may be deferred until fetch.
+    fhv1::Sample metrics() const noexcept;
     int replayedPrefillRows() const noexcept;
+    // Number of completed multi-request target graphs since strict warmup.
+    uint64_t batchReplays() const noexcept;
+    // A successful launch consumes the input before returning. Submit
+    // concurrent prompts before fetching to allow prefill batching.
     int launch(const std::vector<int> &, const Sample &, const Images & = {});
     int fetch(int handle, int *tokens, int capacity, int *stats);
     void cancel(int handle);

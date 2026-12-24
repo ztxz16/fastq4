@@ -257,6 +257,10 @@ bool TryBatchGdnSequenceCaptureFusedGate(const Data &qkv, const Data &alpha, con
                                          const std::vector<GdnSeqCaptureRow> &rows,
                                          GdnHeads heads, float normEps, Data &coreOut,
                                          bool tiledOutput, const void *deviceSpec = nullptr);
+// Allocation-free binding for prevalidated replay slots. Lane scratch belongs
+// to the captured graph, while persistent state belongs to the request.
+void WriteBatchQsaRow(void *table, int lane, const Q4CudaQwen4QSARequest &request, int start);
+void WriteBatchGdnRow(void *conv, void *gdn, int lane, const GdnSeqConvRow &c, const GdnSeqCaptureRow &r);
 bool FillBatchQsaPack(void *hostOut, const std::vector<Q4CudaQwen4QSARequest> &requests,
                       int keyHeads, int headDim, int indexDim, int ratio, int budget, int device,
                       int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC,

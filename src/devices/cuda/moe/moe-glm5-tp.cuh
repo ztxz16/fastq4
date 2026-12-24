@@ -53,8 +53,8 @@ struct Glm5TensorParallel {
             if (enabled == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
             else checkCudaErrors("TP enable peer", enabled);
             size_t free = 0, total = 0; checkCudaErrors("TP memory", cudaMemGetInfo(&free, &total));
-            const size_t reserve = DeviceMemoryReserveBytes(total) + 64 * maxStride;
-            budget = std::min(budget, std::min(DeviceCacheBudgetBytes(d), uint64_t(free > reserve ? free - reserve : 0)));
+            const DeviceBudget physical{free, DeviceBudget::expertReserve(total, false)};
+            budget = std::min(budget, std::min(DeviceCacheBudgetBytes(d), physical.after(64 * maxStride)));
         }
         plan = q4core::cuda::PlanCacheSlots(strides, group.layout.experts, budget, kMaxTopK);
         Q4Check(plan.offsets.size() >= kMaxTopK, "Insufficient cache budget for MoE TP.");

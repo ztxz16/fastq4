@@ -3034,22 +3034,8 @@ namespace q4core {
 
     namespace {
         void *AllocateHostShard(size_t size, int node) {
-            void *ptr = AllocateHostPages(size);
-            if (ptr && !HostMoeIsUnbound() && !BindHostShard(ptr, size, node)) {
-                FreeHostPages(ptr, size);
-                return nullptr;
-            }
-            return ptr;
-        }
-
-        // Each NUMA shard starts on a new page, including when the last row is partial.
-        bool MoeMatrixSpan(size_t shardBytes, int count, size_t &stride, size_t &bytes) {
-            const size_t page = HostPageSize();
-            if (count <= 0 || !shardBytes || shardBytes > SIZE_MAX - page) return false;
-            stride = (shardBytes + page - 1) / page * page;
-            if (size_t(count - 1) > (SIZE_MAX - shardBytes) / stride) return false;
-            bytes = (count - 1) * stride + shardBytes;
-            return true;
+            const int physical = HostMoeIsUnbound() ? -1 : flrt::host::topology().nodes.at(node);
+            return flrt::host::allocate(size, physical);
         }
 
         struct NumasMoeWeightArena {
@@ -3097,7 +3083,7 @@ namespace q4core {
 
         std::shared_ptr<NumasMoeWeightArena> AllocateMoeBatchArena(size_t shardBytes, int count) {
             size_t stride, span;
-            if (count > 1 && MoeMatrixSpan(shardBytes, count, stride, span)) {
+            if (count > 1 && flrt::host::matrixSpan(shardBytes, count, stride, span)) {
                 auto arena = std::make_shared<NumasMoeWeightArena>(shardBytes, count);
                 arena->nodes[0] = static_cast<uint8_t*>(AllocateHostPages(span));
                 if (arena->nodes[0]) {
@@ -3145,7 +3131,7 @@ namespace q4core {
         bool StoreHostMoeMatrix(Data &weight, size_t shardBytes, int count, bool pin,
                                 const WriteShard &write) {
             size_t stride, bytes;
-            if (!MoeMatrixSpan(shardBytes, count, stride, bytes)) return false;
+            if (!flrt::host::matrixSpan(shardBytes, count, stride, bytes)) return false;
             auto arena = std::make_shared<NumasMoeWeightArena>(bytes, 1);
             arena->nodes[0] = static_cast<uint8_t*>(AllocateHostPages(bytes));
             if (!arena->nodes[0]) return false;

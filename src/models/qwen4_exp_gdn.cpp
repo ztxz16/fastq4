@@ -1,3 +1,4 @@
+#include <fastllm_runtime/paths.h>
 #include "models/qwen4_prefill_capture.h"
 #include "qwen4_exp_execution.h"
 #include "utils.h"
@@ -297,6 +298,7 @@ namespace q4core {
                         weight[linear + "dt_bias"], weight[linear + "norm.weight"], z, pastRecurrent, heads,
                         dataType, rms_norm_eps, !outputProjectionInput && GdnOutputUsesTiledLayout(projection), gated)) {
                     Qwen4CudaDeviceGuard guard(gated.dataDeviceIds);
+                    flrt::paths::hit(capture ? flrt::paths::VerifyFused : flrt::paths::DecodeFused);
                     if (outputProjectionInput) outputProjectionInput->CopyFrom(gated);
                     else {
                         Linear(gated, projection, Data(), output);
@@ -361,6 +363,9 @@ namespace q4core {
                 if (outputCore != &core) ReleasePrefillTemporary(core);
                 ReleasePrefillTemporary(z);
             }
+            if (capture) flrt::paths::hit(flrt::paths::VerifySplit);
+            else if (fusedDecode) flrt::paths::hit(flrt::paths::DecodeSplit);
+            else if (sequence >= kGdnChunkSize) flrt::paths::hit(flrt::paths::PrefillSplit);
             outputCore->Reshape({batch, sequence,
                                  this->num_v_heads * this->head_v_dim});
             if (outputProjectionInput) {
@@ -442,6 +447,7 @@ namespace q4core {
                 if (qwen4::TryFusedGdnPrefill(qkv, convWeight, pastConv, decay, beta, z, affine,
                         pastRecurrent, gated, sequence, rms_norm_eps, tiledOutput,
                         outputProjectionInput ? nullptr : &projection, output, fusedOutProjDone)) {
+                    flrt::paths::hit(flrt::paths::PrefillFused);
                     pastConv.expansionDims = pastConv.dims;
                     if (trimPrefill) {
                         ReleasePrefillTemporary(localQkv);
@@ -625,6 +631,9 @@ namespace q4core {
             // gate; Qwen3-Next's default SiLU here would noticeably change logits.
             SigmoidMulTo(allCore, z);
         }
+        if (capture) flrt::paths::hit(flrt::paths::VerifySplit);
+        else if (sequence >= kGdnChunkSize)
+            flrt::paths::hit(fusedPostConv ? flrt::paths::PrefillPartial : flrt::paths::PrefillSplit);
         gatedCore->Reshape({batch, sequence, valueDimension});
         if (outputProjectionInput) {
             outputProjectionInput->CopyFrom(*gatedCore);
@@ -761,6 +770,7 @@ namespace q4core {
             batched = qwen4::TryBatchGdnOutput(requests, alpha, beta, z, weight[prefix + "A_log"],
                 weight[prefix + "dt_bias"], weight[prefix + "norm.weight"], num_k_heads, num_v_heads,
                 head_v_dim, rms_norm_eps, core, indirectGdnSpec, wantTiled);
+            if (batched) flrt::paths::hit(flrt::paths::DecodeFused);
             coreAlreadyTiled = batched && wantTiled;
         } else if (batchedSeqConv) {
             std::vector<qwen4::GdnSeqCaptureRow> seqRows;
@@ -782,6 +792,7 @@ namespace q4core {
                     weight[prefix + "A_log"], weight[prefix + "dt_bias"], z,
                     weight[prefix + "norm.weight"], seqRows, heads, rms_norm_eps,
                     core, wantTiled, indirectGdnSpec)) {
+                flrt::paths::hit(flrt::paths::VerifyFused);
                 batched = true;
                 coreAlreadyTiled = wantTiled;
             }
@@ -793,6 +804,7 @@ namespace q4core {
                 z.Reshape({-1, head_v_dim});
                 if (qwen4::TryGdnOutputGate(rawCore, z, weight[prefix + "norm.weight"], dataType,
                         rms_norm_eps, core, wantTiled, num_k_heads, num_v_heads)) {
+                    flrt::paths::hit(flrt::paths::VerifySplit);
                     core.Reshape(coreDims);
                     batched = true;
                     coreAlreadyTiled = wantTiled;

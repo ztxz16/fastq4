@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "engine": "fastq4",
+  "family": "qwen4",
+  "models": [
+    "Qwen4-Exp (35B-A3B)",
+    "Qwen3.8-Flash-Next"
+  ],
+  "windows": "host and optional CUDA CLI",
+  "sm_key": "FASTQ4_SM",
+  "library": "libfastq4core.so",
+  "targets": {
+    "70": "volta",
+    "75": "turing",
+    "80": "portable",
+    "86": "portable",
+    "89": "ada",
+    "90": "portable",
+    "120": "native"
+  },
+  "profiles": {
+    "volta": "V100 FP8 / packed NVFP4 compatibility, TP and compact head",
+    "turing": "Marlin, SM75 GDN/QSA, TP, hybrid. No native W4A4",
+    "portable": "CUDA fallback candidate, no native W4A4 claim",
+    "ada": "SM89 GDN / HC, other ops use CUDA fallback",
+    "native": "NVFP4 W4A4 / W4A8, FP8, GGUF. Direct NVFP4 placement"
+  },
+  "features": {
+    "host": "cpu-experts",
+    "hybrid": "MoE and PLE offload, mapped experts, disk",
+    "kv": "FP16/BF16/FP8, tiered KV (single GPU pooled)",
+    "draft": "MTP, DFlash2, variable window",
+    "parallel": "TP/PP; strict Hub profile single GPU",
+    "loading": "direct packed import for eligible safetensors"
+  },
+  "kernels": {
+    "router": "Router256Top8Kernel",
+    "gdn": "Q4GdnConvPostConvExactHalf128Kernel",
+    "qsa": "QSARadixSelectStreamFusedKernel",
+    "mapped": "MappedExperts",
+    "gdn_verify": "Q4GdnVerifyConvRowsKernel",
+    "iq3_grouped": "grouped_moe13MatmulStreamKIL9ggml_type18E"
+  },
+  "specialized": {
+    "ada": { "gdn_resident": "gdn_chunk_kernel" },
+    "native": { "gdn_resident": "gdn_chunk_kernel" }
+  },
+  "tests": {
+    "memory": "memory",
+    "packing": "packing",
+    "host": "host-placement",
+    "mapped": "mapped-experts",
+    "verify": "verify",
+    "mtp": "mtp",
+    "kv": "prefix",
+    "tiered": "tiered-concurrent",
+    "strict": "strict-inference",
+    "hybrid": "hybrid-dflash",
+    "draft": "pooled-dflash",
+    "sparse75": "sparse-prefill",
+    "io": "reader"
+  },
+  "required": [
+    "host",
+    "packing",
+    "memory",
+    "verify",
+    "mapped",
+    "mtp",
+    "io"
+  ],
+  "extra": {
+    "turing": [
+      "sparse75"
+    ]
+  },
+  "release": [
+    "kv",
+    "tiered",
+    "strict",
+    "hybrid",
+    "draft"
+  ],
+  "smoke": [
+    "--raw",
+    "--prompt",
+    "@prompt",
+    "--effort",
+    "off",
+    "--context",
+    "2048",
+    "--chunk",
+    "1024",
+    "--bench",
+    "16",
+    "--runs",
+    "1"
+  ],
+  "metrics": {
+    "load_s": " load=([0-9.]+)",
+    "decode_tps": " tg=([0-9.]+)",
+    "tokens": " output=([0-9]+)",
+    "ttft_ms": " ttft_ms=([0-9.]+)"
+  },
+  "proof": [
+    "sealed=1 [^\n]*denied=0 strict=1",
+    "fastq4 run=1"
+  ],
+  "trace": {
+    "test": "test_mapped_experts",
+    "symbols": {
+      "mapped": "prefetch[(]fastq4::MappedExperts"
+    }
+  },
+  "hub_precision": {
+    "native": [
+      "fp8",
+      "w4a4",
+      "w4a8"
+    ],
+    "default": [
+      "fp8"
+    ]
+  }
+}

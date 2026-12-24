@@ -109,6 +109,14 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
             p.dp != 1 || p.resident || p.patches || p.chunk < 2))
         throw std::invalid_argument("aligned or turn prefill requires --pooled-memory, one compute GPU, "
                                     "text, device KV and --chunk >= 2");
+    // FP8 selects checkpoint weights. MoE activations still follow the model.
+    const bool fp8Weights = p.precision == "fp8";
+    if (fp8Weights) {
+        const auto config = std::filesystem::path(p.model) / "config.json";
+        if (!std::filesystem::is_regular_file(config) ||
+            readObject(config.string())["quantization_config"]["quant_method"].string_value() != "fp8")
+            throw std::invalid_argument("--precision fp8 requires an FP8 checkpoint");
+    }
     auto &layout = state->layout;
     if (p.mtp < 0 || p.mtp > 8 || (!p.draft.empty() && p.mtp))
         throw std::invalid_argument("choose MTP (0..8 drafts) or an external draft");
@@ -151,7 +159,8 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     if (!p.strictMemory) std::fprintf(stderr, "fastq4 compatibility scheduler: bounded pool requests enabled\n");
     state->profileOut = configureKernels(p);
     SetGpuMemRatio(p.gpuRatio);
-    state->chunk = serving ? std::min(p.chunk, 256) : p.chunk;
+    // Include the largest planned serving window in the placement budget.
+    state->chunk = serving ? std::min({p.chunk, p.context, p.strictMemory ? 2048 : 256}) : p.chunk;
     state->prefillRows = serving ? std::min(p.context, state->chunk * 8) : p.prefillRows;
     state->slots = p.batch;
     if (!serving && p.fixedPrompt) state->prefill = PrefillPlan::Fixed;
@@ -265,12 +274,20 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
             p.precision == "w4a4" ? Nvfp4PrefillMode::Fast : Nvfp4PrefillMode::W4A8);
     else if (p.precision == "auto" && layout.nvfp4 && Q4CudaRuntimeArch() == 120)
         static_cast<Qwen4ExpModel *>(m.get())->SetNvfp4PrefillMode(Nvfp4PrefillMode::Ordered);
-    else m->SetMoeAtype(type(p.precision));
+    else m->SetMoeAtype(fp8Weights ? DATA_AUTO_NONE : type(p.precision));
     m->SetKVCacheDataType(type(p.kv));
     if (p.dp > 1) static_cast<Qwen4ExpModel *>(m.get())->ConfigureAttentionParallel(p.dp);
     m->maxBatch = p.batch;
     m->max_positions = p.context;
     m->tokensLimit = int(budget);
+    if (serving && p.strictMemory && !layout.mapped) {
+        state->prefill = PrefillPlan::Serving;
+        state->prefillRows = std::min(p.context, std::min(8192, state->chunk * 32));
+    }
+    if (serving && layout.mapped && !layout.routeCache) {
+        state->chunk = std::min(p.chunk, 256);
+        state->prefillRows = std::min(p.context, state->chunk * 8);
+    }
     if (serving && layout.routeCache) {
         state->prefill = PrefillPlan::Serving;
         state->chunk = std::min({8192, p.context, p.chunk});
@@ -299,8 +316,17 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     memory::pin((pinned + 255) & ~size_t(255));
 }
 Engine::~Engine() = default;
+fhv1::Sample Engine::metrics() const noexcept {
+    fhv1::Sample s;
+    if (state->model->tokensLimit > 0) s.capacity = state->model->tokensLimit;
+    if (state->replay) state->replay->metrics(s);
+    return s;
+}
 int Engine::replayedPrefillRows() const noexcept {
     return state->replay ? state->replay->replayedPrefillRows : 0;
+}
+uint64_t Engine::batchReplays() const noexcept {
+    return state->replay ? state->replay->batchReplays : 0;
 }
 void Engine::warm() {
     const auto &layout = state->layout;

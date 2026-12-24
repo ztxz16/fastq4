@@ -1,5 +1,6 @@
 #pragma once
 #include "engine.h"
+#include "fastllm_hub_v1.h"
 
 namespace q4core { class Qwen4ExpModel; }
 namespace fastq4 {
@@ -8,6 +9,8 @@ enum class PrefillPlan { Fixed, Bounded, Serving };
 struct Replay {
     virtual ~Replay() = default;
     int replayedPrefillRows = 0;
+    uint64_t batchReplays = 0;
+    virtual void metrics(fhv1::Sample &) const noexcept = 0;
     virtual int launch(const std::vector<int> &, const Sample &) = 0;
     virtual void cancel(int handle) = 0;
     virtual int fetch(int handle, int *, int capacity, int *) = 0;

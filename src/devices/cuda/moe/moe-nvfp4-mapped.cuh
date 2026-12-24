@@ -1,11 +1,6 @@
 #pragma once
 
-// The CPU decode backend owns the planar E4M3 matrices. Only the small
-// per-matrix scale vectors need a snapshot; they can live on unrelated pages.
-struct MappedNVFP4Expert {
-    const uint4 *gate = nullptr, *down = nullptr;
-    float scale[3]{};
-};
+using flrt::moe::MappedNVFP4Expert;
 
 struct PageableNVFP4Misses {
     int32_t count, experts[kMaxTopK], slots[kMaxTopK];

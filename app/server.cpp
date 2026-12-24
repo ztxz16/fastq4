@@ -12,8 +12,12 @@
 #include <thread>
 #include <future>
 #include <mutex>
+#include <condition_variable>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+
+#include "fastllm_hub_v1.h"
+#include <cstring>
 
 namespace fastq4 {
 namespace {
@@ -139,7 +143,7 @@ struct RequestGuard {
     ~RequestGuard() { if (handle >= 0) engine.cancel(handle); }
 };
 template<class Backend>
-void handle(const Socket &client, const Options &o, Backend &engine, const Tokenizer &tok) {
+void handle(const Socket &client, const Options &o, Backend &engine, const Tokenizer &tok, fhv1::Meter &meter) {
     http::Request req(client);
     if (req.action == "GET /health") {
         client.reply("200 OK", R"({"status":"ok"})");
@@ -148,6 +152,17 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
     if (req.action == "GET /v1/models") {
         client.reply("200 OK", J(Obj{{"object","list"},{"data",Arr{Obj{
             {"id",o.modelName},{"object","model"},{"owned_by","local"}}}}}).dump());
+        return;
+    }
+    const bool caps = req.action == "GET /v1/capabilities";
+    if (caps || req.action == "GET /metrics") {
+        const auto &p = o.plan;
+        fhv1::Profile profile{"fastq4", o.modelName, p.context, p.batch, p.prefix, true, true, true,
+                               !p.draft.empty() ? "dflash2" : p.mtp ? "mtp" : "none"};
+        fhv1::Json json;
+        auto body = json.render(profile, meter, caps, caps ? fhv1::Sample{} : engine.metrics());
+        if (body.empty()) client.reply("500 Internal Server Error", "{}");
+        else client.reply("200 OK", std::string(body));
         return;
     }
     using protocol::Api;
@@ -196,6 +211,8 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
         else if (stream) client.send("data: " + error(reason).dump() + "\n\ndata: [DONE]\n\n");
         else client.reply("502 Bad Gateway", error(reason).dump());
     };
+    fhv1::Run run(meter, o.plan.batch);
+    if (!run.pending) { client.reply("503 Service Unavailable", error("busy").dump()); return; }
     int h = engine.launch(tokens, sample, images);
     if (h < 0) { client.reply("503 Service Unavailable", error("busy").dump()); return; }
     RequestGuard<Backend> guard{engine,h};
@@ -220,6 +237,7 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
     for (;;) {
         int ids[64];
         int got = engine.fetch(h, ids, 64, stats);
+        if (got > 0) run.timing.token();
         if (got < 0) {
             guard.handle = -1;
             if (got == -1) break;
@@ -277,6 +295,7 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
         generationError("model did not produce the required tool call");
         return;
     }
+    run.finish(tokens.size(), stats[0], count);
     const char *finish = !calls.empty() ? "tool_calls" : count >= sample.limit && !stop.found ? "length" : "stop";
     Obj choice{{"index",0},{"finish_reason",finish}};
     Obj usage{{"prompt_tokens",int(tokens.size())},{"completion_tokens",count},
@@ -312,6 +331,7 @@ template<class Backend>
 void listenForRequests(const Options &o, Backend &engine, const Tokenizer &tok, const std::function<void()> &warm) {
     // Create all HTTP threads before the seal. No traffic reaches the engine
     // until CUDA prefill, decode, the scheduler and all memory pools are ready.
+    fhv1::Meter meter;
     std::promise<int> ready;
     auto start = ready.get_future().share();
     auto worker = [&, start] {
@@ -324,7 +344,7 @@ void listenForRequests(const Options &o, Backend &engine, const Tokenizer &tok, 
                 std::perror("accept");
                 return;
             }
-            try { handle(c, o, engine, tok); }
+            try { handle(c, o, engine, tok, meter); }
             catch (const protocol::ContextLengthExceeded &ex) {
                 c.reply("400 Bad Request", error(ex.what(), "context_length_exceeded").dump());
             }
@@ -334,7 +354,8 @@ void listenForRequests(const Options &o, Backend &engine, const Tokenizer &tok, 
     std::vector<std::thread> pool;
     Socket listener(-1);
     try {
-        for (int i = 1; i < o.plan.batch; ++i) pool.emplace_back(worker);
+        // Leave room for health and metrics when all model slots are busy.
+        for (int i = 0; i < o.plan.batch; ++i) pool.emplace_back(worker);
         warm();
         listener.fd = http::listen(o.bind, o.port);
     } catch (...) {
@@ -351,7 +372,7 @@ void listenForRequests(const Options &o, Backend &engine, const Tokenizer &tok, 
 // loop is allocated before Engine::warm seals the process. The HTTP parser,
 // tokenizer and network threads live in a separate, unsealed process.
 namespace {
-enum class Op { Launch, Fetch, Cancel, Report };
+enum class Op { Launch, Fetch, Cancel, Report, Metrics };
 struct Command {
     Op op;
     int arg;
@@ -373,14 +394,32 @@ static bool transfer(int fd, void *buffer, size_t bytes, bool send) {
 }
 struct Remote {
     int fd;
+    // The socket carries one command and reply at a time. Queue waiters in
+    // arrival order so a fast reader cannot repeatedly reacquire the socket
+    // while other HTTP workers are trying to launch or drain their slots.
+    struct Waiter {
+        std::condition_variable ready;
+        Waiter *next = nullptr;
+    };
     std::mutex lock;
+    Waiter *head = nullptr, *tail = nullptr;
     explicit Remote(int fd) : fd(fd) {}
     Result call(Command cmd, const std::vector<int> *tokens = nullptr) {
-        std::lock_guard<std::mutex> guard(lock);
+        Waiter self;
+        std::unique_lock<std::mutex> guard(lock);
+        if (tail) tail->next = &self;
+        else head = &self;
+        tail = &self;
+        self.ready.wait(guard, [&] { return head == &self; });
+        guard.unlock();
         Result r;
         if (!transfer(fd, &cmd, sizeof(cmd), true) ||
             (tokens && !transfer(fd, const_cast<int *>(tokens->data()), tokens->size()*sizeof(int), true)) ||
             !transfer(fd, &r, sizeof(r), false)) _exit(1);
+        guard.lock();
+        head = self.next;
+        if (head) head->ready.notify_one();
+        else tail = nullptr;
         return r;
     }
     int launch(const std::vector<int> &tokens, const Sample &sample, const Images &images) {
@@ -393,6 +432,13 @@ struct Remote {
         if (r.rc > 0) std::copy_n(r.ids, r.rc, out);
         std::copy_n(r.stats, 3, stats);
         return r.rc;
+    }
+    fhv1::Sample metrics() {
+        const auto r = call({Op::Metrics, 0});
+        fhv1::Sample s;
+        static_assert(sizeof(s) <= sizeof(r.ids));
+        std::memcpy(static_cast<void *>(&s), r.ids, sizeof(s));
+        return s;
     }
     void cancel(int h) { call({Op::Cancel, h}); }
 };
@@ -445,6 +491,12 @@ int strictService(const Options &o) {
             result.rc = engine->fetch(cmd.arg, result.ids, 64, result.stats);
             break;
         case Op::Cancel: engine->cancel(cmd.arg); break;
+        case Op::Metrics: {
+            // Reuse the fixed response payload. Token fetches stay the same size.
+            const auto snapshot = engine->metrics();
+            std::memcpy(result.ids, &snapshot, sizeof(snapshot));
+            break;
+        }
         case Op::Report: reportMemory(); break;
         default: _exit(1);
         }

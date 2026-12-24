@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <fastllm_runtime/sampling/types.h>
 
 namespace q4core { class Data; }
 
@@ -59,7 +60,7 @@ struct Q4MtpProposalView {
     const int *tokens;
 };
 
-struct Q4CudaTopKCandidate;
+using Q4CudaTopKCandidate = flrt::topk::Candidate;
 struct Q4MtpVerifyShard {
     const Q4CudaTopKCandidate *top;
     const float *mass;

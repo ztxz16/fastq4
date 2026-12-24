@@ -1,6 +1,7 @@
 #ifndef FASTQ4_CUDA_SAMPLING_H
 #define FASTQ4_CUDA_SAMPLING_H
 #include <cstddef>
+#include <fastllm_runtime/sampling/types.h>
 
 enum class Q4CudaSamplingPolicy {
     TopKWithTies,
@@ -27,9 +28,9 @@ struct Q4CudaSamplingResult { int token, error; };
 // has token=-1. A negative first token reports invalid/all-infinite logits.
 // Scaling uses the caller's FP32 reciprocal to preserve CPU sampling scores.
 // Only the physical work tile is bounded; logical batches are unrestricted.
-constexpr int Q4CudaLogitsTopKCapacity = 64;
-struct Q4CudaTopKRow { const float *logits; float inverseTemperature; };
-struct Q4CudaTopKCandidate { float score; int token; };
+constexpr int Q4CudaLogitsTopKCapacity = flrt::topk::Capacity;
+using Q4CudaTopKRow = flrt::topk::Row;
+using Q4CudaTopKCandidate = flrt::topk::Candidate;
 std::size_t Q4CudaLogitsTopKWorkspaceBytes(int batch, int vocab);
 bool Q4CudaLogitsTopK(const Q4CudaTopKRow *rows, int batch, int vocab,
     Q4CudaTopKCandidate *output, void *workspace, std::size_t workspaceBytes,
@@ -37,10 +38,7 @@ bool Q4CudaLogitsTopK(const Q4CudaTopKRow *rows, int batch, int vocab,
 
 // Each source row writes exact local candidates into its owner's peer-accessible
 // inbox. Keep original FP32 values for the owner's ordinary temperature/RNG path.
-struct alignas(8) Q4CudaTopKShard {
-    Q4CudaTopKCandidate candidates[Q4CudaLogitsTopKCapacity];
-    int nanCount;
-};
+using Q4CudaTopKShard = flrt::topk::Shard;
 bool Q4CudaDispatchLogitsTopK(const Q4CudaTopKRow *rows,
     Q4CudaTopKShard *const *destinations, int batch, int vocab, int vocabStart,
     Q4CudaTopKShard *selected, void *workspace, std::size_t workspaceBytes);

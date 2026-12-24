@@ -8,20 +8,21 @@
 // one round, not the entire cache. Ownership changes only at a stream fence.
 namespace {
 using ExpertStorage = q4core::cuda::MoeCacheStorage;
-using SlotSpan = q4core::cuda::CacheSlotSpan;
 
 struct ElasticExpertCache {
     OffloadGroup &group;
     DeviceCache &cache;
-    struct Partition {
-        int begin, minimum, maximum;
-        size_t stride;
-    };
-    std::vector<Partition> parts;
-    std::vector<size_t> freeBlocks;
-    size_t roundBytes = 0, rounds = 0, live = 0, fixedBytes = 0;
+    flrt::moe::PageLoans loans;
+    std::vector<uint8_t> occupancy;
+    std::vector<int> nextSlot;
+    std::vector<q4core::MoeFrequencyPolicy::Admission> transfers;
+    void PrepareScratch(int slots) {
+        occupancy.resize(slots);
+        nextSlot.resize(slots);
+        transfers.reserve(slots);
+    }
     ElasticExpertCache(OffloadGroup &group, DeviceCache &cache)
-        : group(group), cache(cache), fixedBytes(cache.recordBytes) {}
+        : group(group), cache(cache), loans(cache.recordBytes) {}
 
     // The model's CPU tensors stay untouched. Only the complete-cache
     // view may use a resident backend's in-place layout.
@@ -73,7 +74,8 @@ struct ElasticExpertCache {
         // Some GPU kernels transform weights in place. Restore only live
         // slots, once on the full -> partial transition. Original NUMA
         // buffers are authoritative and no second GPU model is retained.
-        std::vector<q4core::MoeFrequencyPolicy::Admission> restore;
+        auto &restore = transfers;
+        restore.clear();
         for (int key = 0; key < int(group.totalRecords); ++key) {
             const int slot = cache.hostKeyToSlot[key];
             if (slot >= 0 && slot < cache.LiveEnd(cache.layerSlots[key / group.layout.experts]))
@@ -212,7 +214,8 @@ struct ElasticExpertCache {
         complete = false;
         if (!SupportsResidentView() || !CacheStorageAvailable(cache) || cache.LiveCount() != cache.slots) return;
         const int experts = group.layout.experts;
-        std::vector<bool> used(cache.slots);
+        auto &used = occupancy;
+        std::fill(used.begin(), used.end(), 0);
         for (size_t key = 0; key < group.totalRecords; ++key) {
             const int slot = cache.hostKeyToSlot[key];
             if (slot < 0) continue;
@@ -229,12 +232,13 @@ struct ElasticExpertCache {
             }
             used[slot] = true;
         }
-        std::vector<q4core::MoeFrequencyPolicy::Admission> pending;
-        std::map<int, int> cursor;
+        auto &pending = transfers;
+        pending.clear();
+        std::fill(nextSlot.begin(), nextSlot.end(), 0);
         for (int table = 0; table < int(cache.layerSlots.size()); ++table) {
             const auto span = cache.layerSlots[table];
             if (!span.count) continue;
-            int &i = cursor[span.begin];
+            int &i = nextSlot[span.begin];
             for (int e = cache.prefillOwnerRank; e < experts; e += cache.prefillOwnerCount) {
                 const int key = table * experts + e;
                 if (cache.hostKeyToSlot[key] >= 0) continue;
@@ -252,47 +256,30 @@ struct ElasticExpertCache {
     }
 
     void Resize(size_t next) {
-        if (next == live) return;
-        q4core::CudaDeviceScope device(std::vector<int>{cache.device});
+        if (next == loans.live) return;
+        q4core::CudaDeviceScope device;
+        if (Q4CudaGetDevice() != cache.device) Q4CudaSetDevice(cache.device);
         // A slot may have been read by a replay, or written on the async
         // admission stream. Do not publish a KV page until both retire.
         checkCudaErrors("elastic KV readers", cudaDeviceSynchronize());
         ResetEpResidency(cache);
-        // The VMM allocation is rounded up. With no loan, respect the
-        // original budget even if its alignment padding fits more records.
-        const size_t limit = next ? std::min(cache.storage->Mapped(),
-            cache.storage->Committed() + next * roundBytes) : fixedBytes;
-        cache.activeBytes = fixedBytes;
-        cache.activeSlots = 0;
-        for (const auto &p : parts) {
-            const auto first = cache.hostSlotOffsets.begin() + p.begin + p.minimum;
-            const auto last = cache.hostSlotOffsets.begin() + p.begin + p.maximum;
-            const int end = int(std::upper_bound(first, last, limit - p.stride) -
-                                cache.hostSlotOffsets.begin());
-            auto &activeEnd = cache.activeEnds.at(p.begin);
-            const int old = activeEnd;
-            if (end < old) {
-                const int n = old - end;
+        const auto priorBytes = cache.activeBytes;
+        loans.resize(next, cache.storage->Committed(), cache.storage->Mapped(),
+            cache.hostSlotOffsets, cache.activeEnds, cache.activeSlots, cache.activeBytes,
+            [&](int first, int n) {
                 InvalidateWorkspaceSlots<<<(n + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-                    end, n, cache.slotKeys, cache.keyToSlot, cache.mappedKeyToSlot);
+                    first, n, cache.slotKeys, cache.keyToSlot, cache.mappedKeyToSlot, cache.lastUsed);
                 checkCudaErrors("elastic KV eviction", cudaGetLastError());
-                checkCudaErrors("elastic KV ages", cudaMemsetAsync(cache.lastUsed + end, 0,
-                    n * sizeof(unsigned long long), cudaStreamPerThread));
-            }
-            if (cache.frequency) {
-                for (int i = std::min(old, end); i < std::max(old, end); ++i)
-                    cache.frequency->SetSlotAvailable(i, end > old);
-            }
-            activeEnd = end;
-            cache.activeSlots += end - p.begin;
-            cache.activeBytes += (end - p.begin - p.minimum) * p.stride;
-        }
+            }, [&](int old, int end) {
+                if (cache.frequency) cache.frequency->SetAvailableRange(old, end);
+            });
         cache.PublishSpans();
-        if (next < live) {
+        if (next < loans.live) {
             complete = false;
             RetireViews();
         } else FillCompleteRank();
-        live = next;
+        loans.live = next;
+        flrt::paths::loan(priorBytes, cache.activeBytes);
     }
 };
 
@@ -300,27 +287,18 @@ struct ExpertPageLoan final : q4core::PagedCacheManager::PageLoan {
     ExpertStorage storage;
     size_t pageBytes = 0, blockBytes = 0, index = 0, free = 0;
     std::weak_ptr<ElasticExpertCache> owner;
-    void Reclaim(int page) override {
-        size_t blocks = size_t(page) * pageBytes / blockBytes;
-        if (blocks >= free) return;
+    void Update(int pages, bool grow) {
+        size_t blocks = flrt::memory::KvLoan::wholeBlocks(pages, pageBytes, blockBytes);
+        if (grow ? blocks <= free : blocks >= free) return;
         if (auto state = owner.lock()) {
             std::lock_guard<std::mutex> lock(state->group.mutex);
-            if (blocks < state->live) state->Resize(blocks);
-            state->freeBlocks[index] = blocks;
+            state->loans.lenders.update(index, blocks, state->loans.rounds,
+                [&](size_t next) { state->Resize(next); });
         }
         free = blocks;
     }
-    void Relend(int pages) override {
-        size_t blocks = size_t(pages) * pageBytes / blockBytes;
-        if (blocks <= free) return;
-        if (auto state = owner.lock()) {
-            std::lock_guard<std::mutex> lock(state->group.mutex);
-            state->freeBlocks[index] = blocks;
-            state->Resize(std::min(state->rounds, *std::min_element(
-                state->freeBlocks.begin(), state->freeBlocks.end())));
-        }
-        free = blocks;
-    }
+    void Reclaim(int page) override { Update(page, false); }
+    void Relend(int pages) override { Update(pages, true); }
 };
 
 constexpr size_t kKvBlock = ExpertStorage::kvBlockBytes;
@@ -365,6 +343,7 @@ bool BindFixedExperts(OffloadGroup &group, DeviceCache &cache) {
     if (!state->SupportsResidentView()) return false;
     q4core::CudaDeviceScope device(std::vector<int>{cache.device});
     checkCudaErrors("resident expert startup fence", cudaDeviceSynchronize());
+    state->PrepareScratch(cache.slots);
     state->FillCompleteRank();
     if (!state->complete) return false;
     cache.activeSlots = cache.slots;
@@ -393,7 +372,6 @@ void BindExpertPages(OffloadGroup &group, DeviceCache &cache, const ExpertPagePo
     }
     if (cache.slots >= cache.metadataSlots) return;
     std::vector<ExpertPageLoan *> loans;
-    size_t rounds = SIZE_MAX;
     for (auto [pool, loan] : pools) {
         if (pool->dataDeviceIds.front() != cache.device || !loan->owner.expired() ||
             pool->maxPages != pool->dims[0]) continue;
@@ -402,110 +380,39 @@ void BindExpertPages(OffloadGroup &group, DeviceCache &cache, const ExpertPagePo
         // Leave at least one full block of headroom per pool for KV.
         if (available < 2 * block) continue;
         loan->free = available / block;
-        rounds = std::min(rounds, loan->free - 1);
         loans.push_back(loan);
     }
     if (loans.empty()) return;
     q4core::CudaDeviceScope device(std::vector<int>{cache.device});
     auto state = std::make_shared<ElasticExpertCache>(group, cache);
-    struct PartitionPlan {
-        int records = 0;
-        SlotSpan span;
-        size_t stride = 0;
-        std::vector<uint64_t> offsets;
-    };
-    std::map<int, PartitionPlan> plan;
-    for (auto span : cache.layerSlots) {
-        if (!span.count) continue;
-        auto &part = plan[span.begin];
-        part.records += owned;
-        part.span = span;
-    }
-    if (plan.empty() || (plan.size() > 1 && !cache.slotOffsets)) return;
-    size_t extra = 0;
-    for (auto &[id, part] : plan) {
-        const int next = id + part.span.count;
-        part.offsets.assign(cache.hostSlotOffsets.begin() + id, cache.hostSlotOffsets.begin() + next);
-        const size_t end = next == cache.slots ? cache.recordBytes : cache.hostSlotOffsets[next];
-        part.stride = end - part.offsets.back();
-        if (part.records > part.span.count)
-            extra += size_t(part.records - part.span.count) * part.stride;
-    }
-    if (!extra) return;
-    for (auto *loan : loans) state->roundBytes += loan->blockBytes;
-    rounds = std::min(rounds, 1 + (extra - 1) / state->roundBytes);
-    auto &storage = *cache.storage;
-    const size_t required = cache.recordBytes + extra;
-    for (; state->rounds < rounds; ++state->rounds) {
-        const size_t start = storage.Mapped();
-        // The final round can be shorter than the number of pools.
-        for (auto *loan : loans) {
-            if (!storage.Alias(loan->storage, state->rounds) || storage.Mapped() >= required) break;
-        }
-        if (storage.Mapped() >= required) {
-            ++state->rounds;
-            break;
-        }
-        if (storage.Mapped() - start != state->roundBytes) {
-            storage.RollbackAliases(start);
-            break;
-        }
-    }
-    if (!state->rounds) return;
-    const size_t limit = storage.Mapped();
-    size_t used = cache.recordBytes;
-    int slots = cache.slots;
-    while (slots < cache.metadataSlots) {
-        PartitionPlan *best = nullptr;
-        for (auto &[id, part] : plan) {
-            if (part.offsets.size() >= size_t(part.records) || part.stride > limit - used) continue;
-            if (!best || part.offsets.size() * best->records < best->offsets.size() * part.records)
-                best = &part;
-        }
-        if (!best) break;
-        best->offsets.push_back(used);
-        used += best->stride;
-        ++slots;
-    }
-    if (slots == cache.slots) {
-        storage.RollbackAliases(storage.Committed());
-        return;
-    }
+    auto plan = state->loans.bind(*cache.storage, loans, cache.layerSlots, cache.hostSlotOffsets,
+                                  owned, cache.metadataSlots, cache.slotOffsets != nullptr);
+    if (plan.offsets.empty()) return;
+    const int slots = int(plan.offsets.size());
     checkCudaErrors("elastic cache startup fence", cudaDeviceSynchronize());
-    std::vector<uint64_t> positions;
-    positions.reserve(slots);
-    for (auto &[id, part] : plan) {
-        const int begin = int(positions.size()), count = int(part.offsets.size());
-        state->parts.push_back({begin, part.span.count, count, part.stride});
-        cache.activeEnds.emplace(begin, begin + part.span.count);
-        part.span = {begin, count};
-        positions.insert(positions.end(), part.offsets.begin(), part.offsets.end());
-    }
-    if (plan.size() > 1) ResetExpertSlots(cache, group.totalRecords, slots);
+    for (const auto &p : state->loans.parts) cache.activeEnds.emplace(p.begin, p.begin + p.minimum);
+    if (state->loans.parts.size() > 1) ResetExpertSlots(cache, group.totalRecords, slots);
     if (cache.slotOffsets) checkCudaErrors("elastic offsets", cudaMemcpy(cache.slotOffsets,
-        positions.data(), slots * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        plan.offsets.data(), slots * sizeof(uint64_t), cudaMemcpyHostToDevice));
     cache.fixedLayerSlots = cache.layerSlots;
-    for (size_t i = 0; i < cache.layerSlots.size(); ++i) {
-        auto &span = cache.layerSlots[i];
-        if (!span.count) { span.begin = slots; continue; }
-        span = plan.at(span.begin).span;
-        cache.fixedLayerSlots[i].begin = span.begin;
-    }
+    cache.layerSlots = std::move(plan.layers);
+    for (size_t i = 0; i < cache.layerSlots.size(); ++i)
+        cache.fixedLayerSlots[i].begin = cache.layerSlots[i].begin;
     cache.slots = slots;
-    cache.recordBytes = used;
-    cache.hostSlotOffsets = std::move(positions);
+    cache.recordBytes = plan.bytes;
+    cache.hostSlotOffsets = std::move(plan.offsets);
     cache.frequency.reset();
     cache.frequencyResidencyDirty = true;
     cache.decode.reset();
-    for (auto *loan : loans) {
-        loan->owner = state;
-        loan->index = state->freeBlocks.size();
-        state->freeBlocks.push_back(loan->free);
+    for (size_t i = 0; i < loans.size(); ++i) {
+        loans[i]->owner = state;
+        loans[i]->index = i;
     }
+    state->PrepareScratch(cache.slots);
     cache.elastic = state;
-    state->Resize(state->rounds);
+    state->Resize(state->loans.rounds);
     std::fprintf(stderr, "[fastq4] Elastic KV cuda:%d: %zu pools, %zu rounds, %.1f -> %.1f MiB expert cache (%d slots).\n",
-        cache.device, loans.size(), state->rounds, state->fixedBytes / 1048576., used / 1048576., slots);
+        cache.device, loans.size(), state->loans.rounds, state->loans.fixedBytes / 1048576., plan.bytes / 1048576., slots);
 }
 } // namespace
 
@@ -567,7 +474,7 @@ bool Q4CudaPrepareFixedExperts(const std::vector<std::vector<q4core::Data *>> &l
     if (!CanShareExpertStorage(*group)) return false;
     auto *cache = FindResidentCache(*group);
     if (!cache) return false;
-    if (cache->elastic) return !cache->elastic->rounds && cache->elastic->complete;
+    if (cache->elastic) return !cache->elastic->loans.rounds && cache->elastic->complete;
     return CanBindExpertCache(*group, *cache) && BindFixedExperts(*group, *cache);
 }
 

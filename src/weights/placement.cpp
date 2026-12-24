@@ -1,3 +1,4 @@
+#include <fastllm_runtime/host.h>
 #include "core/runtime.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "placement.h"
@@ -31,12 +32,10 @@ Placement::~Placement() {
     if (peer >= 0) cudaSetDevice(peer);
     for (auto &s : backing) {
         if (peer >= 0) cudaFree(s.owner);
-#ifdef __linux__
         else if (s.registered) {
             cudaHostUnregister(s.owner);
-            munmap(s.owner, s.bytes);
+            flrt::host::release(s.owner, s.bytes);
         }
-#endif
         else cudaFreeHost(s.owner);
     }
     cudaSetDevice(original);
@@ -44,9 +43,13 @@ Placement::~Placement() {
 // Fault in disjoint, huge-page-aligned regions concurrently before CUDA
 // pins the pages. Fall back to ordinary mapped allocation on unsupported hosts.
 static bool mapSlab(Placement::Slab &s) {
-#ifdef __linux__
-    auto *p = mmap(nullptr, s.bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return false;
+#ifndef __linux__
+    if (flrt::host::topology().nodes.size() < 2) return false;
+#endif
+    auto *p = flrt::host::allocate(s.bytes);
+    if (!p) return false;
+    flrt::host::distribute(p, s.bytes);
+#ifdef MADV_HUGEPAGE
     if (madvise(p, s.bytes, MADV_HUGEPAGE) == 0) {
         constexpr size_t tile = 2u << 20;
         constexpr int count = 8;
@@ -59,26 +62,23 @@ static bool mapSlab(Placement::Slab &s) {
             for (int i = 1; i < count; ++i) workers.emplace_back(touch, i);
         } catch (...) {
             for (auto &t : workers) t.join();
-            munmap(p, s.bytes);
+            flrt::host::release(p, s.bytes);
             return false;
         }
         touch(0);
         for (auto &t : workers) t.join();
-        const auto rc = cudaHostRegister(p, s.bytes, cudaHostRegisterMapped);
-        if (rc == cudaSuccess) {
-            s.owner = p;
-            s.registered = true;
-            return true;
-        }
-        if (rc != cudaErrorMemoryAllocation && rc != cudaErrorNotSupported &&
-            rc != cudaErrorInvalidValue) {
-            munmap(p, s.bytes);
-            check(rc);
-        }
-        cudaGetLastError();
     }
-    munmap(p, s.bytes);
 #endif
+    const auto rc = cudaHostRegister(p, s.bytes, cudaHostRegisterMapped);
+    if (rc == cudaSuccess) {
+        s.owner = p;
+        s.registered = true;
+        return true;
+    }
+    flrt::host::release(p, s.bytes);
+    if (rc != cudaErrorMemoryAllocation && rc != cudaErrorNotSupported &&
+        rc != cudaErrorInvalidValue) check(rc);
+    cudaGetLastError();
     return false;
 }
 void *Placement::place(uint64_t bytes, void *&deviceAddress) {

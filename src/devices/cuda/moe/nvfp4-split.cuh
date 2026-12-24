@@ -658,7 +658,7 @@ struct NVFP4Split {
         const bool selective = history && cache.MinimumSlots(table) >= 2 * topk;
         const q4core::cuda::ExpertCacheView metadata{
             cache.keyToSlot, cache.slotKeys, cache.lastUsed, cache.step,
-            cache.hitCount, cache.totalMissCount, cache.slots, cache.mappedKeyToSlot, span.begin, span.count,
+            cache.hitCount, cache.totalMissCount, cache.PointerStride(), cache.mappedKeyToSlot, span.begin, span.count, 0,
             cache.LiveSpan(table)};
         auto plan = [&](auto block) {
             constexpr int threads = decltype(block)::value;

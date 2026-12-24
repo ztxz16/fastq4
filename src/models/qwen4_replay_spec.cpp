@@ -53,10 +53,10 @@ void FastQ4Replay::propose(int count) {
                                : runDraft(position-committed, shifted, committed, source);
         if (!i) saveTail(true);
         auto *logits = output.logits;
-        check(fastq4Greedy(logits, draftVocab, device, device+512, reinterpret_cast<const uint8_t *>(device+513), 0));
+        check(fastq4::greedyRows(logits, draftVocab, device, device+512, reinterpret_cast<const uint8_t *>(device+513), 0));
         check(cudaMemcpyAsync(&host->answer, device+512, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
         if (threshold > 0.f) {
-            check(fastq4Confidence(logits, draftVocab, device+512, reinterpret_cast<float *>(device)));
+            check(fastq4::confidenceRows(logits, draftVocab, device+512, reinterpret_cast<float *>(device)));
             check(cudaMemcpyAsync(&verifyInput->peak, device, sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
         }
         check(cudaStreamSynchronize(cudaStreamPerThread));
@@ -84,6 +84,14 @@ bool FastQ4Replay::emit(int *dst) {
 FastQ4Replay::Verification &FastQ4Replay::runVerification(int n, const int *prompt) {
     const bool indexed = !qwen4::QsaFitsIndexBudget(position, n, m.indexerBudget);
     auto &b = verifyGraph[n][indexed].g ? verifyGraph[n][indexed] : verifyGraph[n][!indexed];
+    copy(b.descriptor,b.table.cudaData,b.table.GetBytes());
+    stageVerification(b, n, prompt);
+    b.replay();
+    if (!prompt) flrt::paths::verification(n, true);
+    return b;
+}
+
+void FastQ4Replay::stageVerification(Verification &b, int n, const int *prompt) {
     auto &in = *verifyInput;
     auto stream = cudaStreamPerThread;
     auto upload = [stream](void *to, const void *from, size_t bytes) {
@@ -101,7 +109,6 @@ FastQ4Replay::Verification &FastQ4Replay::runVerification(int n, const int *prom
     }
     in.meta[0]=position;
     in.meta[1]=n;
-    copy(b.descriptor,b.table.cudaData,b.table.GetBytes());
     if (!history) {
         if (!prompt) fail("missing verification history");
         history = privateHistory.cudaData;
@@ -115,11 +122,17 @@ FastQ4Replay::Verification &FastQ4Replay::runVerification(int n, const int *prom
     upload(b.meta,in.meta,sizeof(in.meta));
     if (b.historyIds) upload(b.historyIds,in.history,sizeof(in.history));
     else upload(b.ple->cudaData, verifyInput+1, b.ple->GetBytes());
-    b.replay();
-    return b;
 }
 
-void FastQ4Replay::commitVerification(Verification &b, int rows, int evaluated) {
+// The draft KV trails the target by one row. Join the previous window's
+// last hidden state to all but the last target row of this window.
+int FastQ4Replay::promptFeatures(Verification &b, int n) {
+    const int bridge = position != 0;
+    copy(static_cast<unsigned char *>(target.cudaData) + bridge*hiddenBytes, b.residual, (n-1)*hiddenBytes);
+    return n-1+bridge;
+}
+
+void FastQ4Replay::commitVerification(Verification &b, int rows, int evaluated, bool prompt) {
     Q4CudaQwen4LaunchLinearUpdates(b.updates, rows, nullptr, 0);
     // Complete QSA groups have already been published by verification.
     if (rows < evaluated && !fastq4::repairVerifyTail(b.layout, position, rows))
@@ -132,34 +145,43 @@ void FastQ4Replay::commitVerification(Verification &b, int rows, int evaluated) 
     copy(dst + kept, norm + hiddenBytes * rows - added, added);
     history = dst;
     if (flash) appendFlash(*b.flashProjection, position, rows);
+    else if (prompt) copy(target.cudaData, static_cast<unsigned char *>(b.residual)+(rows-1)*hiddenBytes, hiddenBytes);
     else copy(target.cudaData, b.residual, rows * hiddenBytes);
     for (int i = 0; i < rows; ++i) AdvancePLEHistory(verifyInput->ids[i], m.eosToken, p1, p2);
     position += rows;
-    check(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
 int FastQ4Replay::verify(int *out, int n) {
     auto &b = runVerification(n, nullptr);
+    const int result = finishVerification(b, out, n, n);
+    check(cudaStreamSynchronize(cudaStreamPerThread));
+    return result;
+}
+
+int FastQ4Replay::finishVerification(Verification &b, int *out, int n, int evaluated, const int *samples) {
     int matched = 0;
     committed = 0;
     const auto *logits = b.logits;
     const int acceptedPrefix = useFlashRejection() ? rejectFlash(logits,n,shifted) : -1;
     for (int i=0; i<n; ++i) {
         if (acceptedPrefix >= 0) next = shifted[i];
-        else selectToken(logits+i*vocab);
+        else if (samples) {
+            next = samples[i];
+            if (next < 0 || next >= vocab) fail("invalid batch sample");
+        } else selectToken(logits+i*vocab);
         if (!emit(out+i)) break;
         shifted[committed++] = next;
         if (acceptedPrefix >= 0 ? i == acceptedPrefix : (i+1 == n || next != proposed[i])) break;
         ++matched;
     }
     accepted += matched;
-    if (cutoff < 0 && !adaptiveVerification()) {
+    if ((n > 1 || flash) && cutoff < 0 && !adaptiveVerification()) {
         if (acceptedPrefix >= 0)
             meanAccepted += (matched-meanAccepted) / std::min(rounds, 8);
         threshold = std::clamp(threshold +
                 (matched == n-1 ? -0.025f : matched == 0 ? 0.025f : 0.f), 0.05f, 0.7f);
     }
-    if (left) commitVerification(b, committed, n);
+    if (left) commitVerification(b, committed, evaluated);
     return committed ? committed : -1;
 }
 
