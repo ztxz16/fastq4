@@ -2,27 +2,28 @@
 
 只提供 Qwen4-Exp / Qwen3.8-Flash-Next 的独立 C++ / CUDA 推理程序。命令行、分词、图像与视频处理、HTTP、调度和推理均由原生代码实现。严格 HTTP 服务将分词和网络处理放在单独的子进程。构建和运行不依赖 Python、PyTorch、Triton、原 FastLLM 安装。一个进程加载一个模型，切换模型请重新启动进程。
 
-这个版本从 FastLLM 提取 Qwen4 的执行路径，保留已优化的底层算子。新入口见 [app/main.cpp](app/main.cpp)，来源见 [NOTICE.md](NOTICE.md)。
+程序入口见 [app/main.cpp](app/main.cpp)，代码来源见 [NOTICE.md](NOTICE.md)。
 
 **默认启用严格内存模式。** 单卡文本推理使用固定的 CUDA 图和缓冲区，封存后不允许借用内存池。各 SM 均按提示长度尝试预捕获多行预填充图。文本推测解码、固定并发槽位、前缀缓存和 HTTP 推理都能使用严格模式。需要兼容调度器的连续合批、模型并行、CPU 专家计算或多模态时，显式传入 `--pooled-memory`。两种模式的内存保证和性能不同，详见[内存契约](#内存契约)。
 
-## 公共运行时与验收
+## 公共运行时
 
-构建使用 `fastllm-runtime 0.1.0`。离线源码包已将其放在 `third_party/fastllm-runtime`。开发时可将两个仓库并排放置，或在下方 CMake 配置命令中追加 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`。也可用 `CMAKE_PREFIX_PATH` 指向已安装的同版静态库。构建过程不联网，不需要其余模型引擎。
+构建需要 `fastllm-runtime 0.1.0`。单独克隆本仓库即可。首次配置时，若未找到本地源码或已安装的 SDK，CMake 会通过 Git 下载 [Runtime](https://github.com/ztxz16/fastllm-runtime) 在 [cmake/Runtime.cmake](cmake/Runtime.cmake) 中锁定的提交。后续构建复用同一构建目录的缓存。
+
+本地开发可传入 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`，也可将源码放在 `third_party/fastllm-runtime` 或与引擎并列的 `fastllm-runtime` 目录。使用已安装的 SDK 时通过 `CMAKE_PREFIX_PATH` 指定安装前缀。离线构建可加 `-DFASTLLM_RUNTIME_FETCH=OFF` 禁止自动下载。
 
 主机专家统一使用 `--moe cpu`，不再接受 `--moe numa` 和 `--moe numas`。可用多节点自动分片，单节点或系统不允许绑定时使用普通 CPU。
 
-[验收清单](acceptance.json) 声明架构、模型和各项能力的范围。构建完成后执行 `cmake -DBUILD=build -DSM=120 -P /path/to/fastllm-runtime/acceptance/run.cmake` 检查对应 SM 的原生内核及 Hub 接口。模型实测、分配检查和算子跟踪见公共库的 README。
+支持的模型、架构和功能范围见 [acceptance.json](acceptance.json)。
 
 ## 快速开始
 
-目标环境为 Linux x86-64、glibc、GCC 和 GNU ld、CMake 3.24+、Ninja、CUDA Toolkit、cuBLAS / cuBLASLt、NCCL、libpcre2-8、GNU libunistring。实测 CUDA 13.5。需要 NVIDIA 驱动以及对应的开发头文件和库。当前用 `-march=native`，在目标机上构建。构建 SM70 时使用 CUDA 12.9。
+目标环境为 Linux x86-64、glibc、GCC 和 GNU ld、CMake 3.24+、Ninja、CUDA Toolkit、cuBLAS / cuBLASLt、NCCL、libpcre2-8、GNU libunistring。需要 NVIDIA 驱动以及对应的开发头文件和库。当前用 `-march=native`，在目标机上构建。构建 SM70 时使用 CUDA 12.9。
 
 ```bash
 # 在本项目根目录
-cmake -S . -B build -G Ninja -DFASTQ4_SM=120 -DFASTQ4_TESTS=ON
+cmake -S . -B build -G Ninja -DFASTQ4_SM=120
 cmake --build build --parallel 32
-CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$PWD/dist"
 export CUDA_VISIBLE_DEVICES=0
 MODEL=/data/models/Qwen4-35B-A3B-NVFP4
@@ -88,9 +89,9 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 | 目的 | 参数与边界 |
 |---|---|
 | 单卡自动 | 默认按可用显存估计专家放置。`--gpu-mib 11264` 可指定估算目标，非硬上限。`--moe cuda:0` 显式全卡专家。 |
-| 借用显存或主存 | 严格 Auto 对支持直接加载的 safetensors 专家，在预算不足时用固定页锁定主存。可指定 `--expert-peer 1` 使用支持 P2P 的第二张可见卡。计算保留在主卡。实测 NVFP4 和 FP8，NVFP4 借存仅启用 SM120 的直接布局。GGUF 借存仍需兼容模式。 |
+| 借用显存或主存 | 严格 Auto 对支持直接加载的 safetensors 专家，在预算不足时用固定页锁定主存。可指定 `--expert-peer 1` 使用支持 P2P 的第二张可见卡。计算保留在主卡。支持借存 NVFP4 和 FP8 专家，NVFP4 借存仅启用 SM120 的直接布局。GGUF 借存仍需兼容模式。 |
 | NVFP4 | SM120 下识别到 NVFP4 时默认投影用 FP8、预填充用 Ordered。`--projection fp8 --precision w4a4` 启用快速路径。另有 `--precision w4a8`。 |
-| FP8 或 GGUF | FP8 直接传模型目录。显式 `--precision fp8` 会检查权重配置，MoE 激活沿用默认选择。投影精度由 `--projection` 控制。GGUF 传文件或分片首文件，并给 `--tokenizer DIR`。Q4_K_M 在严格模式下可能缺少常驻图，已验证可用 `--pooled-memory` 加载并使用 DFlash2。可用 `--mtp-file FILE`、`--vision FILE` 加载配套权重。 |
+| FP8 或 GGUF | FP8 直接传模型目录。显式 `--precision fp8` 会检查权重配置，MoE 激活沿用默认选择。投影精度由 `--projection` 控制。GGUF 传文件或分片首文件，并给 `--tokenizer DIR`。Q4_K_M 在严格模式下可能缺少常驻图，可用 `--pooled-memory` 加载并使用 DFlash2。可用 `--mtp-file FILE`、`--vision FILE` 加载配套权重。 |
 | MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 自动调节。 |
 | 双 V100 的 MTP | Qwen4-35B-A3B-FP8 在双卡并行预填充、GPU 专家、FP16 激活、非严格模式和 `--mtp 3 --draft-min-p 0` 下，`--projection fp8` 启用分块 FP8 注意力投影。单请求贪心草稿词表默认用 FP4 E2M1，每 16 个值共享一个 FP16 缩放因子。设 `FASTQ4_DRAFT_QUANT=fp8` 切换到 FP8 E4M3，设为 `off` 关闭量化。草稿和验证共用一份词表，验证恢复原 FP16 权重。无法无损打包时保留原布局。 |
 | GGUF 草稿短词表 | 可选的 `FASTQ4_MTP_DRAFT_VOCAB` 指向无文件头的小端 `int32` token ID 数组，ID 需合法且互不重复。适用于 Q8_0 或 Q6_K 词表头，TP 在分片前选取草稿行。目标模型保留完整词表，拒绝采样时短词表外的草稿概率为零。未指定文件时使用完整词表。 |
@@ -162,20 +163,18 @@ fastq4 "$MODEL" --prompt "请说明归并排序的稳定性。" --context 9216 -
 
 ### Windows CUDA 构建
 
-Windows x64 可用 MSVC、Ninja、CMake 和 CUDA Toolkit 构建 `fastq4_host` 静态库及其测试。公共库在 Windows 上枚举处理器组并按可用节点选取工作线程与首选内存，单节点使用普通线程池。测试执行 NVFP4 专家预填充，有可用 GPU 时还会验证 CUDA 主存注册与双向传输，日志显示 `cuda=1`。默认只生成这个库和测试，无需编译 CUDA 内核。
+Windows x64 可用 MSVC、Ninja、CMake 和 CUDA Toolkit 构建 `fastq4_host` 静态库及其测试。公共库在 Windows 上枚举处理器组并按可用节点选取工作线程与首选内存，单节点使用普通线程池。默认只生成这个库和测试，无需编译 CUDA 内核。
 
 ```powershell
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-host
-ctest --test-dir build-host -V
 ```
 
 启用 `FASTQ4_WINDOWS_ENGINE` 后，Windows 与 Linux 共用 `app/main.cpp` 和推理核心。以下示例面向 SM120，在 x64 MSVC 2022 开发者终端中运行，需 CUDA 12.9、Ninja 和 PCRE2 8 位库。把示例中的库路径换成本机路径。动态链接 PCRE2 时，将对应 DLL 放在 `fastq4.exe` 旁或加入 `PATH`。大型 CUDA 模板编译占用较多内存，建议先用单任务编译。
 
 ```powershell
-cmake -S . -B build-win-cli -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTQ4_WINDOWS_ENGINE=ON -DFASTQ4_TESTS=ON -DFASTQ4_SM=120 -DCMAKE_CUDA_ARCHITECTURES=120 -DPCRE2_8=C:/pcre2/lib/pcre2-8.lib
+cmake -S . -B build-win-cli -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTQ4_WINDOWS_ENGINE=ON -DFASTQ4_SM=120 -DCMAKE_CUDA_ARCHITECTURES=120 -DPCRE2_8=C:/pcre2/lib/pcre2-8.lib
 cmake --build build-win-cli --parallel 1
-ctest --test-dir build-win-cli --output-on-failure
 ./build-win-cli/fastq4.exe --help
 ```
 
@@ -192,71 +191,9 @@ $env:CUDA_VISIBLE_DEVICES = "0,1"
 
 Windows TP 不依赖 NCCL。优先使用已有的 CUDA 自定义归约和双卡优化。其余通信按每个参与方 1 MiB 的块经主存交换。归约可由 GPU 直接读取映射的锁页缓冲区。锁页或映射不可用时，回退到 CPU 归约，按需为每个参与方另分配 1 MiB 暂存区。主存中转可能限制速度。
 
-`ctest -R windows-collectives -V` 验证 2、4、8 个参与方。可见 GPU 数量足够时每个参与方独占一张卡，否则在同一张卡上用不同线程和流验证通信。当前只在单卡上完成回归，尚未验证 Windows 多卡整模型推理或性能。
+Windows 多卡整模型推理与性能尚未验证。
 
 主机端使用系统堆，不提供 Linux 的分配拦截与封存保证。严格内存模式、HTTP 服务、EP、DP 和 `--expert-peer` 会报错。Windows 构建未启用 SM120 的 CUTLASS 分块 FP8 和 MXFP8 投影特化。
-
-## 迭代与测试
-
-C++ 入口见 [app/engine.h](app/engine.h)，内存接口见 [app/memory.h](app/memory.h)。使用旧版头文件的程序需要将命名空间更新为 `fastq4` 和 `fastq4::memory`，再重新编译并链接 `libfastq4core.so`。构建选项统一使用 `FASTQ4_` 前缀，建议用新的构建目录配置。
-
-```bash
-ninja -C build fastq4
-# 实验时只降低正在修改的源文件的优化级别
-cmake -S . -B build -DFASTQ4_FAST_EDIT=ON \
-  -DFASTQ4_EDIT_FILES='src/models/qwen4_exp.cpp;src/devices/cuda/models/qwen4-io.cu'
-ninja -C build fastq4
-# 性能对比前恢复优化并打开模型级回归
-cmake -S . -B build -DFASTQ4_FAST_EDIT=OFF -DFASTQ4_TESTS=ON -DFASTQ4_TEST_MODEL="$MODEL"
-ninja -C build
-CUDA_VISIBLE_DEVICES=0 ctest --test-dir build --output-on-failure
-```
-
-开发阶段直接用 `build/fastq4`，安装副本要单独执行 `cmake --install` 更新。`FASTQ4_FAST_EDIT` 对选中的编译单元使用 `-O0`，NVCC 支持时额外启用 `-Ofc=max`。测速前请关闭快速编译。QSA 批处理文件保持完整优化，降低优化等级可能导致静态共享内存超限。编译器支持时，QSA、融合解码和 GGUF 专家缓存三个大文件使用 `--split-compile=8`。`FASTQ4_TEST_MODEL` 为空时跳过依赖真实模型的测试。权重包含 MTP 时可配置 `-DFASTQ4_TEST_MTP=ON`，另可设置 `-DFASTQ4_TEST_DRAFT=/path/to/Dflash2` 测试外部草稿。无 GPU 时可加 `-E packing` 运行纯主机测试。
-
-双卡测试需要两张可见的 GPU。设置 `-DFASTQ4_TEST_MTP=ON -DFASTQ4_TEST_TP2=ON` 检查关闭前缀缓存时的并发 KVMem 预热与输出边界。设置 `-DFASTQ4_TEST_DSPINE2=/path/to/DSpine2` 检查 DSpine2 的非贪婪采样及前缀复用。重新构建后运行 `CUDA_VISIBLE_DEVICES=0,1 ctest --test-dir build -R '^tp2-' --output-on-failure`。
-
-- `app/` 是命令行、HTTP、分词器和推理接口。改协议不需要编译 CUDA。`app/engine.cpp` 把参数转为后端配置。
-- `src/weights/` 负责放置估算、文件读取、逐张量计划和投影转换。`src/model.cpp` 处理权重映射，模型只保留 Qwen4。不同厂商导出和不匹配布局保留兼容读取。
-- `include/core/` 分开定义张量、权重、分词表、分页缓存、生成参数与算子。后端内部命名空间为 `q4core`。直接使用 `app/replay.h` 的内部调用方需要重新编译。算子 ID 统一在 `ops.inc` 中声明，设备通过固定表分发。CUDA 代码按需引用 `devices/cuda/` 下的 `linear_api.cuh`、`moe_api.cuh`、`gdn_api.cuh` 和 `sampling_api.cuh` 等头文件。
-- `src/models/qwen4_exp*` 实现模型、图与并行路径，`draft.cpp` 保留 DFlash 所需的代码。`src/devices/cuda/models/qwen4-*.cu` 分别编译 IO、GDN、QSA、索引、稀疏计算、PLE 和权重打包。采样和验证在 `src/devices/cuda/qwen4-sampling.cu`。
-- `tests/` 里有内存拦截、并发复用、截断文件、量化布局、协议和真实模型前缀分叉测试。`--output-ids` 输出 token ID，模型诊断走 stderr。`--ids` 输入为小端 int32 文件，`--encode-only` 输出为十进制文本。
-
-模型部分按修改范围单独编译。修改权重布局先看 `qwen4_exp_weights.cpp`，单请求前向看 `qwen4_exp_forward.cpp`，批处理和推测看 `qwen4_exp_batch.cpp` 与 `qwen4_exp_mtp.cpp`。前缀、PLE、视觉和服务逻辑分别位于 `_prefix.cpp`、`_ple.cpp`、`_vision.cpp` 和 `_serving.cpp`。改图的适用条件时先检查 `qwen4_exp_graph_policy.h`。
-
-仍保留的后端调优项优先读 `FASTQ4_` 前缀，只有该键不存在时才兼容同名 `FASTLLM_` 前缀。显式空值也会阻止回退。该兼容规则不恢复已移除的选项。权重文件中的旧格式标识保持兼容。
-
-### 回放 GGUF 专家点积
-
-在配置过的 Linux 构建目录中，单独编译并运行 CPU 算子测试。此目标不编译 CUDA 算子，也不加载模型。构建仍需项目的 CUDA 开发环境。缺少 AVX2、F16C 或 FMA 的机器跳过这项测试。
-
-```bash
-cmake -S . -B build -DFASTQ4_TESTS=ON
-cmake --build build --target test_iq32 --parallel 6
-ctest --test-dir build -R '^iq32$' --output-on-failure
-```
-
-测试使用随机 GGUF 权重、每 32 个激活一组的量化输入和 FP64 点积参考值，覆盖 512 和 2048 列、1 到 4 个输入行。使用相同量化输入能够单独检查解包、比例因子和累加误差。
-
-### 调试严格回放
-
-修改 [DFlash2 采样和提案](src/models/qwen4_replay_flash.cpp)、[MTP 和多行验证](src/models/qwen4_replay_spec.cpp)、[调度和预填充回放](src/models/qwen4_replay.cpp) 时，运行 `ninja -C build fastq4` 即可。[图绑定和捕获](src/models/qwen4_replay_capture.cpp)、[批量图准备](src/models/qwen4_exp_batch_graph.cpp)、[目标验证](src/models/qwen4_exp_batch_target.cpp) 和 [批量草稿](src/models/qwen4_exp_batch_draft.cpp) 分开编译。它们共享私有的批处理状态定义。
-
-### 独立测量 NVFP4 专家门控
-
-以下开发目标仅用于 SM120 上的 Qwen4-35B-A3B NVFP4、FP8 共享专家和 DFlash2。常规构建、安装及推理不会执行采集。采集时需要全显存单卡，`INPUT` 为 1 至 8192 个小端 int32 token。使用可信的本地样本和模块。记录包含输入激活和专家权重，保留在私有临时目录，用完后清理。
-
-```bash
-B="$PWD/build"
-ninja -C "$B" gate_record gate_kernel gate_bench
-T=$(mktemp -d)
-(cd "$T" && "$B/gate_record" "$MODEL" "$DF" "$INPUT")
-"$B/gate_bench" "$B/libgate_kernel.so" "$T"/w13-*.bin
-```
-
-采集器只保存实际出现的行数，每种形状取最后一组活跃路由。基准重放与 [生产实现](src/devices/cuda/models/qwen4-gate.cuh) 相同的 gate/up 和 SwiGLU 内核，逐位核对 FP16 输出并检查下投影任务。计时排除数据加载和校验，报告 9 组、每组 128 次调用的 CUDA 事件均值的中位数。该数值仅表示权重驻留时一个算子的耗时。修改布局或输入格式后需重新采集。
-
-持续迭代时可用 `"$B/gate_bench" --watch "$T"/w13-*.bin` 保留 GPU 输入和权重。修改内核后在另一终端运行 `ninja -C build gate_kernel`，将重新构建的 `libgate_kernel.so` 的绝对路径输入基准终端，每行一个，Ctrl+D 结束。加载和卸载仅发生在独立进程中。正式测端到端速度前重新构建 `fastq4`。
 
 ## 内存契约
 
