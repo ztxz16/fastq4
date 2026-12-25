@@ -300,6 +300,7 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     for (const auto &sc : cands) {
         const int cand = sc.bufs * sc.perBuf;
         if (cand >= tail && cand > 0) continue;
+        if (!cand && cache.pageableSource->PartialMapping()) continue;
         const size_t scratchBytes = size_t(tail - cand) * l.recordStride;
         int cap = maxChunkRows;
         bool halfPartial = false;

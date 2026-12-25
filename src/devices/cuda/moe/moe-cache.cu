@@ -94,6 +94,10 @@
 #include "moe-glm5-cache.cuh"
 #include "moe-fp8-scored.cuh"
 #include "moe-prefill-restore.cuh"
+#ifdef _WIN32
+#include "moe-exchange-win.cuh"
+#include "utils/host_moe_affinity_windows.h"
+#endif
 
 namespace q4core {
 void DoCudaMergeMOEFromCPU(Data &, Data &, Data &, Data &, Data &, Data &, Data &, Data **, Data **,
@@ -106,6 +110,15 @@ struct MoeExchangeLoad {
     std::vector<int> tableIds;
     MoeExchangePlan plan;
     std::unordered_map<Data *, size_t> offsets;
+#ifdef _WIN32
+    std::shared_ptr<ExchangeHostStore> store;
+#endif
+    bool Staged(Data *w) const {
+#ifdef _WIN32
+        if (store && store->parts.count(w)) return true;
+#endif
+        return offsets.count(w) != 0;
+    }
     std::vector<bool> occupied;
     ~MoeExchangeLoad() {
         if (records) {
@@ -3024,6 +3037,10 @@ static bool TryPrepareMoeExchange(const std::vector<std::vector<Data *>> &tables
     bool numa = false;
     auto exchange = std::make_shared<ExpertExchange>(device, topk, std::min(limit, exclusiveLimit), false);
     exchange->load = load;
+#ifdef _WIN32
+    if (load) exchange->store = load->store;
+    ExchangeHostStore::Bind bind(exchange->store.get());
+#endif
     for (size_t t = 0; t < tables.size(); ++t) {
         const auto &p = placements[t];
         if (p == "cuda" || p == "cuda:" + std::to_string(device)) continue;
@@ -5852,13 +5869,19 @@ static int UploadCacheAdmissions(OffloadGroup &group, DeviceCache &cache,
     if(budget) checkCudaErrors("MoE upload begin",cudaEventRecord(cache.frequencyUploadBegin,stream));
     if (group.exchange) {
         const auto &l = group.layout;
-        CopyMappedNVFP4Experts<true, true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
-            cache.pageableSource->compact.deviceTable, cache.records,
-            changes, changes + count, changes + 2 * count,
-            cache.slotOffsets, l.recordStride, l.downOffset, l.scalesOffset,
-            unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), group.exchange->view, 0,
-            cache.pageableSource->compact.blockScales, unsigned((l.gateScaleBytes + l.downScaleBytes) / sizeof(float)));
-        checkCudaErrors("MoE exchange swap", cudaGetLastError());
+        if (auto &stage = cache.pageableSource->exchangeStage) {
+            q4core::Q4Check(stage->Copy(cache.pageableSource->compact.deviceTable, cache.records, 0,
+                changes, changes + count, changes + 2 * count, cache.slotOffsets, count, stream, false),
+                "Exchange admission staging failed");
+        } else {
+            CopyMappedNVFP4Experts<true, true><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
+                cache.pageableSource->compact.deviceTable, cache.records,
+                changes, changes + count, changes + 2 * count,
+                cache.slotOffsets, l.recordStride, l.downOffset, l.scalesOffset,
+                unsigned(l.gateBytes / 16), unsigned(l.downBytes / 16), group.exchange->view, 0,
+                cache.pageableSource->compact.blockScales, unsigned((l.gateScaleBytes + l.downScaleBytes) / sizeof(float)));
+            checkCudaErrors("MoE exchange swap", cudaGetLastError());
+        }
         cache.uploadedExpertBytes += size_t(count) * (l.gateBytes + l.downBytes);
         if (budget) cache.frequencyUploadBytes += size_t(count) * l.recordStride;
     } else if (mappedBatch) {

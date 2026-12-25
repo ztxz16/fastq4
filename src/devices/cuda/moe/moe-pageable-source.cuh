@@ -125,10 +125,15 @@ static size_t LinuxExpertAvailableMemory() {
 
 #include "moe-raw-dma.cuh"
 #include "moe-nvfp4-mapped.cuh"
+#include "moe-exchange-stage.cuh"
 
 struct PageableExpertSource {
     OffloadGroup &group;
     MappedNVFP4Source compact;
+    std::unique_ptr<ExchangeStage> exchangeStage;
+    const MappedNVFP4Expert *PartialMapping() const {
+        return exchangeStage ? compact.deviceTable : nullptr;
+    }
     q4core::cuda::MappedHostBuffer storage;
     PageableExpertRequest *host = nullptr, *mapped = nullptr;
     uint8_t *records = nullptr, *mappedRecords = nullptr, *auxiliary = nullptr, *mappedAuxiliary = nullptr;
@@ -229,8 +234,14 @@ struct PageableExpertSource {
                 compact.Reset();
             }
             if (group.exchange) {
-                return compact.deviceTable && compact.mappedExperts + group.exchange->plan.owners.size()
-                    == group.compactHostWeights.size() / 2;
+                if (!compact.deviceTable) return false;
+                if (compact.mappedExperts + group.exchange->plan.owners.size()
+                    == group.compactHostWeights.size() / 2) return true;
+                if (!compact.pinnedHomes.empty()) {
+                    exchangeStage = std::make_unique<ExchangeStage>(group);
+                    return exchangeStage->Init();
+                }
+                return false;
             }
             if (compact.mappedExperts == group.compactHostWeights.size() / 2) return true;
             shards = 1;
@@ -409,7 +420,8 @@ struct PageableExpertSource {
     }
     bool Copy(int table, uint8_t *destination, const int32_t *experts,
             const int32_t *slots, const int32_t *count, const uint64_t *slotOffsets,
-            int maxRecords, q4core::cuda::RecordCopyLaunch launch, cudaStream_t stream, bool fullGraph = false, bool temporary = false) {
+            int maxRecords, q4core::cuda::RecordCopyLaunch launch, cudaStream_t stream, bool fullGraph = false, bool temporary = false,
+            bool mappedOnly = false) {
         Check();
         if (fullGraph && rawDma) return rawDma->Copy(table, destination, experts, slots, count, slotOffsets, stream);
         if (directPointers) {
@@ -424,6 +436,9 @@ struct PageableExpertSource {
             const auto &l = group.layout;
             const auto view = group.exchange->view;
             const int base = table * l.experts;
+            if (exchangeStage && !mappedOnly)
+                return exchangeStage->Copy(compact.deviceTable, destination, base, experts, slots, count,
+                                           slotOffsets, maxRecords, stream, temporary);
             if (temporary) {
                 CopyMappedNVFP4Experts<true, false><<<kMappedBlocks, kMappedThreads, 0, stream>>>(
                     compact.deviceTable, destination, experts, slots, count, slotOffsets, l.recordStride,

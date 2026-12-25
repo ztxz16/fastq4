@@ -26,6 +26,12 @@ static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &f
     bool importedHostWeights = false;
     const bool single = model.deviceMap.size() == 1 && (!plan || plan->options.tp == 1);
     size_t pendingBytes = 0;
+    size_t publishBytes = size_t(4) << 30;
+#ifdef _WIN32
+    // WDDM also charges the device cache against the system commit limit.
+    // Retire GPU-only expert copies in small batches during exchange loading.
+    if (single && !tpGroup && MoeExchangeLimit()) publishBytes = size_t(128) << 20;
+#endif
     auto publish = [&] {
         fastq4::io::read(slices, workers, 0);
         slices.clear();
@@ -153,7 +159,7 @@ static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &f
         }
         // Bound temporary host residency when the exchange cache consumes
         // and retires matrices. Keep the single-GPU path in one sorted plan.
-        if (host && !tpGroup && pendingBytes >= (size_t(4) << 30)) publish();
+        if (host && !tpGroup && pendingBytes >= publishBytes) publish();
     }
     if (!total) return {};
     names.erase(std::remove_if(names.begin(), names.end(), [&](const auto &n) {

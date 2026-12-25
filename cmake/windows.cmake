@@ -28,7 +28,7 @@ add_executable(fastq4 app/video.cpp app/main.cpp app/image.cpp app/tokenizer.cpp
 option(FASTQ4_TESTS "Build regression tests" OFF)
 fastq4_cli_tests()
 if(FASTQ4_TESTS)
-    fastq4_mapped_expert_test()
+    fastq4_moe_tests()
 endif()
 find_library(PCRE2_8 NAMES pcre2-8 pcre2-8-static REQUIRED)
 target_sources(fastq4 PRIVATE cmake/utf8.manifest)

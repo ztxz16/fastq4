@@ -36,7 +36,7 @@ static std::vector<bool> CheckHostGraphLayers(const std::vector<std::vector<Data
                 if (w->dataDevice != CPU || w->blockK != 1 || w->blockM != 16 ||
                     w->scales.size() != (i % 2 ? 1 : 2) ||
                     (disk ? !CopyDiskNVFP4Record(*w, nullptr) :
-                     !w->cpuData && (!load || !load->offsets.count(w)))) return {};
+                     !w->cpuData && (!load || !load->Staged(w)))) return {};
             } else if (w->dataDevice != CUDA || w->dataDeviceIds != graphDevice) {
                 // Marlin can release the source cudaData after repacking. The
                 // resident segment's own warmup/capture checks its GPU layout.

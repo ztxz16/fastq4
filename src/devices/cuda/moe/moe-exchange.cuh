@@ -40,7 +40,16 @@ struct ExpertExchange {
     cudaEvent_t prefillInputReady = nullptr, prefillMetaDone = nullptr, prefillInputDone = nullptr;
     cudaEvent_t prefillResEnd = nullptr;
     cudaEvent_t prefillStageReady[4]{}, prefillComputeDone[4]{};
+#ifdef _WIN32
+    std::shared_ptr<q4core::ExchangeHostStore> store;
+    struct ReleasePayload {
+        bool mapped = false;
+        void operator()(uint8_t *p) const { if (!mapped) delete[] p; }
+    };
+    std::vector<std::unique_ptr<uint8_t[], ReleasePayload>> payloads;
+#else
     std::vector<std::unique_ptr<uint8_t[]>> payloads;
+#endif
     std::vector<q4core::Data> prefillViews;
     std::vector<q4core::Data *> prefillWeights;
     std::vector<int> prefillHomes;
@@ -186,6 +195,9 @@ struct ExpertExchange {
         const auto &l = group.layout;
         for (size_t i = 0; i < tensors.size(); ++i) {
             if (plan.homes[i/2] < 0) continue;
+#ifdef _WIN32
+            payloads[i].get_deleter().mapped = store && store->parts.count(tensors[i]);
+#endif
             payloads[i].reset(tensors[i]->cpuData);
             tensors[i]->cpuData = nullptr;
         }
@@ -217,8 +229,19 @@ struct ExpertExchange {
         const auto &l = group.layout;
         for (size_t i = 0; i < tensors.size(); ++i) {
             const int home = homes[i/2];
-            if (home >= 0) continue;
             auto *w = tensors[i];
+            if (home >= 0) {
+#ifdef _WIN32
+                if (active && store) {
+                    const auto &src = payloads[2 * size_t(home) + i%2];
+                    if (src.get_deleter().mapped) {
+                        restored[i].reset(new uint8_t[w->expansionBytes]);
+                        std::memcpy(restored[i].get(), src.get(), w->GetBytes());
+                    }
+                }
+#endif
+                continue;
+            }
             restored[i].reset(new uint8_t[std::max<uint64_t>(w->expansionBytes, w->GetBytes())]);
             auto *src = cache.records + size_t(~home) * l.recordStride + (i % 2 ? l.downOffset : 0);
             checkCudaErrors("restore GPU-only expert", cudaMemcpy(restored[i].get(), src,
@@ -226,7 +249,7 @@ struct ExpertExchange {
         }
         for (size_t i = 0; i < tensors.size(); ++i) {
             int home = homes[i/2];
-            if (home < 0) tensors[i]->cpuData = restored[i].release();
+            if (restored[i]) tensors[i]->cpuData = restored[i].release();
             else if (active) tensors[i]->cpuData = payloads[2 * size_t(home) + i%2].release();
         }
         seeded = active = false;

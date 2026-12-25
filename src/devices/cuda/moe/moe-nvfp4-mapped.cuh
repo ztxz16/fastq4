@@ -26,12 +26,12 @@ __global__ void SelectPageableNVFP4(const MappedNVFP4Expert *table, const int32_
 constexpr unsigned kMappedBlocks = 32, kMappedThreads = 64;
 constexpr unsigned kMappedTile = kMappedThreads * 2;
 
-template<bool Exchange = false, bool Swap = Exchange>
+template<bool Exchange = false, bool Swap = Exchange, bool Staged = false>
 __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ table, uint8_t *destination,
         const int32_t *experts, const int32_t *slots, const int32_t *count,
         const uint64_t *slotOffsets, size_t stride, size_t downOffset, size_t scalesOffset,
         unsigned gateUnits, unsigned downUnits, ExchangeView view = {}, int base = 0,
-        const float *blockScales = nullptr, unsigned scaleCount = 3) {
+        const float *blockScales = nullptr, unsigned scaleCount = 3, uint8_t *staging = nullptr) {
     const unsigned gateTiles = (gateUnits + kMappedTile - 1) / kMappedTile;
     const unsigned tiles = gateTiles + (downUnits + kMappedTile - 1) / kMappedTile;
     const unsigned total = unsigned(*count) * tiles;
@@ -43,11 +43,14 @@ __global__ void CopyMappedNVFP4Experts(const MappedNVFP4Expert *__restrict__ tab
         const int home = Exchange ? view.homes[key] : key;
         if (home < 0) continue;
         const auto &source = table[home];
-        if (!source.gate) continue;
+        if (!Staged && !source.gate) continue;
         const int slot = slots[i];
         auto *dst = destination + (slotOffsets ? slotOffsets[slot] : size_t(slot) * stride);
         const bool down = tile >= gateTiles;
         const uint4 *src = down ? source.down : source.gate;
+        if constexpr (Staged) {
+            if (!src) src = reinterpret_cast<const uint4 *>(staging + size_t(i) * stride + (down ? downOffset : 0));
+        }
         auto *out = reinterpret_cast<uint4 *>(dst + (down ? downOffset : 0));
         const unsigned len = down ? downUnits : gateUnits;
         const unsigned first = (down ? tile - gateTiles : tile) * kMappedTile + threadIdx.x;
@@ -108,6 +111,8 @@ struct MappedNVFP4Source {
     PageableNVFP4Misses *pending = nullptr;
     float *blockScales = nullptr; // FP8 scales follow the logical expert across physical swaps.
     size_t mappedExperts = 0;
+    // Only populated for partially mapped CPU exchanges. Indexed by physical home.
+    std::vector<uint8_t> pinnedHomes;
 
     MappedNVFP4Source() = default;
     MappedNVFP4Source(const MappedNVFP4Source &) = delete;
@@ -124,6 +129,7 @@ struct MappedNVFP4Source {
         for (auto &s : segments) if (s.alias) cudaHostUnregister(reinterpret_cast<void *>(s.begin));
         segments.clear();
         mappedByLayer.clear();
+        pinnedHomes.clear();
         mappedExperts = 0;
     }
 
@@ -166,6 +172,18 @@ struct MappedNVFP4Source {
             }
         }
 #endif
+#ifdef _WIN32
+        // Pinning writable file pages costs their full size in system commit.
+        // Leave room for the embedding, graph, prefill scratch and other processes.
+        if (group.exchange && group.exchange->store) {
+            MEMORYSTATUSEX m{};
+            m.dwLength = sizeof(m);
+            budget = std::min(budget, group.exchange->store->pinLimit);
+            const size_t reserve = 5632ull << 20;
+            if (GlobalMemoryStatusEx(&m))
+                budget = std::min<size_t>(budget, m.ullAvailPageFile > reserve ? m.ullAvailPageFile - reserve : 0);
+        }
+#endif
         budget = std::min(limit, budget);
         if (!budget || !page) {
             std::fprintf(stderr, "[fastq4] NVFP4 host mapping: zero budget, using staged uploads.\n");
@@ -183,8 +201,16 @@ struct MappedNVFP4Source {
         // Reserve complete experts before coalescing pages. Otherwise one
         // long run of gates can consume a small cap before any down matrix
         // fits. Shared edge pages are conservatively charged to both here.
+        const bool allowPartial = group.exchange && !group.exchange->numa &&
+                                  group.layout.weightType == q4core::NVFP4_BLOCK_16_E4M3;
         size_t remaining = budget;
-        for (size_t a = 0; a < weights.size(); a += 2) {
+        for (size_t pair = 0; pair < weights.size() / 2; ++pair) {
+            size_t a = 2 * pair;
+            if (allowPartial) {
+                // Distribute the available registrations across all layers.
+                const size_t layers = group.tableKeys.size();
+                a = 2 * ((pair % layers) * experts + pair / layers);
+            }
             if (group.exchange && group.exchange->plan.homes[a/2] < 0) continue;
             const auto &l = group.LayerLayout(int(a / 2 / experts));
             if (!group.exchange && (l.gateScaleBytes != 2 * sizeof(float) || l.downScaleBytes != sizeof(float))) continue;
@@ -294,7 +320,7 @@ struct MappedNVFP4Source {
                 cudaGetLastError(); Reset(); return;
             }
         }
-        for (size_t i = 0; i < table.size() && !lowMemory && consecutive < 4; ++i) {
+        for (size_t i = 0; i < table.size(); ++i) {
             const size_t a = 2 * i, b = a + 1;
             auto &d = table[i];
             if (group.layout.weightType == q4core::NVFP4_BLOCK_16_E4M3) {
@@ -302,7 +328,7 @@ struct MappedNVFP4Source {
                 d.scale[1] = weights[a]->scales[1];
                 d.scale[2] = weights[b]->scales[0];
             }
-            if (owner[a] == SIZE_MAX || owner[b] == SIZE_MAX) continue;
+            if (lowMemory || consecutive >= 4 || owner[a] == SIZE_MAX || owner[b] == SIZE_MAX) continue;
             const auto *gate = resolve(a);
             if (!gate) continue;
             const auto *down = resolve(b);
@@ -314,6 +340,10 @@ struct MappedNVFP4Source {
             ++mappedByLayer[i / experts];
             ++mappedExperts;
             covered += weights[a]->GetBytes() + weights[b]->GetBytes();
+        }
+        if (allowPartial && mappedExperts && mappedExperts + group.exchange->plan.owners.size() < table.size()) {
+            pinnedHomes.resize(table.size());
+            for (size_t i = 0; i < table.size(); ++i) pinnedHomes[i] = table[i].gate != nullptr;
         }
         size_t registrations = 0;
         for (auto &s : segments) {

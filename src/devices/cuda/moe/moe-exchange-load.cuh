@@ -63,10 +63,17 @@ bool StageMoeExchangeWeight(MoeExchangeLoad &load, int layer, int expert, bool d
             cudaGetLastError();
             return false;
         }
+#ifdef _WIN32
+        load.store = ExchangeHostStore::Create(load.plan.homes.size() - load.plan.owners.size(), 3 * unit);
+#endif
         load.disabled = false;
     }
     const int home = load.plan.homes[load.tableIds[layer] * load.experts + expert];
-    if (home >= 0 || bytes != (down ? load.downOffset / 2 : load.downOffset)) return false;
+    if (bytes != (down ? load.downOffset / 2 : load.downOffset)) return false;
+#ifdef _WIN32
+    if (home >= 0 && load.store) return load.store->Stage(w, bytes);
+#endif
+    if (home >= 0) return false;
     const size_t part = size_t(~home) * 2 + down;
     if (load.occupied[part]) return false;
     const size_t offset = size_t(~home) * load.stride + (down ? load.downOffset : 0);
@@ -83,6 +90,12 @@ bool StageMoeExchangeWeight(MoeExchangeLoad &load, int layer, int expert, bool d
 }
 
 void CancelMoeExchangeLoad(MoeExchangeLoad &load) {
+#ifdef _WIN32
+    if (load.store) {
+        load.store->Restore();
+        load.store.reset();
+    }
+#endif
     if (!load.records) return;
     CudaDeviceScope scope(std::vector<int>{load.device});
     for (const auto &part : load.offsets) {
