@@ -3989,13 +3989,11 @@ bool TryFusedDecodeMoe(
             const auto *downTile = arch == 70 && inter <= 256 ?
                 Sm70MoeTile(sharedDownWeight, device, Sm70Tile::SharedDown) : nullptr;
             Sm70HyperMixPeerBuffers sentPeers{};
-            auto launchW2E4M3 = [&](auto interTag, auto policy, auto fp8Tag, const auto &table) {
+            auto launchW2E4M3 = [&]<int kI, bool Ordered, bool Fp8>(
+                std::integral_constant<int, kI>, std::bool_constant<Ordered>, std::bool_constant<Fp8>, const auto &table) {
                 // Adjacent request tiles read the same expert intervals while they are hot in L2.
-                const bool spread = arch == 89 && !decltype(policy)::value && rows == 8 && inter == 512;
+                const bool spread = arch == 89 && !Ordered && rows == 8 && inter == 512;
                 const dim3 groupedGrid(64, tiles, (tiles > 1 || spread) ? 8 : 5);
-                constexpr bool Fp8 = decltype(fp8Tag)::value;
-                constexpr bool Ordered = decltype(policy)::value;
-                constexpr int kI = decltype(interTag)::value;
                 if (fp16Output) {
                     // Only the two-rank Volta path pushes FP8 expert results directly.
                     if constexpr (!Fp8 || kI == 256) {
