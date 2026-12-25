@@ -27,6 +27,9 @@
 #include <deque>
 #include <exception>
 #include "../../weights/file.h"
+#ifdef _WIN32
+#include "disk-embedding-windows.h"
+#endif
 #include <future>
 #include <limits>
 #include <memory>
@@ -1475,6 +1478,9 @@ namespace q4core {
         mutable std::mutex mutex;
         std::condition_variable ready;
         std::deque<std::shared_ptr<Batch>> batchQueue;
+#ifdef _WIN32
+        std::unique_ptr<WinEmbeddingReads[]> queues;
+#endif
         std::vector<std::thread> workers;
         bool stopping = false;
         std::atomic<size_t> statRequests{0};
@@ -1502,8 +1508,26 @@ namespace q4core {
             const size_t slots = std::min(rows, budget / (rowBytes + sizeof(int32_t)));
             tags.assign(slots, -1);
             cache.resize(slots * rowBytes);
+#ifdef _WIN32
+            if (rowBytes <= 4096) {
+                const int issuers = std::min(threads, 16);
+                queues.reset(new WinEmbeddingReads[issuers]);
+                for (int i = 0; queues && i < issuers; ++i) {
+                    for (const auto &part : parts) {
+                        if (part.metadata.sourceDataType != type || part.rowBytes != rowBytes ||
+                            part.metadata.fileOffset < 0 || part.metadata.bytes >
+                                uint64_t(std::numeric_limits<int64_t>::max() - part.metadata.fileOffset) ||
+                            !queues[i].Open(part.fd)) {
+                            queues.reset();
+                            break;
+                        }
+                    }
+                }
+                if (queues) threads = issuers;
+            }
+#endif
             try {
-                for (int i = 0; i < threads; ++i) workers.emplace_back([this] { Work(); });
+                for (int i = 0; i < threads; ++i) workers.emplace_back([this, i] { Work(i); });
             } catch (...) {
                 Stop();
                 throw;
@@ -1515,8 +1539,25 @@ namespace q4core {
             ready.notify_all();
             for (auto &worker : workers) if (worker.joinable()) worker.join();
         }
-        size_t Slot(int32_t row) const {
-            return (size_t)row % tags.size();
+        size_t LockSlot(int32_t row, std::unique_lock<std::mutex> &guard) {
+            const size_t primary = size_t(row) % tags.size();
+#ifdef _WIN32
+            // Resolve collisions within the existing cache budget. All four
+            // tags and their rows are protected by the same stripe.
+            if (queues) {
+                constexpr size_t ways = 4;
+                const size_t set = primary / ways;
+                guard = std::unique_lock<std::mutex>(cacheMutexes[set % kCacheStripes]);
+                size_t victim = primary;
+                for (size_t i = set * ways; i < std::min(tags.size(), (set + 1) * ways); ++i) {
+                    if (tags[i] == row) return i;
+                    if (tags[i] < 0) victim = i;
+                }
+                return victim;
+            }
+#endif
+            guard = std::unique_lock<std::mutex>(cacheMutexes[primary % kCacheStripes]);
+            return primary;
         }
         const Part &FindPart(int32_t row) const {
             const size_t r = (size_t)row;
@@ -1595,8 +1636,8 @@ namespace q4core {
                 } else {
                     table[h] = {rowId, uint32_t(i)};
                     if (!tags.empty()) {
-                        const size_t slot = Slot(rowId);
-                        std::lock_guard<std::mutex> clock(cacheMutexes[slot & (kCacheStripes - 1)]);
+                        std::unique_lock<std::mutex> guard;
+                        const size_t slot = LockSlot(rowId, guard);
                         if (tags[slot] == rowId) {
                             memcpy(batch.bytes.data() + i * rowBytes,
                                    cache.data() + slot * rowBytes, rowBytes);
@@ -1612,7 +1653,7 @@ namespace q4core {
             if (localHits) statHits.fetch_add(localHits, std::memory_order_relaxed);
             batch.remaining.store(batch.missIndices.size(), std::memory_order_release);
         }
-        void Work() {
+        void Work([[maybe_unused]] int worker) {
             while (true) {
                 std::shared_ptr<Batch> batch;
                 size_t missPos = 0;
@@ -1649,25 +1690,52 @@ namespace q4core {
                     }
                 }
                 const size_t totalMisses = batch->missIndices.size();
-                while (true) {
-                    const size_t index = batch->missIndices[missPos];
+                auto finish = [&](size_t index, [[maybe_unused]] size_t slot) {
                     uint8_t *dst = batch->bytes.data() + index * rowBytes;
                     std::exception_ptr error;
-                    try { Read(batch->rows[index], dst); }
-                    catch (...) { error = std::current_exception(); }
+                    bool copied = false;
+#ifdef _WIN32
+                    if (slot != SIZE_MAX) copied = queues[worker].Collect(slot);
+#endif
+                    if (!copied) {
+                        try { Read(batch->rows[index], dst); }
+                        catch (...) { error = std::current_exception(); }
+                    }
                     statReads.fetch_add(1, std::memory_order_relaxed);
                     if (error) {
                         std::lock_guard<std::mutex> elock(batch->errorMutex);
                         if (!batch->error) batch->error = error;
                     } else if (!tags.empty()) {
-                        const size_t slot = Slot(batch->rows[index]);
-                        std::lock_guard<std::mutex> clock(cacheMutexes[slot & (kCacheStripes - 1)]);
+                        std::unique_lock<std::mutex> guard;
+                        const size_t slot = LockSlot(batch->rows[index], guard);
                         memcpy(cache.data() + slot * rowBytes, dst, rowBytes);
                         tags[slot] = batch->rows[index];
                     }
                     if (batch->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         Complete(*batch);
                     }
+                };
+#ifdef _WIN32
+                if (queues && totalMisses >= 2 * WinEmbeddingReads::depth) {
+                    auto &queue = queues[worker];
+                    while (missPos < totalMisses) {
+                        size_t indices[WinEmbeddingReads::depth], n = 0;
+                        do {
+                            const size_t index = batch->missIndices[missPos];
+                            const int32_t row = batch->rows[index];
+                            const auto &p = FindPart(row);
+                            const auto offset = p.metadata.fileOffset + (size_t(row) - p.first) * rowBytes;
+                            indices[n] = index;
+                            queue.Issue(n++, p.fd, offset, batch->bytes.data() + index * rowBytes, rowBytes);
+                            missPos = batch->nextMiss.fetch_add(1, std::memory_order_relaxed);
+                        } while (missPos < totalMisses && n < WinEmbeddingReads::depth);
+                        for (size_t i = 0; i < n; ++i) finish(indices[i], i);
+                    }
+                    continue;
+                }
+#endif
+                while (true) {
+                    finish(batch->missIndices[missPos], SIZE_MAX);
                     missPos = batch->nextMiss.fetch_add(1, std::memory_order_relaxed);
                     if (missPos >= totalMisses) break;
                 }
