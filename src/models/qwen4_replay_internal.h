@@ -4,7 +4,6 @@
 #include "models/qwen4_exp.h"
 #include "models/qwen4_prefill_capture.h"
 #include "qwen4_ple_history.h"
-#include "devices/cpu/alivethreadpool.h"
 #include "devices/cuda/cuda_common.cuh"
 #include "devices/cuda/qwen4_ops.cuh"
 #include "devices/cuda/gdn_api.cuh"
@@ -18,7 +17,6 @@
 #include "devices/cuda/fastq4-verify.h"
 #include "devices/cuda/fastq4-state.h"
 #include "utils/dflash_sampling.h"
-#include "../weights/file.h"
 #ifdef _WIN32
 #include <process.h>
 #endif
@@ -195,7 +193,6 @@ struct FastQ4Replay {
     int rejectFlash(const float *logits, int n, int *out);
     void proposeFlash(int count);
     ~FastQ4Replay();
-    struct Part { int fd; int64_t offset; int64_t end; };
     struct Sampling {
         uint64_t seed, offset;
         int k, ids[64], answer;
@@ -223,11 +220,11 @@ struct FastQ4Replay {
     bool bf16 = false;
     void *history = nullptr;
     float lookup[256];
-    std::vector<uint8_t> row;
-    std::vector<Part> parts;
+    std::vector<int32_t> pleRows;
+    const uint8_t *tailRows = nullptr;
     std::vector<std::pair<void *,size_t>> zeros;
     void zero(Data &x);
-    void openTable();
+    void prepareDiskPle(int width);
     [[noreturn]] static void fail(const char *why) {
         fprintf(stderr, "fastq4 strict replay failed: %s\n", why);
         _exit(1);
@@ -239,7 +236,8 @@ struct FastQ4Replay {
         fail(cudaGetErrorString(rc));
     }
     void reset();
-    void gather(int token, float *dst, int prev, int before, std::vector<uint8_t> &buf);
+    const uint8_t *readRows(const int *tokens, int count);
+    void gather(const int *tokens, int count, float *dst);
     // Preserve prompt logits and speculative rows. Combine duplicate IDs
     // before applying the last-64-token repetition penalty in parallel.
     int penaltyFactors(int *ids, float *factors, int prefix) const;
@@ -270,24 +268,6 @@ struct FastQ4Replay {
             if (!pins.empty()) Q4CudaGraphMemoryPoolRelease(pins);
         }
     };
-    struct ReadTask final : MultiThreadBaseOp {
-        FastQ4Replay *owner;
-        int start, end, offset;
-        const int *ids;
-        std::vector<uint8_t> buf;
-        void Run() override {
-            const int eos = owner->m.eosToken;
-            int prev = start ? ids[start - 1] : eos;
-            int before = start > 1 && prev != eos ? ids[start - 2] : eos;
-            for (int i = start; i < end; ++i) {
-                owner->gather(ids[i], owner->hostPle + size_t(i - offset) * owner->m.pleEmbedDim,
-                              prev, before, buf);
-                AdvancePLEHistory(ids[i], eos, prev, before);
-            }
-        }
-    };
-    AliveThreadPool *pool = nullptr;
-    std::vector<ReadTask> readers;
     float *hostIds = nullptr, *hostPle = nullptr;
     int *hostPinnedIds = nullptr;
     Data inputIds, pinnedIds, ple, promptLogits;
@@ -298,7 +278,7 @@ struct FastQ4Replay {
     // Reject graphs that would depend on temporary host storage, CPU work,
     // or graph-internal allocations. All I/O copies are submitted explicitly.
     static void checkGraph(cudaGraph_t graph);
-    void preparePrefill(int rows, int chunk, fastq4::PrefillPlan plan);
+    void preparePrefill(int rows, int width, fastq4::PrefillPlan plan);
     std::vector<std::unique_ptr<Window>> packed;
     std::vector<FastQ4Replay *> peers;
     void prepareGroup(const std::vector<FastQ4Replay *> &group);

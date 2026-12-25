@@ -99,13 +99,9 @@ void FastQ4Replay::stageVerification(Verification &b, int n, const int *prompt) 
     };
     in.history[0] = p1;
     in.history[1] = p2;
-    int prev = p1, before = p2;
     for (int i=0; i<n; ++i) {
         in.ids[i] = prompt ? prompt[i] : (i ? proposed[i-1] : previousToken);
         in.pos[i] = position+i;
-        if (!b.historyIds)
-            gather(in.ids[i], reinterpret_cast<float *>(verifyInput+1)+size_t(i)*m.pleEmbedDim, prev, before, row);
-        AdvancePLEHistory(in.ids[i], m.eosToken, prev, before);
     }
     in.meta[0]=position;
     in.meta[1]=n;
@@ -121,7 +117,10 @@ void FastQ4Replay::stageVerification(Verification &b, int n, const int *prompt) 
     upload(b.positions,in.pos,n*sizeof(float));
     upload(b.meta,in.meta,sizeof(in.meta));
     if (b.historyIds) upload(b.historyIds,in.history,sizeof(in.history));
-    else upload(b.ple->cudaData, verifyInput+1, b.ple->GetBytes());
+    else {
+        gather(in.ids, n, reinterpret_cast<float *>(verifyInput+1));
+        upload(b.ple->cudaData, verifyInput+1, b.ple->GetBytes());
+    }
 }
 
 // The draft KV trails the target by one row. Join the previous window's

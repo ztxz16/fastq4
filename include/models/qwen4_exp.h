@@ -787,8 +787,7 @@ namespace q4core {
         // prefill does not rebuild and upload the same 128-float constant in
         // every linear-attention layer.
         Data linearInvScaleData;
-        // Logical concatenation of the lazy shard metadata used by the
-        // standard disk EmbeddingDirect operation.
+        // One logical PLE table and reader shared across shards and TP ranks.
         Data pleNgramDiskWeight;
         std::shared_ptr<DiskEmbeddingRowReader> pleDiskReader;
         // Host QSA compression must not move the device normalization weights.

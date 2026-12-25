@@ -72,7 +72,6 @@ int FastQ4Replay::match(const std::vector<int> &ids) const {
 }
 
 FastQ4Replay::~FastQ4Replay() {
-    for (auto &p : parts) fastq4::io::closeRead(p.fd);
     if (hostMask) cudaFreeHost(hostMask);
     if (flashInput) cudaFreeHost(flashInput);
     if (specInput) cudaFreeHost(specInput);
@@ -90,27 +89,28 @@ void FastQ4Replay::reset() {
     p1 = p2 = m.eosToken;
 }
 
-void FastQ4Replay::gather(int token, float *dst, int prev, int before, std::vector<uint8_t> &buf) {
-    const int shifted[] = {token, prev, before};
-    for (int h = 0; h < m.ngramHeads; ++h) {
-        int64_t index = m.PLEHashRow(shifted, h);
-        auto it = std::upper_bound(parts.begin(), parts.end(), index,
-            [](int64_t i, const Part &p) { return i < p.end; });
-        if (index < 0 || it == parts.end()) fail("PLE index");
-        if (it != parts.begin()) index -= (it-1)->end;
-        size_t done = 0;
-        while (done < buf.size()) {
-            auto n = fastq4::io::readAt(it->fd, buf.data()+done, buf.size()-done,
-                              it->offset + index*buf.size()+done);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) fail("short PLE read");
-            done += n;
-        }
-        if (gguf) gguf(buf.data(), dst, m.ngramHeadDim);
+const uint8_t *FastQ4Replay::readRows(const int *tokens, int count) {
+    // Hash against a private history. Only committed tokens advance p1/p2.
+    if (size_t(count) * m.ngramHeads > pleRows.capacity()) fail("PLE batch size");
+    int prev = p1, before = p2;
+    pleRows.clear();
+    for (int i = 0; i < count; ++i) m.AppendPLEDiskRows(tokens[i], prev, before, pleRows);
+    const auto *buf = m.pleDiskReader->ReadReserved(pleRows);
+    if (!buf) fail("disk PLE read");
+    return buf;
+}
+
+void FastQ4Replay::gather(const int *tokens, int count, float *dst) {
+    const size_t rows = size_t(count) * m.ngramHeads;
+    const size_t stride = m.pleDiskReader->RowBytes();
+    const auto *buf = tailRows ? tailRows : readRows(tokens, count);
+    if (tailRows) tailRows += rows * stride;
+    for (size_t h = 0; h < rows; ++h, buf += stride) {
+        if (gguf) gguf(buf, dst, m.ngramHeadDim);
         else if (bf16) {
             for (int i = 0; i < m.ngramHeadDim; ++i) {
                 uint16_t bits;
-                std::memcpy(&bits, buf.data()+i*2, 2);
+                std::memcpy(&bits, buf+i*2, 2);
                 dst[i] = BFloat16BitsToFloat32(bits);
             }
         } else for (int i = 0; i < m.ngramHeadDim; ++i) dst[i] = lookup[buf[i]];
@@ -208,6 +208,11 @@ int FastQ4Replay::launch(const std::vector<int> &ids, const fastq4::Sample &s, c
 }
 
 void FastQ4Replay::finishTail(const std::vector<int> &ids) {
+    // The single submission thread consumes this whole suffix before
+    // switching slots. Read it once, even when it spans several small graphs.
+    const size_t tail = ids.size() - position;
+    if (tail > 1 && tail * m.ngramHeads <= pleRows.capacity())
+        tailRows = readRows(ids.data() + position, int(tail));
     while (verifyTail && ids.size() - position > 1) {
         const int n = std::min(int(ids.size()) - position, drafts + 1);
         const int *tokens = ids.data() + position;
@@ -227,6 +232,7 @@ void FastQ4Replay::finishTail(const std::vector<int> &ids) {
             runDraft(i - 1, &ids[i], 1, target.cudaData);
         step(ids[i], i+1 == ids.size());
     }
+    tailRows = nullptr;
     savePrompt(ids);
 }
 
@@ -334,27 +340,19 @@ void FastQ4Replay::uploadPrompt(const std::vector<int> &ids, const Window &w) {
         if (id < 0 || id >= vocab) fail("prefill token");
         hostIds[i] = id;
         if (hostPinnedIds) hostPinnedIds[2 + i] = id;
-        AdvancePLEHistory(id, m.eosToken, p1, p2);
     }
     check(cudaMemcpyAsync(inputIds.cudaData, hostIds, size_t(w.rows)*sizeof(float), cudaMemcpyHostToDevice, stream));
     if (hostPinnedIds) {
         check(cudaMemcpyAsync(pinnedIds.cudaData, hostPinnedIds, size_t(w.rows + 2)*sizeof(int),
                               cudaMemcpyHostToDevice, stream));
     } else {
-        const int workers = std::min(int(readers.size()), (w.rows + 31) / 32);
-        for (int i = 0; i < workers; ++i) {
-            auto &task = readers[i];
-            task.offset = w.start;
-            task.start = w.start + w.rows * i / workers;
-            task.end = w.start + w.rows * (i + 1) / workers;
-            task.ids = ids.data();
-            if (i + 1 == workers) task.Run();
-            else pool->PushOp(i, &task);
-        }
-        for (int i = 0; i + 1 < workers; ++i) pool->Wait(i);
+        gather(ids.data() + w.start, w.rows, hostPle);
         check(cudaMemcpyAsync(ple.cudaData, hostPle, size_t(w.rows)*m.pleEmbedDim*sizeof(float),
                               cudaMemcpyHostToDevice, stream));
     }
+    // Only the final two tokens can enter the next window's n-gram.
+    for (int i = std::max(0, w.rows - 2); i < w.rows; ++i)
+        AdvancePLEHistory(ids[w.start + i], m.eosToken, p1, p2);
 }
 
 void FastQ4Replay::prefill(const std::vector<int> &ids, const Window &w) {

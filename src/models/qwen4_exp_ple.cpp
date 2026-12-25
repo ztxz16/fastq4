@@ -1,4 +1,3 @@
-#include "core/environment.h"
 #include "devices/cuda/linear_policy.cuh"
 #include "core/generation.h"
 #include "core/pages.h"
@@ -16,7 +15,6 @@
 #include "models/qwen4_paged_cache.h"
 #include "devices/cpu/alivethreadpool.h"
 #include "devices/disk/diskdevice.h"
-#include "executor.h"
 #include "gguf.h"
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -675,7 +673,7 @@ namespace q4core {
                         "Qwen4-Exp PLE shard has an unexpected dtype or shape.");
         Q4Check(
             !diskEmbedding ||
-                (this->pleNgramDiskWeight.isDiskWeight &&
+                (pleDiskReader && this->pleNgramDiskWeight.isDiskWeight &&
                  this->pleNgramDiskWeight.dataType == firstShard.dataType &&
                  this->pleNgramDiskWeight.dims.size() == 2 &&
                  this->pleNgramDiskWeight.dims[1] == this->ngramHeadDim),
@@ -698,26 +696,20 @@ namespace q4core {
 
         std::vector<float> embeddings((size_t)batch * sequence * this->pleEmbedDim);
         std::vector<int32_t> diskRows;
-        if (diskEmbedding) {
-            diskRows.resize((size_t)batch * sequence * this->ngramHeads);
-        }
+        if (diskEmbedding) diskRows.reserve(size_t(sequence) * ngramHeads);
         int previous1 = state.previousToken1 < 0 ? this->eosToken : state.previousToken1;
         int previous2 = state.previousToken2 < 0 ? this->eosToken : state.previousToken2;
         for (int tokenIndex = 0; tokenIndex < sequence; tokenIndex++) {
             const int current = ids[tokenIndex];
+            if (diskEmbedding) {
+                AppendPLEDiskRows(current, previous1, previous2, diskRows);
+                continue;
+            }
             const int shifted[3] = {current, previous1, previous2};
             for (int head = 0; head < this->ngramHeads; ++head) {
                 const int64_t globalRow = PLEHashRow(shifted, head);
                 const size_t lookupIndex =
                     (size_t)tokenIndex * this->ngramHeads + head;
-                if (diskEmbedding) {
-                    Q4Check(
-                        globalRow >= 0 &&
-                            globalRow < this->pleNgramDiskWeight.dims[0],
-                        "Qwen4-Exp PLE hash selected an invalid disk row.");
-                    diskRows[lookupIndex] = (int32_t)globalRow;
-                    continue;
-                }
                 const int shardIndex = (int)(globalRow / rowsPerShard);
                 const int64_t shardRow = globalRow % rowsPerShard;
                 Q4Check(shardIndex >= 0 &&
@@ -757,16 +749,15 @@ namespace q4core {
         state.previousToken1 = previous1;
         state.previousToken2 = previous2;
 
-        if (diskEmbedding && pleDiskReader) {
+        if (diskEmbedding) {
             DiskEmbeddingRowReader::Ticket lookup;
-            if (prefetched && CoversPleRows(*prefetched, diskRows)) {
-                lookup = *prefetched;
-            } else {
+            if (!prefetched || !CoversPleRows(*prefetched, diskRows)) {
                 lookup = pleDiskReader->ReadAsync(diskRows);
+                prefetched = &lookup;
             }
-            const auto &raw = lookup.values.get();
+            const auto &raw = prefetched->values.get();
             const size_t rowBytes = pleDiskReader->RowBytes();
-            Q4Check(raw.size() == lookup.rows.size() * rowBytes,
+            Q4Check(raw.size() == prefetched->rows.size() * rowBytes,
                             "Qwen4 PLE prefetched row size mismatch.\n");
             const auto toFloat = ggufEmbedding
                 ? ggml_type_to_float((ggml_type)firstShard.ggmlType) : nullptr;
@@ -783,45 +774,6 @@ namespace q4core {
                     const auto *values = reinterpret_cast<const uint16_t *>(source);
                     for (int c = 0; c < this->ngramHeadDim; ++c)
                         destination[c] = BFloat16BitsToFloat32(values[c]);
-                }
-            }
-        } else if (diskEmbedding) {
-            Data lookupRows(DataType::INT32,
-                            {batch, sequence, this->ngramHeads});
-            lookupRows.Allocate(false);
-            std::memcpy(lookupRows.cpuData, diskRows.data(),
-                        diskRows.size() * sizeof(int32_t));
-            Data diskValues;
-            auto *executor = GetExecutor();
-            executor->RunOnDevice(
-                "disk", Op::EmbeddingDirect,
-                {{"input", &lookupRows},
-                 {"weight", &this->pleNgramDiskWeight},
-                 {"output", &diskValues}},
-                {}, {});
-            Q4Check(
-                diskValues.dataDevice == DataDevice::CPU &&
-                    diskValues.cpuData != nullptr &&
-                    diskValues.dataType == (ggufEmbedding ? DataType::FLOAT32 : firstShard.dataType) &&
-                    diskValues.Count(0) ==
-                        (uint64_t)diskRows.size() * this->ngramHeadDim,
-                "Qwen4-Exp disk PLE lookup returned an invalid tensor.");
-
-            const size_t valueCount =
-                diskRows.size() * (size_t)this->ngramHeadDim;
-            if (ggufEmbedding) {
-                std::memcpy(embeddings.data(), diskValues.cpuData, valueCount * sizeof(float));
-            } else if (fp8Embedding) {
-                const uint8_t *source = diskValues.cpuData;
-                for (size_t i = 0; i < valueCount; i++) {
-                    embeddings[i] =
-                        fp8Decoder.dict[source[i]] * embeddingScale;
-                }
-            } else {
-                const uint16_t *source =
-                    reinterpret_cast<const uint16_t *>(diskValues.cpuData);
-                for (size_t i = 0; i < valueCount; i++) {
-                    embeddings[i] = BFloat16BitsToFloat32(source[i]);
                 }
             }
         }

@@ -55,6 +55,7 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 
 #include "qwen4_exp_helpers.h"
@@ -78,14 +79,14 @@ namespace q4core {
                    std::strcmp(value, "OFF") != 0;
         }
 
-        int Qwen4EnvInt(const char *name, int fallback) {
-            const char *value = ::q4core::Environment(name);
-            if (value == nullptr || value[0] == '\0') {
-                return fallback;
-            }
+        size_t PleCacheBytes() {
+            constexpr size_t defaultBytes = 64u << 20;
+            const char *value = Environment("FASTQ4_PLE_CACHE_BYTES");
+            if (!value || !*value) return defaultBytes;
             char *end = nullptr;
-            const long parsed = std::strtol(value, &end, 10);
-            return end == value ? fallback : (int)parsed;
+            const auto bytes = std::strtoll(value, &end, 10);
+            if (*end || bytes > INT_MAX) return defaultBytes;
+            return bytes > 0 ? size_t(bytes) : 0;
         }
 
         uint64_t Qwen4SplitMix64(uint64_t value) {
@@ -909,6 +910,13 @@ namespace q4core {
         Q4Check(
             totalRows > 0 && totalRows <= std::numeric_limits<int>::max(),
             "Qwen4-Exp disk PLE table is too large for int32 row indices.\n");
+        // Validate before narrowing the hashed row IDs in AppendPLEDiskRows.
+        for (int head = 0; head < ngramHeads; ++head) {
+            const auto offset = pleHeadOffsets.at(head);
+            const auto size = pleHeadVocabSizes.at(head);
+            Q4Check(offset >= 0 && size > 0 && offset <= totalRows - size,
+                    "Qwen4-Exp PLE head range exceeds the disk table.");
+        }
 
         this->pleNgramDiskWeight.dataType = dataType;
         if (dataType == DataType::DATA_GGUF_FORMAT) {
@@ -930,17 +938,10 @@ namespace q4core {
         this->pleNgramDiskWeight.dataDevice = DataDevice::CPU;
         this->pleNgramDiskWeight.isDiskWeight = true;
         this->pleNgramDiskWeight.diskWeightParts = std::move(parts);
-        // This cache stores compressed PLE rows in host memory. It is separate
-        // from expert residency and bounded even for very large ngram tables.
-        if (Qwen4EnvFlagEnabled("FASTQ4_PLE_PREFETCH", true)) {
-            const size_t cacheBytes = (size_t)std::max(0,
-                Qwen4EnvInt("FASTQ4_PLE_CACHE_BYTES", 64 * 1024 * 1024));
-            const int ioThreads = std::min(32, std::max(8, (int)std::thread::hardware_concurrency()));
-            pleDiskReader = std::make_shared<DiskEmbeddingRowReader>(
-                pleNgramDiskWeight, cacheBytes, ioThreads);
-        } else {
-            pleDiskReader.reset();
-        }
+        // A zero cache budget still uses the shared reader and batch deduplication.
+        const int ioThreads = std::clamp(int(std::thread::hardware_concurrency()), 8, 32);
+        pleDiskReader = std::make_shared<DiskEmbeddingRowReader>(
+            pleNgramDiskWeight, PleCacheBytes(), ioThreads);
         if (MoeCudaCacheRequested()) {
             PrepareWeights();
         }

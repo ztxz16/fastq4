@@ -181,7 +181,9 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
         reserve(snapshot, bytes);
         prefixIds.resize(m.max_positions);
     }
-    if (!graphs[0]->usePinnedPle) openTable();
+    if (rows < 0 || rows > m.max_positions || chunk < 1) fail("prefill shape");
+    const int width = std::min({rows, chunk, mapped ? 8192 : 4096});
+    if (!graphs[0]->usePinnedPle) prepareDiskPle(width);
     // Prime the tokenizer and sampling paths before the first real prompt.
     m.PromptThinkingMask(std::vector<int>{1});
     const int sampleRows = flash ? drafts+1 : 1;
@@ -224,7 +226,7 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
     }
     verifyTail = drafts && (plan == fastq4::PrefillPlan::Serving || (multi && !flash));
     if (multi && !flash) queued.reserve(m.max_positions);
-    preparePrefill(rows, chunk, plan);
+    preparePrefill(rows, width, plan);
 }
 
 FastQ4Replay::Graph &FastQ4Replay::selectGraph(int phase, int rows, int layout) {
@@ -358,6 +360,7 @@ void FastQ4Replay::prepareVerify(Model::RequestState &state) {
             b.flashProjection = &g.dflashPreAllKv;
             if (flash && !g.dflashPreValid) throw std::runtime_error("missing DFlash2 verification features");
             if (!g.indirectVerify || !g.residentExec || g.usePackedDiskPle ||
+                g.usePinnedPle != graphs[0]->usePinnedPle ||
                 g.tokenUpload.storage.GetBytes() != sizeof(int)*n ||
                 g.logits.GetBytes() != sizeof(float)*n*vocab || !b.residual ||
                 residual.GetBytes() != n*hiddenBytes || !a.pleConvHistoryIn.cudaData ||
@@ -465,19 +468,19 @@ void FastQ4Replay::zero(Data &x) {
     zeros.emplace_back(x.cudaData, x.isFake && x.expansionBytes ? x.expansionBytes : x.GetBytes());
 }
 
-void FastQ4Replay::openTable() {
+void FastQ4Replay::prepareDiskPle(int width) {
     auto &table = m.pleNgramDiskWeight;
     if (m.ngramHeadDim <= 0 || m.ngramHeads <= 0 || !m.pleDiskReader || !table.isDiskWeight || m.ngramSize > 3 ||
         m.ngramHeads * m.ngramHeadDim != m.pleEmbedDim)
         throw std::runtime_error("strict replay requires a supported disk or pinned PLE table");
-    row.resize(m.pleDiskReader->RowBytes());
+    const size_t stride = m.pleDiskReader->RowBytes();
     if (table.dataType == DATA_GGUF_FORMAT) {
         gguf = ggml_type_to_float(ggml_type(table.ggmlType));
-        if (!gguf || row.size() != ggml_row_size(ggml_type(table.ggmlType), m.ngramHeadDim))
+        if (!gguf || stride != ggml_row_size(ggml_type(table.ggmlType), m.ngramHeadDim))
             throw std::runtime_error("unsupported GGUF PLE layout");
-    } else if (table.dataType == BFLOAT16 && row.size() == size_t(m.ngramHeadDim)*2) {
+    } else if (table.dataType == BFLOAT16 && stride == size_t(m.ngramHeadDim)*2) {
         bf16 = true;
-    } else if (table.dataType == FP8_E4M3 && row.size() == size_t(m.ngramHeadDim)) {
+    } else if (table.dataType == FP8_E4M3 && stride == size_t(m.ngramHeadDim)) {
         auto &scale = m.weight.weight.at(m.languagePrefix + "layers." + std::to_string(m.pleLayer) +
                                          ".ple.ple_embedding.ngram_embedding.weight_scale");
         scale.ToDevice(CPU);
@@ -486,15 +489,8 @@ void FastQ4Replay::openTable() {
         for (int i = 0; i < 256; ++i)
             lookup[i] = decoder.dict[i] * *reinterpret_cast<float *>(scale.cpuData);
     } else throw std::runtime_error("unsupported disk PLE layout");
-    int64_t end = 0;
-    if (row.empty()) throw std::runtime_error("invalid PLE row size");
-    for (auto &p : table.diskWeightParts) {
-        int fd = fastq4::io::openRead(p.fileName);
-        if (fd < 0 || p.bytes % row.size()) throw std::runtime_error("invalid disk PLE part");
-        end += p.bytes / row.size();
-        parts.push_back({fd, p.fileOffset, end});
-    }
-    if (!end || end != table.dims.at(0)) throw std::runtime_error("incomplete disk PLE table");
+    pleRows.reserve(size_t(std::max(width, maxDraft + 1)) * m.ngramHeads);
+    m.pleDiskReader->ReserveRows(pleRows.capacity());
 }
 
 void FastQ4Replay::stageToken(Graph &g, int lane, int token) {
@@ -517,7 +513,7 @@ void FastQ4Replay::stageToken(Graph &g, int lane, int token) {
         host->history[1] = p2;
         upload(static_cast<int *>(g.pleHistoryUpload.storage.cudaData)+2*lane, host->history, sizeof(host->history));
     } else {
-        gather(token, reinterpret_cast<float *>(host + 1), p1, p2, row);
+        gather(&token, 1, reinterpret_cast<float *>(host + 1));
         upload(static_cast<float *>(g.pleEmbeddings.cudaData)+lane*m.pleEmbedDim, host+1, m.pleEmbedDim * sizeof(float));
     }
     AdvancePLEHistory(token, m.eosToken, p1, p2);
@@ -566,9 +562,7 @@ void FastQ4Replay::checkGraph(cudaGraph_t graph) {
     }
 }
 
-void FastQ4Replay::preparePrefill(int rows, int chunk, fastq4::PrefillPlan plan) {
-    if (rows < 0 || rows > m.max_positions || chunk < 1) fail("prefill shape");
-    const int width = std::min({rows, chunk, mapped ? 8192 : 4096});
+void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan) {
     if (width < 16) return;
     const bool pinned = graphs[0]->usePinnedPle;
     auto reserve = [](Data &data, DataType type, const std::vector<int> &shape) {
@@ -588,12 +582,6 @@ void FastQ4Replay::preparePrefill(int rows, int chunk, fastq4::PrefillPlan plan)
     } else {
         hostPle = hostIds + width;
         check(cudaMemset(ple.cudaData, 0, ple.GetBytes()));
-        pool = GetAlivePool();
-        readers.resize(std::max(1, std::min(int(pool->threads.size()), (width + 31) / 32)));
-        for (auto &task : readers) {
-            task.owner = this;
-            task.buf.resize(row.size());
-        }
     }
     auto &state = m.requestStates.at(&cache.front().first);
     auto &h = state.pleConvHistoryTensors[0];
@@ -675,8 +663,8 @@ void FastQ4Replay::preparePrefill(int rows, int chunk, fastq4::PrefillPlan plan)
             }
         }
     }
-    fprintf(stderr, "fastq4 strict prefill rows=%d graphs=%zu width=%d readers=%zu\n",
-            start, windows.size(), width, readers.size());
+    fprintf(stderr, "fastq4 strict prefill rows=%d graphs=%zu width=%d ple=%s\n",
+            start, windows.size(), width, pinned ? "pinned" : "disk");
 }
 
 void FastQ4Replay::recoverCapture() {

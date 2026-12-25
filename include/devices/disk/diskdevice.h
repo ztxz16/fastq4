@@ -29,6 +29,10 @@ namespace q4core {
         DiskEmbeddingRowReader(const DiskEmbeddingRowReader&) = delete;
         DiskEmbeddingRowReader &operator=(const DiskEmbeddingRowReader&) = delete;
         Ticket ReadAsync(const std::vector<int32_t> &rows);
+        // Single submission thread. Reserve before sealing. The next call
+        // may overwrite the returned rows, in the same order as the input.
+        void ReserveRows(size_t capacity);
+        const uint8_t *ReadReserved(const std::vector<int32_t> &rows);
         size_t RowBytes() const;
         Stats GetStats() const;
     private:
