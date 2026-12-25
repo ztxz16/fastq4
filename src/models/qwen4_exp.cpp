@@ -1702,8 +1702,19 @@ namespace q4core {
         // PLE and the shifted draft state refer to the same token.
         const int rows = inputIds.dims[1];
         const int prompt = generationConfig.input_token_length;
-        const int boundary = rows > 1 && !prefill && !precomputedEmbedding &&
+        int boundary = rows > 1 && !prefill && !precomputedEmbedding &&
             generationConfig.causalServingCache ? StableTextPrefix(generationConfig) : 0;
+#ifdef USE_CUDA
+        MoeExchangeTailScope tail;
+        // Keep the last token on its ordinary one-row forward. Only merge
+        // the preceding page into the bulk when we have no reusable checkpoint.
+        if (boundary && (rows == prompt || rows == prompt - 1) &&
+            prompt <= 4096 && prompt - boundary == GetPageLen() &&
+            executionMode == ExecutionMode::Hybrid && !PrefixCacheEnabled() && !engineOptions.mtp && !dflash &&
+            nvfp4Prefill == Nvfp4PrefillMode::Fast && !weights.empty() &&
+            tail.Enable(weights[0].data(), int(weights[0].size()), prompt - boundary - 1))
+            boundary = prompt - 1;
+#endif
         if (rows > 1 && prompt >= rows && threadTpRank < 0 && !prefill && !precomputedEmbedding &&
             generationConfig.causalServingCache && (boundary || (!alignedPrefix && CanRecordPrefixSnapshot())) &&
             inputIds.dataDevice == CPU && inputIds.cpuData && positionIds.dataDevice == CPU &&

@@ -232,7 +232,7 @@ void ProjectExchangeCpu(DeviceCache &cache, ExpertExchange &exchange, const Exch
 // The replaceable tail never holds the only copy. Unpublish it before borrowing
 // its bytes. Logical owners and their (possibly permuted) host homes stay put.
 __global__ void BorrowExchangeTail(int first, int count, int *keys, int *slots, int *mappedSlots,
-                                   unsigned long long *lastUsed) {
+                                   unsigned long long *lastUsed, int *previous = nullptr, int tag = -1) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const int slot = first + i, key = keys[slot];
@@ -240,8 +240,73 @@ __global__ void BorrowExchangeTail(int first, int count, int *keys, int *slots, 
         slots[key] = -1;
         if (mappedSlots) mappedSlots[key] = -1;
     }
-    keys[slot] = -1;
+    if (previous) previous[i] = key;
+    keys[slot] = tag;
     lastUsed[slot] = 0;
+}
+
+// Bulk GEMMs read the three global NVFP4 scales from the expert table.
+// The single-row GEMV expects them in the record, including temporary slots.
+__global__ void BindExchangeSuffix(const int *slots, int *routeSlots, const int *experts,
+                                   const MappedNVFP4Expert *table, uint8_t *records,
+                                   size_t stride, size_t scalesOffset, int firstSlot, int topk) {
+    const int i = threadIdx.x;
+    if (i >= topk) return;
+    const int slot = routeSlots[i] = slots[i];
+    if (slot < firstSlot) return;
+    for (int j = 0; j < i; ++j)
+        if (slots[j] == slot) return;
+    float *scale = reinterpret_cast<float *>(records + size_t(slot) * stride + scalesOffset);
+    for (int j = 0; j < 3; ++j) scale[j] = table[experts[i]].scale[j];
+}
+
+// This pass never publishes a temporary slot as an owner. Admission remains
+// responsible for the actual exchange, including the final decode row.
+void UploadNextExchangeTable(ExpertExchange &x, DeviceCache &cache, const OffloadLayout &l) {
+    auto &ahead = x.ahead;
+    if (ahead.entries.empty()) return;
+    const auto copyStream = x.prefillCopyStream;
+    const auto d2hStream = x.prefillD2hStream;
+    const int count = int(ahead.entries.size());
+    checkCudaErrors("exchange lookahead wait", cudaStreamWaitEvent(copyStream, x.prefillSuffixEnd, 0));
+    BorrowExchangeTail<<<1, count, 0, copyStream>>>(
+        ahead.entries.back().slot, count, cache.slotKeys, cache.keyToSlot,
+        cache.mappedKeyToSlot, cache.lastUsed, nullptr, ExchangeLookahead::tag);
+    checkCudaErrors("exchange lookahead slots", cudaGetLastError());
+    if (ahead.staged) {
+        // Bulk compute and the suffix have released both staging banks.
+        // The next layer waits on admissionDone before reusing their events.
+        checkCudaErrors("exchange gather wait", cudaStreamWaitEvent(d2hStream, x.prefillSuffixEnd, 0));
+    }
+    for (int i = ahead.staged; i < count; ++i) {
+        const auto &v = ahead.entries[i];
+        auto *dst = cache.records + size_t(v.slot) * l.recordStride;
+        const auto &mapped = cache.pageableSource->compact;
+        checkCudaErrors("exchange lookahead gate", mapped.CopyToDeviceAsync(
+            dst, v.gate, l.gateBytes, copyStream));
+        checkCudaErrors("exchange lookahead down", mapped.CopyToDeviceAsync(
+            dst + l.downOffset, v.down, l.downBytes, copyStream));
+    }
+    if (ahead.staged) {
+        // Fill bank N+1 on the metadata stream while the copy engine uploads
+        // bank N. The callback cursor advances in metadata-stream order.
+        for (int i = 0, batch = 0; i < ahead.staged; i += ahead.capacity, ++batch) {
+            const int bank = batch & 1;
+            if (batch >= 2)
+                checkCudaErrors("exchange reuse staging bank",
+                    cudaStreamWaitEvent(d2hStream, x.prefillComputeDone[bank], 0));
+            checkCudaErrors("exchange gather", cudaLaunchHostFunc(d2hStream,
+                ExchangeLookahead::Gather, &ahead));
+            checkCudaErrors("exchange gather ready", cudaEventRecord(x.prefillStageReady[bank], d2hStream));
+            checkCudaErrors("exchange gather readers", cudaStreamWaitEvent(copyStream, x.prefillStageReady[bank], 0));
+            const int end = std::min(i + ahead.capacity, ahead.staged);
+            auto *dst = cache.records + size_t(ahead.entries[end - 1].slot) * l.recordStride;
+            checkCudaErrors("exchange gathered upload", cudaMemcpyAsync(dst, ahead.Bank(i),
+                size_t(end - i) * l.recordStride, cudaMemcpyHostToDevice, copyStream));
+            checkCudaErrors("exchange release staging bank", cudaEventRecord(x.prefillComputeDone[bank], copyStream));
+        }
+    }
+    checkCudaErrors("exchange lookahead done", cudaEventRecord(cache.admissionDone, copyStream));
 }
 
 template <class T>
@@ -259,6 +324,10 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     if (!x.prefillChecked) {
         x.prefillChecked = true;
         cudaFuncAttributes attr{};
+        unsigned metaFlags = cudaEventDisableTiming;
+        // This fence can span a full layer of attention. Let the submitting
+        // thread sleep while the driver runs the prefetch callback.
+        if (cache.pageableSource->PartialMapping()) metaFlags |= cudaEventBlockingSync;
         const bool ready = cudaFuncGetAttributes(&attr, ExchangePrefillGemm<T, true>) == cudaSuccess &&
             (x.prefillArch = std::min(attr.binaryVersion, attr.ptxVersion)) >= 70 &&
             InitExchangeUpload(x, 4) &&
@@ -268,7 +337,7 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
             cudaEventCreate(&x.prefillSuffixEnd) == cudaSuccess &&
             cudaEventCreate(&x.prefillResEnd) == cudaSuccess &&
             cudaEventCreateWithFlags(&x.prefillInputReady, cudaEventDisableTiming) == cudaSuccess &&
-            cudaEventCreateWithFlags(&x.prefillMetaDone, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&x.prefillMetaDone, metaFlags) == cudaSuccess &&
             cudaEventCreateWithFlags(&x.prefillInputDone, cudaEventDisableTiming) == cudaSuccess;
         if (!ready) {
             cudaGetLastError();
@@ -277,20 +346,34 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     }
     if (x.prefillArch < 70 || !x.prefillCopyStream || !x.prefillD2hStream) return 0;
     if (std::is_same<T, float>::value && (CUDART_VERSION < 11000 || x.prefillArch < 80)) return 0;
-    const int tail = std::min(cache.slots - x.view.exclusive, topk);
+    constexpr bool isWide = std::is_same<T, float>::value;
+#ifdef FASTQ4_ENABLE_NVFP4_TMA_MOE_SM120
+    namespace native = q4core::cuda::nvfp4_tma_moe;
+    const bool wantNative = isWide && hidden == 2048 && inter == 512 && topk == 8 &&
+        rows >= native::MinW4A4Rows && x.prefillArch >= 120 &&
+        native::GetPrefillMode() == q4core::Nvfp4PrefillMode::Fast;
+#else
+    constexpr bool wantNative = false;
+#endif
+    const int tail = std::min(cache.slots - x.view.exclusive, wantNative ? 94 : topk);
     if (!tail || x.view.exclusive < 1 || size_t(rows) * topk > INT_MAX || !cache.prefillWorkspace.expired())
         return 0;
 
     // Choose ping-pong staging buffers (numStageBufs x slotsPerBuf) out of the
     // replaceable tail slots so staged cold experts launch in multi-expert waves
     // that saturate GPU SMs while overlapping H2D copies.
-    constexpr bool isWide = std::is_same<T, float>::value;
-    const int maxChunkRows = std::min(rows, 512);
+    const int maxChunkRows = std::min(rows, wantNative ? 4096 : 512);
     int numStageBufs = 0, slotsPerBuf = 0, numStageSlots = 0;
     int capacity = 0;
     bool useHalfPartial = false;
     struct StageCand { int bufs, perBuf; size_t minGateRoutes; };
+    // Include one tail tile per expert during warmup as well. Otherwise the
+    // first real prompt can reallocate both pinned banks for just a few KiB.
+    const size_t extraTiles = wantNative ? std::min(experts, 128 * topk) : 0;
     const StageCand cands[] = {
+        // Leave 16 slots for the quantized input and a 16K-route wave.
+        {2, 39, 0},
+        {2, 32, 0}, {2, 16, 0}, {2, 8, 0},
         {2, 3, 1024}, // 6 stage slots (2x3 ping-pong), 2 scratch slots (~1700 FP32 gate routes)
         {2, 2, 512},  // 4 stage slots (2x2 ping-pong)
         {2, 1, 32},   // 2 stage slots (2x1 ping-pong)
@@ -299,7 +382,13 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     };
     for (const auto &sc : cands) {
         const int cand = sc.bufs * sc.perBuf;
+        if (sc.perBuf > 32 && (!wantNative || rows < 2048 || !cache.pageableSource->PartialMapping())) continue;
         if (cand >= tail && cand > 0) continue;
+        if (wantNative && cand && tail >= 8) {
+            // Leave room for one quantized input and at least one 512-route wave.
+            const size_t needed = size_t(maxChunkRows) * (hidden * 9 / 16 + 4 + topk * 5) + (1u << 20);
+            if (size_t(tail - cand) * l.recordStride < needed) continue;
+        }
         if (!cand && cache.pageableSource->PartialMapping()) continue;
         const size_t scratchBytes = size_t(tail - cand) * l.recordStride;
         int cap = maxChunkRows;
@@ -319,7 +408,7 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
         }
         if (cap < 1) continue;
         const size_t maxRoutesCap = size_t(cap) * topk;
-        const size_t maxTilesCap = size_t(experts) + maxRoutesCap / kExchangeTileRows + 2;
+        const size_t maxTilesCap = size_t(experts) + extraTiles + maxRoutesCap / kExchangeTileRows + 2;
         const size_t metaBytes = AlignUp(maxRoutesCap * sizeof(int) + maxTilesCap * sizeof(ExchangeTile) + 128, 128);
         const size_t accumBytes = isWide ? 0 : AlignUp(
             halfPartial ? size_t(maxRoutesCap) * hidden * sizeof(T) : size_t(cap) * hidden * sizeof(float), 128);
@@ -336,10 +425,10 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     }
     if (!capacity) return 0;
 
-    // Ensure pinned host buffer covers [capacity, hidden] input + output + metadata (+ 1 suffix row IDs).
+    // Pinned input/output also provide upload banks on the GPU-only native path.
     const size_t capRoutes = size_t(capacity) * topk;
     const size_t capIds = capRoutes + size_t(topk);
-    const size_t maxTiles = size_t(experts) + capRoutes / kExchangeTileRows + 2;
+    const size_t maxTiles = size_t(experts) + extraTiles + capRoutes / kExchangeTileRows + 2;
     const size_t metaHostBytes = AlignUp(
         (size_t(experts) * 3 + capIds + capRoutes * 3) * sizeof(int) +
         capRoutes * sizeof(float) +
@@ -351,6 +440,8 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     if (x.prefillBytes < neededHostBytes) {
         if (x.prefillPendingTiming) {
             checkCudaErrors("exchange prefill realloc sync", cudaStreamSynchronize(cudaStreamPerThread));
+            if (cache.admissionDone && !x.ahead.entries.empty())
+                checkCudaErrors("exchange release lookahead", cudaEventSynchronize(cache.admissionDone));
         }
         if (x.prefillHost.Allocate(neededHostBytes) != cudaSuccess || !x.prefillHost.Device()) {
             cudaGetLastError();
@@ -369,7 +460,7 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     int *hostResSlots = hostHomes + experts;
     int *hostIds = hostResSlots + experts;
     int *hostOrder = hostIds + capIds;
-    int *hostStageOrder = hostOrder + capRoutes;
+    int *hostStageOrder = hostOrder + capRoutes; // previous staging tags, then suffix slots
     int *hostCounts = hostStageOrder + capRoutes;
     float *hostScores = reinterpret_cast<float *>(hostCounts + experts);
     auto *hostTiles = reinterpret_cast<ExchangeTile *>(hostScores + capRoutes);
@@ -392,14 +483,54 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     const size_t accumBytes = isWide ? 0 : AlignUp(
         useHalfPartial ? size_t(capRoutes) * hidden * sizeof(T) : size_t(capacity) * hidden * sizeof(float), 128);
     T *deviceGate = reinterpret_cast<T *>(scratch + devMetaBytes + accumBytes);
-    const int maxGateRoutes = int(((scratchBytes - devMetaBytes - accumBytes) / (size_t(inter) * sizeof(T))) / kExchangeTileRows * kExchangeTileRows);
+    int maxGateRoutes = int(((scratchBytes - devMetaBytes - accumBytes) / (size_t(inter) * sizeof(T))) / kExchangeTileRows * kExchangeTileRows);
 
+    int tileRows = kExchangeTileRows;
+#ifdef FASTQ4_ENABLE_NVFP4_TMA_MOE_SM120
+    native::ExchangeW4A4 nativeWave{};
+    // Keep short page tails on the regular path, where most 128-row tiles would be sparse.
+    const bool useNative = wantNative && rows >= 256 && numStageSlots && native::PrepareExchangeW4A4(
+        nativeWave, cache.device, hidden, inter, topk, cache.records, cache.slots, l.recordStride,
+        l.downOffset, scratch + devMetaBytes, scratchBytes - devMetaBytes, capacity, int(capRoutes));
+    if (useNative) {
+        maxGateRoutes = nativeWave.capacity;
+        tileRows = 128;
+        // The wide wave follows the native wave on the same stream. Its gate
+        // scratch may overwrite the gathered rows, never the shared token codes.
+        deviceGate = reinterpret_cast<T *>(nativeWave.inputCodes);
+        if (!table) x.fastRoutes = maxGateRoutes;
+    }
+#else
+    constexpr bool useNative = false;
+#endif
+    // W4A4 has no CPU routes. Reuse its two idle pinned activation buffers
+    // to keep pageable weight uploads from synchronizing the copy stream.
+    const auto &pinnedHomes = cache.pageableSource->compact.pinnedHomes;
+    const bool stagePageable = useNative && !pinnedHomes.empty() && numStageBufs == 2 &&
+        l.downOffset == l.gateBytes && inputFloatBytes / l.recordStride >= 8;
+    if (stagePageable)
+        slotsPerBuf = std::min(slotsPerBuf, int(inputFloatBytes / l.recordStride));
+    // A sequential pass can prefetch into the staging slots during attention.
+    // Both reusable banks are consumed first, before enqueuing other misses.
+    const bool sequential = useNative && rows >= 2048 && rows == capacity && runSuffix &&
+        cache.admissionDone && !x.numa && numStageBufs == 2 && capRoutes >= size_t(tail);
+    auto *previousKeys = sequential ? static_cast<int *>(aliasPtr(hostStageOrder)) : nullptr;
+    const bool hasNext = sequential && table + 1 < int(group.tableKeys.size());
+    auto &ahead = x.ahead;
+    if (useNative && !table && !x.nativeReported) {
+        x.nativeReported = true;
+        std::fprintf(stderr, "[fastq4] Exchange W4A4 SM120, rows=%d routes=%d stage=%dx%d.\n",
+                     capacity, maxGateRoutes, numStageBufs, slotsPerBuf);
+    }
     const int base = table * experts;
     const auto *tablePtr = cache.pageableSource->compact.deviceTable;
     auto stream = cudaStreamPerThread;
     auto copyStream = x.prefillCopyStream;
     auto d2hStream = x.prefillD2hStream;
-    const bool hostCompute = NVFP4CpuSplitEnabled() && q4core::HostNVFP4DecodeSupported(input.dataType);
+    // CPU experts use unquantized activations. Do not let measured latencies decide
+    // which routes are quantized in an explicit W4A4 wave. Suffix/decode still split.
+    const bool hostCompute = !useNative && NVFP4CpuSplitEnabled() &&
+                             q4core::HostNVFP4DecodeSupported(input.dataType);
 
     if (hostCompute && x.numa && x.prefillNumaWorkers.empty()) {
         x.prefillNumaWorkers = q4core::GetNumasExpertWorkerIds();
@@ -441,7 +572,8 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
                                 cudaStreamWaitEvent(stream, cache.admissionDone, 0));
             }
             BorrowExchangeTail<<<(tail + 127) / 128, 128, 0, stream>>>(
-                firstSlot, tail, cache.slotKeys, cache.keyToSlot, cache.mappedKeyToSlot, cache.lastUsed);
+                firstSlot, tail, cache.slotKeys, cache.keyToSlot, cache.mappedKeyToSlot, cache.lastUsed,
+                previousKeys);
         }
         checkCudaErrors("exchange prefill input ready", cudaEventRecord(x.prefillInputReady, stream));
         if (devicePartial) {
@@ -459,14 +591,18 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
             checkCudaErrors("exchange prefill homes D2H",
                             cudaMemcpyAsync(hostHomes, x.view.homes + base, size_t(experts) * sizeof(int),
                                             cudaMemcpyDeviceToHost, d2hStream));
+            if (hasNext)
+                checkCudaErrors("exchange next homes", cudaMemcpyAsync(hostResSlots, x.view.homes + base + experts,
+                    size_t(experts) * sizeof(int), cudaMemcpyDeviceToHost, d2hStream));
         }
         const int idsCopyCount = routes + (overlapSuffix ? topk : 0);
         checkCudaErrors("exchange prefill ids D2H",
                         cudaMemcpyAsync(hostIds, ids + size_t(first) * topk, size_t(idsCopyCount) * sizeof(int),
                                         cudaMemcpyDeviceToHost, d2hStream));
-        checkCudaErrors("exchange prefill scores D2H",
-                        cudaMemcpyAsync(hostScores, scoresDev, size_t(routes) * sizeof(float),
-                                        cudaMemcpyDeviceToHost, d2hStream));
+        if (hostCompute)
+            checkCudaErrors("exchange prefill scores D2H",
+                            cudaMemcpyAsync(hostScores, scoresDev, size_t(routes) * sizeof(float),
+                                            cudaMemcpyDeviceToHost, d2hStream));
         checkCudaErrors("exchange prefill meta done", cudaEventRecord(x.prefillMetaDone, d2hStream));
         if (hostCompute) {
             checkCudaErrors("exchange prefill input D2H",
@@ -475,8 +611,20 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
             checkCudaErrors("exchange prefill input done", cudaEventRecord(x.prefillInputDone, d2hStream));
         }
 
+#ifdef FASTQ4_ENABLE_NVFP4_TMA_MOE_SM120
+        if (useNative)
+            checkCudaErrors("exchange quantize input", native::QuantizeExchangeInput(
+                nativeWave, reinterpret_cast<const float *>(inDev), n, stream));
+#endif
         checkCudaErrors("exchange prefill meta sync", cudaEventSynchronize(x.prefillMetaDone));
         const auto metaDoneWall = Clock::now();
+        const bool protectAhead = sequential && ahead.Consume(table, hostHomes, hostStageOrder,
+            firstSlot, numStageSlots, numStageBufs * slotsPerBuf, hostIds + routes, topk);
+        ahead.entries.clear();
+        if (hasNext)
+            ahead.Plan(table + 1, firstSlot, numStageSlots, experts, hostResSlots, pinnedHomes,
+                       x.payloads, l, stagePageable ? reinterpret_cast<uint8_t *>(hostInputFloat) : nullptr,
+                       inputFloatBytes);
 
         // Harvest previous layer/chunk GPU timings with 0 us wait (completed before inputReady -> metaDone).
         auto updateEma = [](double &avg, int &samples, double sample) {
@@ -535,8 +683,10 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
             totalPos += c;
             if (hostHomes[e] < 0) {
                 activeRes.push_back(e);
-                hostResSlots[numResSlots++] = ~hostHomes[e];
-                residentRoutes += c;
+                if (~hostHomes[e] < firstSlot) {
+                    hostResSlots[numResSlots++] = ~hostHomes[e];
+                    residentRoutes += c;
+                }
             } else {
                 activeCold.push_back(e);
             }
@@ -600,43 +750,83 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
         }
 
         // Pack & immediately launch ONLY resident GPU waves (0 PCIe!) before CPU wait
-        struct Wave { int tileBegin, tileCount, orderBase; };
+        struct Wave { int tileBegin, tileCount, orderBase; bool wide; };
         struct StageCopyItem { int home, slot; };
         struct StageBatch {
             int bufIdx;
             std::vector<StageCopyItem> copies;
             std::vector<Wave> waves;
         };
-        std::vector<Wave> resWaves;
-        int resOrderCount = 0, resTileCount = 0;
-        if (!activeRes.empty()) {
-            std::sort(activeRes.begin(), activeRes.end(), [&](int a, int b) {
-                return hostCounts[a] > hostCounts[b];
-            });
-            int waveTileBegin = 0, waveOrderBase = 0;
-            for (int e : activeRes) {
-                const int c = hostCounts[e], srcBegin = ends[e] - c;
-                const int resSlot = ~hostHomes[e];
-                for (int off = 0; off < c; off += maxGateRoutes) {
-                    const int chunk = std::min(maxGateRoutes, c - off);
-                    if (resOrderCount - waveOrderBase + chunk > maxGateRoutes && resTileCount > waveTileBegin) {
-                        resWaves.push_back({waveTileBegin, resTileCount - waveTileBegin, waveOrderBase});
-                        waveTileBegin = resTileCount;
-                        waveOrderBase = resOrderCount;
-                    }
-                    const int dstBegin = resOrderCount;
-                    std::memcpy(hostOrder + dstBegin, orderByExpert.data() + srcBegin + off, size_t(chunk) * sizeof(int));
-                    resOrderCount += chunk;
-                    for (int k = 0; k < chunk; k += kExchangeTileRows) {
-                        hostTiles[resTileCount++] = ExchangeTile{e, resSlot, dstBegin + k, dstBegin + std::min(k + kExchangeTileRows, chunk)};
+        // Keep the final rows at higher precision without a second transformer
+        // pass or a second set of expert uploads. Routes are in token order.
+        // The previous chunk also ended with a high-precision decode row.
+        // Retain that row and the page tail. runSuffix owns the very last row.
+        const int wideRoutes = useNative && overlapSuffix && x.wideTail > 1 && n >= x.wideTail
+            ? x.wideTail * topk : 0;
+        int gpuOrderCount = 0, gpuTileCount = 0;
+        auto packWaves = [&](std::vector<Wave> &waves, const int *ids, int count, int firstTarget) {
+            for (int wide = 0; wide < (wideRoutes ? 2 : 1); ++wide) {
+                int begin = gpuTileCount, baseOrder = gpuOrderCount;
+                auto flush = [&]() {
+                    if (begin < gpuTileCount) waves.push_back({begin, gpuTileCount - begin, baseOrder, wide != 0});
+                    begin = gpuTileCount;
+                    baseOrder = gpuOrderCount;
+                };
+                const int tile = wide ? kExchangeTileRows : tileRows;
+                // Each gathered FP4 row holds 1024 bytes. A wide gate row needs 2048.
+                const int limit = wide ? maxGateRoutes / 2 : maxGateRoutes;
+                for (int i = 0; i < count; ++i) {
+                    const int e = ids[i], home = hostHomes[e];
+                    const int slot = firstTarget < 0 ? ~home : firstTarget + i;
+                    int lo = ends[e] - hostCounts[e], hi = ends[e];
+                    if (wideRoutes && orderByExpert[hi - 1] >= routes - wideRoutes) {
+                        int mid = hi;
+                        while (mid > lo && orderByExpert[mid - 1] >= routes - wideRoutes) --mid;
+                        if (wide) lo = mid;
+                        else hi = mid;
+                    } else if (wide) continue;
+                    for (int off = lo; off < hi; off += limit) {
+                        const int chunk = std::min(limit, hi - off);
+                        if (gpuOrderCount - baseOrder + chunk > limit) flush();
+                        const int dst = gpuOrderCount;
+                        std::memcpy(hostOrder + dst, orderByExpert.data() + off, size_t(chunk) * sizeof(int));
+                        gpuOrderCount += chunk;
+                        for (int t = 0; t < chunk; t += tile)
+                            hostTiles[gpuTileCount++] = ExchangeTile{e, slot, dst + t, dst + std::min(t + tile, chunk)};
                     }
                 }
+                flush();
             }
-            if (resTileCount > waveTileBegin)
-                resWaves.push_back({waveTileBegin, resTileCount - waveTileBegin, waveOrderBase});
+        };
+        std::vector<Wave> resWaves;
+        std::sort(activeRes.begin(), activeRes.end(), [&](int a, int b) {
+            return hostCounts[a] > hostCounts[b];
+        });
+        size_t releaseAfter = 0;
+        int early = 0;
+        if (protectAhead && mCold > split) {
+            auto cut = std::partition(activeRes.begin(), activeRes.end(), [&](int e) {
+                const int slot = ~hostHomes[e] - firstSlot;
+                return slot >= 0 && slot < numStageBufs * slotsPerBuf;
+            });
+            early = int(cut - activeRes.begin());
+            packWaves(resWaves, activeRes.data(), early, -1);
+            releaseAfter = resWaves.size();
         }
+        if (early < int(activeRes.size()))
+            packWaves(resWaves, activeRes.data() + early, int(activeRes.size()) - early, -1);
+        const int resOrderCount = gpuOrderCount, resTileCount = gpuTileCount;
 
         auto launchWave = [&](const Wave &w) {
+#ifdef FASTQ4_ENABLE_NVFP4_TMA_MOE_SM120
+            if (useNative && !w.wide) {
+                const int count = hostTiles[w.tileBegin + w.tileCount - 1].end - w.orderBase;
+                checkCudaErrors("exchange W4A4 wave", native::RunExchangeW4A4(nativeWave,
+                    deviceTiles + w.tileBegin, w.tileCount, deviceOrder, w.orderBase, count,
+                    scoresDev, tablePtr[base].scale, sizeof(*tablePtr), accumDev, stream));
+                return;
+            }
+#endif
             if (useTcGemm) {
                 ExchangePrefillGemmTC<T, true, isWide, false><<<dim3(inter / 32, w.tileCount), 128, 0, stream>>>(
                     inDev, deviceGate, nullptr, nullptr, nullptr, deviceOrder, deviceTiles + w.tileBegin, w.orderBase,
@@ -663,9 +853,24 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
                                             cudaMemcpyHostToDevice, stream));
         }
         checkCudaErrors("exchange prefill start event", cudaEventRecord(x.prefillStart, stream));
-        for (const auto &w : resWaves) launchWave(w);
+        for (size_t i = 0; i < resWaves.size(); ++i) {
+            launchWave(resWaves[i]);
+            if (i + 1 == releaseAfter) {
+                checkCudaErrors("exchange release banks", cudaEventRecord(x.prefillComputeDone[0], stream));
+                checkCudaErrors("exchange reuse banks", cudaStreamWaitEvent(copyStream, x.prefillComputeDone[0], 0));
+            }
+        }
         checkCudaErrors("exchange prefill res end", cudaEventRecord(x.prefillResEnd, stream));
 
+        // The staging tags have been consumed. Reuse this pinned scratch for the
+        // suffix route list without making any borrowed slot a cache owner.
+        int *suffixSlots = sequential ? hostStageOrder : nullptr;
+        if (suffixSlots) {
+            for (int k = 0; k < topk; ++k) {
+                const int e = hostIds[routes + k];
+                suffixSlots[k] = e < 0 ? -1 : ~hostHomes[e];
+            }
+        }
         const int numColdGpu = mCold - split;
         int coldGpuRoutes = 0;
 
@@ -674,43 +879,32 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
         auto launchStageAndSuffix = [&]() {
             if (numColdGpu > 0) {
                 std::sort(activeCold.begin() + split, activeCold.end(), [&](int a, int b) {
+                    if (suffixSlots && numColdGpu > numStageBufs * slotsPerBuf && isSuffixExpert[a] != isSuffixExpert[b])
+                        return isSuffixExpert[a] < isSuffixExpert[b];
                     return hostCounts[a] != hostCounts[b] ? hostCounts[a] > hostCounts[b] : a < b;
                 });
                 const int perBatch = numStageSlots > 0 ? slotsPerBuf : numColdGpu;
                 const int numBatches = (numColdGpu + perBatch - 1) / perBatch;
                 std::vector<StageBatch> stageBatches;
                 stageBatches.reserve(numBatches);
-                int gpuOrderCount = resOrderCount, gpuTileCount = resTileCount;
                 int curIdx = split;
                 for (int b = 0; b < numBatches; ++b) {
                     StageBatch sb;
                     sb.bufIdx = numStageSlots > 0 ? (b % numStageBufs) : -1;
-                    int waveTileBegin = gpuTileCount;
-                    int waveOrderBase = gpuOrderCount;
-                    for (int s = 0; s < perBatch && curIdx < mCold; ++s, ++curIdx) {
-                        const int e = activeCold[curIdx];
-                        const int c = hostCounts[e], srcBegin = ends[e] - c;
-                        const int home = hostHomes[e];
-                        coldGpuRoutes += c;
-                        const int slot = numStageSlots > 0 ? (firstSlot + sb.bufIdx * slotsPerBuf + s) : ~home;
-                        if (numStageSlots > 0) sb.copies.push_back({home, slot});
-                        for (int off = 0; off < c; off += maxGateRoutes) {
-                            const int chunk = std::min(maxGateRoutes, c - off);
-                            if (gpuOrderCount - waveOrderBase + chunk > maxGateRoutes && gpuTileCount > waveTileBegin) {
-                                sb.waves.push_back({waveTileBegin, gpuTileCount - waveTileBegin, waveOrderBase});
-                                waveTileBegin = gpuTileCount;
-                                waveOrderBase = gpuOrderCount;
-                            }
-                            const int dstBegin = gpuOrderCount;
-                            std::memcpy(hostOrder + dstBegin, orderByExpert.data() + srcBegin + off, size_t(chunk) * sizeof(int));
-                            gpuOrderCount += chunk;
-                            for (int t = 0; t < chunk; t += kExchangeTileRows) {
-                                hostTiles[gpuTileCount++] = ExchangeTile{e, slot, dstBegin + t, dstBegin + std::min(t + kExchangeTileRows, chunk)};
+                    const int count = std::min(perBatch, mCold - curIdx);
+                    const int target = numStageSlots ? firstSlot + sb.bufIdx * slotsPerBuf : -1;
+                    packWaves(sb.waves, activeCold.data() + curIdx, count, target);
+                    for (int j = 0; j < count; ++j) {
+                        const int e = activeCold[curIdx++];
+                        coldGpuRoutes += hostCounts[e];
+                        if (target >= 0) sb.copies.push_back({hostHomes[e], target + j});
+                        if (suffixSlots) {
+                            for (int k = 0; k < topk; ++k) {
+                                if (suffixSlots[k] == target + j) suffixSlots[k] = -1;
+                                if (hostIds[routes + k] == e) suffixSlots[k] = target + j;
                             }
                         }
                     }
-                    if (gpuTileCount > waveTileBegin)
-                        sb.waves.push_back({waveTileBegin, gpuTileCount - waveTileBegin, waveOrderBase});
                     stageBatches.push_back(std::move(sb));
                 }
 
@@ -761,11 +955,31 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
                                             cache.pageableSource->compact.CopyToDeviceAsync(dst + lead, src + lead, body, copyStream));
                         };
                         for (const auto &cp : sb.copies) {
+                            if (stagePageable && !pinnedHomes[cp.home]) continue;
                             uint8_t *dst = cache.records + size_t(cp.slot) * l.recordStride;
                             const uint8_t *srcGate = x.payloads[2 * size_t(cp.home)].get();
                             const uint8_t *srcDown = x.payloads[2 * size_t(cp.home) + 1].get();
                             enqueueAlignedH2D(dst, srcGate, l.gateBytes);
                             enqueueAlignedH2D(dst + l.downOffset, srcDown, l.downBytes);
+                        }
+                        if (stagePageable) {
+                            auto *host = reinterpret_cast<uint8_t *>(buf ? hostOutput : hostInputFloat);
+                            // The stream wait protects the device slots. Before the CPU
+                            // overwrites a bank, its previous DMA must also be finished.
+                            bool reuse = b >= numStageBufs;
+                            for (const auto &cp : sb.copies) {
+                                if (pinnedHomes[cp.home]) continue;
+                                if (reuse) {
+                                    checkCudaErrors("exchange host bank", cudaEventSynchronize(x.prefillStageReady[buf]));
+                                    reuse = false;
+                                }
+                                std::memcpy(host, x.payloads[2 * size_t(cp.home)].get(), l.gateBytes);
+                                std::memcpy(host + l.downOffset, x.payloads[2 * size_t(cp.home) + 1].get(), l.downBytes);
+                                auto *dst = cache.records + size_t(cp.slot) * l.recordStride;
+                                checkCudaErrors("exchange pinned upload", cudaMemcpyAsync(dst, host,
+                                    l.gateBytes + l.downBytes, cudaMemcpyHostToDevice, copyStream));
+                                host += l.recordStride;
+                            }
                         }
                         checkCudaErrors("exchange stage ready", cudaEventRecord(x.prefillStageReady[buf], copyStream));
                         checkCudaErrors("exchange compute wait stage",
@@ -786,9 +1000,26 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
             if (overlapSuffix) {
                 // Safe: resWaves & stageBatches have completed on stream, output[rows] is disjoint
                 // from bulk output[0..rows-1], and CPU never reads any host home of suffix experts!
-                runSuffix();
+                // All waves are ordered before this row. Use the regular, wide
+                // single-row kernels if every route still has a live GPU copy.
+                if (suffixSlots && std::all_of(suffixSlots, suffixSlots + topk,
+                                               [&](int slot) { return slot >= 0 && slot < scratchSlot; })) {
+                    BindExchangeSuffix<<<1, 32, 0, stream>>>(previousKeys, cache.routeSlots,
+                        ids + size_t(rows) * topk, tablePtr + base, cache.records,
+                        l.recordStride, l.scalesOffset, firstSlot, topk);
+                    checkCudaErrors("exchange suffix slots", cudaGetLastError());
+                    const size_t offset = size_t(rows) * hidden * sizeof(T);
+                    q4core::Data inRow, outRow, gate(q4core::FLOAT32, {topk, inter}, q4core::CUDA, deviceGate);
+                    inRow.FakeFrom(input, offset);
+                    outRow.FakeFrom(output, offset);
+                    if (!LaunchNVFP4Cache<float>(inRow, gate, outRow, l, cache, scores + size_t(rows) * topk, topk))
+                        throw std::runtime_error("Exchange suffix compute failed");
+                } else {
+                    runSuffix();
+                }
                 suffixExecuted = true;
                 checkCudaErrors("exchange prefill suffix end", cudaEventRecord(x.prefillSuffixEnd, stream));
+                UploadNextExchangeTable(x, cache, l);
             }
         };
 
@@ -881,3 +1112,17 @@ int RunExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, const
     return 0;
 }
 } // namespace
+
+bool q4core::MoeExchangeTailScope::Enable(Data *const *weights, int count, int tail) {
+    if (rows || tail < 2 || tail > 128) return false;
+    auto *group = FindGroup(weights, count);
+    if (!group || !group->exchange || !group->exchange->active) return false;
+    auto &x = *group->exchange;
+    // The recursive bulk forward can join its caller's scope. Only the
+    // outermost owner clears the request when the final row finishes.
+    if (x.wideTail) return x.wideTail == tail;
+    if (x.fastRoutes < tail * x.topk * 2) return false;
+    rows = &x.wideTail;
+    *rows = tail;
+    return true;
+}

@@ -12,9 +12,11 @@ bool HostExchangeProjectionSupported(const q4core::Data &weight) {
            (weight.dataType == DATA_GGUF_FORMAT && ggml_type_to_float(static_cast<ggml_type>(weight.ggmlType)));
 }
 
+#include "moe-exchange-lookahead.cuh"
+
 struct ExpertExchange {
     int device, topk, limit;
-    bool numa, seeded = false, active = false, discard = false;
+    bool numa, seeded = false, active = false, discard = false, nativeReported = false;
     q4core::MoeExchangePlan plan;
     q4core::MoeExchangeLoad *load = nullptr; // valid only until Seed commits
     ExchangeView view;
@@ -40,6 +42,8 @@ struct ExpertExchange {
     cudaEvent_t prefillInputReady = nullptr, prefillMetaDone = nullptr, prefillInputDone = nullptr;
     cudaEvent_t prefillResEnd = nullptr;
     cudaEvent_t prefillStageReady[4]{}, prefillComputeDone[4]{};
+    int wideTail = 0, fastRoutes = 0;
+    ExchangeLookahead ahead;
 #ifdef _WIN32
     std::shared_ptr<q4core::ExchangeHostStore> store;
     struct ReleasePayload {

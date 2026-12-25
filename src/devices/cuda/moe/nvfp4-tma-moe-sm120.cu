@@ -1,5 +1,7 @@
 #include "nvfp4-s884-prefill.h"
 #include "mapped-experts.h"
+#include "nvfp4-exchange-w4a4.cuh"
+#include <fastllm_runtime/moe/exchange_gemm.cuh>
 #include "devices/cuda/cuda_common.cuh"
 #include "devices/cuda/cuda-graph-workspace.h"
 
@@ -151,6 +153,14 @@ struct RouteGroups {
     int *jobCols;     // [maxJobs]
     int *numJobs;     // [1]
     int *workCursor;  // [1] atomic dynamic task counter (reset per slice)
+};
+
+struct ExchangeGroups {
+    const ExchangeTile *tiles;
+    const int *assignments;
+    const uint8_t *expertScales;
+    size_t expertStride;
+    int jobs, waveBase;
 };
 
 template <typename Kernel, typename... Args>
@@ -420,8 +430,9 @@ struct alignas(128) TmaMaps {
 
 template <int H, int I, int TopK, bool Gate, int Cols, int Feats, int StepK, int Stages,
           int RowWarps, int TokWarps, int BlocksPerSm, bool AtomicDown = false,
-          int Chunk = 2, bool DynWork = false>
+          int Chunk = 2, bool DynWork = false, bool Exchange = false>
 struct TmaCfg {
+    static constexpr bool exchange = Exchange;
     static constexpr int kChunk = Chunk;
     static constexpr bool dyn_work = DynWork;
     [[maybe_unused]] static constexpr int hidden = H, inter = I, topk = TopK;
@@ -439,7 +450,7 @@ struct TmaCfg {
     static constexpr int steps = k / StepK;
     static constexpr int scale_step = StepK / 64;
     static constexpr int scale_box_rows = scale_step * 32;
-    static constexpr int scale_box_bytes = 16 * scale_box_rows;
+    static constexpr int scale_box_bytes = Exchange ? Feats * (StepK / 16) : 16 * scale_box_rows;
     static constexpr int scale_pack_steps = 256 / StepK;
     static constexpr int warps = RowWarps * TokWarps;
     static constexpr int threads = (warps + 1) * 32;
@@ -484,7 +495,7 @@ void TmaNvfp4MoeKernel(
 #else
         const __grid_constant__ TmaMaps maps, const uint8_t *const *packedExperts,
 #endif
-        RouteGroups g,
+        std::conditional_t<C::exchange, ExchangeGroups, RouteGroups> g,
         const float *__restrict__ gateGlobal,
         const float *__restrict__ upGlobal,
         const float *__restrict__ packedRowScale,
@@ -525,7 +536,9 @@ void TmaNvfp4MoeKernel(
     cudaGridDependencySynchronize();
     asm volatile("fence.proxy.async.global;" ::: "memory");
 #endif
-    const int numJobs = *g.numJobs;
+    int numJobs;
+    if constexpr (C::exchange) numJobs = g.jobs;
+    else numJobs = *g.numJobs;
     // Once gate/up completes, each packed FP4 input row can hold this
     // many FP32 contributions. Process down in strips to reuse those rows.
     constexpr int stripWidth = C::downStripWidth;
@@ -573,28 +586,40 @@ void TmaNvfp4MoeKernel(
         if (task >= totalTasks) break;
         const int j = task / rowTiles;
         int rt = task % rowTiles;
-        const int e = g.jobExperts[j];
-        int rel = g.jobCols[j];
-        const int count = g.counts[e];
-        if constexpr (C::atomicDown) {
-            const int jobs = (count + C::cols - 1) / C::cols;
-            const int index = (rel / C::cols) * rowTiles + rt;
-            rt = index / jobs;
-            rel = (index % jobs) * C::cols;
+        int e, slot = 0, packed, cols;
+        if constexpr (C::exchange) {
+            const ExchangeTile job = g.tiles[j];
+            e = job.expert;
+            slot = job.slot;
+            packed = job.begin - g.waveBase;
+            cols = job.end - job.begin;
+        } else {
+            e = g.jobExperts[j];
+            int rel = g.jobCols[j];
+            const int count = g.counts[e];
+            if constexpr (C::atomicDown) {
+                const int jobs = (count + C::cols - 1) / C::cols;
+                const int index = (rel / C::cols) * rowTiles + rt;
+                rt = index / jobs;
+                rel = (index % jobs) * C::cols;
+            }
+            cols = min(C::cols, count - rel);
+            packed = g.offsets[e] + rel;
         }
-        const int cols = min(C::cols, count - rel);
-        const int packed = g.offsets[e] + rel;
         const int rowBegin = firstFeature + rt * C::feats;
         constexpr int expertRows = C::rows * C::branches;
         constexpr int weightBytes = expertRows * C::k / 2;
         constexpr int scaleBytes = expertRows * C::k / 16;
         const uint8_t *expert = Packed ? packedExperts[e] : nullptr;
-        const int slot = C::records ? records.slots[e * records.keyStride] : e;
+        if constexpr (C::records) slot = records.slots[e * records.keyStride];
         auto globalScale = [&](int row) {
             const size_t pos = C::records ? size_t(slot) * (records.stride / sizeof(float)) : size_t(e);
             if constexpr (Packed) {
                 const auto *scales = reinterpret_cast<const float *>(expert + weightBytes + scaleBytes);
                 return scales[row / 32];
+            } else if constexpr (C::exchange) {
+                const auto *scales = reinterpret_cast<const float *>(g.expertScales + size_t(e) * g.expertStride);
+                return scales[C::gate ? int(row >= C::rows) : 2];
             } else if constexpr (C::gate) {
                 return row >= C::rows ? upGlobal[pos] : gateGlobal[pos];
             } else {
@@ -633,9 +658,9 @@ void TmaNvfp4MoeKernel(
                                 load_packed_tile(tile.bScales[stage][br] + t * (bytes / 32),
                                                  expert + weightBytes + off / 8, bytes / 8, &tile.full[stage]);
                             }
-                        } else if constexpr (C::records) {
+                        } else if constexpr (C::records || C::exchange) {
                             tma_load_record(tile.b[stage][br], &maps.bCodes, kt * C::code_bytes, r, slot, &tile.full[stage]);
-                            tma_load_record(tile.bScales[stage][br], &maps.bScales, kt * 16, r, slot, &tile.full[stage]);
+                            tma_load_record(tile.bScales[stage][br], &maps.bScales, kt * (C::step_k / 16), r, slot, &tile.full[stage]);
                         } else {
                             tma_load_2d(tile.b[stage][br], &maps.bCodes, kt * C::code_bytes, bCodeBase + r, &tile.full[stage]);
                             const int sRow = ((r >> 7) * (C::k >> 6) + kt * C::scale_step) * 32;
@@ -716,7 +741,7 @@ void TmaNvfp4MoeKernel(
                             ldmatrix_x2(b0, b1,
                                         tile.b[stage][br] + swizzle_off<C>(fBase + b_row, half * 32 + b_byte));
                             const int rLoc = (rowBegin & 127) + fBase + b_scale_row;
-                            const int scaleIndex = C::records ? (fBase + b_scale_row) * 4 + half :
+                            const int scaleIndex = (C::records || C::exchange) ? (fBase + b_scale_row) * C::scale_step + half :
                                 (half * 32 + (rLoc & 31)) * 4 + (rLoc >> 5);
                             const uint32_t bSc = tile.bScales[stage][br][scaleIndex];
                             return make_uint3(b0, b1, bSc);
@@ -1139,6 +1164,107 @@ static bool CheckKernels(int device) {
     }
     cache[device] = ok;
     return ok;
+}
+
+// A wave is already grouped by expert and carries its physical cache slot. The
+// record stays in its canonical layout, including in the two staging banks.
+using ExchangeGate = TmaCfg<2048, 512, 8, true, 128, 64, 256, 2, 2, 4, 1, false, 2, false, true>;
+using ExchangeDown = TmaCfg<2048, 512, 8, false, 128, 128, 256, 2, 4, 2, 1, true, 2, false, true>;
+
+template<class C>
+static bool MakeExchangeMaps(CUtensorMap (&maps)[4], uint8_t *a, uint8_t *as, int capacity,
+                             uint8_t *weight, size_t stride, int slots) {
+    constexpr int rows = C::rows * C::branches;
+    auto weights = [&](CUtensorMap &map, uint8_t *base, int width, int boxWidth, CUtensorMapSwizzle swizzle) {
+        const cuuint64_t dims[] = {cuuint64_t(width), rows, cuuint64_t(slots)};
+        const cuuint64_t strides[] = {cuuint64_t(width), stride};
+        const cuuint32_t box[] = {cuuint32_t(boxWidth), C::feats, 1}, step[] = {1, 1, 1};
+        return cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, base, dims, strides, box, step,
+            CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, C::gate ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE,
+            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+    };
+    return MakeTensorMap(maps[0], a, C::k/2, capacity, C::code_bytes, C::cols, CU_TENSOR_MAP_SWIZZLE_128B) &&
+           weights(maps[1], weight, C::k/2, C::code_bytes, CU_TENSOR_MAP_SWIZZLE_128B) &&
+           MakeTensorMap(maps[2], as, C::k/16, capacity, 16, C::cols, CU_TENSOR_MAP_SWIZZLE_NONE) &&
+           weights(maps[3], weight + size_t(rows)*(C::k/2), C::k/16, C::step_k/16, CU_TENSOR_MAP_SWIZZLE_NONE);
+}
+
+bool PrepareExchangeW4A4(ExchangeW4A4 &v, int device, int hidden, int inter, int topk,
+                         uint8_t *records, int slots, size_t stride, size_t downOffset,
+                         uint8_t *scratch, size_t bytes, int tokens, int maxRoutes) {
+    if (hidden != ExchangeGate::hidden || inter != ExchangeGate::inter || topk != ExchangeGate::topk ||
+        tokens < MinW4A4Rows || !records || !scratch || slots < 1 || (uintptr_t(scratch) & 127)) return false;
+    static thread_local int lastDevice = -1, sms = 0;
+    if (lastDevice != device) {
+        lastDevice = device;
+        sms = 0;
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major == 12 &&
+            PrepareTmaKernel(TmaNvfp4MoeKernel<ExchangeGate>, KernelSmemBytes<ExchangeGate>()) &&
+            PrepareTmaKernel(TmaNvfp4MoeKernel<ExchangeDown>, KernelSmemBytes<ExchangeDown>()))
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+    }
+    if (!sms) return false;
+    v.sms = sms;
+    auto take = [&](size_t n) {
+        const size_t rounded = (n + 127) & ~size_t(127);
+        if (rounded > bytes) return static_cast<uint8_t *>(nullptr);
+        auto *ptr = scratch;
+        bytes -= rounded; scratch += rounded;
+        return ptr;
+    };
+    v.tokenCodes = take(size_t(tokens) * (hidden/2));
+    v.tokenScales = take(size_t(tokens) * (hidden/16));
+    v.tokenScale = reinterpret_cast<float *>(take(size_t(tokens) * sizeof(float)));
+    if (!v.tokenCodes || !v.tokenScales || !v.tokenScale) return false;
+    // Multiples of 32 rows align every plane, including the row-scale array.
+    constexpr size_t perRoute = (2048 + 512) * 9 / 16 + sizeof(float);
+    v.capacity = int(std::min(size_t(maxRoutes), bytes / perRoute) / 32) * 32;
+    if (!v.capacity) return false;
+    v.inputCodes = take(size_t(v.capacity) * (hidden/2));
+    v.inputScales = take(size_t(v.capacity) * (hidden/16));
+    v.rowScale = reinterpret_cast<float *>(take(size_t(v.capacity) * sizeof(float)));
+    v.midCodes = take(size_t(v.capacity) * (inter/2));
+    v.midScales = take(size_t(v.capacity) * (inter/16));
+    return MakeExchangeMaps<ExchangeGate>(v.gate, v.inputCodes, v.inputScales, v.capacity, records, stride, slots) &&
+           MakeExchangeMaps<ExchangeDown>(v.down, v.midCodes, v.midScales, v.capacity, records + downOffset, stride, slots);
+}
+
+cudaError_t QuantizeExchangeInput(const ExchangeW4A4 &v, const float *input, int tokens, cudaStream_t stream) {
+    PrepareA4InputKernel<2048, 8, true, true, false><<<tokens, 128, 0, stream>>>(
+        input, nullptr, v.tokenCodes, v.tokenScales, v.tokenScale, tokens);
+    return cudaGetLastError();
+}
+
+cudaError_t RunExchangeW4A4(const ExchangeW4A4 &v, const ExchangeTile *tiles, int tileCount,
+                           const int *order, int waveBase, int routes, const float *scores,
+                           const void *expertScales, size_t expertStride, float *out, cudaStream_t stream) {
+    if (!routes || routes > v.capacity || !tileCount) return cudaErrorInvalidValue;
+    ExchangeGroups jobs{tiles, order + waveBase, static_cast<const uint8_t *>(expertScales), expertStride, tileCount, waveBase};
+    GatherA4ExpertRows<2048,8><<<(routes+7)/8, 256, 0, stream>>>(reinterpret_cast<const uint4 *>(v.tokenCodes),
+        reinterpret_cast<const uint32_t *>(v.tokenScales), v.tokenScale, jobs.assignments,
+        reinterpret_cast<uint4 *>(v.inputCodes), reinterpret_cast<uint32_t *>(v.inputScales), v.rowScale, routes);
+    auto err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    TmaNvfp4MoeKernel<ExchangeGate><<<v.sms, ExchangeGate::threads, KernelSmemBytes<ExchangeGate>(), stream>>>(
+#ifdef _MSC_VER
+        v.gate[0], v.gate[1], v.gate[2], v.gate[3],
+#else
+        TmaMaps{v.gate[0], v.gate[1], v.gate[2], v.gate[3]},
+#endif
+        nullptr, jobs, nullptr, nullptr, v.rowScale, scores,
+        v.midCodes, v.midScales, nullptr, 0.f, 0, 0, RecordLayout{});
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return err;
+    TmaNvfp4MoeKernel<ExchangeDown><<<v.sms, ExchangeDown::threads, KernelSmemBytes<ExchangeDown>(), stream>>>(
+#ifdef _MSC_VER
+        v.down[0], v.down[1], v.down[2], v.down[3],
+#else
+        TmaMaps{v.down[0], v.down[1], v.down[2], v.down[3]},
+#endif
+        nullptr, jobs, nullptr, nullptr, nullptr, scores,
+        nullptr, nullptr, out, 0.f, 0, 0, RecordLayout{});
+    return cudaGetLastError();
 }
 
 // Each routed weight pair is streamed once per tile. Prefer keeping the

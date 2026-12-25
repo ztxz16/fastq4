@@ -25,6 +25,16 @@ bool IsMoeExchangeWeight(const Data *weight);
 bool RunCachedMoeRows(const Data &input, const Data &ids, const Data &scores, Data &output,
                       Data **weights, int count, int first = 0);
 void DiscardMoeExchange(const std::vector<std::vector<Data *>> &tables);
+// Request a high-precision tail in the same pass on a warmed, single-owner exchange.
+class MoeExchangeTailScope {
+    int *rows = nullptr;
+public:
+    MoeExchangeTailScope() = default;
+    MoeExchangeTailScope(const MoeExchangeTailScope &) = delete;
+    MoeExchangeTailScope &operator=(const MoeExchangeTailScope &) = delete;
+    bool Enable(Data *const *weights, int count, int tail);
+    ~MoeExchangeTailScope() { if (rows) *rows = 0; }
+};
 // Eager decode and prefill use the same residency maps as captured decode.
 bool RunMoeExchange(const Data &input, const Data &ids, const Data &scores, Data &output,
                     Data **weights, int count);

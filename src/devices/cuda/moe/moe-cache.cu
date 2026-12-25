@@ -87,6 +87,9 @@
 #include <mma.h>
 #include "devices/cuda/fp4-unpack.cuh"
 #include <fastllm_runtime/moe/exchange_gemm.cuh>
+#ifdef FASTQ4_ENABLE_NVFP4_TMA_MOE_SM120
+#include "nvfp4-exchange-w4a4.cuh"
+#endif
 #include "moe-deepseekv41-cache.cuh"
 #include "moe-mxfp4-batch.cuh"
 #include "moe-cache-storage.cuh"

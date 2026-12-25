@@ -8,6 +8,7 @@
 #include "qwen4_exp_hybrid.h"
 #include "devices/cuda/host-nvfp4-graph.h"
 #include "devices/cuda/moe-exchange.h"
+#include "devices/cuda/nvfp4-tma-moe-sm120.h"
 #include "devices/moe_decode_scheduler.h"
 #include "qwen4_exp_tp.h"
 #include "models/qwen4_paged_cache.h"
@@ -97,6 +98,10 @@ namespace q4core {
                                      bool reduceOutput, PrefillStageContext *prefill,
                                      MoEPrepared *prepared,
                                      const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace) {
+        // Forward explicit fast prefill only. Ordered and verification keep their existing path.
+        std::optional<cuda::nvfp4_tma_moe::PrefillModeScope> precision;
+        if (nvfp4Prefill == Nvfp4PrefillMode::Fast && input.dims[0] * input.dims[1] >= cuda::nvfp4_tma_moe::MinW4A4Rows)
+            precision.emplace(nvfp4Prefill);
         const int deviceLayer = plan.deviceLayer;
         const std::string &mlp = plan.mlpPrefix;
         auto &moeWeights = *plan.weights;
