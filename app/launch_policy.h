@@ -1,8 +1,8 @@
 #pragma once
-#include "launch_v1.h"
+#include <fastllm_runtime/hub/launch_v1.h>
 #include <cstdlib>
 namespace fhlaunch {
-struct Qwen {
+struct Qwen : LaunchDefaults {
     static constexpr const char *name="fastq4", *method="mtp", *port="--serve";
     static constexpr bool modelId=true;
     static constexpr int sm=architecture(FH_SM);
@@ -12,6 +12,9 @@ struct Qwen {
                R"(,"kv":["fp16","bf16","fp8"],"memory":["strict","pooled"],"speculative":["mtp","dflash2"],)") +
         (sm == 120 ? R"("precision":["w4a4","w4a8","fp8"])" : R"("precision":["fp8"])") +
         R"(,"parallel":["tp","pp"],"protocols":["chat/completions","messages","responses","completions"]})";
+    static int draftLimit(const Request &r, const Weights &w) {
+        return r.spec=="dflash2" ? 7 : w.draftLimit;
+    }
     static Weights inspect(const Path &dir) {
         auto config=metadata(dir/"config.json");
         require(text(config["model_type"])=="qwen4_moe","expected Qwen4 MoE");

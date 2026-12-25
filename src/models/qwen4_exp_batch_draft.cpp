@@ -7,7 +7,7 @@ AdaptiveDraftWindow *Qwen4ExpModel::DraftWindow(int batch) {
     if (limit <= 1) return nullptr;
     if (!servingBatchState) servingBatchState = std::make_shared<RequestBatchState>();
     auto &window = servingBatchState->draftWindows[batch];
-    window.Reset(limit);
+    window.Reset(limit, batch);
     return &window;
 }
 

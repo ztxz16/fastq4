@@ -8,7 +8,7 @@
 
 ## 公共运行时
 
-构建需要 `fastllm-runtime 0.1.0`。单独克隆本仓库即可。首次配置时，若未找到本地源码或已安装的 SDK，CMake 会通过 Git 下载 [Runtime](https://github.com/ztxz16/fastllm-runtime) 在 [cmake/Runtime.cmake](cmake/Runtime.cmake) 中锁定的提交。后续构建复用同一构建目录的缓存。
+构建使用 [cmake/Runtime.cmake](cmake/Runtime.cmake) 指定的 FastLLM Runtime 版本。单独克隆本仓库即可。首次配置时，若未找到本地源码或已安装的 SDK，CMake 会通过 Git 下载 [Runtime](https://github.com/ztxz16/fastllm-runtime) 的锁定提交。后续构建复用同一构建目录的缓存。Hub 的 C++ 接口随 Runtime 提供，无需克隆平台仓库。
 
 本地开发可传入 `-DFASTLLM_RUNTIME_DIR=/path/to/fastllm-runtime`，也可将源码放在 `third_party/fastllm-runtime` 或与引擎并列的 `fastllm-runtime` 目录。使用已安装的 SDK 时通过 `CMAKE_PREFIX_PATH` 指定安装前缀。离线构建可加 `-DFASTLLM_RUNTIME_FETCH=OFF` 禁止自动下载。
 

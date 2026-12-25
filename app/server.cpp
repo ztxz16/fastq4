@@ -16,7 +16,7 @@
 #include <sys/prctl.h>
 #include <sys/wait.h>
 
-#include "fastllm_hub_v1.h"
+#include <fastllm_runtime/hub/fastllm_hub_v1.h>
 #include <cstring>
 
 namespace fastq4 {
@@ -158,7 +158,7 @@ void handle(const Socket &client, const Options &o, Backend &engine, const Token
     if (caps || req.action == "GET /metrics") {
         const auto &p = o.plan;
         fhv1::Profile profile{"fastq4", o.modelName, p.context, p.batch, p.prefix, true, true, true,
-                               !p.draft.empty() ? "dflash2" : p.mtp ? "mtp" : "none"};
+                               !p.draft.empty() ? "dflash2" : p.mtp ? "mtp" : "none", p.patches > 0};
         fhv1::Json json;
         auto body = json.render(profile, meter, caps, caps ? fhv1::Sample{} : engine.metrics());
         if (body.empty()) client.reply("500 Internal Server Error", "{}");

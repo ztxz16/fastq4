@@ -1,6 +1,6 @@
 #pragma once
 #include "engine.h"
-#include "fastllm_hub_v1.h"
+#include <fastllm_runtime/hub/fastllm_hub_v1.h>
 
 namespace q4core { class Qwen4ExpModel; }
 namespace fastq4 {
