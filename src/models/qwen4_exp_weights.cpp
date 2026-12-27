@@ -8,6 +8,7 @@
 #include "../../app/pool.h"
 #include "qwen_dflash_runtime.h"
 #include <climits>
+#include <cuda_runtime_api.h>
 #include "qwen4_exp.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
 #include "devices/cuda/qwen4-compact-head.h"
@@ -1095,15 +1096,36 @@ namespace q4core {
         Q4CudaSetDevice(devices.front());
         // Direct GGUF imports can have packed bytes and no dense strides.
         const size_t bytes = packed ? source.expansionBytes : source.GetBytes();
-        if (!bytes || !Q4CudaHostRegister(source.cpuData, bytes)) return;
-        std::shared_ptr<void> owner(source.cpuData, Q4CudaHostUnregister);
+        if (!bytes) return;
+        std::shared_ptr<void> owner;
+        if (Q4CudaHostRegister(source.cpuData, bytes)) {
+            owner = std::shared_ptr<void>(source.cpuData, Q4CudaHostUnregister);
+        } else {
+            if (!engineOptions.strict) return;
+            // The loader's backing pages may not be registerable. Strict
+            // replay needs a stable device pointer before graph capture.
+            void *host = nullptr;
+            const auto status = cudaHostAlloc(&host, bytes, cudaHostAllocMapped);
+            if (status != cudaSuccess) {
+                cudaGetLastError();
+                throw std::runtime_error(std::string("strict embedding allocation failed: ") +
+                                         cudaGetErrorString(status));
+            }
+            owner = std::shared_ptr<void>(host, [](void *p) { cudaFreeHost(p); });
+            std::memcpy(host, source.cpuData, bytes);
+            std::fprintf(stderr, "fastq4 strict embedding using mapped copy (%.1f MiB)\n",
+                         double(bytes) / 1048576);
+        }
         // Validate every alias before publishing any. A failed mapping must
         // leave all ranks on CPU lookup, including on non-UVA systems.
         std::vector<void *> aliases;
         for (int device : devices) {
             Q4CudaSetDevice(device);
-            void *alias = Q4CudaHostDevicePointer(source.cpuData);
-            if (!alias || (!threadTpState && !aliases.empty() && alias != aliases.front())) return;
+            void *alias = Q4CudaHostDevicePointer(owner.get());
+            if (!alias || (!threadTpState && !aliases.empty() && alias != aliases.front())) {
+                if (engineOptions.strict) throw std::runtime_error("strict embedding device mapping failed");
+                return;
+            }
             aliases.push_back(alias);
         }
         for (size_t i = 0; i < (threadTpState ? devices.size() : 1); ++i) {
