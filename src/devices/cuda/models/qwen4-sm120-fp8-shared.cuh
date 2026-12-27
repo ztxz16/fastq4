@@ -126,6 +126,12 @@ void Qwen4Fp8RouteShared(const float *__restrict__ input, const half *__restrict
 }
 
 // Reuse the FP4 down matrix across the same eight routes as gate/up.
+// Accumulate the shared and routed expert products before rounding to the output type.
+struct alignas(128) Sm120SharedReduction {
+    double accum[8][2048];
+    int tileDone[32];
+};
+
 // Each CTA reduces two K splits for two neighboring output tiles and
 // publishes both together. No activation reshuffle or extra scratch.
 template<class Out>
@@ -134,7 +140,7 @@ void Qwen4GroupedDownSharedFp8(
         const half *__restrict__ routed, const half *__restrict__ shared,
         uint8_t *const *__restrict__ table, const uint8_t *__restrict__ weight,
         const FASTQ4_GRID_CONSTANT SharedDownScales scales, Sm70MoeRouteMeta *meta,
-        Sm70W2Scratch *scratch, Out *output, int rows) {
+        Sm120SharedReduction *scratch, Out *output, int rows) {
 #if __CUDA_ARCH__ == 1200
     const int tid = threadIdx.x, lane = tid & 31, split = tid >> 6;
     const int sub = (tid >> 5) & 1;
@@ -187,7 +193,7 @@ void Qwen4GroupedDownSharedFp8(
             const int r = dense ? i : meta[off].routeTokens[pos];
             const float s = dense ? meta[off].sharedGateProb[i] : meta[off].routeScores[pos];
             const float value = partial[0][sub][i][lane]+partial[1][sub][i][lane];
-            atomicAdd(&scratch[off].accum[r][tile*32+lane],value*s);
+            atomicAdd(&scratch[off].accum[r][tile*32+lane],double(value*s));
         }
     }
     __syncthreads();
@@ -202,8 +208,8 @@ void Qwen4GroupedDownSharedFp8(
     if (__syncthreads_or(last)) {
         for (int r=split; r<rows; r+=2) {
             const int c=tile*32+lane;
-            float &dst=scratch[r/8].accum[r%8][c];
-            output[r*2048+c]=static_cast<Out>(dst);
+            double &dst=scratch[r/8].accum[r%8][c];
+            output[r*2048+c]=static_cast<Out>(float(dst));
             dst=0.f;
         }
     }
