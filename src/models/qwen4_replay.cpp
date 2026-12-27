@@ -1,5 +1,6 @@
 #include "devices/cuda/sampling_api.cuh"
 #include "qwen4_replay_internal.h"
+#include "../../app/replay_policy.h"
 
 #include "devices/cuda/cuda-sampling.h"
 #include "utils.h"
@@ -409,19 +410,26 @@ class ReplaySlots final : public Replay {
         if (lastLaunch) replayedPrefillRows = lastLaunch->replayedPrefillRows;
     }
 public:
-    ReplaySlots(q4core::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix, int drafts, float threshold, fastq4::PrefillPlan plan) {
+    ReplaySlots(q4core::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix,
+                int drafts, float threshold, PrefillPlan plan, uint64_t keepFree) {
         if (int64_t(m.max_positions) * count > m.tokensLimit)
             throw std::runtime_error("insufficient strict KV pool for batch times context");
-        for (int i = 0; i < count; ++i)
-            slots.emplace_back(new Slot(m, rows, chunk, count > 1, prefix, drafts, threshold, plan));
+        // Groups execute serially on one stream. Share only input staging
+        // across groups, never between peers of the same captured graph.
+        for (int i = 0; i < count; ++i) {
+            auto *shared = i >= prefillGroupSize && drafts >= 0 && !slots.front()->mapped
+                ? slots[i % prefillGroupSize].get() : nullptr;
+            slots.emplace_back(new Slot(m, rows, chunk, count > 1, prefix, drafts, threshold, plan, shared));
+        }
         if (drafts >= 0 && count > 1) batch.prepare(*slots.front(), count);
         if (drafts >= 0 && count > 1 && !slots.front()->mapped) {
-            // Limit live attention workspaces even for very large batches.
-            constexpr int groupSize = 4;
-            for (int base=0; base+1<count; base+=groupSize) {
+            // Discard unpinned warmup buffers before measuring the space
+            // left for optional grouped graphs. All slot graphs are live.
+            if (count > 16) Q4CudaReleaseIdleCachedBuffers(0);
+            for (int base=0; base+1<count; base+=prefillGroupSize) {
                 std::vector<Slot *> group;
-                for (int i=base; i<std::min(base+groupSize,count); ++i) group.push_back(slots[i].get());
-                slots[base]->prepareGroup(group);
+                for (int i=base; i<std::min(base+prefillGroupSize,count); ++i) group.push_back(slots[i].get());
+                slots[base]->prepareGroup(group, keepFree);
             }
         }
     }
@@ -498,7 +506,8 @@ public:
         }
     }
 };
-std::unique_ptr<Replay> prepareReplay(q4core::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix, int drafts, float threshold, fastq4::PrefillPlan plan) {
-    return std::make_unique<ReplaySlots>(m, rows, chunk, count, prefix, drafts, threshold, plan);
+std::unique_ptr<Replay> prepareReplay(q4core::Qwen4ExpModel &m, int rows, int chunk, int count, bool prefix,
+                                      int drafts, float threshold, PrefillPlan plan, uint64_t keepFree) {
+    return std::make_unique<ReplaySlots>(m, rows, chunk, count, prefix, drafts, threshold, plan, keepFree);
 }
 }

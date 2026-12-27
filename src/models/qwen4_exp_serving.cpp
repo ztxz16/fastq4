@@ -7,6 +7,7 @@
 #include "models/qwen4_prefill_capture.h"
 #include "devices/cuda/mapped-experts.h"
 #include "../../app/memory.h"
+#include "../../app/replay_policy.h"
 #include "qwen_dflash_runtime.h"
 #include <climits>
 #include "qwen4_exp.h"
@@ -443,9 +444,11 @@ namespace q4core {
         const auto &cache = nativeOwner->servingCache;
         const int stride = hasDraft ? cache->graphBatchStride : 0;
         if (stride) maxBs = limit;
+        const int captureStride = engineOptions.strict && nativeDrafts && !isTp
+            ? fastq4::strictMtpStride(maxBs, max_positions, nativeDrafts) : stride;
         std::vector<int> warmBatches;
         for (int bs = 1; bs <= maxBs; ++bs) {
-            if (ServingCache::GraphBatchPrefix(bs, maxBs, stride) == bs) warmBatches.push_back(bs);
+            if (ServingCache::GraphBatchPrefix(bs, maxBs, captureStride) == bs) warmBatches.push_back(bs);
         }
         if (hasDraft) {
             const int device = isTp ? threadTpState->devices.front() : servingCache->layers.front().first->dataDeviceIds.front();
@@ -638,9 +641,9 @@ namespace q4core {
                 std::chrono::steady_clock::now() - t0).count();
             const char *graphName = singleSpine ? "DSpine2 verify" : hasDraft ? "DFlash2 verify+draft" : "decode";
             if (nativeDrafts) graphName = isTp ? "MTP verify" : "MTP verify+draft";
-            if (stride > 1) {
-                std::printf("[fastq4] Qwen4 target graph batch stride: %d (intermediate batches use two target calls).\n",
-                            stride);
+            if (captureStride > 1) {
+                std::printf("[fastq4] Qwen4 target graph batch stride: %d (intermediate batches split across graphs).\n",
+                            captureStride);
             }
             std::printf("[fastq4] Qwen4 pre-captured %s graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
                         graphName, full.captured, int(warmBatches.size()), maxBs, verifyRows, secs);

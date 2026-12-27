@@ -15,5 +15,6 @@ struct Replay {
     virtual void cancel(int handle) = 0;
     virtual int fetch(int handle, int *, int capacity, int *) = 0;
 };
-std::unique_ptr<Replay> prepareReplay(q4core::Qwen4ExpModel &, int rows, int chunk, int slots, bool prefix, int drafts, float threshold, PrefillPlan plan);
+std::unique_ptr<Replay> prepareReplay(q4core::Qwen4ExpModel &, int rows, int chunk, int slots, bool prefix,
+                                      int drafts, float threshold, PrefillPlan plan, uint64_t keepFree);
 }

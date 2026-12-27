@@ -56,7 +56,8 @@ struct FastQ4Replay {
     std::vector<const Data *> pageTables;
     void clonePrefix(const FastQ4Replay &source);
     int match(const std::vector<int> &ids) const;
-    explicit FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool prefix, int count, float threshold, fastq4::PrefillPlan plan);
+    explicit FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool prefix, int count, float threshold,
+                          fastq4::PrefillPlan plan, FastQ4Replay *sharedInput);
 
     static constexpr int maxDraft = 8;
     struct SpecInput {
@@ -278,10 +279,10 @@ struct FastQ4Replay {
     // Reject graphs that would depend on temporary host storage, CPU work,
     // or graph-internal allocations. All I/O copies are submitted explicitly.
     static void checkGraph(cudaGraph_t graph);
-    void preparePrefill(int rows, int width, fastq4::PrefillPlan plan);
+    void preparePrefill(int rows, int width, fastq4::PrefillPlan plan, FastQ4Replay *sharedInput);
     std::vector<std::unique_ptr<Window>> packed;
     std::vector<FastQ4Replay *> peers;
-    void prepareGroup(const std::vector<FastQ4Replay *> &group);
+    void prepareGroup(const std::vector<FastQ4Replay *> &group, uint64_t keepFree);
     bool replayGroup();
     int firstWindow() const;
     void recoverCapture();

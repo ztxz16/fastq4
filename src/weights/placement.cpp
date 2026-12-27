@@ -2,6 +2,7 @@
 #include "core/runtime.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "placement.h"
+#include "../../app/replay_policy.h"
 #include "core/operators.h"
 #include "cuda_common.cuh"
 #include "moe_cache_config.h"
@@ -132,17 +133,22 @@ void Placement::apply() {
     if (cudaMemGetInfo(&available,&total)!=cudaSuccess)
         throw std::runtime_error("cannot query available CUDA memory");
     uint64_t limit = ceiling ? std::min<uint64_t>(available,ceiling) : available;
-    if (cfg.strict) limit = std::min(limit, uint64_t(double(total) * gpuRatio));
+    if (cfg.strict) {
+        limit = std::min(limit, uint64_t(double(total) * gpuRatio));
+        keepFree = available - limit;
+    }
     // Conservative Qwen4-35B estimates. Keep untied input/output tables,
     // graph workspaces, recurrent state and paged attention separate.
     uint64_t attention = uint64_t(tokens) * 24 * 1024 + batch * 72 * MiB;
     uint64_t workspace = 1700 * MiB + uint64_t(chunk) * 270 * 1024;
     if (cfg.patches) workspace += 512 * MiB + uint64_t(cfg.patches)*128*1024;
-    if (batch >= 8) workspace += (batch > 16 ? 2560 : 1280)*MiB;
+    workspace += batchWorkspaceMiB(batch)*MiB;
     if (cfg.strict) {
         const int drafts = draftPath.empty() ? cfg.mtp : (cfg.block ? cfg.block - 1 : 7);
+        const int context = tokens / batch;
+        workspace += extraGraphMiB(context,chunk,batch)*MiB;
         if (cfg.prefix) workspace += 66 * MiB * batch;
-        if (drafts) workspace += uint64_t(batch)*(96+16*drafts)*MiB;
+        workspace += draftWorkspaceMiB(batch,context,drafts,draftPath.empty())*MiB;
         if (!draftPath.empty()) workspace += 1024*MiB + uint64_t(tokens)*5120;
     }
     if (onDeviceTable) fixed += table;
@@ -170,7 +176,6 @@ void Placement::apply() {
             // Keep an immutable, packed source for arbitrary replacements.
             // Input embedding accesses are sparse even during verification.
             routeCache = true;
-            keepFree = available - limit;
             localBudget = 0;
             q4core::SetCudaEmbedding(false);
             q4core::SetCudaSlabMB(32);

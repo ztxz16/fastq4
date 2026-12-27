@@ -1,6 +1,7 @@
 #include "qwen4_exp_batch_state.h"
 
 #include "qwen4_replay_internal.h"
+#include "../../app/replay_policy.h"
 
 namespace q4core {
 static thread_local bool fixedCapture = false;
@@ -51,7 +52,8 @@ void FastQ4Replay::bind() {
         copy(graphs[i]->indirectSpecUpload.storage.cudaData, descriptors[i].cudaData, descriptors[i].GetBytes());
 }
 
-FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool prefix, int count, float threshold, fastq4::PrefillPlan plan) : m(model), drafts(count), cutoff(threshold) {
+FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool prefix, int count, float threshold,
+                           fastq4::PrefillPlan plan, FastQ4Replay *sharedInput) : m(model), drafts(count), cutoff(threshold) {
     static_assert(sizeof(host->packet) == Graph::packetWords * sizeof(int32_t));
     if (!m.servingCache) throw std::runtime_error("strict replay needs a serving cache");
     // Strict requests use only pinned graphs. The eager scheduler's
@@ -226,7 +228,7 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
     }
     verifyTail = drafts && (plan == fastq4::PrefillPlan::Serving || (multi && !flash));
     if (multi && !flash) queued.reserve(m.max_positions);
-    preparePrefill(rows, width, plan);
+    preparePrefill(rows, width, plan, sharedInput);
 }
 
 FastQ4Replay::Graph &FastQ4Replay::selectGraph(int phase, int rows, int layout) {
@@ -562,16 +564,27 @@ void FastQ4Replay::checkGraph(cudaGraph_t graph) {
     }
 }
 
-void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan) {
+void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan, FastQ4Replay *sharedInput) {
     if (width < 16) return;
     const bool pinned = graphs[0]->usePinnedPle;
     auto reserve = [](Data &data, DataType type, const std::vector<int> &shape) {
         if (!Qwen4PrepareDecodeGraphWorkspace(data, type, shape, 0)) fail("prefill workspace");
     };
-    reserve(inputIds, FLOAT32, {1, width});
-    reserve(ple, FLOAT32, {1, width, m.pleEmbedDim});
+    if (sharedInput) {
+        if (pinned != sharedInput->graphs[0]->usePinnedPle) fail("incompatible PLE inputs");
+        auto view = [](Data &dst, const Data &src) {
+            dst.FakeFrom(src, 0);
+            dst.Resize(src.dims);
+        };
+        view(inputIds, sharedInput->inputIds);
+        view(ple, sharedInput->ple);
+        if (pinned) view(pinnedIds, sharedInput->pinnedIds);
+    } else {
+        reserve(inputIds, FLOAT32, {1, width});
+        reserve(ple, FLOAT32, {1, width, m.pleEmbedDim});
+        if (pinned) reserve(pinnedIds, INT32, {width + 2});
+    }
     reserve(promptLogits, FLOAT32, {1, 1, vocab});
-    if (pinned) reserve(pinnedIds, INT32, {width + 2});
     check(cudaMallocHost(&hostIds, inputIds.GetBytes() + (pinned ? pinnedIds.GetBytes() : ple.GetBytes())));
     std::fill_n(hostIds, width, 1.f);
     check(cudaMemcpy(inputIds.cudaData, hostIds, inputIds.GetBytes(), cudaMemcpyHostToDevice));
@@ -619,7 +632,7 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan)
         return true;
     };
     int start = 0;
-    while (rows - start >= 16 && windows.size() < 32) {
+    while (rows - start >= 16 && windows.size() < fastq4::maxPrefillWindows) {
         const int n = std::min(rows - start, width);
         if (!addWindow(start, n)) break;
         start += n;
@@ -627,13 +640,16 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan)
     if (start && plan == fastq4::PrefillPlan::Serving && !mapped) {
         // Prefer smaller windows near the start, where most short prompts
         // end. Keep the total capture budget bounded as context grows.
-        constexpr size_t limit = 24;
-        // Include binary remainders for the first chunk and the common
-        // short prompts. Use any remaining budget for later chunks.
+        const size_t limit = fastq4::prefillGraphLimit(int(windows.size()), m.maxBatch);
+        // Reserve one graph for each short power of two even when most
+        // of the budget is used by full windows at deep KV offsets.
+        for (int n=1024; n>=32; n/=2)
+            if (n < width && n < start && !addWindow(0,n)) break;
+        // Use the remaining budget for remainders within later chunks.
         for (int n=1024; n>=32 && windows.size()<limit; n/=2) {
             if (n >= width) continue;
             const int span = n<256 ? std::min(width,256) : width;
-            for (int offset=0; offset+n<span && windows.size()<limit; offset+=2*n)
+            for (int offset=2*n; offset+n<span && windows.size()<limit; offset+=2*n)
                 if (!addWindow(offset,n)) break;
         }
         for (int n=1024; n>=256 && windows.size()<limit; n/=2) {
@@ -681,17 +697,17 @@ void FastQ4Replay::recoverCapture() {
     step(1, true);
 }
 
-void FastQ4Replay::prepareGroup(const std::vector<FastQ4Replay *> &group) {
+void FastQ4Replay::prepareGroup(const std::vector<FastQ4Replay *> &group, uint64_t keepFree) {
     Q4CudaGraphScratchGroup scratch(&m);
     PrefillCaptureScope scope;
     for (auto &candidate : windows) {
         const int rows = candidate->rows;
-        // Very wide MoE calls already saturate the device. Keep the
-        // optional group within the same peak envelope as two windows.
-        if (candidate->start || rows > 2048) continue;
+        // Wide MoE calls already saturate the device. Keep optional graph
+        // scratch inside the placement budget, with a margin for the driver.
+        if (candidate->start || rows > 2048 || (m.maxBatch > 16 && rows*group.size() > 2048)) continue;
         size_t freeBytes, totalBytes;
         check(cudaMemGetInfo(&freeBytes, &totalBytes));
-        if (freeBytes < size_t(rows)*group.size()*256*1024 + (256u << 20)) continue;
+        if (freeBytes < keepFree + size_t(rows)*group.size()*256*1024 + (256u << 20)) continue;
         bool available = true;
         for (auto *s : group) {
             if (std::none_of(s->windows.begin(),s->windows.end(),[rows](const auto &w) {

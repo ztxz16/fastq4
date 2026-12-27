@@ -2,6 +2,7 @@
 #include "devices/cuda/fastq4-verify.h"
 #include "utils/adaptive_draft.h"
 #include "utils/dflash_sampling.h"
+#include "replay_policy.h"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cassert>
@@ -11,6 +12,16 @@
 #include <vector>
 
 using namespace fastq4;
+
+static_assert(servingChunk(34816, 4096, true) == 2048);
+static_assert(servingChunk(34816, 4096, false) == 256);
+static_assert(servingPrefillRows(34816, 2048) == 34816);
+static_assert(servingPrefillRows(262144, 2048) == 65536);
+static_assert(prefillGraphLimit(32, 32) >= 32 + 6);
+static_assert(extraGraphMiB(34816, 2048, 32) > extraGraphMiB(8192, 2048, 32));
+static_assert(strictMtpStride(32, 2048, 3) == 1);
+static_assert(strictMtpStride(32, 34816, 3) == 8);
+static_assert(draftWorkspaceMiB(32, 34816, 3, true) < draftWorkspaceMiB(32, 34816, 3, false));
 
 static void adaptiveMtp() {
     using Window = q4core::AdaptiveDraftWindow;

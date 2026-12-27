@@ -1,5 +1,6 @@
 #pragma once
 #include <fastllm_runtime/hub/launch_v1.h>
+#include "replay_policy.h"
 #include <cstdlib>
 namespace fhlaunch {
 struct Qwen : LaunchDefaults {
@@ -53,10 +54,11 @@ struct Qwen : LaunchDefaults {
         // Keep this in sync with Placement::apply. PLE uses disk backing.
         p.fixed=w.fixed+w.vision+w.draft;
         p.kv=mib(tokens*24*1024)+p.batch*72;
-        p.workspace=1700+mib(Size(std::min(p.chunk,strict?2048:256))*270*1024);
-        if(p.batch>=8) p.workspace+=p.batch>16?2560:1280;
+        const int chunk=fastq4::servingChunk(p.context,std::min(p.chunk,p.context-8),strict);
+        p.workspace=1700+mib(Size(chunk)*270*1024)+fastq4::batchWorkspaceMiB(p.batch);
         p.graphs=(p.prefix?66*p.batch:0)+256+(r.cards==2?512:0);
-        if(p.width) p.draft=p.batch*(96+16*p.width);
+        if(strict) p.graphs+=fastq4::extraGraphMiB(p.context,chunk,p.batch);
+        p.draft=fastq4::draftWorkspaceMiB(p.batch,p.context,p.width,strict && p.method=="mtp");
         if(p.method=="dflash2") p.draft+=1024+mib(tokens*5120);
         p.extra=512;
         Size full=(w.experts*17/16+r.cards-1)/r.cards;

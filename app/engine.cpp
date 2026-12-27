@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include "engine.h"
 #include "replay.h"
+#include "replay_policy.h"
 #include "mapped-experts.h"
 #include "../src/weights/placement.h"
 #include "model.h"
@@ -160,7 +161,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     state->profileOut = configureKernels(p);
     SetGpuMemRatio(p.gpuRatio);
     // Include the largest planned serving window in the placement budget.
-    state->chunk = serving ? std::min({p.chunk, p.context, p.strictMemory ? 2048 : 256}) : p.chunk;
+    state->chunk = serving ? servingChunk(p.context, p.chunk, p.strictMemory) : p.chunk;
     state->prefillRows = serving ? std::min(p.context, state->chunk * 8) : p.prefillRows;
     state->slots = p.batch;
     if (!serving && p.fixedPrompt) state->prefill = PrefillPlan::Fixed;
@@ -282,7 +283,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     m->tokensLimit = int(budget);
     if (serving && p.strictMemory && !layout.mapped) {
         state->prefill = PrefillPlan::Serving;
-        state->prefillRows = std::min(p.context, std::min(8192, state->chunk * 32));
+        state->prefillRows = servingPrefillRows(p.context, state->chunk);
     }
     if (serving && layout.mapped && !layout.routeCache) {
         state->chunk = std::min(p.chunk, 256);
@@ -347,9 +348,10 @@ void Engine::warm() {
         state->experts = std::make_unique<MappedExperts>(state->layout.keepFree);
     state->model->AutoWarmup();
     if (cfg.strict) {
+        if (state->slots > 16) Q4CudaReleaseIdleCachedBuffers(0);
         state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()),
             state->prefillRows, state->chunk, state->slots, cfg.prefix,
-            state->layout.draftPath.empty() ? cfg.mtp : -1, cfg.minP, state->prefill);
+            state->layout.draftPath.empty() ? cfg.mtp : -1, cfg.minP, state->prefill, state->layout.keepFree);
     } else {
         Sample s;
         s.force = true;
@@ -410,9 +412,9 @@ void Engine::warm() {
             state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, bytes));
         }
     }
-    if (state->experts) {
+    if (state->experts || (cfg.strict && state->slots > 16)) {
         Q4CudaReleaseIdleCachedBuffers(0);
-        state->experts->finish();
+        if (state->experts) state->experts->finish();
     }
     kernels::Freeze();
     if (!state->profileOut.empty()) {
