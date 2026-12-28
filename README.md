@@ -113,7 +113,7 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 
 ### 腾讯 DSpine2 b8
 
-将 [Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) 放在单独的目录。以下为双卡 FP8 主模型的示例。
+请使用包含 `bridge.cluster_routers` 的完整草稿权重。将 [Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8/tree/52c91fbb36fb9e9e6de6300869b931fd9b18c97e) 放在单独的目录。以下为双卡 FP8 主模型的示例。
 
 ```sh
 CUDA_VISIBLE_DEVICES=0,1 build/fastq4 "$HOME/models/Qwen4-35B-A3B-FP8" \
@@ -124,9 +124,9 @@ CUDA_VISIBLE_DEVICES=0,1 build/fastq4 "$HOME/models/Qwen4-35B-A3B-FP8" \
 
 该草稿读取主模型提交后的 QSA 和 GDN 状态，每轮最多提出 7 个 token。每个位置先筛选 1024 个候选，逐位置修正后保留前 16 个，复用 DFlash2 的温度采样、动态宽度和拒绝采样。主模型按请求的 top-k、top-p 和温度验证。拒绝时使用主模型分布与实际草稿分布之差的正部重新采样。实现参考 [Tencent/DSpine](https://github.com/Tencent/DSpine)，采用原生 CUDA 实现。
 
-当前支持单请求纯文本、单卡或支持双向 CUDA P2P 的 TP2、设备 KV 和前缀缓存。不能与 MTP、KVMem 或多模态组合。默认启用 CUDA Graph，可用 `--no-graph` 关闭。主模型验证和草稿网络分别回放。动态模式下，草稿图按配置的最大宽度执行，再根据本轮的草稿概率决定验证几个 token。
+当前支持单请求纯文本、单卡或 TP2、设备 KV 和前缀缓存。不能与 MTP、KVMem 或多模态组合。默认启用 CUDA Graph，可用 `--no-graph` 关闭。主模型验证和草稿网络分别回放。动态模式下，草稿图按配置的最大宽度执行，再根据本轮的草稿概率决定验证几个 token。
 
-使用默认投影和浮点 embedding。TP2 将 GDN 与 QSA 分配到两张卡并行执行。两张卡均为 SM75、支持 Marlin 且主模型使用 FP16 词表头分片时，默认将草稿的大部分稠密投影、两张核心词表和初筛头压为 NVFP4。初筛仍覆盖全部 248,320 个词，修正后的 1,024 个候选直接用主模型原有的 FP16 权重重排。主模型权重和验证分布保持不变，草稿概率及接受率可能变化。可用 `FASTQ4_DRAFT_QUANT=nvfp4_head` 仅量化初筛头，或用 `FASTQ4_DRAFT_QUANT=off` 关闭草稿量化。
+使用默认投影和浮点 embedding。TP2 在双向 P2P 可用时将 GDN 与 QSA 分配到两张卡并行执行。否则草稿网络在主卡运行，分片词表仍留在各卡，通过锁页主存中转所需状态和候选数据。双向 P2P 可用且两张卡均为 SM75、支持 Marlin 且主模型使用 FP16 词表头分片时，默认将草稿的大部分稠密投影、两张核心词表和初筛头压为 NVFP4。初筛仍覆盖全部 248,320 个词，修正后的 1,024 个候选直接用主模型原有的 FP16 权重重排。主模型权重和验证分布保持不变，草稿概率及接受率可能变化。可用 `FASTQ4_DRAFT_QUANT=nvfp4_head` 仅量化初筛头，或用 `FASTQ4_DRAFT_QUANT=off` 关闭草稿量化。
 
 若主模型使用映射的主存 embedding 且显存充足，草稿会在第二张卡上缓存一份词向量表（BF16 约 970 MiB）。双卡 NVFP4 初筛头每卡约占 136 MiB。GGUF 量化词表头会额外展开为 FP16（约 970 MiB）。请按实际显存设置上下文。上例的显存比例仅供双 22 GiB 卡参考。
 

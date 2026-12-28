@@ -1,6 +1,7 @@
 // Qwen4 DSpine2 b8. See Tencent/DSpine, sglang_dspine/models/qwen4_dspine2.py.
 // The target owns KV and GDN. Only the last three GDN inputs persist per request.
 #include "../../../models/dspine2.h"
+#include "../../../peer_access.h"
 #include "core/generation.h"
 #include "core/pages.h"
 #include "core/runtime.h"
@@ -559,6 +560,8 @@ __global__ void clsmAdd(half *ao, const half *go, const half *g, const float *ba
 // in parallel on both target shards so it never streams weights over the link.
 struct Vocabulary {
     const half *local = nullptr, *remote = nullptr;
+    // Staged lookups only contain the requested remote rows, in request order.
+    const half *selected = nullptr;
     __device__ half operator[](int i) const {
         constexpr int split = (V / 2) * H;
         return remote && i >= split ? remote[i - split] : local[i];
@@ -568,7 +571,8 @@ template<bool Transpose>
 __global__ void coreRows(const int64_t *ids, Vocabulary lm, View emb, half *wc, half *ec) {
     int id = ids[blockIdx.x];
     for (int j = threadIdx.x; j < H; j += blockDim.x) {
-        wc[blockIdx.x * H + j] = lm[id * H + j];
+        wc[blockIdx.x * H + j] = lm.selected && id >= V / 2 ?
+            lm.selected[blockIdx.x * H + j] : lm[id * H + j];
         ec[Transpose ? j * Core + blockIdx.x : blockIdx.x * H + j] = emb[id * H + j];
     }
 }
@@ -595,7 +599,8 @@ __global__ void route(const half *scores, const int *tokens, const bool *novel, 
 }
 // The shortlist is known before the first correction. Fetch remote
 // rows during independent work, leaving local rows in the original head.
-__global__ void prefetchRows(const half *w, const int *ids, half *dst) {
+template <class Id>
+__global__ void prefetchRows(const half *w, const Id *ids, half *dst) {
     int i = blockIdx.x, id = ids[i];
     if (id < V / 2 || id >= V) return;
     reinterpret_cast<uint4 *>(dst + i * H)[threadIdx.x] =
@@ -690,6 +695,7 @@ __global__ void tailInput(const int *token, View emb, Vocabulary lm, const half 
     uint4 group{};
     if (packed) {
         auto src = op != 1 ? static_cast<const half *>(emb.p) + base :
+            lm.selected && row >= V / 2 ? lm.selected + threadIdx.x * 8 :
             lm.remote && row >= V / 2 ? lm.remote + (base - (V / 2) * H) : lm.local + base;
         group = *reinterpret_cast<const uint4 *>(src);
     }
@@ -905,6 +911,16 @@ struct DSpine2::Impl {
     half *peerInput = nullptr;
     cudaEvent_t inputReady = nullptr, scoresReady = nullptr;
     bool tpHead = false, packHead = false, packBody = false;
+    // The fallback keeps the draft on the owner. The target vocabulary and
+    // caches stay sharded. The two streams take turns using one pinned plane.
+    struct alignas(16) Staging {
+        DraftParams request;
+        alignas(16) int64_t ids[Core];
+        alignas(16) float state[2][16 * 128 * 128];
+        alignas(16) half rows[Core * H];
+    };
+    Staging *host = nullptr;
+    bool stagedHead = false;
     void *shortHead[2]{};
     float *partials[2]{};
     bool warmed = false;
@@ -912,6 +928,7 @@ struct DSpine2::Impl {
     ~Impl() {
         if (exec) Q4CudaGraphExecDestroy(exec);
         if (inputReady) cudaEventDestroy(inputReady);
+        if (host) cudaFreeHost(host);
         if (peer >= 0) {
             CudaDeviceScope guard({peer});
             if (scoresReady) cudaEventDestroy(scoresReady);
@@ -968,6 +985,17 @@ struct DSpine2::Impl {
         check(cudaEventRecord(scoresReady, Stream));
     }
     void joinPeer() { check(cudaStreamWaitEvent(Stream, scoresReady)); }
+
+    template <class Id> const half *fetchRows(const Id *ids, int count) {
+        if (!stagedHead) return nullptr;
+        require(count > 0 && count <= Core, "invalid staged vocabulary count");
+        copy(host->ids, ids, size_t(count) * sizeof(Id));
+        forkPeer([&] {
+            prefetchRows<<<count, H / 8, 0, Stream>>>(head.remote, reinterpret_cast<Id *>(host->ids), host->rows);
+        });
+        joinPeer();
+        return host->rows;
+    }
 
     // Exclude tensor views, lookup tables, and narrow control vectors.
     bool packLinear(const string &name, int n, int k) const {
@@ -1038,6 +1066,9 @@ struct DSpine2::Impl {
             end = next;
         }
         require(end == size_t(size), "incomplete tensor data");
+        require(tensors.count("bridge.cluster_routers.0.weight") && tensors.count("bridge.steer_scales"),
+                "expected the full DSpine2 b8 with dynamic clusters (revision 52c91fbb); "
+                "minimal-spine checkpoints are not supported");
         weights.alloc(sizes[0]);
         if (tpHead) {
             CudaDeviceScope guard({peer});
@@ -1196,21 +1227,25 @@ DSpine2::DSpine2(const string &path, int device, Data &head, int peer) : impl(ne
     m.peer = peer;
     Q4CudaSetDevice(device);
     if (peer >= 0) {
-        int accessible = 0;
-        check(cudaDeviceCanAccessPeer(&accessible, device, peer));
-        require(accessible, "TP2 requires CUDA peer access to the second target cache");
-        cudaError_t status = cudaDeviceEnablePeerAccess(peer, 0);
-        if (status == cudaErrorPeerAccessAlreadyEnabled)
-            cudaGetLastError();
-        else
-            check(status);
-        CudaDeviceScope guard({peer});
-        status = cudaDeviceEnablePeerAccess(device, 0);
-        if (status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-        else check(status);
+        bool direct = fastq4::enablePeer(peer);
+        if (direct) {
+            CudaDeviceScope guard({peer});
+            direct = fastq4::enablePeer(device);
+        }
+        if (!direct) {
+            check(cudaHostAlloc(&m.host, sizeof(Impl::Staging), cudaHostAllocPortable | cudaHostAllocMapped));
+            check(cudaEventCreateWithFlags(&m.inputReady, cudaEventDisableTiming));
+            CudaDeviceScope guard({peer});
+            check(cudaEventCreateWithFlags(&m.scoresReady, cudaEventDisableTiming));
+            std::fprintf(stderr, "[fastq4] DSpine2 TP2 transport=pinned host memory.\n");
+        }
     }
     m.scratch.alloc(Impl::arenaSize);
     m.bindHead(head, peer >= 0);
+    if (m.host && m.tpHead) {
+        m.stagedHead = true;
+        m.tpHead = false;
+    }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (m.tpHead && q4_sm75::CanPackDraft()) {
         CudaDeviceScope guard({peer});
@@ -1235,7 +1270,7 @@ DSpine2::~DSpine2() = default;
 
 void DSpine2::bindTarget(Data &embedding, const Data &localHead, const Data *peerHead) {
     auto &m = *impl;
-    if (m.tpHead) {
+    if (m.tpHead || m.stagedHead) {
         auto shard = [](const Data &head) {
             require(head.dims == std::vector<int>({V / 2, H}) && head.dataType == FLOAT16 &&
                         !head.IsRepacked && head.dataDevice == CUDA && head.cudaData,
@@ -1245,9 +1280,13 @@ void DSpine2::bindTarget(Data &embedding, const Data &localHead, const Data *pee
         require(peerHead != nullptr, "missing TP head shard");
         m.head.local = shard(localHead);
         m.head.remote = shard(*peerHead);
-        check(cudaEventCreateWithFlags(&m.inputReady, cudaEventDisableTiming));
+        if (!m.host) check(cudaEventCreateWithFlags(&m.inputReady, cudaEventDisableTiming));
         CudaDeviceScope guard({m.peer});
-        check(cudaEventCreateWithFlags(&m.scoresReady, cudaEventDisableTiming));
+        if (!m.host) check(cudaEventCreateWithFlags(&m.scoresReady, cudaEventDisableTiming));
+        if (m.stagedHead) {
+            m.peerScratch = (half *)Q4CudaMalloc(sizeof(half) * N * (V / 2));
+            require(m.peerScratch, "peer score allocation failed");
+        }
         m.peerInput = (half *)Q4CudaMalloc(sizeof(half) * Rows);
         require(m.peerInput, "peer input allocation failed");
     }
@@ -1262,7 +1301,7 @@ void DSpine2::bindTarget(Data &embedding, const Data &localHead, const Data *pee
     // The draft reads up to 4 x 6 x 512 embeddings per step. Keep one
     // table on the less-loaded peer when TP uses host lookup and there is
     // enough headroom to keep at least 1.5 GiB available on each rank.
-    if (m.peer >= 0 && embedding.IsMappedCudaEmbedding() && !m.peerTable) {
+    if (m.peer >= 0 && !m.host && embedding.IsMappedCudaEmbedding() && !m.peerTable) {
         size_t localFree, peerFree, total;
         check(cudaMemGetInfo(&localFree, &total));
         Q4CudaSetDevice(m.peer);
@@ -1295,7 +1334,11 @@ void DSpine2::bindTarget(Data &embedding, const Data &localHead, const Data *pee
         require(q4_sm75::PackDraft(a, m.coreHead, Core, H) &&
                 q4_sm75::PackDraft(b, m.coreEmbed, H, Core), "packing bridge tables");
         m.used = mark;
-    } else coreRows<false><<<Core, 256, 0, Stream>>>(ids, m.head, m.embedding, m.coreHead, m.coreEmbed);
+    } else {
+        auto table = m.head;
+        table.selected = m.fetchRows(ids, Core);
+        coreRows<false><<<Core, 256, 0, Stream>>>(ids, table, m.embedding, m.coreHead, m.coreEmbed);
+    }
     std::fprintf(stderr, "[fastq4] DSpine2 draft projections=%s shortlist=%s rerank=FP16.\n",
                  m.packBody ? "NVFP4" : "FP16", m.packHead ? "NVFP4" : "FP16");
     check(cudaStreamSynchronize(Stream));
@@ -1363,7 +1406,15 @@ void DSpine2::Impl::attention(const half *history, int layer, const half *x, con
     rope<<<dim3(2, N), 256, 0, Stream>>>(k, get(p + "k_norm.weight", 256), nullptr, params);
     constexpr int count = History;
     gatherKv<<<count / 4, 128, 0, Stream>>>(params, layer, 0, idx, kv);
-    if (!tpHead) gatherKv<<<count / 4, 128, 0, Stream>>>(params, layer, 1, idx, kv + 2 * count * 256);
+    if (host) {
+        copy(host->ids, idx, count * sizeof(int));
+        forkPeer([&] {
+            gatherKv<<<count / 4, 128, 0, Stream>>>(&host->request, layer, 1,
+                reinterpret_cast<const int *>(host->ids), host->rows);
+        });
+        joinPeer();
+        copy(kv + 2 * count * 256, host->rows, 2 * count * 256 * sizeof(half));
+    } else if (!tpHead) gatherKv<<<count / 4, 128, 0, Stream>>>(params, layer, 1, idx, kv + 2 * count * 256);
     auto logits = take<float>(N * 16 * (count + N)), stats = take<float>(N * 32);
     if (tpHead && layer == 0) joinPeer();
     auto attn = take(N * 4096), adapter = take(N * 256), delta = take(Rows);
@@ -1431,7 +1482,10 @@ void DSpine2::Impl::bridge(int layer, const half *h, half *expected, half *u, ha
     if (tpHead) {
         dotRows<0><<<dim3(Dyn, 6), 128, 0, Stream>>>(read, head, ids, dyn);
         joinPeer();
-    } else dotRows<><<<dim3(Dyn, 6), 128, 0, Stream>>>(read, head, ids, dyn);
+    } else {
+        auto *cached = fetchRows(ids, 6 * Dyn);
+        dotRows<><<<dim3(Dyn, 6), 128, 0, Stream>>>(read, head, ids, dyn, cached);
+    }
     float beta = 0.5f + 11.5f / (1.f + std::exp(-scales.at(b + "raw_inv_temp")[layer]));
     mixture<<<6, 256, 0, Stream>>>(core, dyn, beta, weights);
     // Compute the dynamic terms on the peer alongside the dense core.
@@ -1487,6 +1541,17 @@ void DSpine2::Impl::tail(const half *h, const half *expected, const half *u, int
         if (packHead) q4_sm75::DraftGemm(h, shortHead[0], scores, nullptr, N, V / 2, H, true);
         else mm(h, head.local, scores, N, V / 2, H, true, V);
         joinPeer();
+    } else if (stagedHead) {
+        copy(host->rows, h, Rows * sizeof(half));
+        forkPeer([&] {
+            copy(peerInput, host->rows, Rows * sizeof(half));
+            mm(peerInput, head.remote, peerScratch, N, V / 2, H);
+            copy(host->rows, peerScratch, size_t(N) * (V / 2) * sizeof(half));
+        });
+        mm(h, head.local, scores, N, V / 2, H, true, V);
+        joinPeer();
+        constexpr size_t pitch = (V / 2) * sizeof(half);
+        check(cudaMemcpy2DAsync(scores + V / 2, 2 * pitch, host->rows, pitch, pitch, N, cudaMemcpyHostToDevice, Stream));
     } else {
         mm(h, head.local, scores, N, V, H);
     }
@@ -1505,7 +1570,9 @@ void DSpine2::Impl::tail(const half *h, const half *expected, const half *u, int
     });
     const string t = "tail_corrector.";
     for (int r = 0; r < width; ++r) {
-        tailInput<<<4, 256, 0, Stream>>>(tok + r, embedding, head, expected + r * H, u + r * 512, cat, in,
+        auto table = head;
+        table.selected = fetchRows(tok + r, 1);
+        tailInput<<<4, 256, 0, Stream>>>(tok + r, embedding, table, expected + r * H, u + r * 512, cat, in,
             get(t + "embed_norm.weight", H), get(t + "lm_norm.weight", H),
             get("bridge.innov_norm.weight", H), get("bridge.spine_norm.weight", 512));
         linear("bridge.innov_down", in, innov, 1, H + 512, 384);
@@ -1544,8 +1611,9 @@ void DSpine2::Impl::tail(const half *h, const half *expected, const half *u, int
         linear(t + "pfx_o", a + r * H, down, 1);
         add(m, down, 1);
         if (packBody && r == 0) joinPeer();
-        dotRows<><<<K, 128, 0, Stream>>>(m, head, sorted + r * K, logits,
-                                        packBody ? cached + r * K * H : cached);
+        const half *rows = stagedHead ? fetchRows(sorted + r * K, K) :
+                           packBody ? cached + r * K * H : cached;
+        dotRows<><<<K, 128, 0, Stream>>>(m, head, sorted + r * K, logits, rows);
         selectToken<<<1, 256, 0, Stream>>>(logits, sorted + r * K, params, r,
                                            tok + r + 1, ix + r * Top, pr + r * Top);
     }
@@ -1626,7 +1694,19 @@ void DSpine2::advance(DSpineState &s, const std::vector<Data> &features, int com
         args.temperature = std::max(1.e-5f, config.temperature);
         for (int r = 0; r < width; ++r) args.draw[r] = std::generate_canonical<float, 24>(m.rng);
     }
+    if (m.host) {
+        m.forkPeer([&] {
+            for (int i = 0; i < 2; ++i) {
+                auto &state = args.state[i][1];
+                size_t bytes = state.type == FLOAT32 ? 4 : state.type == FP8_E4M3 ? 1 : 2;
+                copy(m.host->state[i], state.p, 16 * 128 * 128 * bytes);
+                state.p = m.host->state[i];
+            }
+        });
+        m.joinPeer();
+    }
     copy(m.params, &args, sizeof(args));
+    if (m.host) copy(&m.host->request, m.params, sizeof(args));
     auto taps = m.take(6 * H);
     for (int i = 0; i < 5; ++i) last(i == 4 ? 5 : i, 1, taps + i * H);
     last(7, 1, taps + 5 * H);
