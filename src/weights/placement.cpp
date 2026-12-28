@@ -2,6 +2,7 @@
 #include "core/runtime.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "placement.h"
+#include "../peer_access.h"
 #include "../../app/replay_policy.h"
 #include "core/operators.h"
 #include "cuda_common.cuh"
@@ -124,9 +125,10 @@ void Placement::apply() {
     if (!automatic && !allowMappedEmbedding) return;
     const auto &cfg = options;
     if (peer >= 0) {
-        int access = 0;
-        check(cudaDeviceCanAccessPeer(&access,0,peer));
-        if (!access) throw std::runtime_error("GPU 0 cannot access requested expert peer");
+        int count = 0;
+        check(cudaGetDeviceCount(&count));
+        if (!peer || peer >= count)
+            throw std::invalid_argument("expert peer must be a visible GPU other than device 0");
     }
     constexpr uint64_t MiB=1ull<<20;
     size_t available, total;
@@ -172,6 +174,10 @@ void Placement::apply() {
         if (limit <= reserved)
             throw std::invalid_argument("insufficient strict GPU budget for backbone and KV, reduce context, batch or chunk");
         localBudget = budget*16/17;
+        if (peer >= 0 && !enablePeer(peer)) {
+            std::fprintf(stderr, "[fastq4] No access to expert peer %d, using mapped host experts.\n", peer);
+            peer = -1;
+        }
         if (packedPrefill && peer < 0 && nvfp4 && batch == 1 && !cfg.mtp) {
             // Keep an immutable, packed source for arbitrary replacements.
             // Input embedding accesses are sparse even during verification.
@@ -188,9 +194,6 @@ void Placement::apply() {
             }
             if (freePeer < experts+experts/16-localBudget+256*MiB)
                 throw std::runtime_error("insufficient memory on expert peer");
-            auto rc=cudaDeviceEnablePeerAccess(peer,0);
-            if (rc == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-            else check(rc);
         }
     } else if (hybrid) {
         if (limit < fixed + 1024*MiB)

@@ -89,7 +89,7 @@ HTTP 服务按分词后的实际输入长度计算剩余上下文。若请求的
 | 目的 | 参数与边界 |
 |---|---|
 | 单卡自动 | 默认按可用显存估计专家放置。`--gpu-mib 11264` 可指定估算目标，非硬上限。`--moe cuda:0` 显式全卡专家。 |
-| 借用显存或主存 | 严格 Auto 对支持直接加载的 safetensors 专家，在预算不足时用固定页锁定主存。可指定 `--expert-peer 1` 使用支持 P2P 的第二张可见卡。计算保留在主卡。支持借存 NVFP4 和 FP8 专家，NVFP4 借存仅启用 SM120 的直接布局。GGUF 借存仍需兼容模式。 |
+| 借用显存或主存 | 严格 Auto 对支持直接加载的 safetensors 专家，在预算不足时用固定页锁定主存。可指定 `--expert-peer 1` 使用支持 P2P 的第二张可见卡。无法建立对等访问时会提示并改用锁页主存。计算保留在主卡。支持借存 NVFP4 和 FP8 专家，NVFP4 借存仅启用 SM120 的直接布局。GGUF 借存仍需兼容模式。 |
 | NVFP4 | SM120 下识别到 NVFP4 时默认投影用 FP8、预填充用 Ordered。`--projection fp8 --precision w4a4` 启用快速路径。另有 `--precision w4a8`。 |
 | FP8 或 GGUF | FP8 直接传模型目录。显式 `--precision fp8` 会检查权重配置，MoE 激活沿用默认选择。投影精度由 `--projection` 控制。GGUF 传文件或分片首文件，并给 `--tokenizer DIR`。Q4_K_M 在严格模式下可能缺少常驻图，可用 `--pooled-memory` 加载并使用 DFlash2。可用 `--mtp-file FILE`、`--vision FILE` 加载配套权重。 |
 | MTP | `--mtp 3` 固定最大草稿数。`--draft-min-p 0.2` 设静态阈值，`--draft-min-p auto` 自动调节。 |
