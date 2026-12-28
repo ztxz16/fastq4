@@ -248,8 +248,17 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
         throw std::runtime_error("no eligible direct expert matrices for strict placement");
     // Use the companion tokenizer for both turn boundaries and reasoning masks.
     auto cfg = std::filesystem::path(p.tokenizer) / "tokenizer_config.json";
-    if ((p.strictThinking || p.turnPrefill) && !p.tokenizer.empty() && std::filesystem::is_regular_file(cfg)) {
+    const bool gguf = std::filesystem::path(p.model).extension() == ".gguf";
+    if ((gguf || p.strictThinking || p.turnPrefill) && !p.tokenizer.empty() && std::filesystem::is_regular_file(cfg)) {
         auto config = readObject(cfg.string());
+        // GGUF snapshots can omit generation_config.json. The tokenizer's
+        // end-of-turn token is distinct from the base model's document EOS.
+        if (gguf && config["eos_token"].is_string()) {
+            for (const auto &item : config["added_tokens_decoder"].object_items()) {
+                if (item.second["content"].string_value() == config["eos_token"].string_value())
+                    m->eos_token_ids.insert(std::stoi(item.first));
+            }
+        }
         m->weight.tokenizer.tokenizerConfig = json11::Json::object{
             {"added_tokens_decoder", config["added_tokens_decoder"]}};
         if (config["added_tokens_decoder"].object_items().empty())

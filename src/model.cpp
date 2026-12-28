@@ -2551,6 +2551,39 @@ namespace q4core {
         return fileList;
     }
 
+}
+
+namespace fastq4 {
+// Use the same shard expansion, tensor remapping and placement accounting
+// as the native importer. Only metadata is touched during planning.
+int inspectGGUF(const std::string &path, uint64_t &fixed, uint64_t &experts, uint64_t &table) {
+    using namespace q4core;
+    json11::Json header;
+    ReadGGUFMetaData(path, header);
+    const auto &p = header["params"];
+    const int mtp = p["qwen4exp.nextn_predict_layers"].int_value();
+    if (p["general.architecture"] != "qwen4exp" || p["qwen4exp.embedding_length"] != 2048 ||
+        mtp < 0 || mtp > 1 || p["qwen4exp.block_count"] != 40 + mtp)
+        throw std::invalid_argument("expected Qwen4 35B A3B GGUF");
+    const auto shards = GenerateGGUFFileList(path);
+    if (shards.empty() || shards.front() != path || shards.size() > 256 ||
+        (shards.size() > 1 && p["split.count"].int_value() != int(shards.size())))
+        throw std::invalid_argument("expected complete Qwen4 GGUF starting at shard 1");
+    Placement layout;
+    std::vector<ReadGGUFTask> tasks;
+    for (const auto &shard : shards) {
+        if (!FileExists(shard)) throw std::invalid_argument("missing GGUF shard");
+        AppendGGUFTasks("qwen4_exp", shard, tasks);
+    }
+    for (const auto &task : tasks) layout.observe(task.name, ggml_nbytes(&task.tensor));
+    fixed = layout.fixed;
+    experts = layout.experts;
+    table = layout.table;
+    return mtp;
+}
+}
+
+namespace q4core {
     std::string ConvertGGUFTypeToQ4Type(const std::string &type) {
         if (type == "qwen4exp" || type == "qwen4_moe" || type == "qwen4_exp") return "qwen4_exp";
         throw std::invalid_argument("Unsupported GGUF architecture: " + type);
