@@ -112,7 +112,15 @@ void FastQ4Replay::stageVerification(Verification &b, int n, const int *prompt) 
     }
     copy(historyBackup.cudaData, history, historyBytes);
     copy(b.historyIn, history, historyBytes);
-    if (!prompt && !fastq4::saveVerifyState(b.layout)) fail("verification checkpoint");
+    // A short prompt tail commits every row, but the convolution still
+    // reads the preceding taps from its checkpoint. No QSA rollback here.
+    auto checkpoint = b.layout;
+    if (prompt) {
+        if (b.updates.empty() || n >= b.updates.front().kernel) checkpoint.conv = 0;
+        checkpoint.tails = 0;
+    }
+    if ((checkpoint.conv || checkpoint.tails) && !fastq4::saveVerifyState(checkpoint))
+        fail("verification checkpoint");
     upload(b.tokens,in.ids,n*sizeof(int));
     upload(b.positions,in.pos,n*sizeof(float));
     upload(b.meta,in.meta,sizeof(in.meta));

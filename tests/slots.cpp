@@ -27,6 +27,7 @@ int main(int argc, char **argv) {
     std::vector<int> suffix(a);
     suffix.push_back(11);
     std::vector<int> shortA(23, 87), shortB(19, 45), extended(shortA), owned(shortA);
+    const std::vector<int> tail(34, 87);
     extended.push_back(17);
     auto *engine = new fastq4::Engine(plan);
     engine->warm();
@@ -151,7 +152,9 @@ int main(int argc, char **argv) {
         for (int k : {2,20,64,65}) {
             s.top_k = k;
             s.limit = 47;
-            x = engine->launch(suffix,s);
+            // A two-token prompt tail must retain preceding convolution
+            // taps even when the last request left a different checkpoint.
+            x = engine->launch(k == 20 ? tail : suffix,s);
             assert(x >= 0);
             for (int i=0; i<s.limit;) {
                 const int room = std::min(i%8+1,s.limit-i);
