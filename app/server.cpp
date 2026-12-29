@@ -128,8 +128,11 @@ Sample sampling(const Options &o, const J &body) {
     s.repetition = number(body, "repetition_penalty", s.repetition);
     if (!(s.temperature >= 0 && s.temperature <= 100 && s.top_p > 0 && s.top_p <= 1 && s.repetition > 0))
         throw std::invalid_argument("invalid sampling settings");
-    if (number(body, "frequency_penalty", 0) || number(body, "presence_penalty", 0))
-        throw std::invalid_argument("additive penalties unavailable, use repetition_penalty explicitly");
+    for (const char *key : {"frequency_penalty", "presence_penalty"}) {
+        const auto &v = body[key];
+        if (!v.is_null() && (!v.is_number() || v.number_value() != 0))
+            throw std::invalid_argument(std::string("unsupported additive ") + key);
+    }
     integer(body,"n",1,1,1);
     return s;
 }
