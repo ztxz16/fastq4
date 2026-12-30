@@ -192,6 +192,15 @@ int FastQ4Replay::launch(const std::vector<int> &ids, const fastq4::Sample &s, c
     if (s.temperature == 0) config.top_k = 1;
     else if (s.top_k <= 0) config.top_k = vocab;
     if (flash) prepareFlashSampling(ids);
+    longDraft = !mapped && cutoff < 0 && drafts > 1 && m.maxBatch == 1 &&
+                ids.size() >= 8192 && (!flash || useFlashRejection());
+    if (longDraft) {
+        draftWindow = {};
+        fullDraft = {};
+        flrt::draft::WindowPolicy policy;
+        policy.initialSlope = flash ? .10 : .05;
+        draftWindow.Reset(drafts, 1, policy);
+    }
     left = s.limit;
     thinking = m.PromptThinkingMask(ids);
     if (cached && position == ids.size()) selectToken(logitSource);
@@ -264,7 +273,10 @@ int FastQ4Replay::fetch(int *ids, int capacity, int *stats) {
         return n;
     }
     if (!left) {
-        if (adaptiveVerification())
+        if (longDraft)
+            fprintf(stderr, "fastq4 %s rounds=%d proposed=%d accepted=%d window=statistical\n",
+                    flash ? "DFlash2" : "MTP", rounds, tried, accepted);
+        else if (adaptiveVerification())
             fprintf(stderr, "fastq4 DFlash2 rounds=%d proposed=%d accepted=%d window=adaptive\n", rounds, tried, accepted);
         else if (flash)
             fprintf(stderr, "fastq4 DFlash2 rounds=%d proposed=%d accepted=%d threshold=%.3f\n", rounds, tried, accepted, threshold);

@@ -81,6 +81,16 @@ bool reusePrefill(const Windows &windows, int cached, int end) {
     return cold - warm <= cached / tailRowCost;
 }
 
+// After two full MTP matches skip the confidence reduction and D2H copy
+// until the first miss. Never use a partially filled round to enter this path.
+struct FullDraftStreak {
+    int matches = 0;
+    bool active() const { return matches >= 2; }
+    void observe(int limit, int accepted) {
+        matches = accepted == limit ? std::min(matches + 1, 2) : 0;
+    }
+};
+
 constexpr int prefillGraphLimit(int full, int batch, int chunk) {
     // Besides offset zero, an n-row tail can follow any multiple of 2*n.
     const int span = fineTailSpan(full * chunk, batch, chunk);

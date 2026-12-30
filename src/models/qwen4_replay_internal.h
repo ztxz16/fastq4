@@ -1,5 +1,6 @@
 #pragma once
 #include <fastllm_runtime/paths.h>
+#include <fastllm_runtime/adaptive_draft.h>
 
 #include "models/qwen4_exp.h"
 #include "models/qwen4_prefill_capture.h"
@@ -9,6 +10,7 @@
 #include "devices/cuda/gdn_api.cuh"
 #include "gguf.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include "../../app/replay.h"
@@ -61,6 +63,12 @@ struct FastQ4Replay {
                           fastq4::PrefillPlan plan, FastQ4Replay *sharedInput, uint64_t keepFree);
 
     static constexpr int maxDraft = 8;
+    // The launch thread owns this fixed-capacity window. Do not share
+    // observations across prompts or allocate after sealing.
+    flrt::draft::AdaptiveDraftWindow<maxDraft, 1> draftWindow;
+    std::array<float, maxDraft> draftPeaks{};
+    fastq4::FullDraftStreak fullDraft;
+    bool longDraft = false;
     struct SpecInput {
         float tokens[maxDraft+1], positions[maxDraft+1];
         int meta[2];

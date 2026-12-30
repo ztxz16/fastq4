@@ -1,8 +1,13 @@
 #include "devices/cuda/gdn_api.cuh"
 #include "qwen4_replay_internal.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include <chrono>
 
 namespace q4core {
+
+static double replayTimeMs() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 const FastQ4Replay::Draft &FastQ4Replay::runDraft(int start, const int *tokens, int n, const void *features) {
     bool full = n > 1 || drafts == 1;
@@ -48,6 +53,9 @@ void FastQ4Replay::propose(int count) {
     const auto &ids = m.mtpDraftSubsetIds;
     const int draftVocab = ids.empty() ? vocab : int(ids.size());
     auto *source = target.cudaData;
+    const bool full = longDraft && fullDraft.active();
+    const bool measure = !full && (longDraft || threshold > 0.f);
+    if (longDraft && !full) draftWindow.BeginSequence(1, replayTimeMs());
     for (int i = 0; i < count; ++i) {
         const auto &output = i ? runDraft(position - 1 + i, proposed+i-1, 1, source)
                                : runDraft(position-committed, shifted, committed, source);
@@ -55,17 +63,25 @@ void FastQ4Replay::propose(int count) {
         auto *logits = output.logits;
         check(fastq4::greedyRows(logits, draftVocab, device, device+512, reinterpret_cast<const uint8_t *>(device+513), 0));
         check(cudaMemcpyAsync(&host->answer, device+512, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-        if (threshold > 0.f) {
+        if (measure) {
             check(fastq4::confidenceRows(logits, draftVocab, device+512, reinterpret_cast<float *>(device)));
             check(cudaMemcpyAsync(&verifyInput->peak, device, sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
         }
         check(cudaStreamSynchronize(cudaStreamPerThread));
         if (host->answer < 0 || host->answer >= draftVocab) fail("invalid draft");
-        if (threshold > 0.f && verifyInput->peak < threshold) {
+        bool finish = false;
+        if (longDraft && !full) {
+            using Action = decltype(draftWindow)::Action;
+            draftPeaks[i] = verifyInput->peak;
+            const auto action = draftWindow.Step(i, &draftPeaks[i], replayTimeMs(), count);
+            if (action == Action::Discard) break;
+            finish = action == Action::Finish;
+        } else if (measure && verifyInput->peak < threshold) {
             if (!i && cutoff < 0) threshold = std::max(0.05f, threshold-0.025f);
             break;
         }
         proposed[pending++] = ids.empty() ? host->answer : ids[host->answer];
+        if (finish) break;
         source = output.finalHidden;
     }
     tried += pending;
@@ -159,9 +175,11 @@ void FastQ4Replay::commitVerification(Verification &b, int rows, int evaluated, 
 }
 
 int FastQ4Replay::verify(int *out, int n) {
+    const double start = longDraft ? replayTimeMs() : 0;
     auto &b = runVerification(n, nullptr);
     const int result = finishVerification(b, out, n, n);
     check(cudaStreamSynchronize(cudaStreamPerThread));
+    if (longDraft && left) draftWindow.ObserveTime(n-1, replayTimeMs()-start);
     return result;
 }
 
@@ -182,7 +200,10 @@ int FastQ4Replay::finishVerification(Verification &b, int *out, int n, int evalu
         ++matched;
     }
     accepted += matched;
-    if ((n > 1 || flash) && cutoff < 0 && !adaptiveVerification()) {
+    if (longDraft) {
+        if (left && !fullDraft.active()) draftWindow.ObservePrefix(draftPeaks, n-1, matched);
+        if (!flash) fullDraft.observe(drafts, matched);
+    } else if ((n > 1 || flash) && cutoff < 0 && !adaptiveVerification()) {
         if (acceptedPrefix >= 0)
             meanAccepted += (matched-meanAccepted) / std::min(rounds, 8);
         threshold = std::clamp(threshold +

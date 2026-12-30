@@ -76,7 +76,7 @@ int FastQ4Replay::rejectFlash(const float *logits, int n, int *out) {
 
 void FastQ4Replay::proposeFlash(int count) {
     const bool adaptive = adaptiveVerification();
-    if (!mapped && cutoff < 0 && useFlashRejection() && rounds >= 6 && meanAccepted < 1.6f)
+    if (!longDraft && !mapped && cutoff < 0 && useFlashRejection() && rounds >= 6 && meanAccepted < 1.6f)
         count = std::min(count, 5);
     ++rounds;
     pending = 0;
@@ -120,15 +120,23 @@ void FastQ4Replay::proposeFlash(int count) {
     check(cudaMemcpyAsync(result,flashOutput.cudaData,flashOutput.GetBytes(),cudaMemcpyDeviceToHost,stream));
     check(cudaStreamSynchronize(stream));
     auto *probs = reinterpret_cast<float *>(result+drafts*(flashTopK+1));
+    auto peak = [&](int i) {
+        const float *row = probs + i * flashTopK;
+        return *std::max_element(row, row + flashTopK);
+    };
+    if (longDraft) {
+        // Decide causally. A later proposal may depend on an earlier draw.
+        for (int i=0; i<count; ++i) draftPeaks[i] = peak(i);
+        count = draftWindow.BlockWidth(1, count, [&](int, int i) { return draftPeaks[i]; });
+    }
     dflash::VerificationBudget budget;
     for (int i=0; i<count; ++i) {
         if (result[i]<0 || result[i]>=vocab || result[drafts+i*flashTopK]<0) break;
-        const float peak = *std::max_element(probs+i*flashTopK,probs+(i+1)*flashTopK);
-        if (adaptive ? !budget.extend(i, peak) : peak < threshold) break;
+        if (!longDraft && (adaptive ? !budget.extend(i, peak(i)) : peak(i) < threshold)) break;
         proposed[pending++] = result[i];
     }
     tried += pending;
-    if (!adaptive && !pending && cutoff < 0) threshold = std::max(0.05f, threshold-0.025f);
+    if (!longDraft && !adaptive && !pending && cutoff < 0) threshold = std::max(0.05f, threshold-0.025f);
 }
 
 } // namespace q4core

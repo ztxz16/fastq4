@@ -74,6 +74,15 @@ static void prefillPlan() {
 }
 
 static void adaptiveMtp() {
+    FullDraftStreak streak;
+    streak.observe(3, 2);
+    streak.observe(3, 3);
+    assert(!streak.active());
+    streak.observe(3, 3);
+    assert(streak.active());
+    streak.observe(3, 1);
+    assert(!streak.active());
+
     using Window = q4core::AdaptiveDraftWindow;
     Window window;
     window.Reset(2);
