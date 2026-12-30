@@ -45,7 +45,7 @@ void read(std::vector<Slice> &parts, int workers, int device) {
         if (p.size > window) {
             parts[i].size = window;
             parts.push_back({p.path, p.offset + window, p.size - window,
-                             static_cast<char *>(p.destination) + window, p.device});
+                             static_cast<char *>(p.destination) + window, p.device, p.convert});
         }
     }
     std::sort(parts.begin(), parts.end(), [](const Slice &a, const Slice &b) {
@@ -84,6 +84,7 @@ void read(std::vector<Slice> &parts, int workers, int device) {
             if (!windows) {
                 if (!readExact(b.fd, first.destination, b.bytes, b.offset))
                     throw std::runtime_error("short read: " + first.path);
+                if (first.convert) first.convert(first.destination, first.size);
                 return;
             }
             const auto slot = windows->acquire(b.bytes);
@@ -92,6 +93,7 @@ void read(std::vector<Slice> &parts, int workers, int device) {
             for (auto i = b.begin; i < b.limit; ++i) {
                 const auto &p = parts[i];
                 auto src = slot.data + (p.offset - b.offset);
+                if (p.convert) p.convert(src, p.size);
                 flrt::io::UploadWindows::check(cudaMemcpyAsync(p.destination, src, p.size,
                                                    cudaMemcpyHostToDevice, slot.stream));
             }

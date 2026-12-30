@@ -7,7 +7,8 @@ struct TpReadGroup {
 };
 
 // Included beside the checkpoint metadata and placement policy in model.cpp.
-// Each source must be a unique writer, already in the requested on-device type.
+// Each source must have a unique destination. Packed BF16 experts use
+// an in-place conversion in the read window before the final upload.
 // Streaming TP reads one group into its final merged host layout. The usual
 // group callback still owns splitting and publishing all rank-local shards.
 template<class Mapping>
@@ -54,6 +55,77 @@ static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &f
         // The direct reader only understands physical file offsets, including for scales.
         return it == files.items.end() || it->second.source ? nullptr : &it->second;
     };
+    auto allocate = [&](Data &out, bool host) {
+        void *external = nullptr;
+        auto *mapped = !host && single && plan ? static_cast<unsigned char *>(
+            plan->place(out.GetBytes(), external)) : nullptr;
+        if (external) {
+            out.cudaData = external;
+            out.cudaDataBorrowed = true;
+            out.expansionSize = out.Count(0);
+            out.expansionBytes = out.GetBytes();
+        } else out.Allocate(false);
+        return mapped;
+    };
+    // Keep the two stacked tensors per layer for grouped prefill. Decode
+    // gets non-owning expert views. Convert in the read window exactly as
+    // in the generic loader, with no second copy of the layer on the host.
+    if (single && !tpGroup && plan && plan->packedExperts) {
+        int layers = 0;
+        for (const auto &gate : names) {
+            if (!StringEndWith(gate, ".mlp.experts.gate_up_proj") || gate.rfind("mtp.", 0) == 0)
+                continue;
+            const auto base = gate.substr(0, gate.size() - strlen("gate_up_proj"));
+            const auto down = base + "down_proj";
+            const auto *g = find(gate), *d = find(down);
+            if (!g || !d || g->dtype != "BF16" || d->dtype != "BF16" ||
+                !model.moeLinears.count(gate) || !model.moeLinears.count(down) ||
+                !weights.count(gate) || !weights.count(down) ||
+                weights.at(gate).dataType != FLOAT16 || weights.at(down).dataType != FLOAT16)
+                throw std::runtime_error("unsupported stacked BF16 experts: " + base);
+            const auto &shape = d->intShape;
+            if (shape.size() != 3 || shape[0] != model.num_experts || shape[1] != model.embed_dim ||
+                shape[0] != 256 || shape[1] != 2048 || shape[2] != 512 ||
+                g->intShape != std::vector<int>{shape[0], 2 * shape[2], shape[1]} ||
+                d->bytes != uint64_t(shape[0]) * shape[1] * shape[2] * 2 || g->bytes != 2 * d->bytes)
+                throw std::runtime_error("inconsistent packed experts: " + base);
+            for (auto *src : {g, d}) {
+                auto &stack = weights.at(src == g ? gate : down);
+                if (stack.dims != src->intShape || stack.GetBytes() != src->bytes)
+                    throw std::runtime_error("invalid packed expert storage: " + base);
+                stack.dataDevice = DataDevice::CUDA;
+                stack.dataDeviceIds = {0};
+                auto *mapped = allocate(stack, false);
+                slices.push_back({src->fileName, src->data_offsets[0], src->bytes,
+                    mapped ? mapped : stack.cudaData, !mapped, [](void *dst, uint64_t bytes) {
+                        auto *p = static_cast<uint8_t *>(dst);
+                        ConvertDataType(p, BFLOAT16, p, FLOAT16, bytes / 2);
+                    }});
+                total += src->bytes;
+                for (int i = 0; i < shape[0]; ++i) {
+                    const auto key = base + std::to_string(i) +
+                        (src == g ? ".gateup_proj.weight" : ".down_proj.weight");
+                    const auto device = GetSpecialWeightSelectedDevice(&model, key);
+                    if (weights.count(key) || (device != "cuda:0" && device != "cuda") ||
+                        model.ShouldDelaySpecialWeightCudaMove(key))
+                        throw std::runtime_error("invalid packed expert destination: " + key);
+                    model.weight.AddEmptyWeight(key, {src->intShape[1], src->intShape[2]}, FLOAT16);
+                    auto &out = weights.at(key);
+                    out.weightType = WeightType::LINEAR;
+                    out.dataDevice = DataDevice::CUDA;
+                    out.dataDeviceIds = {0};
+                    out.cudaData = static_cast<uint8_t *>(stack.cudaData) + i * out.GetBytes();
+                    out.cudaDataBorrowed = true;
+                    out.expansionSize = out.Count(0);
+                    out.expansionBytes = out.GetBytes();
+                }
+            }
+            consumed.insert(gate);
+            consumed.insert(down);
+            ++layers;
+        }
+        if (layers != model.block_cnt) throw std::runtime_error("incomplete stacked BF16 experts");
+    }
     for (const auto &name : names) {
         if (name.find(".mlp.experts.") == std::string::npos || (!tpGroup && name.rfind("mtp.", 0) == 0))
             continue;
@@ -138,16 +210,8 @@ static std::future<void> LoadResidentWeights(ModelRuntime &model, SafeTensors &f
             out.UpdateUnitSize();
             toPack.push_back(&out);
         }
-        void *external = nullptr;
-        auto *mapped = !host && single && plan ? static_cast<unsigned char *>(
-            plan->place(out.GetBytes(), external)) : nullptr;
+        auto *mapped = allocate(out, host);
         if (fp4 && !host) mappedTargets.push_back(mapped);
-        if (external) {
-            out.cudaData = external;
-            out.cudaDataBorrowed = true;
-            out.expansionSize = out.Count(0);
-            out.expansionBytes = out.GetBytes();
-        } else out.Allocate(false);
         auto *dst = mapped ? mapped : host ? out.cpuData : static_cast<unsigned char *>(out.cudaData);
         for (int i = 0; i < count; ++i) {
             const auto &p = part[i];

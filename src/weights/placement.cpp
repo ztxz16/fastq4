@@ -146,9 +146,10 @@ void Placement::apply() {
     if (cfg.patches) workspace += 512 * MiB + uint64_t(cfg.patches)*128*1024;
     workspace += batchWorkspaceMiB(batch)*MiB;
     if (cfg.strict) {
+        if (packedExperts) workspace += stackedWorkspaceMiB(chunk)*MiB;
         const int drafts = draftPath.empty() ? cfg.mtp : (cfg.block ? cfg.block - 1 : 7);
         const int context = tokens / batch;
-        workspace += extraGraphMiB(context,chunk,batch)*MiB;
+        workspace += extraGraphMiB(context,packedExperts ? 4096 : chunk,batch)*MiB;
         if (cfg.prefix) workspace += 66 * MiB * batch;
         workspace += draftWorkspaceMiB(batch,context,drafts,draftPath.empty())*MiB;
         if (!draftPath.empty()) workspace += 1024*MiB + uint64_t(tokens)*5120;

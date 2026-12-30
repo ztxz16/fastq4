@@ -6,6 +6,17 @@ namespace fastq4 {
 // Every full window has a fixed KV offset. Bound the number we retain,
 // independently of the configured context length.
 constexpr int maxPrefillWindows = 32;
+// One FP16 expert stack (gate, up, down), shared by all prefill layers.
+constexpr int expertStageMiB = 256 * 3 * 512 * 2048 / (1024 * 1024 / 2);
+// Include the packed prefill workspace and the MTP weights that do not
+// participate in expert placement. Keep the same expert budget when a
+// resident N-gram table enables a wider window.
+constexpr int stackedWorkspaceMiB(int chunk) {
+    return expertStageMiB + 2048 + std::max(0, 4096 - chunk) * 270 / 1024;
+}
+constexpr int stackedPrefillRows(int context) {
+    return std::min(context, 16384);
+}
 constexpr int prefillGroupSize = 4;
 constexpr int servingChunk(int context, int chunk, bool strict, int batch, bool hostTable) {
     // Multi-slot graphs share the 2K grouped prefill path. A single pinned

@@ -10,6 +10,7 @@ struct Slice {
     uint64_t offset, size;
     void *destination;
     bool device;
+    void (*convert)(void *, uint64_t) = nullptr;
 };
 void read(std::vector<Slice> &slices, int workers, int device);
 }

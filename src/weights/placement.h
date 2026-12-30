@@ -26,7 +26,7 @@ struct Placement {
     uint64_t keepFree = 0;
     bool automatic = false;
     bool nvfp4 = false;
-    bool hybrid = false;
+    bool hybrid = false, packedExperts = false;
     bool onDeviceTable = false;
     bool allowMappedEmbedding = false;
     int tokens = 0;

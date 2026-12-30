@@ -244,7 +244,9 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
         m = CreateLLMModelFromGGUFFile(p.model, p.tokenizer, p.mtp_file, p.vision, context, &layout);
     }
     if (!m || m->model_struct != "qwen4_exp") throw std::runtime_error("only Qwen4 is supported");
-    if (p.strictMemory && layout.hybrid && !layout.mapped)
+    // The planner includes the MTP layer in its expert allowance. The
+    // complete base stack can still fit when the draft is placed separately.
+    if (p.strictMemory && layout.hybrid && !layout.mapped && !layout.packedExperts)
         throw std::runtime_error("no eligible direct expert matrices for strict placement");
     // Use the companion tokenizer for both turn boundaries and reasoning masks.
     auto cfg = std::filesystem::path(p.tokenizer) / "tokenizer_config.json";
@@ -290,11 +292,12 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     m->maxBatch = p.batch;
     m->max_positions = p.context;
     m->tokensLimit = int(budget);
-    if (serving && p.strictMemory && !layout.mapped) {
+    if (serving && p.strictMemory && (!layout.mapped || layout.packedExperts)) {
         state->prefill = PrefillPlan::Serving;
         state->prefillRows = servingPrefillRows(p.context, state->chunk);
+        if (layout.mapped) state->prefillRows = stackedPrefillRows(state->prefillRows);
     }
-    if (serving && layout.mapped && !layout.routeCache) {
+    if (serving && layout.mapped && !layout.routeCache && !layout.packedExperts) {
         state->chunk = std::min(p.chunk, 256);
         state->prefillRows = std::min(p.context, state->chunk * 8);
     }

@@ -20,6 +20,8 @@ static_assert(servingChunk(34816, 4096, false, 1, true) == 256);
 static_assert(servingChunk(34816, 1024, true, 1, true) == 1024);
 static_assert(servingPrefillRows(34816, 2048) == 34816);
 static_assert(servingPrefillRows(262144, 2048) == 65536);
+static_assert(stackedPrefillRows(131072) == 16384);
+static_assert(stackedWorkspaceMiB(2048) - stackedWorkspaceMiB(4096) == 540);
 static_assert(prefillGraphLimit(32, 32, 2048) >= 32 + 6);
 static_assert(prefillGraphLimit(32, 1, 4096) == 32 + 32 + 6 + 3 + 7 + 15);
 static_assert(prefillGraphLimit(32, 1, 2048) == 32 + 6 + 3 + 7 + 15);

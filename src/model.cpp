@@ -3775,6 +3775,10 @@ namespace q4core {
                 const bool packed = (item.dtype == "U8" || item.dtype == "I8") &&
                     safeTensors.items.count(entry.first + "_scale_2");
                 placement->observe(entry.first, item.bytes, packed);
+                if (item.dtype == "BF16" && item.intShape.size() == 3 &&
+                    StringEndWith(entry.first, ".mlp.experts.gate_up_proj") &&
+                    entry.first.rfind("mtp.", 0) != 0 && placement->options.strict)
+                    placement->packedExperts = true;
             }
             placement->apply();
             if (placement->nvfp4 && projectionType == DATA_AUTO_NONE && Q4CudaRuntimeArch() == 120)

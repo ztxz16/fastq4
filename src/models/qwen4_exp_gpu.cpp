@@ -76,10 +76,11 @@ namespace q4core {
             fusion.halfExpertOutput(dataType, input.dataType);
         const bool fp16Reduction = allowHalfOutput && gpuTp &&
             (reduceOutput || fusion.peerTransport());
-        // Resident packed 3D BF16 experts: vectorized GEMV for small decode (rows < 4)
-        // and SM80+/SM120 BF16 Tensor Core grouped GEMM for batched decode & prefill,
-        // with fused shared-expert epilogue and zero host synchronization.
-        if (!distributed && !prepared && gpuExecution && dataType == BFLOAT16 &&
+        // Decode uses per-expert views. Grouped prefill uses the original stacks.
+        const bool halfStack = dataType == FLOAT16 && gpuPrefill && engineOptions.strict &&
+            threadTpRank < 0 && plan.weights != draftMoePlan.weights &&
+            moeWeights.size() > 2 && moeWeights[2] && moeWeights[2]->dataType == FLOAT16;
+        if (!distributed && !prepared && gpuExecution && (dataType == BFLOAT16 || halfStack) &&
             flattened.dataDevice == CUDA && flattened.cudaData &&
             flattened.dataDeviceIds.size() == 1) {
             const auto packedGateIt = weight.weight.find(mlp + "experts.gate_up_proj");
@@ -94,7 +95,7 @@ namespace q4core {
                 const int hidden = flattened.dims[1];
                 if (packedGate.dataDevice == CUDA && packedGate.cudaData &&
                     packedDown.dataDevice == CUDA && packedDown.cudaData &&
-                    packedGate.dataType == BFLOAT16 && packedDown.dataType == BFLOAT16 &&
+                    packedGate.dataType == dataType && packedDown.dataType == dataType &&
                     packedGate.dataDeviceIds == flattened.dataDeviceIds &&
                     packedDown.dataDeviceIds == flattened.dataDeviceIds &&
                     packedGate.dims.size() == 3 && packedDown.dims.size() == 3 &&
@@ -106,7 +107,7 @@ namespace q4core {
                     const int topk = num_experts_per_tok;
                     const int dev = flattened.dataDeviceIds.front();
                     const size_t wsBytes = rows >= 4
-                        ? Q4CudaMoe16WorkspaceBytes(rows, hidden, inter, experts, topk, false)
+                        ? Q4CudaMoe16WorkspaceBytes(rows, hidden, inter, experts, topk, halfStack)
                         : 0;
                     const bool shapeOk = topk > 0 && topk <= experts && topk <= 16 &&
                         (rows < 4 || (wsBytes > 0 && (wsBytes + 3) / 4 <= size_t(std::numeric_limits<int>::max())));
@@ -115,11 +116,11 @@ namespace q4core {
                         Linear(flattened, weight[mlp + "gate.weight"], Data(), routerLogits);
                         ToDataType(routerLogits, DataType::FLOAT32);
                         SelectMoEExperts(routerLogits, index, score);
-                        Data bf16InBuf;
-                        if (rows >= 32) Qwen4PrefillTemporaries({&bf16InBuf});
-                        Data &moeIn = flattened.dataType == BFLOAT16 ? flattened : bf16InBuf;
-                        if (flattened.dataType != BFLOAT16) {
-                            ToDataType(flattened, bf16InBuf, BFLOAT16);
+                        Data typedInput;
+                        if (rows >= 32) Qwen4PrefillTemporaries({&typedInput});
+                        Data &moeIn = flattened.dataType == dataType ? flattened : typedInput;
+                        if (flattened.dataType != dataType) {
+                            ToDataType(flattened, typedInput, dataType);
                         }
                         Data sharedGateUp, sharedHidden, sharedGate;
                         if (rows >= 32) Qwen4PrefillTemporaries({&sharedGateUp, &sharedHidden, &sharedGate, &sharedOutput});
@@ -134,30 +135,43 @@ namespace q4core {
                             d.Resize(dims);
                             d.Allocate(false);
                         };
-                        prep(middle, BFLOAT16, {rows, topk, inter});
-                        prep(parts, BFLOAT16, {rows, topk, hidden});
-                        prep(output, BFLOAT16, input.dims);
+                        prep(middle, dataType, {rows, topk, inter});
+                        prep(parts, dataType, {rows, topk, hidden});
+                        prep(output, dataType, input.dims);
                         int *wsPtr = nullptr;
                         if (wsBytes > 0) {
                             prep(moeWs, INT32, {int((wsBytes + 3) / 4)});
                             wsPtr = static_cast<int *>(moeWs.cudaData);
                         }
                         const bool fuseShared = sharedOutput.dataDevice == CUDA && sharedOutput.cudaData &&
-                            sharedOutput.dataType == BFLOAT16 && sharedGate.dataDevice == CUDA &&
-                            sharedGate.cudaData && sharedGate.dataType == BFLOAT16;
+                            sharedOutput.dataType == dataType && sharedGate.dataDevice == CUDA &&
+                            sharedGate.cudaData && sharedGate.dataType == dataType;
                         if (!fuseShared) SigmoidMulTo(sharedOutput, sharedGate);
+                        // Each tile rereads weights. Stage mapped stacks once per
+                        // layer into replay scratch instead of rereading over PCIe.
+                        Data gateStage, downStage;
+                        auto local = [&](const Data &src, Data &stage) {
+                            if (!halfStack || !src.cudaDataBorrowed || rows < 128)
+                                return src.cudaData;
+                            Qwen4PrefillTemporaries({&stage});
+                            prep(stage, FLOAT16, src.dims);
+                            Q4Check(Q4CudaCopy(src, stage), "Qwen4 expert staging failed.");
+                            return stage.cudaData;
+                        };
+                        auto *gateData = local(packedGate, gateStage);
+                        auto *downData = local(packedDown, downStage);
                         Q4Check(
-                            Q4CudaMoe16(moeIn.cudaData, packedGate.cudaData, packedDown.cudaData,
+                            Q4CudaMoe16(moeIn.cudaData, gateData, downData,
                                              static_cast<const int *>(index.cudaData),
                                              static_cast<const float *>(score.cudaData),
                                              middle.cudaData, parts.cudaData, output.cudaData,
                                              rows, hidden, inter, experts, topk, nullptr, wsPtr, nullptr,
                                              fuseShared ? sharedOutput.cudaData : nullptr,
-                                             fuseShared ? sharedGate.cudaData : nullptr, 1, false),
-                            "Qwen4 packed BF16 Q4CudaMoe16 failed.");
+                                             fuseShared ? sharedGate.cudaData : nullptr, 1, halfStack),
+                            "Qwen4 packed Q4CudaMoe16 failed.");
                         if (!fuseShared) {
                             sharedOutput.Reshape(input.dims);
-                            if (sharedOutput.dataType != BFLOAT16) ToDataType(sharedOutput, BFLOAT16);
+                            if (sharedOutput.dataType != dataType) ToDataType(sharedOutput, dataType);
                             AddTo(output, sharedOutput);
                         }
                         ApplyDeviceMap(deviceMap, deviceLayer + 1, block_cnt);
