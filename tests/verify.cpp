@@ -13,11 +13,19 @@
 
 using namespace fastq4;
 
-static_assert(servingChunk(34816, 4096, true) == 2048);
-static_assert(servingChunk(34816, 4096, false) == 256);
+static_assert(servingChunk(34816, 4096, true, 1, true) == 4096);
+static_assert(servingChunk(34816, 4096, true, 2, true) == 2048);
+static_assert(servingChunk(34816, 4096, true, 1, false) == 2048);
+static_assert(servingChunk(34816, 4096, false, 1, true) == 256);
+static_assert(servingChunk(34816, 1024, true, 1, true) == 1024);
 static_assert(servingPrefillRows(34816, 2048) == 34816);
 static_assert(servingPrefillRows(262144, 2048) == 65536);
-static_assert(prefillGraphLimit(32, 32) >= 32 + 6);
+static_assert(prefillGraphLimit(32, 32, 2048) >= 32 + 6);
+static_assert(prefillGraphLimit(32, 1, 4096) == 32 + 32 + 6 + 3 + 7 + 15);
+static_assert(prefillGraphLimit(32, 1, 2048) == 32 + 6 + 3 + 7 + 15);
+static_assert(prefillGraphLimit(32, 4, 2048) == 32 + 6);
+static_assert(fineTailSpan(131072, 1, 4096) == 8192);
+static_assert(fineTailSpan(131072, 4, 2048) == 0);
 static_assert(extraGraphMiB(34816, 2048, 32) > extraGraphMiB(8192, 2048, 32));
 static_assert(strictMtpStride(32, 2048, 3) == 1);
 static_assert(strictMtpStride(32, 34816, 3) == 8);

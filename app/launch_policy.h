@@ -15,7 +15,7 @@ struct Qwen : LaunchDefaults {
         string(R"({"schema":1,"engine":"fastq4","family":"qwen4","sm":)" FH_SM
                R"(,"kv":["fp16","bf16","fp8"],"memory":["strict","pooled"],"speculative":["mtp","dflash2"],)") +
         (sm == 120 ? R"("precision":["w4a4","w4a8","fp8"])" : R"("precision":["fp8"])") +
-        R"(,"formats":["gguf","safetensors"],"parallel":["tp","pp"],"protocols":["chat/completions","messages","responses","completions"]})";
+        R"(,"engram":["cpu","mmap"],"formats":["gguf","safetensors"],"parallel":["tp","pp"],"protocols":["chat/completions","messages","responses","completions"]})";
     static int draftLimit(const Request &r, const Weights &w) {
         return r.spec=="dflash2" ? 7 : w.draftLimit;
     }
@@ -46,7 +46,9 @@ struct Qwen : LaunchDefaults {
         return w;
     }
     static void check(const Request &r,const Weights &w) {
-        require(r.kv!="fp4" && r.spec!="dspark" && r.engram=="auto","unsupported Qwen4 option");
+        require(r.kv!="fp4" && r.spec!="dspark","unsupported Qwen4 option");
+        require(r.engram!="cpu" || (w.table>0 && w.quantMethod!="gguf" && r.cards==1),
+                "resident N-gram requires single GPU safetensors weights");
         require(r.memory!="strict" || (r.cards==1 && !r.resident),"strict mode needs one GPU and resident KV");
         require(!r.resident || r.cards==1,"tiered KV requires single GPU in this profile");
         require(r.precision=="auto" || (r.precision=="fp8" ? w.quantMethod=="fp8" :
@@ -72,10 +74,11 @@ struct Qwen : LaunchDefaults {
         p.precision=r.precision;
         p.resident=r.resident;
         Size tokens=Size(r.resident?r.resident:p.context)*(strict?p.batch:1);
-        // Keep this in sync with Placement::apply. PLE uses disk backing.
+        // Keep this in sync with Placement::apply and Engine's serving window.
         p.fixed=w.fixed+w.vision+w.draft;
         p.kv=mib(tokens*24*1024)+p.batch*72;
-        const int chunk=fastq4::servingChunk(p.context,std::min(p.chunk,p.context-8),strict);
+        const int chunk=fastq4::servingChunk(p.context,std::min(p.chunk,p.context-8),strict,
+                                             p.batch,r.engram=="cpu");
         p.workspace=1700+mib(Size(chunk)*270*1024)+fastq4::batchWorkspaceMiB(p.batch);
         p.graphs=(p.prefix?66*p.batch:0)+256+(r.cards==2?512:0);
         if(strict) p.graphs+=fastq4::extraGraphMiB(p.context,chunk,p.batch);
@@ -89,6 +92,10 @@ struct Qwen : LaunchDefaults {
         p.experts=canMap?std::min(full,room):full;
         p.hybrid=p.experts<full;
         p.host=3072+(p.hybrid?w.experts:0)+mib(Size(p.context-p.resident)*(p.resident?24*1024:0));
+        if(r.engram=="cpu") {
+            p.host+=w.table;
+            p.arg("--ngram","cpu");
+        }
         p.arg("--effort","off");
         p.arg("--kv",p.dtype);
         p.arg("--chunk",p.chunk);

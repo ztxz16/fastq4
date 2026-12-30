@@ -161,7 +161,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     state->profileOut = configureKernels(p);
     SetGpuMemRatio(p.gpuRatio);
     // Include the largest planned serving window in the placement budget.
-    state->chunk = serving ? servingChunk(p.context, p.chunk, p.strictMemory) : p.chunk;
+    state->chunk = serving ? servingChunk(p.context, p.chunk, p.strictMemory, p.batch, p.ngram == "cpu") : p.chunk;
     state->prefillRows = serving ? std::min(p.context, state->chunk * 8) : p.prefillRows;
     state->slots = p.batch;
     if (!serving && p.fixedPrompt) state->prefill = PrefillPlan::Fixed;

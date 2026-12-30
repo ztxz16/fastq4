@@ -640,20 +640,32 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
     if (start && plan == fastq4::PrefillPlan::Serving && !mapped) {
         // Prefer smaller windows near the start, where most short prompts
         // end. Keep the total capture budget bounded as context grows.
-        const size_t limit = fastq4::prefillGraphLimit(int(windows.size()), m.maxBatch);
+        const size_t limit = fastq4::prefillGraphLimit(int(windows.size()), m.maxBatch, width);
+        if (width == 4096) {
+            // The full windows run first. Retain the previous 2K step for
+            // non-aligned prompts and for continuations of a cached prefix.
+            const int end = std::min(start, 2048 * fastq4::maxPrefillWindows);
+            for (int base = 0; base + 2048 <= end; base += 2048) {
+                if (base % width && prefixIds.empty()) continue;
+                if (base % width == 0 && start - base == 2048) break; // partial window
+                if (!addWindow(base, 2048)) break;
+            }
+        }
         // Reserve one graph for each short power of two even when most
         // of the budget is used by full windows at deep KV offsets.
         for (int n=1024; n>=32; n/=2)
             if (n < width && n < start && !addWindow(0,n)) break;
-        // Use the remaining budget for remainders within later chunks.
+        // Traverse in decreasing size so a single replay pass composes
+        // successive remainders, including those after a full chunk.
+        const int fine = fastq4::fineTailSpan(start, m.maxBatch, width);
         for (int n=1024; n>=32 && windows.size()<limit; n/=2) {
             if (n >= width) continue;
-            const int span = n<256 ? std::min(width,256) : width;
+            const int span = n<256 ? std::min(width,256) : (fine ? fine : width);
             for (int offset=2*n; offset+n<span && windows.size()<limit; offset+=2*n)
                 if (!addWindow(offset,n)) break;
         }
         for (int n=1024; n>=256 && windows.size()<limit; n/=2) {
-            for (int base=width; base<rows && windows.size()<limit; base+=width)
+            for (int base=std::max(width,fine); base<rows && windows.size()<limit; base+=width)
                 for (int offset=0; offset+n<width && base+offset+n<rows &&
                         windows.size()<limit; offset+=2*n)
                     if (!addWindow(base+offset,n)) break;
