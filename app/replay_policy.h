@@ -32,6 +32,55 @@ constexpr int servingPrefillRows(int context, int chunk) {
 constexpr int fineTailSpan(int rows, int batch, int chunk) {
     return batch == 1 && (chunk == 2048 || chunk == 4096) ? std::min(rows, 8192) : 0;
 }
+
+// Spend spare memory only after the normal captures. Stop on the first
+// failure. Bound the number of extra graphs independently of context size.
+template<class Add>
+void extraPrefillWindows(int rows, int fine, bool prefix, Add add) {
+    if (!fine) return;
+    const int span = std::min(rows, 24576);
+    // Bridge odd 1K boundaries to the next 2K/4K window.
+    if (prefix)
+        for (int at = 1024; at + 1024 <= span; at += 2048)
+            if (!add(at, 1024)) return;
+    // A binary remainder can use n rows at any multiple of 2*n. Prefer
+    // coarse tails since they avoid the most small verification launches.
+    for (int n = 1024; n >= 256; n /= 2) {
+        const int end = n == 1024 ? std::min(rows, 32768) : span;
+        for (int at = fine; at + n < end; at += 2*n)
+            if (!add(at, n)) return;
+    }
+    for (int at = 2048; at + 32 <= span; at += 2048)
+        if (!add(at, 32)) return;
+}
+
+// Windows are ordered by absolute offset, widest first at each offset.
+// This same walk plans a cache hit and replays it without allocating.
+template<class Windows, class Visit>
+int walkPrefill(const Windows &windows, int position, int end, Visit visit) {
+    for (const auto &w : windows) {
+        if (w->start > position) break;
+        if (w->start != position || w->rows > end - position) continue;
+        visit(*w);
+        position += w->rows;
+        if (position == end) break;
+    }
+    return position;
+}
+
+template<class Windows>
+bool reusePrefill(const Windows &windows, int cached, int end) {
+    if (!cached || cached == end || windows.empty()) return cached != 0;
+    auto ignore = [](const auto &) {};
+    const int warm = walkPrefill(windows, cached, end, ignore);
+    if (warm == end) return true;
+    const int cold = walkPrefill(windows, 0, end, ignore);
+    // A small verification row can cost tens of times a full prefill row.
+    // Compare *additional* uncovered rows, not the suffix common to both.
+    constexpr int tailRowCost = 32;
+    return cold - warm <= cached / tailRowCost;
+}
+
 constexpr int prefillGraphLimit(int full, int batch, int chunk) {
     // Besides offset zero, an n-row tail can follow any multiple of 2*n.
     const int span = fineTailSpan(full * chunk, batch, chunk);

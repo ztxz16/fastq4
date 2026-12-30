@@ -33,6 +33,46 @@ static_assert(strictMtpStride(32, 2048, 3) == 1);
 static_assert(strictMtpStride(32, 34816, 3) == 8);
 static_assert(draftWorkspaceMiB(32, 34816, 3, true) < draftWorkspaceMiB(32, 34816, 3, false));
 
+static void prefillPlan() {
+    struct Window { int start, rows; };
+    const Window first{0,4096}, bridge{1024,1024}, half{2048,2048},
+                 next{3072,1024}, last{4096,4096};
+    std::vector<const Window *> windows{&first, &bridge, &half, &next, &last};
+    for (int cached : {1024, 2048, 3072, 4096}) {
+        int position = cached;
+        assert(reusePrefill(windows, cached, 8192));
+        const int end = walkPrefill(windows, cached, 8192, [&](const Window &w) {
+            assert(w.start == position);
+            position += w.rows;
+        });
+        assert(position == 8192 && end == position);
+    }
+    // Skip a slow partial hit, but keep exact hits and short extensions.
+    assert(!reusePrefill(windows, 1025, 8192));
+    assert(reusePrefill(windows, 1025, 1025));
+    assert(reusePrefill(windows, 8191, 8192));
+    windows.erase(windows.begin()+1);
+    assert(!reusePrefill(windows, 1024, 8192));
+    assert(reusePrefill(windows, 3072, 8192));
+    assert(walkPrefill(windows, 0, 8191, [](const Window &) {}) == 4096);
+
+    int count = 0;
+    extraPrefillWindows(131072, 8192, true, [&](int at, int n) {
+        assert(at >= 0 && at + n <= 32768 && at % n == 0);
+        ++count;
+        return true;
+    });
+    assert(count > 0 && count <= 84);
+    count = 0;
+    extraPrefillWindows(131072, 0, true, [&](int, int) { ++count; return true; });
+    extraPrefillWindows(131072, 8192, true, [&](int at, int n) {
+        assert(at == 1024 && n == 1024);
+        ++count;
+        return false;
+    });
+    assert(count == 1);
+}
+
 static void adaptiveMtp() {
     using Window = q4core::AdaptiveDraftWindow;
     Window window;
@@ -270,6 +310,7 @@ static void tails() {
     cudaFree(source); cudaFree(backup); cudaFree(key); cudaFree(saved); cudaFree(entries);
 }
 int main() {
+    prefillPlan();
     adaptiveMtp();
     draftCoverage();
     verificationBudget();

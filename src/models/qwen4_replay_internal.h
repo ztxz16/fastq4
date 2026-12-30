@@ -12,6 +12,7 @@
 #include <cstring>
 #include <stdexcept>
 #include "../../app/replay.h"
+#include "../../app/replay_policy.h"
 #include "devices/cuda/mapped-experts.h"
 #include "devices/cuda/dflash-graph.h"
 #include "devices/cuda/fastq4-verify.h"
@@ -57,7 +58,7 @@ struct FastQ4Replay {
     void clonePrefix(const FastQ4Replay &source);
     int match(const std::vector<int> &ids) const;
     explicit FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool prefix, int count, float threshold,
-                          fastq4::PrefillPlan plan, FastQ4Replay *sharedInput);
+                          fastq4::PrefillPlan plan, FastQ4Replay *sharedInput, uint64_t keepFree);
 
     static constexpr int maxDraft = 8;
     struct SpecInput {
@@ -279,7 +280,7 @@ struct FastQ4Replay {
     // Reject graphs that would depend on temporary host storage, CPU work,
     // or graph-internal allocations. All I/O copies are submitted explicitly.
     static void checkGraph(cudaGraph_t graph);
-    void preparePrefill(int rows, int width, fastq4::PrefillPlan plan, FastQ4Replay *sharedInput);
+    void preparePrefill(int rows, int width, fastq4::PrefillPlan plan, FastQ4Replay *sharedInput, uint64_t keepFree);
     std::vector<std::unique_ptr<Window>> packed;
     std::vector<FastQ4Replay *> peers;
     void prepareGroup(const std::vector<FastQ4Replay *> &group, uint64_t keepFree);

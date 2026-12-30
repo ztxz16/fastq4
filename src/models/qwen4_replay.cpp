@@ -1,6 +1,5 @@
 #include "devices/cuda/sampling_api.cuh"
 #include "qwen4_replay_internal.h"
-#include "../../app/replay_policy.h"
 
 #include "devices/cuda/cuda-sampling.h"
 #include "utils.h"
@@ -68,8 +67,9 @@ void FastQ4Replay::clonePrefix(const FastQ4Replay &source) {
 }
 
 int FastQ4Replay::match(const std::vector<int> &ids) const {
-    return prefixLength && ids.size() >= size_t(prefixLength) &&
-        std::equal(prefixIds.begin(), prefixIds.begin() + prefixLength, ids.begin()) ? prefixLength : 0;
+    if (!prefixLength || ids.size() < size_t(prefixLength) ||
+        !std::equal(prefixIds.begin(), prefixIds.begin() + prefixLength, ids.begin())) return 0;
+    return fastq4::reusePrefill(windows, prefixLength, int(ids.size())) ? prefixLength : 0;
 }
 
 FastQ4Replay::~FastQ4Replay() {
@@ -319,14 +319,12 @@ bool FastQ4Replay::replayGroup() {
 }
 
 void FastQ4Replay::runWindows(const std::vector<int> &ids) {
-    for (auto &w : windows) {
-        if (w->start != position) continue;
-        if (w->start + w->rows > ids.size()) continue;
+    fastq4::walkPrefill(windows, position, int(ids.size()), [&](const Window &w) {
         if (position && history != promptHistory) copy(promptHistory, history, historyBytes);
-        if (drafts && !flash && w->start) runDraft(w->start-1, &ids[w->start], 1, target.cudaData);
-        prefill(ids, *w);
-        replayedPrefillRows += w->rows;
-    }
+        if (drafts && !flash && w.start) runDraft(w.start-1, &ids[w.start], 1, target.cudaData);
+        prefill(ids, w);
+        replayedPrefillRows += w.rows;
+    });
 }
 
 void FastQ4Replay::uploadPrompt(const std::vector<int> &ids, const Window &w) {
@@ -419,7 +417,7 @@ public:
         for (int i = 0; i < count; ++i) {
             auto *shared = i >= prefillGroupSize && drafts >= 0 && !slots.front()->mapped
                 ? slots[i % prefillGroupSize].get() : nullptr;
-            slots.emplace_back(new Slot(m, rows, chunk, count > 1, prefix, drafts, threshold, plan, shared));
+            slots.emplace_back(new Slot(m, rows, chunk, count > 1, prefix, drafts, threshold, plan, shared, keepFree));
         }
         if (drafts >= 0 && count > 1) batch.prepare(*slots.front(), count);
         if (drafts >= 0 && count > 1 && !slots.front()->mapped) {

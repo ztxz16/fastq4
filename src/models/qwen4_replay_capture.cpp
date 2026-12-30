@@ -1,7 +1,6 @@
 #include "qwen4_exp_batch_state.h"
 
 #include "qwen4_replay_internal.h"
-#include "../../app/replay_policy.h"
 
 namespace q4core {
 static thread_local bool fixedCapture = false;
@@ -53,7 +52,8 @@ void FastQ4Replay::bind() {
 }
 
 FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool prefix, int count, float threshold,
-                           fastq4::PrefillPlan plan, FastQ4Replay *sharedInput) : m(model), drafts(count), cutoff(threshold) {
+                           fastq4::PrefillPlan plan, FastQ4Replay *sharedInput, uint64_t keepFree)
+        : m(model), drafts(count), cutoff(threshold) {
     static_assert(sizeof(host->packet) == Graph::packetWords * sizeof(int32_t));
     if (!m.servingCache) throw std::runtime_error("strict replay needs a serving cache");
     // Strict requests use only pinned graphs. The eager scheduler's
@@ -228,7 +228,7 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
     }
     verifyTail = drafts && (plan == fastq4::PrefillPlan::Serving || (multi && !flash));
     if (multi && !flash) queued.reserve(m.max_positions);
-    preparePrefill(rows, width, plan, sharedInput);
+    preparePrefill(rows, width, plan, sharedInput, keepFree);
 }
 
 FastQ4Replay::Graph &FastQ4Replay::selectGraph(int phase, int rows, int layout) {
@@ -564,7 +564,8 @@ void FastQ4Replay::checkGraph(cudaGraph_t graph) {
     }
 }
 
-void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan, FastQ4Replay *sharedInput) {
+void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan, FastQ4Replay *sharedInput,
+                                  uint64_t keepFree) {
     if (width < 16) return;
     const bool pinned = graphs[0]->usePinnedPle;
     auto reserve = [](Data &data, DataType type, const std::vector<int> &shape) {
@@ -655,8 +656,6 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
         // of the budget is used by full windows at deep KV offsets.
         for (int n=1024; n>=32; n/=2)
             if (n < width && n < start && !addWindow(0,n)) break;
-        // Traverse in decreasing size so a single replay pass composes
-        // successive remainders, including those after a full chunk.
         const int fine = fastq4::fineTailSpan(start, m.maxBatch, width);
         for (int n=1024; n>=32 && windows.size()<limit; n/=2) {
             if (n >= width) continue;
@@ -670,6 +669,15 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
                         windows.size()<limit; offset+=2*n)
                     if (!addWindow(base+offset,n)) break;
         }
+        fastq4::extraPrefillWindows(start, fine, !prefixIds.empty(), [&](int offset, int n) {
+            // The regular budget may already cover this shape, especially
+            // when prefix caching is off and fewer 2K graphs are required.
+            for (const auto &w : windows)
+                if (w->start == offset && w->rows == n) return true;
+            size_t freeBytes, totalBytes;
+            check(cudaMemGetInfo(&freeBytes, &totalBytes));
+            return freeBytes >= keepFree + (512ull << 20) && addWindow(offset, n);
+        });
     }
     // A fixed CLI prompt replays exactly the contiguous windows above.
     // Keep the existing alternate sizes for embedded and serving callers.
@@ -691,6 +699,11 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
             }
         }
     }
+    // A cached suffix may use a smaller graph first and then a wider graph
+    // that was captured earlier. Keep the graph's absolute KV offset intact.
+    std::sort(windows.begin(), windows.end(), [](const auto &a, const auto &b) {
+        return a->start != b->start ? a->start < b->start : a->rows > b->rows;
+    });
     fprintf(stderr, "fastq4 strict prefill rows=%d graphs=%zu width=%d ple=%s\n",
             start, windows.size(), width, pinned ? "pinned" : "disk");
 }
