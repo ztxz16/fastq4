@@ -333,6 +333,11 @@ fhv1::Sample Engine::metrics() const noexcept {
     fhv1::Sample s;
     if (state->model->tokensLimit > 0) s.capacity = state->model->tokensLimit;
     if (state->replay) state->replay->metrics(s);
+    else if (state->devices == 1 && (state->layout.options.mtp || !state->layout.draftPath.empty())) {
+        const auto &totals = static_cast<Qwen4ExpModel *>(state->model.get())->draftTotals;
+        s.accepted = totals.accepted.load(std::memory_order_acquire);
+        s.proposed = totals.proposed.load(std::memory_order_relaxed);
+    }
     return s;
 }
 int Engine::replayedPrefillRows() const noexcept {
@@ -438,7 +443,11 @@ void Engine::warm() {
         std::filesystem::rename(temp, state->profileOut);
     }
     if (state->layout.options.strict) memory::sealStrict();
-    else memory::seal(state->hostBytes);
+    else {
+        auto &totals = static_cast<Qwen4ExpModel *>(state->model.get())->draftTotals;
+        totals.proposed = totals.accepted = 0;
+        memory::seal(state->hostBytes);
+    }
 }
 
 // Media is optional. Keep text serving independent of OpenSSL, and fail

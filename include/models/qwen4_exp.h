@@ -56,6 +56,11 @@ namespace q4core {
         ~Qwen4ExpModel() override;
 
         fastq4::Qwen4Options engineOptions;
+        // Pooled serving only. Strict replay owns separate per-slot counts.
+        struct DraftTotals {
+            std::atomic<int64_t> proposed{0}, accepted{0};
+        };
+        mutable DraftTotals draftTotals;
         void InitParams() override;
         void SetMoeAtype(DataType type) override;
         void SetNvfp4PrefillMode(Nvfp4PrefillMode mode);

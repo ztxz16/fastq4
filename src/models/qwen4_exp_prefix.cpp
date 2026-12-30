@@ -2359,6 +2359,10 @@ namespace q4core {
                         "Qwen4-Exp verifier returned an invalid shape.");
         size_t n = 0;
         while (n < draft.size() && (greedy ? verified[n] == draft[n] : accepted[n] != 0)) ++n;
+        if (threadTpRank < 0 && !draft.empty()) {
+            draftTotals.proposed.fetch_add(draft.size(), std::memory_order_relaxed);
+            draftTotals.accepted.fetch_add(n, std::memory_order_release);
+        }
         if (window) window->ObservePrefix(mtp.draftPeaks, int(draft.size()), int(n));
         output.assign(draft.begin(), draft.begin() + n);
         output.push_back(verified[n]);
