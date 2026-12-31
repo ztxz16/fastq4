@@ -92,6 +92,7 @@ struct Tokenizer::Impl {
     std::unordered_map<std::string, int> special;
     size_t longest = 0;
     bool normalize = false;
+    bool flashNext = false;
     std::string xhigh, low, toolGuide;
 
     // Only the model-provided prose is variable. Never execute a template.
@@ -99,6 +100,10 @@ struct Tokenizer::Impl {
         std::ifstream f(dir + "/chat_template.jinja");
         std::string tpl((std::istreambuf_iterator<char>(f)), {});
         if (tpl.empty()) tpl = config["chat_template"].string_value();
+        // Qwen4-Exp also ships a ByteLevel HF export. Its chat format
+        // uses the original effort prefix, independently of the BPE format.
+        flashNext = tpl.find("'Reasoning effort is set to ' + effort + '.'") == tpl.npos;
+        if (!flashNext) return;
         auto literal = [&](const std::string &prefix) {
             std::string out;
             size_t at = tpl.find("'" + prefix);
@@ -280,9 +285,9 @@ std::vector<int> Tokenizer::encode(std::string_view text) const {
 std::vector<int> Tokenizer::chat(const std::vector<Message> &messages, const std::string &requested,
                                   const std::vector<std::string> &tools) const {
     auto effort = requested;
-    if (effort == "auto") effort = state->normalize ? "xhigh" : "high";
-    if (effort == "medium" && !state->normalize) effort = "high";
-    if (effort == "high" && state->normalize) effort = "xhigh";
+    if (effort == "auto") effort = state->flashNext ? "xhigh" : "high";
+    if (effort == "medium" && !state->flashNext) effort = "high";
+    if (effort == "high" && state->flashNext) effort = "xhigh";
     if (effort != "off" && effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh")
         throw std::invalid_argument("unknown reasoning_effort");
     std::vector<int> out;
@@ -318,7 +323,7 @@ std::vector<int> Tokenizer::chat(const std::vector<Message> &messages, const std
         }
         text(std::string_view(m.text).substr(offset));
     };
-    if (state->normalize) {
+    if (state->flashNext) {
         // Qwen3.8 Flash Next (ByteLevel BPE). Whitespace around thinking
         // markers, grouped tool results and the system prefix differ from Exp.
         auto end = [&] { sp("<|im_end|>"); text("\n"); };
