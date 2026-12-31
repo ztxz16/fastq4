@@ -389,7 +389,8 @@ namespace q4core {
         // shorter proposals. Check headroom again before each capture.
         const bool singleMtp = nativeDrafts && maxBatch == 1 && isTp && !residentTp;
         const bool singleSpine = hasDraft && nativeOwner->dflash && nativeOwner->dflash->IsDSpine2();
-        const size_t minFreeBytes = (hybridMtp || singleMtp || singleSpine) ? (512ULL << 20) :
+        constexpr long long singleMtpReserve = 512LL << 20;
+        const size_t minFreeBytes = (hybridMtp || singleMtp || singleSpine) ? singleMtpReserve :
             (stagedDecode ? 1ULL : 4ULL) << 30;
         const int limit = std::min(std::max(1, maxBatch), qwen4::BatchQsaPackCapacity());
         int maxBs = (stagedDecode || hybridMtp) ? 1 : std::min(limit, maxPrecap);
@@ -420,7 +421,15 @@ namespace q4core {
             // Request-owned hot pages and maps are allocated only after warmup.
             kvReserve = KvMemServingBytes().device;
         }
-        auto hasFreeHeadroom = [&]() {
+        const bool strictMtp = engineOptions.strict && nativeDrafts && !isTp;
+        auto hasFreeHeadroom = [&](int bs) {
+            // Strict replay needs every single-lane width. Check the same
+            // minimum as single-stream TP after reclaiming idle warmup blocks.
+            if (strictMtp && bs == 1) {
+                if (Q4CudaGetFreeSize() >= singleMtpReserve) return true;
+                Q4CudaReleaseIdleCachedBuffers(Q4CudaGetDevice());
+                return Q4CudaGetFreeSize() >= singleMtpReserve;
+            }
             if (warmTokens) {
                 if (!isTp) return Qwen4KvAvailableBytes(Q4CudaGetDevice()) > kvReserve;
                 for (int dev : threadTpState->devices)
@@ -444,8 +453,7 @@ namespace q4core {
         const auto &cache = nativeOwner->servingCache;
         const int stride = hasDraft ? cache->graphBatchStride : 0;
         if (stride) maxBs = limit;
-        const int captureStride = engineOptions.strict && nativeDrafts && !isTp
-            ? fastq4::strictMtpStride(maxBs, max_positions, nativeDrafts) : stride;
+        const int captureStride = strictMtp ? fastq4::strictMtpStride(maxBs, max_positions, nativeDrafts) : stride;
         std::vector<int> warmBatches;
         for (int bs = 1; bs <= maxBs; ++bs) {
             if (ServingCache::GraphBatchPrefix(bs, maxBs, captureStride) == bs) warmBatches.push_back(bs);
@@ -464,7 +472,7 @@ namespace q4core {
         }
         // A warmup prompt for every lane is only useful if at least one
         // verification graph fits after reserving the paged cache.
-        if (nativeDrafts && !hasFreeHeadroom()) return;
+        if (nativeDrafts && !hasFreeHeadroom(1)) return;
 
         const auto t0 = std::chrono::steady_clock::now();
         struct ClearWarmupScope {
@@ -622,14 +630,14 @@ namespace q4core {
                         entries + size_t(rows-minRows) + 1 >= capacity) continue;
                     const bool bothLayouts = canIndex && GraphPolicy::ShortQsa(*nativeOwner, bs, rows);
                     if (bothLayouts) ++counts.plannedIndexed;
-                    if (++entries > capacity || !hasFreeHeadroom() || !captureShape(bs)) continue;
+                    if (++entries > capacity || !hasFreeHeadroom(bs) || !captureShape(bs)) continue;
                     ++counts.captured;
                     if (bothLayouts) indexedBatches.push_back(bs);
                 }
                 // Use the same real KV pages and positions, changing only the QSA layout.
                 setPreCapturing(rows, true);
                 for (int bs : indexedBatches) {
-                    if (!hasFreeHeadroom()) break;
+                    if (!hasFreeHeadroom(bs)) break;
                     if (captureShape(bs)) ++counts.indexed;
                 }
             }
@@ -1544,7 +1552,8 @@ namespace q4core {
                 // Fixed strict prefill probes, captures and replays the full
                 // requested width below. Keep this eager weight/KV warmup
                 // small to avoid retaining large buffers in decode graphs.
-                const int warmRows = fastq4::MappedExperts::active() ?
+                const bool mappedInput = engineOptions.strict && embeddingRegistration;
+                const int warmRows = (fastq4::MappedExperts::active() || mappedInput) ?
                     std::min(GetChunkedPrefillSize(), 512) : GetChunkedPrefillSize();
                 const int length = std::max(1, std::min(warmRows, context - steps));
                 std::printf("[fastq4] Qwen4-Exp runtime warmup: prefill %d tokens, decode %d steps, MTP %d.\n",

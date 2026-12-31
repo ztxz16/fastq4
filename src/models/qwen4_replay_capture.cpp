@@ -46,6 +46,18 @@ struct FastQ4Replay::Capture {
     }
 };
 
+template<class State>
+static auto &replayEntry(State &state, int phase, int rows) {
+    auto group = state.graphs.find(phase);
+    if (group != state.graphs.end()) {
+        auto it = group->second.find(State::IndirectKey(1, rows));
+        if (it != group->second.end()) return it->second;
+    }
+    const char *name = phase >= 0 ? "draft" : rows == 1 ? "decode" : "verify";
+    throw std::runtime_error(std::string("strict replay missing ") + name + " graph for " +
+        std::to_string(rows) + " rows; reduce context or use --pooled-memory");
+}
+
 void FastQ4Replay::bind() {
     for (int i = 0; i < 2; ++i) if (descriptors[i].cudaData)
         copy(graphs[i]->indirectSpecUpload.storage.cudaData, descriptors[i].cudaData, descriptors[i].GetBytes());
@@ -101,7 +113,7 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
             ++previous;
         }
         if (!m.servingBatchState) throw std::runtime_error("strict replay needs a full graph");
-        auto &entry = m.servingBatchState->graphs.at(-1).at(Model::RequestBatchState::IndirectKey(1,1));
+        auto &entry = replayEntry(*m.servingBatchState, -1, 1);
         for (auto &p : entry.graphs[!layout]) {
             if (!p || !p->residentExec || p->HasSplitPleGraph() || p->staged ||
                 !p->indirectVerify || !p->indirectSpecValid) continue;
@@ -228,7 +240,7 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
 }
 
 FastQ4Replay::Graph &FastQ4Replay::selectGraph(int phase, int rows, int layout) {
-    auto &entry = m.servingBatchState->graphs.at(phase).at(Model::RequestBatchState::IndirectKey(1, rows));
+    auto &entry = replayEntry(*m.servingBatchState, phase, rows);
     for (auto &p : entry.graphs[!layout]) {
         if (p && p->CanReplay() && !p->HasSplitPleGraph() && !p->staged &&
             p->requests.size() == 1 && p->requests[0]->rows == rows) return *p;
@@ -646,6 +658,14 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
         // Prefer smaller windows near the start, where most short prompts
         // end. Keep the total capture budget bounded as context grows.
         const size_t limit = fastq4::prefillGraphLimit(int(windows.size()), m.maxBatch, width);
+        // GGUF can map its input table when the resident layout is tight.
+        // Trim idle probe storage before budgeting optional tail graphs.
+        if (m.embeddingRegistration) Q4CudaReleaseIdleCachedBuffers(0);
+        auto addTail = [&](int offset, int n) {
+            if (m.embeddingRegistration && Q4CudaGetFreeSize() < int64_t(keepFree + (512ull << 20)))
+                return false;
+            return addWindow(offset, n);
+        };
         if (width == 4096) {
             // The full windows run first. Retain the previous 2K step for
             // non-aligned prompts and for continuations of a cached prefix.
@@ -653,25 +673,25 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
             for (int base = 0; base + 2048 <= end; base += 2048) {
                 if (base % width && prefixIds.empty()) continue;
                 if (base % width == 0 && start - base == 2048) break; // partial window
-                if (!addWindow(base, 2048)) break;
+                if (!addTail(base, 2048)) break;
             }
         }
         // Reserve one graph for each short power of two even when most
         // of the budget is used by full windows at deep KV offsets.
         for (int n=1024; n>=32; n/=2)
-            if (n < width && n < start && !addWindow(0,n)) break;
+            if (n < width && n < start && !addTail(0,n)) break;
         const int fine = fastq4::fineTailSpan(start, m.maxBatch, width);
         for (int n=1024; n>=32 && windows.size()<limit; n/=2) {
             if (n >= width) continue;
             const int span = n<256 ? std::min(width,256) : (fine ? fine : width);
             for (int offset=2*n; offset+n<span && windows.size()<limit; offset+=2*n)
-                if (!addWindow(offset,n)) break;
+                if (!addTail(offset,n)) break;
         }
         for (int n=1024; n>=256 && windows.size()<limit; n/=2) {
             for (int base=std::max(width,fine); base<rows && windows.size()<limit; base+=width)
                 for (int offset=0; offset+n<width && base+offset+n<rows &&
                         windows.size()<limit; offset+=2*n)
-                    if (!addWindow(base+offset,n)) break;
+                    if (!addTail(base+offset,n)) break;
         }
         fastq4::extraPrefillWindows(start, fine, !prefixIds.empty(), [&](int offset, int n) {
             // The regular budget may already cover this shape, especially

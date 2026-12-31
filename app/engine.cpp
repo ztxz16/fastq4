@@ -219,7 +219,10 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     layout.direct = std::filesystem::is_directory(p.model);
     // TP and CPU experts can gather GGUF rows without replicating the embedding.
     // Defer the single-GPU decision until the checkpoint sizes are known.
-    const bool canMap = p.graph && !p.strictMemory && p.pp == 1 && !layout.direct;
+    // Strict GGUF MTP can pin the same host table before capture. Keep
+    // automatic placement's rejection of unsupported expert overflow.
+    const bool canMap = p.graph && p.pp == 1 && !layout.direct &&
+        (!p.strictMemory || (p.mtp && !p.automatic));
     const bool hostTable = canMap && p.mtp && (p.tp > 1 || p.moe == "cpu");
     layout.allowMappedEmbedding = canMap && p.tp == 1 && gpu && p.draft.empty();
     SetCudaEmbedding(!hostTable && !(layout.options.dspine2 && p.tp > 1));
@@ -365,8 +368,11 @@ void Engine::warm() {
     if (state->layout.routeCache)
         state->experts = std::make_unique<MappedExperts>(state->layout.keepFree);
     state->model->AutoWarmup();
+    // Drop idle buffers before budgeting prefill graphs and again before
+    // sealing. Captured graph storage remains pinned.
+    const bool trim = cfg.strict && (state->slots > 16 || (!layout.direct && cfg.mtp));
     if (cfg.strict) {
-        if (state->slots > 16) Q4CudaReleaseIdleCachedBuffers(0);
+        if (trim) Q4CudaReleaseIdleCachedBuffers(0);
         state->replay = prepareReplay(*static_cast<Qwen4ExpModel *>(state->model.get()),
             state->prefillRows, state->chunk, state->slots, cfg.prefix,
             state->layout.draftPath.empty() ? cfg.mtp : -1, cfg.minP, state->prefill, state->layout.keepFree);
@@ -430,7 +436,7 @@ void Engine::warm() {
             state->budgets.emplace_back(std::make_unique<CudaMemoryReservation>(device, bytes));
         }
     }
-    if (state->experts || (cfg.strict && state->slots > 16)) {
+    if (state->experts || trim) {
         Q4CudaReleaseIdleCachedBuffers(0);
         if (state->experts) state->experts->finish();
     }
