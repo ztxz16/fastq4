@@ -578,6 +578,9 @@ __device__ __forceinline__ float Dot(const void *weight, const T *input,
     return sum;
 }
 
+template<ggml_type Type>
+__global__ void SmallKDirect(const float *input, float *output, ResidentView view);
+
 template<ggml_type type, typename T, typename View>
 __global__ void Gate(const T *input, T *gateOutput, View view,
                      int topk, size_t rowBytes) {
@@ -858,6 +861,21 @@ struct GGUFKernelContext {
     }
 };
 
+template<ggml_type Type, typename T, typename View>
+static void LaunchGate(const T *input, T *output, View view, int topk, int routes) {
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<View, ResidentView> &&
+                  (Type == GGML_TYPE_Q2_K || Type == GGML_TYPE_Q3_K)) {
+        using namespace q4_moe_soa_sm75;
+        if (topk == 8 && routes <= 32 * topk && view.inter == kDFf && view.hidden == kDModel &&
+            !view.swigluLimit && !(uintptr_t(input) & 15) && Q4CudaRuntimeArch() == 75) {
+            SmallKDirect<Type><<<dim3(kDFf / 2, routes), 128, 0, cudaStreamPerThread>>>(input, output, view);
+            return;
+        }
+    }
+    Gate<Type><<<dim3(view.inter, routes), 128, 0, cudaStreamPerThread>>>(
+        input, output, view, topk, ggml_row_size(Type, view.hidden));
+}
+
 template<typename T, typename View>
 bool Compute(const q4core::Data &input, q4core::Data &gate, q4core::Data &output,
              const View &view, const float *scores, int topk, float *perExpert,
@@ -957,9 +975,7 @@ bool Compute(const q4core::Data &input, q4core::Data &gate, q4core::Data &output
     } else if (!packedGate) {
         switch (gateType) {
 #define LAUNCH_GATE(name) case GGML_TYPE_##name: \
-            Gate<GGML_TYPE_##name><<<dim3(view.inter, routes), 128, 0, cudaStreamPerThread>>>( \
-                gateInput, static_cast<T *>(gate.cudaData), \
-                view, topk, ggml_row_size(gateType, view.hidden)); break;
+            LaunchGate<GGML_TYPE_##name>(gateInput, static_cast<T *>(gate.cudaData), view, topk, routes); break;
             GGUF_CACHE_TYPES(LAUNCH_GATE)
 #undef LAUNCH_GATE
             default: return false;
@@ -2094,16 +2110,18 @@ static bool RunResidentIQ(const q4core::Data &input, q4core::Data &output, const
     return cudaGetLastError() == cudaSuccess;
 }
 
+namespace {
 // Q2_K/Q3_K use FP32 inputs, including in mixed-format layers. Group
 // repeated routes without going through the input quantizer. Two warps
 // share the four partials of the original gate and up projections.
-template<ggml_type Type, int Rows>
+template<ggml_type Type, int Rows, int Inter>
 __device__ __forceinline__ void SmallKPair(const float *input, float *output,
         const uint8_t *record, const int *routes) {
+    using namespace q4_moe_soa_sm75;
     using Block = std::conditional_t<Type == GGML_TYPE_Q3_K, block_q3_K, block_q2_K>;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int row = blockIdx.x * 2 + warp / 2;
-    const auto *w = reinterpret_cast<const Block *>(record) + row * 8;
+    const auto *w = reinterpret_cast<const Block *>(record) + row * kNbGU;
     float2 acc[Rows][2] = {};
 #pragma unroll
     for (int part = 0; part < 2; ++part) {
@@ -2113,10 +2131,10 @@ __device__ __forceinline__ void SmallKPair(const float *input, float *output,
 #pragma unroll
             for (int t = 0; t < Rows; ++t) {
                 float x[8];
-                LoadSmallK<Type>(input + (routes[t] / 8) * 2048 + k * QK_K, lane, x);
+                LoadSmallK<Type>(input + (routes[t] / 8) * kDModel + k * QK_K, lane, x);
                 auto &r = acc[t][part];
                 r.x = SmallKDotBlock<Type>(w[k], lane, x, r.x);
-                r.y = SmallKDotBlock<Type>(w[QK_K * 8 + k], lane, x, r.y);
+                r.y = SmallKDotBlock<Type>(w[Inter * kNbGU + k], lane, x, r.y);
             }
         }
     }
@@ -2143,9 +2161,25 @@ __device__ __forceinline__ void SmallKPair(const float *input, float *output,
             g += partial[t][col][i].x;
             u += partial[t][col][i].y;
         }
-        output[routes[t] * QK_K + blockIdx.x * 2 + col] = g / (1.f + expf(-g)) * u;
+        output[routes[t] * Inter + blockIdx.x * 2 + col] = g / (1.f + expf(-g)) * u;
     }
 }
+
+// For the wider resident experts, keep the original route order and
+// write directly to the existing gate tensor without a routing plan.
+template<ggml_type Type>
+__global__ void SmallKDirect(const float *input, float *output, ResidentView view) {
+    constexpr int inter = q4_moe_soa_sm75::kDFf;
+    const int route = blockIdx.y;
+    const auto *record = ExpertWeight<true>(view, route);
+    if (!record) {
+        if (threadIdx.x < 2) output[route * inter + blockIdx.x * 2 + threadIdx.x] = 0.f;
+        return;
+    }
+    SmallKPair<Type, 1, inter>(input, output, record, &route);
+}
+
+} // namespace
 
 template<ggml_type Type>
 __global__ void SmallKGate(const float *input, float *output, q4core::moe_routes::Plan plan) {
@@ -2154,9 +2188,9 @@ __global__ void SmallKGate(const float *input, float *output, q4core::moe_routes
     const auto *record = reinterpret_cast<const uint8_t *>(plan.records[group]);
     const int start = plan.starts[group];
     if (plan.starts[group + 1] - start == 2)
-        SmallKPair<Type, 2>(input, output, record, plan.entries + start);
+        SmallKPair<Type, 2, QK_K>(input, output, record, plan.entries + start);
     else
-        SmallKPair<Type, 1>(input, output, record, plan.entries + start);
+        SmallKPair<Type, 1, QK_K>(input, output, record, plan.entries + start);
 }
 
 // The route plan omits masked experts. Their gate rows have no producer.
