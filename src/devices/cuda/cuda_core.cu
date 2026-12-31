@@ -5758,11 +5758,23 @@ retryPoolAllocation:
             *tryResult = FASTQ4_CUDA_TRY_MALLOC_CAPACITY_FAILURE;
             return nullptr;
         }
-        size_t freeMem = 0, totalMem = 0;
+        const bool capacity = state == cudaErrorMemoryAllocation && !Q4CudaGetThreadError() && !capturePoolOnly;
+        size_t freeMem = 0, totalMem = 0, available = 0;
         cudaMemGetInfo(&freeMem, &totalMem);
+        const bool reserved = q4core::GetCudaReservationFreeBytes(id, available);
         fprintf(stderr, "Error: CUDA error when allocating %zu bytes on device %d! "
-               "gpuFree: %zu MB / %zu MB.\n",
-               size, id, freeMem >> 20, totalMem >> 20);
+                        "gpuFree: %zu MB / %zu MB. phase=%s allocator=%s\n",
+                size, id, freeMem >> 20, totalMem >> 20,
+                (reserved || fastq4::memory::sealed()) ? "pooled-serving" : "startup",
+                reserved ? "reserved" : frozen ? "frozen" : "driver");
+        if (reserved)
+            fprintf(stderr, "fastq4 reserved workspace free=%zu bytes (total across gaps). "
+                            "Driver free memory cannot extend the reservation.\n", available);
+        if (capacity && reserved && !graphRequest && q4core::RequestWorkspaceScope::Enabled()) {
+            cudaGetLastError();
+            throw q4core::CudaWorkspaceExhausted("reserved CUDA workspace exhausted for " +
+                std::to_string(size) + " bytes on device " + std::to_string(id));
+        }
         checkCudaErrors("", state);
         return nullptr;
     }

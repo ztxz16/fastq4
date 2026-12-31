@@ -1684,6 +1684,7 @@ namespace q4core {
 
     static PagedCacheManager *RestoreResidentPrefix(ModelRuntime *model, ResponseContext *ctx) {
         try {
+            RequestWorkspaceScope recovery(model->recoverWorkspaceCapacity);
             return RestoreResidentPrefixImpl(model, ctx);
         } catch (const CudaWorkspaceExhausted &error) {
             // Prefix restoration runs before Forward's allocation guard. Keep
@@ -2622,6 +2623,7 @@ namespace q4core {
                 auto prefillStartTime = std::chrono::steady_clock::now();
                 if (trace) trace->Mark("pre_forward_ms");
                 try {
+                RequestWorkspaceScope recovery(model->recoverWorkspaceCapacity);
                 std::vector<bool> mediaForward;
                 for (size_t row = 0; row < selectedContexts.size(); ++row) {
                     auto &ctx = *selectedContexts[row];

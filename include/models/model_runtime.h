@@ -566,6 +566,9 @@ namespace q4core {
 
         virtual void WarmupCudaRuntimeBuffers(int batch) {}
 
+        // A rank waiting in a collective cannot recover from a peer's failed allocation.
+        bool recoverWorkspaceCapacity = false;
+
         // Preserve the default cleanup unless a model opts into bounded reuse.
         virtual bool RetainCudaWorkspace() const { return false; }
 

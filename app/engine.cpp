@@ -290,6 +290,7 @@ Engine::Engine(const Plan &p, bool serving) : state(new State) {
     m->SetKVCacheDataType(type(p.kv));
     if (p.dp > 1) static_cast<Qwen4ExpModel *>(m.get())->ConfigureAttentionParallel(p.dp);
     m->maxBatch = p.batch;
+    m->recoverWorkspaceCapacity = !p.strictMemory && state->devices == 1 && p.dp == 1 && p.ep == 1;
     m->max_positions = p.context;
     m->tokensLimit = int(budget);
     if (serving && p.strictMemory && (!layout.mapped || layout.packedExperts)) {
