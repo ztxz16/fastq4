@@ -107,7 +107,7 @@ template<ggml_type Type, int Rows>
 __global__ void __launch_bounds__(Rows == 128 ? 512 : 256, Rows == 128 ? 1 : Rows == 32 ? 3 : 2)
 SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *output,
           const int *counts, const int *offsets, const int *list, const int *tileMeta,
-          int part, int capacity, const int *routes, int inter, bool streamOrder) {
+          int part, int capacity, const int *routes, int inter, bool streamOrder, bool packedQ4) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     using namespace q4_moe_soa_sm75;
     constexpr int bucket = Rows == 128 ? 0 : Rows == 64 ? 1 : 2;
@@ -173,19 +173,52 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
             digits[0] = src[0];
             digits[1] = src[1];
         } else if constexpr (Type == GGML_TYPE_Q4_K) {
-            const auto *w = reinterpret_cast<const block_q4_K *>(base)
-                + (column + wr) * (steps / 2) + k / 2;
-            const int a = w->scales[wg], m = w->scales[wg + 4], high = w->scales[wg + 8];
-            const int scale = sub < 4 ? a & 63 : (high & 15) | ((a >> 6) << 4);
-            const int zero = sub < 4 ? m & 63 : (high >> 4) | ((m >> 6) << 4);
+            const int row = column + wr;
+            int scale, zero;
+            half2 dmBase;
+            uint4 v;
+            if (packedQ4) {
+                // Reuse the decode layout in place. Each pair of 32-value
+                // groups shares a byte plane and two 12-bit scale/min codes.
+                const int pair = sub / 2;
+                uint32_t meta;
+                if (!part) {
+                    const auto *tiles = reinterpret_cast<const GuTileQ4K *>(base);
+                    const auto &w = tiles[(row % kDFf / 64)*8 + (row / kDFf)*4 + (row / 16)%4];
+                    const int block = (row % 16)*kNbGU + k/2;
+                    const int i = 4*block + pair;
+                    meta = w.sc_lo[i] | (uint32_t(w.sc_hi[i]) << 16);
+                    dmBase = reinterpret_cast<const half2 *>(w.dm)[block];
+                    nibbles = w.qs0[i];
+                    v = w.qs1[i];
+                } else {
+                    const auto *tiles = reinterpret_cast<const DnTileQ4K *>(base);
+                    const auto &w = tiles[(4*(k/2) + pair)*(kDModel/64) + row/64];
+                    const int i = row % 64;
+                    meta = w.sc_lo[i] | (uint32_t(w.sc_hi[i]) << 16);
+                    const auto *tail = reinterpret_cast<const half2 *>(tiles + 4*kNbDown*(kDModel/64));
+                    dmBase = tail[(k/2)*kDModel + row];
+                    nibbles = w.qs0[i];
+                    v = w.qs1[i];
+                }
+                meta >>= 12*(sub%2);
+                scale = meta & 63;
+                zero = (meta >> 6) & 63;
+            } else {
+                const auto *w = reinterpret_cast<const block_q4_K *>(base) + row*(steps/2) + k/2;
+                const int a = w->scales[wg], m = w->scales[wg + 4], high = w->scales[wg + 8];
+                scale = sub < 4 ? a & 63 : (high & 15) | ((a >> 6) << 4);
+                zero = sub < 4 ? m & 63 : (high >> 4) | ((m >> 6) << 4);
+                dmBase = w->dm;
+                const auto *src = reinterpret_cast<const uint4 *>(w->qs + (sub / 2) * 32);
+                nibbles = src[0];
+                v = src[1];
+            }
             // DS4 stores a scale and the original activation sum per 32
             // elements. Match the half scale rounding of the MMQ loader.
-            const half2 dm = __hmul2(w->dm, __floats2half2_rn(float(scale), -float(zero)));
+            const half2 dm = __hmul2(dmBase, __floats2half2_rn(float(scale), -float(zero)));
             b.d = __low2float(dm);
             bias = __high2float(dm);
-            const auto *src = reinterpret_cast<const uint4 *>(w->qs + (sub / 2) * 32);
-            nibbles = src[0];
-            const uint4 v = src[1];
             digits[0] = make_uint2(v.x, v.y);
             digits[1] = make_uint2(v.z, v.w);
         } else if constexpr (q2) {
@@ -213,10 +246,18 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
                      ((w->scales[9 + 2 * (wg % 2)] >> (wg / 2 * 2 + shift)) << 8);
             const auto *lo = w->qs + sub / 4 * 32;
             const auto *hi = w->hmask;
+            // Four lanes read the same bit planes with different shifts.
+            // Distribute their loads without assuming four-byte alignment.
+            uint32_t qlo[2], qhi[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                qlo[j] = gguf_cache_q8::get_int_b2(lo, wg + 4*j);
+                qhi[j] = gguf_cache_q8::get_int_b2(hi, wg + 4*j);
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const uint32_t q = (gguf_cache_q8::get_int_b2(lo, i) >> (2 * wg)) & 0x03030303;
-                const uint32_t top = (gguf_cache_q8::get_int_b2(hi, i) >> sub) & 0x01010101;
+                const uint32_t q = (__shfl_sync(0xffffffff, qlo[i/4], i%4, 4) >> (2*wg)) & 0x03030303;
+                const uint32_t top = (__shfl_sync(0xffffffff, qhi[i/4], i%4, 4) >> sub) & 0x01010101;
                 const uint32_t x = q | ((0x01010101 - top) * 252);
                 if (i < 4) reinterpret_cast<uint32_t *>(&nibbles)[i] = x;
                 else reinterpret_cast<uint32_t *>(digits)[i - 4] = x;
@@ -374,7 +415,7 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
 }
 
 static void Matrix(int type, const uint8_t *const *weights, int part, Workspace &w,
-                   half *out, int routes, cudaStream_t stream, int inter, int experts, bool streamOrder) {
+                   half *out, int routes, cudaStream_t stream, int inter, int experts, bool streamOrder, bool packedQ4) {
     // BuildStreamKTiles puts 128-row tasks first and 32-row tasks at
     // the back. Each 128-row task owns at least 65 live routes.
     const int tiles = w.capacity / kTile;
@@ -385,7 +426,7 @@ static void Matrix(int type, const uint8_t *const *weights, int part, Workspace 
             constexpr int channels = rows == 128 ? 128 : 64;
             SoaMma128<decltype(tag)::value, rows><<<dim3(width / channels, blocks), 4 * channels, 0, stream>>>(
                 weights, w.quantized, out, w.counts, w.offsets, tasks, w.tileMeta, part,
-                part ? w.capacity : w.inputRows, part ? nullptr : w.groupRoutes, inter, streamOrder);
+                part ? w.capacity : w.inputRows, part ? nullptr : w.groupRoutes, inter, streamOrder, packedQ4);
         };
         bucket(std::integral_constant<int,128>{}, w.tileExperts, (routes+64)/65);
         bucket(std::integral_constant<int,64>{}, w.cursors, experts);
@@ -415,7 +456,7 @@ static bool CanonicalPair(int gate, int down) {
 // product buffers disjoint until the gate projection has consumed the input.
 static void Run(const half *input, half *output, const uint8_t *const *weights, const float *scores,
                 Workspace &w, int gateType, int downType, cudaStream_t stream,
-                int inter, int experts, const half *shared = nullptr, const half *gate = nullptr) {
+                int inter, int experts, bool packed, const half *shared = nullptr, const half *gate = nullptr) {
     using namespace q4_moe_soa_sm75;
     const int rows = w.inputRows;
     auto *products = reinterpret_cast<half *>(w.products);
@@ -428,7 +469,7 @@ static void Run(const half *input, half *output, const uint8_t *const *weights, 
         Quantize<RouteInput<half>><<<dim3(kDModel/256, rows), 256, 0, stream>>>(
             RouteInput<half>{input}, w.quantized, nullptr, nullptr, kDModel, rows);
     const bool streamOrder = gateType == GGML_TYPE_Q2_K || gateType == GGML_TYPE_Q4_K;
-    Matrix(gateType, weights, 0, w, products, rows*8, stream, inter, experts, streamOrder);
+    Matrix(gateType, weights, 0, w, products, rows*8, stream, inter, experts, streamOrder, packed);
     if (NeedsDs4(downType)) {
         ActivateAndQuantizeVecHalf<true><<<w.capacity, 128, 0, stream>>>(
             products, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity);
@@ -436,7 +477,7 @@ static void Run(const half *input, half *output, const uint8_t *const *weights, 
         ActivateAndQuantizeVecHalf<false><<<w.capacity, 128, 0, stream>>>(
             products, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity);
     }
-    Matrix(downType, weights, 1, w, products, rows*8, stream, inter, experts, streamOrder);
+    Matrix(downType, weights, 1, w, products, rows*8, stream, inter, experts, streamOrder, packed);
     ReduceHalfProducts(w, output, scores, kDModel, 8, stream, shared, gate);
 }
 

@@ -175,12 +175,12 @@ bool q4_moe_soa_sm75::SupportsGated(int gateType, int downType, bool packed) {
     using namespace q4_gguf_mmq::grouped_moe;
     if (!packed && gateType == GGML_TYPE_Q8_0 && downType == GGML_TYPE_Q8_0)
         return q4_gguf_mmq::HasQ8Mma();
-    return packed ? IsSoaMoeDownType(downType) : soa_prefill::CanonicalPair(gateType, downType);
+    return packed ? IsSoaMoePair(gateType, downType) : soa_prefill::CanonicalPair(gateType, downType);
 }
 
 bool q4_moe_soa_sm75::RunGated(const q4core::Data &input, q4core::Data &output,
         const void *table, const int32_t *indices, const float *scores, void *workspace,
-        int gateType, int downType, int inter, int experts,
+        int gateType, int downType, int inter, int experts, bool packed,
         const q4core::Data &shared, const q4core::Data &gate) {
     using namespace q4_gguf_mmq::grouped_moe;
     const int rows = input.dims[0];
@@ -194,7 +194,7 @@ bool q4_moe_soa_sm75::RunGated(const q4core::Data &input, q4core::Data &output,
     if (gateType == GGML_TYPE_Q8_0 && downType == GGML_TYPE_Q8_0)
         RunQ8(x, y, weights, scores, w, rows, kDModel, inter, experts, 8, cudaStreamPerThread, down, scalar);
     else
-        soa_prefill::Run(x, y, weights, scores, w, gateType, downType, cudaStreamPerThread, inter, experts, down, scalar);
+        soa_prefill::Run(x, y, weights, scores, w, gateType, downType, cudaStreamPerThread, inter, experts, packed, down, scalar);
     return cudaGetLastError() == cudaSuccess;
 }
 

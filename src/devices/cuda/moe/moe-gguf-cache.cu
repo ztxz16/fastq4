@@ -11,6 +11,8 @@
 #include "../gguf-k-r4.cuh"
 #include "cuda_common.cuh"
 #include "devices/cuda/moe_api.cuh"
+#include "devices/cuda/prefill-workspace.h"
+#include "devices/cuda/cuda-graph-workspace.h"
 #include "moe-stages.cuh"
 #include "moe-gguf-common.cuh"
 #include "moe-q8-vector.h"
@@ -2372,16 +2374,39 @@ bool q4core::TryGgufRoutedMoe(const Data &input, const Data &router, const Data 
                                             rows, 8, true, nullptr, -1, branch), input.dims[0], layer->gateType, layer->downType, flrt::paths::Batched);
 }
 
-// The attention scratch is idle on this stream. Borrow it only outside
-// capture and only if the entire grouped projection fits.
-static void *GroupedScratch(q4core::Data &workspace, size_t bytes, int device) {
-    size_t available = 0;
-    void *scratch = Q4CudaGraphIsCapturingFast() ? nullptr :
-                    Q4CudaTryGetFlashInferFloatWorkspace(&available);
-    if (scratch && available >= bytes) return scratch;
-    q4_gguf_moe::AllocateTensor(workspace, q4core::INT8, {int(bytes)}, device);
-    return workspace.cudaData;
-}
+// The attention scratch is idle on this stream. Packed Q4_K must fit in
+// existing storage or fall back without growing the decode buffer.
+namespace {
+class GroupedScratch {
+    void *temporary = nullptr;
+public:
+    void *data = nullptr;
+    GroupedScratch(q4core::Data &workspace, size_t bytes, int device, bool borrowOnly = false) {
+        const bool capturing = Q4CudaGraphIsCapturingFast();
+        if (!capturing) {
+            size_t available = 0;
+            auto *attention = Q4CudaTryGetFlashInferFloatWorkspace(&available);
+            if (attention && available >= bytes) {
+                data = attention;
+                return;
+            }
+        }
+        if (!borrowOnly) {
+            q4_gguf_moe::AllocateTensor(workspace, q4core::INT8, {int(bytes)}, device);
+            data = workspace.cudaData;
+        } else if (!capturing && !Q4CudaGraphPreparationActive()) {
+            temporary = q4core::TryAllocatePrefillTemporary(device, bytes);
+            const auto &pool = q4core::CurrentPrefillWorkspace();
+            if (!temporary && pool && pool->Device() == device)
+                temporary = q4core::AllocateCudaWorkspace(pool, bytes, false);
+            data = temporary;
+        }
+    }
+    ~GroupedScratch() { if (temporary) q4core::TryFreeCudaWorkspace(temporary); }
+    GroupedScratch(const GroupedScratch &) = delete;
+    GroupedScratch &operator=(const GroupedScratch &) = delete;
+};
+} // namespace
 
 bool q4core::TryGgufPrefillWithShared(const Data &input, const Data &index, const Data &score,
                                       const Data &down, const Data &gate, Data &output,
@@ -2419,9 +2444,11 @@ bool q4core::TryGgufPrefillWithShared(const Data &input, const Data &index, cons
     if (!bytes || bytes > size_t(INT32_MAX)) return false;
     q4_gguf_moe::AllocateTensor(output, FLOAT16, input.dims, device);
     if (uintptr_t(output.cudaData) & 15) return false;
+    GroupedScratch scratch(workspace, bytes, device, packed && layer->gateType == kTypeQ4K);
+    if (!scratch.data) return false;
     return TrackGguf(RunGated(input, output, layer->table, static_cast<const int *>(index.cudaData),
-        static_cast<const float *>(score.cudaData), GroupedScratch(workspace, bytes, device),
-        layer->gateType, layer->downType, layer->inter, layer->experts, down, gate), input.dims[0], layer->gateType, layer->downType, flrt::paths::Grouped);
+        static_cast<const float *>(score.cudaData), scratch.data,
+        layer->gateType, layer->downType, layer->inter, layer->experts, packed, down, gate), input.dims[0], layer->gateType, layer->downType, flrt::paths::Grouped);
 }
 
 bool q4core::TryGgufExpertsWithShared(const Data &input, const Data &index, const Data &score,
@@ -2481,8 +2508,9 @@ bool Q4CudaMergeMOEGGUFResidentIndexed(
                 layer->gateType, layer->downType, rows, layer->hidden, layer->inter, kMaxExperts, topk);
             if (bytes && bytes <= size_t(INT32_MAX)) {
                 AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);
-                void *scratch = GroupedScratch(workspace, bytes, device);
-                return TrackGguf(RunGrouped(input, gate, output, layer->table, indices, scores, scratch,
+                GroupedScratch scratch(workspace, bytes, device);
+                if (!scratch.data) return false;
+                return TrackGguf(RunGrouped(input, gate, output, layer->table, indices, scores, scratch.data,
                                   bytes, layer->gateType, layer->downType), input.dims[0], layer->gateType, layer->downType, flrt::paths::Grouped);
             }
         }

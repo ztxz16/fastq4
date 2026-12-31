@@ -1828,7 +1828,7 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
             swigluLimit <= 0 && rows >= 256 && hidden == 2048 && inter % 256 == 0 &&
             topk == 8 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == CC_TURING;
         if (soa || directK) {
-            soa_prefill::Run(input, output, weights, scores, w, gt, dt, stream, inter, experts);
+            soa_prefill::Run(input, output, weights, scores, w, gt, dt, stream, inter, experts, soa);
             return cudaGetLastError() == cudaSuccess;
         }
         if (!deepSeekV41 && RunPrefillFusedHmma(input, output, weights, scores, w,
