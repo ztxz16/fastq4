@@ -306,6 +306,13 @@ if(FASTQ4_TESTS)
         add_test(NAME hybrid-prefill COMMAND fastq4 "${FASTQ4_TEST_MODEL}" ${hybrid_args})
         set_tests_properties(hybrid-prefill PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
             PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" FAIL_REGULAR_EXPRESSION "CUDA error")
+        if(FASTQ4_TEST_MTP)
+            add_test(NAME hybrid-prefill-mtp COMMAND fastq4 "${FASTQ4_TEST_MODEL}" ${hybrid_args}
+                --batch 2 --parallel 2 --mtp 3 --draft-min-p auto)
+            set_tests_properties(hybrid-prefill-mtp PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+                PASS_REGULAR_EXPRESSION "run=2 batch=2 .*cached=[1-9][0-9]* output=16"
+                FAIL_REGULAR_EXPRESSION "CUDA error|denied=[1-9]")
+        endif()
         add_test(NAME tiered-concurrent COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --pooled-memory
             --resident 8192 --context 32768 --parallel 2 --prefix --chunk 2048
             --effort off --prompt "${small_chunk_prompt}" --bench 8 --runs 2)

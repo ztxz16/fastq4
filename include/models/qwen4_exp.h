@@ -1027,6 +1027,7 @@ namespace q4core {
         std::vector<MoEExecutionPlan> targetMoePlans;
         MoEExecutionPlan draftMoePlan;
         void PrepareMoEExecutionPlans();
+        bool UsesGpuMoE(const MoEExecutionPlan &plan);
 
         struct MoEResult {
             Data sharedOutput;

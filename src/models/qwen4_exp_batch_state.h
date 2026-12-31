@@ -491,6 +491,13 @@ struct Qwen4ExpModel::BatchGraph {
         } else
         if (Qwen4ResidentExperts::Get(&m) ||
             !Q4CudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), layer.input.dims[1])) {
+            // A layer split can mix GPU experts with host routing and
+            // synchronous CPU readback. Only the GPU path is capturable.
+            if (!m.UsesGpuMoE(plan)) {
+                ready = false;
+                runWholeExpert();
+                return;
+            }
             Dense(key, runWholeExpert);
             return;
         }

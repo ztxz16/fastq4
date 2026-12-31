@@ -28,6 +28,11 @@ namespace q4core {
         draftMoePlan = prepare(block_cnt - 1, "mtp.layers.0.mlp.", mtpMoeWeights, mtpMoeBiass);
     }
 
+    bool Qwen4ExpModel::UsesGpuMoE(const MoEExecutionPlan &plan) {
+        return plan.backend == ExecutionMode::Gpu ||
+               (plan.weights != draftMoePlan.weights && Qwen4ResidentExperts::Get(this));
+    }
+
     void Qwen4ExpModel::RunMoE(int layer, const Data &input, Data &output, bool reduceOutput,
                                PrefillStageContext *prefill, MoEPrepared *prepared,
                                const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace,
@@ -43,8 +48,7 @@ namespace q4core {
                                bool reduceOutput, PrefillStageContext *prefill,
                                MoEPrepared *prepared, const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace,
                                const Data *precomputedHalfInput) {
-        if (plan.backend == ExecutionMode::Gpu ||
-            (plan.weights != draftMoePlan.weights && Qwen4ResidentExperts::Get(this))) {
+        if (UsesGpuMoE(plan)) {
             RunGpuMoE(plan, input, output, reduceOutput, prefill, prepared, sharedGraph, precomputedHalfInput);
         } else {
             RunHybridMoE(plan, input, output, reduceOutput, prefill, prepared, sharedGraph, batchWorkspace);
