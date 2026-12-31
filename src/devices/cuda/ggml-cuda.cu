@@ -283,12 +283,29 @@ struct GgufPrefillArena {
     void *data = nullptr;
     cudaEvent_t ready = nullptr;
     bool recorded = false;
+    cudaStream_t unpack = nullptr;
+    bool triedUnpack = false;
+
+    // Only an exclusive eager lease may use the stream and handoff event.
+    cudaStream_t UnpackStream() {
+        if (!triedUnpack) {
+            triedUnpack = true;
+            const auto status = cudaStreamCreateWithFlags(&unpack, cudaStreamNonBlocking);
+            if (status != cudaSuccess) {
+                unpack = nullptr;
+                if (status == cudaErrorMemoryAllocation) cudaGetLastError();
+                else checkCudaErrors("GGUF unpack stream", status);
+            }
+        }
+        return unpack;
+    }
     ~GgufPrefillArena() {
         if (!data) return;
         int previous = -1;
         cudaGetDevice(&previous);
         cudaSetDevice(device);
         if (recorded) cudaEventSynchronize(ready);
+        if (unpack) cudaStreamDestroy(unpack);
         cudaFree(data);
         if (ready) cudaEventDestroy(ready);
         if (previous >= 0) cudaSetDevice(previous);
@@ -508,14 +525,42 @@ static void DenseSoa32DequantGemm(
                       (std::is_same<T, half>::value ? "SoA32 FP16 GEMM" : "SoA32 BF16 GEMM");
     Q4GGUFDequantWorkspace scratch(weight, ctx, m, k, sizeof(T), 0, limitBytes, n > 32);
     const int chunkRows = Q4GGUFCalcChunkRows(scratch.bytes, m, k, sizeof(T), 0, 32, weight, ctx);
-    T *dequantized = static_cast<T *>(scratch.data);
+    T *const base = static_cast<T *>(scratch.data);
     cublasHandle_t handle = (std::is_same<T, half>::value && prefillFp32Accum)
                                 ? getQ4CublasFp32ReductionHandle()
                                 : getQ4CublasHandle();
-    for (int offset = 0; offset < k; offset += chunkRows) {
-        const int rows = std::min(chunkRows, k - offset);
-        dequant(static_cast<const char *>(weight.cudaData) + size_t(offset) * srcRowBytes,
-                dequantized, rows, m, stream);
+    // Split only the output axis. The two panels share the original arena
+    // without changing the FP32 reduction or borrowing capture-owned storage.
+    cudaStream_t unpack = nullptr;
+    int firstRows = chunkRows;
+    if constexpr (std::is_same_v<T, half>) {
+        if (type == GGML_TYPE_Q8_0 && scratch.prefillLease && chunkRows == k &&
+            m == 2048 && (n == 512 || n == 1024 || n == 2048) &&
+            !Q4CudaGraphPreparationActive()) {
+            // Keep at least 64 thread blocks in the first GEMM.
+            const int panel = n == 512 ? 4096 : 2048;
+            if (k >= 2 * panel && k <= 4 * panel && k % panel == 0) {
+                unpack = scratch.prefillLease->arena.UnpackStream();
+                if (unpack) {
+                    firstRows = panel;
+                    dequant = q4_gguf_soa_sm75::DequantQ8Fn<half, 128>;
+                }
+            }
+        }
+    }
+    for (int offset = 0; offset < k; ) {
+        const int rows = std::min(offset ? chunkRows : firstRows, k - offset);
+        const auto *src = static_cast<const char *>(weight.cudaData) + size_t(offset) * srcRowBytes;
+        T *dequantized = unpack ? base + size_t(offset) * m : base;
+        const auto producer = (unpack && offset) ? unpack : stream;
+        dequant(src, dequantized, rows, m, producer);
+        if (unpack) {
+            // Each wait observes the preceding record. The lease re-records
+            // the event on the main stream after both GEMMs are enqueued.
+            const auto ready = scratch.prefillLease->arena.ready;
+            checkCudaErrors("GGUF panel ready", cudaEventRecord(ready, producer));
+            checkCudaErrors("GGUF panel wait", cudaStreamWaitEvent(offset ? stream : unpack, ready, 0));
+        }
         cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
         if constexpr (std::is_same<T, float>::value) {
             const float alpha = 1.0f, beta = 0.0f;
@@ -539,6 +584,7 @@ static void DenseSoa32DequantGemm(
         if (status != CUBLAS_STATUS_SUCCESS) {
             throw std::runtime_error(std::string("fastq4 GGUF CUDA ") + ctx + " failed");
         }
+        offset += rows;
     }
 }
 

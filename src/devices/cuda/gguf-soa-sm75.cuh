@@ -405,10 +405,11 @@ __global__ void TransposeQ8(const void *__restrict__ src, void *__restrict__ dst
     }
 }
 
-template<class T>
+template<class T, int Threads>
 __global__ void DequantQ8(const Q8Tile *__restrict__ tiles, T *__restrict__ dst, int blocks) {
     // Each warp converts one plane of 8 x 16 bytes into 8 contiguous rows.
-    const int id = blockIdx.x, h = threadIdx.x / 128, group = threadIdx.x / 32 % 4;
+    const int tid = blockIdx.x * Threads + threadIdx.x;
+    const int id = tid / 256, h = tid / 128 % 2, group = tid / 32 % 4;
     const int col = threadIdx.x / 4 % 8, quad = threadIdx.x % 4;
     const int row = id / blocks * 8 + col;
     const int start = (row * blocks + id % blocks) * 128 + group * 32 + h * 16 + quad * 4;
@@ -431,9 +432,11 @@ __global__ void DequantQ8(const Q8Tile *__restrict__ tiles, T *__restrict__ dst,
     }
 }
 
-template<class T>
+template<class T, int Threads = 256>
 static void DequantQ8Fn(const void *src, T *out, int64_t rows, int64_t columns, cudaStream_t st) {
-    DequantQ8<<<rows * (columns / 128) / 8, 256, 0, st>>>(
+    static_assert(Threads == 128 || Threads == 256);
+    const int64_t tiles = rows / 8 * (columns / 128);
+    DequantQ8<T, Threads><<<tiles * (256 / Threads), Threads, 0, st>>>(
         static_cast<const Q8Tile *>(src), out, columns / 128);
 }
 
