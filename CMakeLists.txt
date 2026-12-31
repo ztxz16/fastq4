@@ -297,6 +297,15 @@ if(FASTQ4_TESTS)
         add_test(NAME pooled-small-chunk COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --effort off --prompt "${small_chunk_prompt}"
             --chunk 128 --bench 4 --runs 2 --pooled-memory)
         set_tests_properties(pooled-small-chunk PROPERTIES PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" TIMEOUT 300 RUN_SERIAL TRUE)
+        # A layer split leaves CPU experts outside the graph. Later chunks
+        # must fit alongside both live HC planes and saved prefix state.
+        string(REPEAT " red green blue zero one 2" 1366 hybrid_prompt)
+        set(hybrid_args --pooled-memory --moe cpu --layers 1 --ngram cpu --threads 8
+            --prefix --context 32768 --chunk 2048 --gpu-ratio 0.95 --raw --prompt "${hybrid_prompt}"
+            --bench 8 --runs 2)
+        add_test(NAME hybrid-prefill COMMAND fastq4 "${FASTQ4_TEST_MODEL}" ${hybrid_args})
+        set_tests_properties(hybrid-prefill PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+            PASS_REGULAR_EXPRESSION "sealed=1 .*denied=0 strict=0" FAIL_REGULAR_EXPRESSION "CUDA error")
         add_test(NAME tiered-concurrent COMMAND fastq4 "${FASTQ4_TEST_MODEL}" --pooled-memory
             --resident 8192 --context 32768 --parallel 2 --prefix --chunk 2048
             --effort off --prompt "${small_chunk_prompt}" --bench 8 --runs 2)

@@ -824,9 +824,12 @@ namespace q4core {
             });
         const bool elasticNvfp4 = cacheNvfp4 && !tieredKv;
         const bool reserveGpuGraphs = executionMode == ExecutionMode::Gpu || cacheNvfp4;
+        const bool continuation = chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows &&
+                                  !GetKVCacheInCPU();
+        const bool hybridPrefill = executionMode == ExecutionMode::Hybrid && !tieredKv &&
+                                   !cacheNvfp4 && !engineOptions.strict;
         int fixedPrefixRecords = 0;
-        if (reserveGpuGraphs && !GetKVCacheInCPU() && PrefixCacheEnabled() &&
-            chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
+        if (continuation && (reserveGpuGraphs || hybridPrefill) && PrefixCacheEnabled()) {
             // The first warm chunk has no retained prefix checkpoints. Later
             // chunks coexist with recurrent snapshots and the next draft's inputs.
             // Guarantee a prompt per lane plus the incoming copy. When KV
@@ -847,6 +850,12 @@ namespace q4core {
                 auto &budget = budgets[shapes.front().front().first.device];
                 budget.continuedPrefill += root.dflash->PrefillFeatureBytes(chunkRows, dataType);
             }
+        }
+        if (continuation && hybridPrefill) {
+            // A split MoE stages routed rows on the GPU during prefill. The
+            // continuation also holds FP32 HC planes beyond the warm chunk.
+            for (auto &entry : budgets)
+                entry.second.continuedPrefill += HcPrefillScratchBytes(chunkRows);
         }
         // Pipeline stages on different devices do not share a whole target graph.
         const bool wholeRank = std::all_of(shapes.begin(), shapes.end(), [](const auto &layers) {
@@ -1583,7 +1592,10 @@ namespace q4core {
         const bool singleKv = kvMemConfig.enabled && maxBatch == 1 && !GetKVCacheInCPU() &&
                               (gpu || executionMode == ExecutionMode::Hybrid);
         const auto *admission = RequestAdmissionCache();
-        const bool reuseIdle = gpu || GraphPolicy::StagedDecode(*this) ||
+        // A layer split can stage routed rows on the GPU even when decode
+        // uses CPU experts. Consolidate warmup blocks for the next chunk.
+        const bool reuseIdle = gpu || (executionMode == ExecutionMode::Hybrid && !kvMemConfig.enabled) ||
+                               GraphPolicy::StagedDecode(*this) ||
                                (admission && admission->residentPlan != ResidentPlan::None);
         auto forEachRank = [&](auto &&prepare) {
             if (tp) {
