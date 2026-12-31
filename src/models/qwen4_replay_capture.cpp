@@ -56,11 +56,7 @@ FastQ4Replay::FastQ4Replay(Model &model, int rows, int chunk, bool multi, bool p
         : m(model), drafts(count), cutoff(threshold) {
     static_assert(sizeof(host->packet) == Graph::packetWords * sizeof(int32_t));
     if (!m.servingCache) throw std::runtime_error("strict replay needs a serving cache");
-    // Strict requests use only pinned graphs. The eager scheduler's
-    // private arena cannot satisfy graph allocations. Live slices retain
-    // their own shared lease, including any borrowed KV index storage.
     mapped = fastq4::MappedExperts::active();
-    if (mapped) m.prefillReservation.reset();
     if (drafts < 0) {
         if (!m.dflash || m.dflash->Lookahead() < 1 || m.dflash->Lookahead() > 7)
             throw std::runtime_error("unsupported DFlash2 model or block");
@@ -607,6 +603,7 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
     // All slot graphs run on one stream. Only temporary blocks can alias.
     Q4CudaGraphScratchGroup group(mapped ? static_cast<const void *>(&windows) : &m);
     PrefillCaptureScope scope;
+    bool capacityFailure = false;
     auto addWindow = [&](int start, int n) {
         std::vector<float> pos(n);
         std::iota(pos.begin(), pos.end(), start);
@@ -614,6 +611,7 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
         try {
             capture(*window, {this});
         } catch (const std::runtime_error &error) {
+            capacityFailure = dynamic_cast<const CudaWorkspaceExhausted *>(&error) != nullptr;
             // Capture has ended and the original page tables are restored.
             // An incomplete graph cannot own live decode state. Keep only
             // the validated prefix and exercise the token path before seal.
@@ -635,7 +633,13 @@ void FastQ4Replay::preparePrefill(int rows, int width, fastq4::PrefillPlan plan,
     int start = 0;
     while (rows - start >= 16 && windows.size() < fastq4::maxPrefillWindows) {
         const int n = std::min(rows - start, width);
-        if (!addWindow(start, n)) break;
+        if (!addWindow(start, n)) {
+            // Only resize an initial capacity miss. Preserve the offsets
+            // of existing windows and the fallback for unsupported graphs.
+            if (!capacityFailure || start || n < 32) break;
+            width = n / 2;
+            continue;
+        }
         start += n;
     }
     if (start && plan == fastq4::PrefillPlan::Serving && !mapped) {

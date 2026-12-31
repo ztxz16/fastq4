@@ -1604,7 +1604,10 @@ namespace q4core {
                 prepare(*this);
             }
         };
-        if (singleKv || (reuseIdle && !GetKVCacheInCPU())) {
+        // Strict replay pins its own graph buffers. Keep warmup blocks in
+        // the CUDA pool where graph preflight can reuse or release them.
+        // A separate eager arena would remain live but inaccessible to graphs.
+        if (!engineOptions.strict && (singleKv || (reuseIdle && !GetKVCacheInCPU()))) {
             Qwen4CudaDeviceGuard guard;
             if (tp && threadTpState->devices.size() == 2 && !threadTpState->hybrid.hostMoe)
                 Q4WarmTP2P2PAllReduce();

@@ -32,6 +32,7 @@
 #include "cuda-gdn-step.cuh"
 #include "linear/gdn-batched-recurrence.cuh"
 #include "devices/cuda/prefill-workspace.h"
+#include "models/qwen4_prefill_capture.h"
 #include "cuda-mtp.cuh"
 #include <optional>
 #ifndef USE_ROCM
@@ -5758,7 +5759,15 @@ retryPoolAllocation:
             *tryResult = FASTQ4_CUDA_TRY_MALLOC_CAPACITY_FAILURE;
             return nullptr;
         }
+        // An eager probe of an optional strict window runs before capture
+        // and seal. Unwind through the existing graph recovery path before
+        // a null Data allocation would terminate the process.
         const bool capacity = state == cudaErrorMemoryAllocation && !Q4CudaGetThreadError() && !capturePoolOnly;
+        if (capacity && q4core::FastQ4FixedPrefillCapture()) {
+            cudaGetLastError();
+            throw q4core::CudaWorkspaceExhausted("insufficient CUDA prefill workspace for " +
+                std::to_string(size) + " bytes on device " + std::to_string(id));
+        }
         size_t freeMem = 0, totalMem = 0, available = 0;
         cudaMemGetInfo(&freeMem, &totalMem);
         const bool reserved = q4core::GetCudaReservationFreeBytes(id, available);
