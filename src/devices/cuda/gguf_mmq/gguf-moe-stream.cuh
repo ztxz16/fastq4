@@ -12,6 +12,8 @@ struct StreamedMoeBatch {
     int experts = 0, rows = 0;
     const uint8_t *const *weights = nullptr;
     const int *counts = nullptr, *offsets = nullptr, *tileExperts = nullptr, *routes = nullptr;
+    int tiles[3]{}; // Compact 128, 64, 32-row tasks for direct D4 input.
+    bool directD4 = false;
     bool compactScratch = false; // Valid routes replace full partial-output clearing.
     bool interleavedGate = false; // The projection reads native (gate,up) pairs in place.
     bool diskIQ1M = false; // Ordinary canonical disk gate; other callers retain MMQ policy.

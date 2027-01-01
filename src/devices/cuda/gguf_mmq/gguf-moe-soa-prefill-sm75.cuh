@@ -103,16 +103,20 @@ __device__ __forceinline__ void Dot16(int &x, int &y, unsigned a, unsigned b) {
 #endif
 }
 
-template<ggml_type Type, int Rows>
+template<ggml_type Type, int Rows, class Out = half>
 __global__ void __launch_bounds__(Rows == 128 ? 512 : 256, Rows == 128 ? 1 : Rows == 32 ? 3 : 2)
-SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *output,
+SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, Out *output,
           const int *counts, const int *offsets, const int *list, const int *tileMeta,
-          int part, int capacity, const int *routes, int inter, bool streamOrder, bool packedQ4) {
+          int part, int capacity, const int *routes, int inter, bool streamOrder, bool packedQ4, uint8_t *valid = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     using namespace q4_moe_soa_sm75;
     constexpr int bucket = Rows == 128 ? 0 : Rows == 64 ? 1 : 2;
-    if (int(blockIdx.y) >= tileMeta[bucket]) return;
-    const unsigned task = list[Rows == 32 ? -int(blockIdx.y) : int(blockIdx.y)];
+    // Streamed batches supply compact task lists and write FP32 results.
+    constexpr bool streamed = std::is_same_v<Out, float>;
+    if constexpr (!streamed) {
+        if (int(blockIdx.y) >= tileMeta[bucket]) return;
+    }
+    const unsigned task = list[Rows == 32 && !streamed ? -int(blockIdx.y) : int(blockIdx.y)];
     const int e = task >> 16;
     const int start = int(task & 65535u) * kTile;
     const int first = offsets[e] + start;
@@ -156,7 +160,7 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
 #pragma unroll
     for (int t = 0; t < loads; ++t) {
         const int r = first + (xr + inputRows*t < live ? xr + inputRows*t : 0);
-        activation[t] = routes ? routes[r] / 8 : r;
+        activation[t] = routes && !part ? routes[r] / 8 : r;
     }
     float dx[loads];
     auto fetch = [&](int k) {
@@ -216,9 +220,14 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
             }
             // DS4 stores a scale and the original activation sum per 32
             // elements. Match the half scale rounding of the MMQ loader.
-            const half2 dm = __hmul2(dmBase, __floats2half2_rn(float(scale), -float(zero)));
-            b.d = __low2float(dm);
-            bias = __high2float(dm);
+            if constexpr (streamed) {
+                b.d = __low2float(dmBase) * scale;
+                bias = __high2float(dmBase) * zero;
+            } else {
+                const half2 dm = __hmul2(dmBase, __floats2half2_rn(float(scale), -float(zero)));
+                b.d = __low2float(dm);
+                bias = __high2float(dm);
+            }
             digits[0] = make_uint2(v.x, v.y);
             digits[1] = make_uint2(v.z, v.w);
         } else if constexpr (q2) {
@@ -350,7 +359,22 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
                     : "=r"(v[0]), "=r"(v[1]) : "r"(unsigned(__cvta_generic_to_shared(p))) : "memory");
                 const float2 d = *reinterpret_cast<const float2 *>(&xScale[g][r + 2*wg]);
-                if constexpr (q2) {
+                if constexpr (affine && streamed) {
+                    // Hybrid D4 uses the sum of quantized activations, not the DS4 input sum.
+                    int sm0 = 0, sm1 = 0;
+                    Dot16(sm0, sm1, 0x01010101u, v[0]);
+                    Dot16(sm0, sm1, 0x01010101u, v[1]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        int u0 = 0, u1 = 0;
+                        Dot16(u0, u1, a[j/2][j%2], v[0]);
+                        Dot16(u0, u1, a[j/2][j%2+2], v[1]);
+                        const float sw = weightScale[channel + 8*j + lane/4][g];
+                        const float sm = weightBias[channel + 8*j + lane/4][g];
+                        sum[t][j][0] += (u0*sw - sm0*sm) * d.x;
+                        sum[t][j][1] += (u1*sw - sm1*sm) * d.y;
+                    }
+                } else if constexpr (q2) {
                     // Each Q2_K group has a separate affine zero for each
                     // 16-value half. Retain both integer sums and the D4
                     // activation scale used by the V41 matrix path.
@@ -405,13 +429,46 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
         for (int i = 0; i < 2; ++i) {
             const int r = token + t*32 + 2*wg + i;
             if (r < live) {
+                int dest = first+r;
+                if constexpr (streamed) {
+                    if (part) {
+                        dest = routes[dest];
+                        if (valid && column + channel + lane/4 == 0) valid[dest] = 1;
+                    }
+                }
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
-                    output[size_t(first+r)*width + column + channel + 8*j + lane/4] = __float2half_rn(sum[t][j][i]);
+                    output[size_t(dest)*width + column + channel + 8*j + lane/4] = mmq_io<Out>::from_float(sum[t][j][i]);
             }
         }
     }
 #endif
+}
+
+static void StreamMatrix(int type, const StreamedMoeBatch &b, int part,
+                         const block_q8_1_mmq *input, float *out, int capacity, int inter,
+                         uint8_t *valid, cudaStream_t stream) {
+    const int width = part ? q4_moe_soa_sm75::kDModel : 2*inter;
+    auto launch = [&](auto tag) {
+        auto bucket = [&](auto size, int index, int start) {
+            constexpr int rows = decltype(size)::value;
+            constexpr int channels = rows == 128 ? 128 : 64;
+            if (b.tiles[index])
+                SoaMma128<decltype(tag)::value, rows><<<dim3(width / channels, b.tiles[index]), 4 * channels, 0, stream>>>(
+                    b.weights, input, out, b.counts, b.offsets, b.tileExperts + start, nullptr, part,
+                    capacity, b.routes, inter, false, false, valid);
+        };
+        bucket(std::integral_constant<int,128>{}, 0, 0);
+        bucket(std::integral_constant<int,64>{}, 1, b.tiles[0]);
+        bucket(std::integral_constant<int,32>{}, 2, b.tiles[0] + b.tiles[1]);
+    };
+    switch (type) {
+        case GGML_TYPE_Q2_K:   return launch(std::integral_constant<ggml_type, GGML_TYPE_Q2_K>{});
+        case GGML_TYPE_Q3_K:   return launch(std::integral_constant<ggml_type, GGML_TYPE_Q3_K>{});
+        case GGML_TYPE_Q4_K:   return launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
+        case GGML_TYPE_IQ4_XS: return launch(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{});
+        default: GGML_ABORT("Unsupported streamed expert type");
+    }
 }
 
 static void Matrix(int type, const uint8_t *const *weights, int part, Workspace &w,

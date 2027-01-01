@@ -12,6 +12,7 @@
 #include "cuda-v41-gguf.h"
 #include "devices/cuda/moe-prefetch.h"
 #include "../moe/moe-gguf-common.cuh"
+#include "../moe/moe-gguf-soa-layout.cuh"
 #include "../moe/moe-gguf-restore.cuh"
 
 // Host NUMA shards remain immutable. Selected experts reuse resident records
@@ -214,17 +215,33 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     // Generic probes can share a GLM weight table, but this pipeline restores
     // canonical records. Never read or publish those in a native NUMA cache.
     if (resident.nativeGlm && !glm5) return false;
-    std::vector<std::vector<int>> routes(expertCount);
+    // Stable counting scatter avoids hashing and growing a separate vector
+    // per expert on the host between the router readback and the first GEMM.
+    std::vector<int> cursor(expertCount, -1), offsets(expertCount + 1);
+    for (int id : experts) if (id > 0 && id <= expertCount) cursor[id - 1] = 0;
     for (int r = 0; r < rows * topk; ++r) {
         const int e = indices[r];
-        if (e >= 0 && e < expertCount && experts.count(e + 1)) routes[e].push_back(r);
+        if (e >= 0 && e < expertCount && cursor[e] >= 0) ++cursor[e];
     }
+    std::vector<int> order;
+    for (int e = 0; e < expertCount; ++e) {
+        offsets[e + 1] = offsets[e];
+        if (cursor[e] > 0) {
+            order.push_back(e);
+            offsets[e + 1] += cursor[e];
+            cursor[e] = offsets[e];
+        }
+    }
+    std::vector<int> routes(offsets.back());
+    for (int r = 0; r < rows * topk; ++r) {
+        const int e = indices[r];
+        if (e >= 0 && e < expertCount && cursor[e] >= 0) routes[cursor[e]++] = r;
+    }
+    auto routeCount = [&](int e) { return offsets[e + 1] - offsets[e]; };
     auto cached = [&](int e) {
         return resident.gateType == gt && resident.downType == dt && resident.hidden == hidden &&
             resident.inter == inter && 2 * e + 1 < int(resident.weights.size()) && resident.weights[2 * e];
     };
-    std::vector<int> order;
-    for (int e = 0; e < expertCount; ++e) if (!routes[e].empty()) order.push_back(e);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
         if (cached(a) != cached(b)) return cached(a) > cached(b);
         if (disk && disk->releaseFirst.size() == size_t(expertCount))
@@ -251,7 +268,13 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
             }
         }
     }
+    // SoaMma128 indexes the input by route / 8 and uses fixed model-width tiles.
+    const bool directD4 = !glm5 && !nativeV41 && !disk && input.dataType == q4core::FLOAT32 &&
+        hidden == q4_moe_soa_sm75::kDModel && topk == 8 && inter % 256 == 0 && rows >= 256 &&
+        gt != GGML_TYPE_Q8_0 && Q4CudaRuntimeArch() == 75 && HasQ8Mma() &&
+        q4_moe_soa_sm75::SupportsGated(gt, dt, false);
     struct Work {
+        int buckets[3]{};
         std::vector<int> counts, offsets{0}, tiles, routes;
         size_t countsOffset, offsetsOffset, tilesOffset, routesOffset;
     };
@@ -264,17 +287,21 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     };
     std::vector<Batch> batches;
     int capacity = 0;
-    // V4.1's mixed Q2_0/Q4_K layers have larger records than low-bit gates.
-    // Bound both upload rings so they fit the hybrid transport reservation.
-    const int batchExperts = nativeV41 ? 8 : Pipeline::experts;
+    // Native records still need to be restored. Canonical hits can be
+    // projected together without consuming slots in the upload ring.
+    const size_t residentExperts = directD4 && !resident.nativeGGUF
+        ? size_t(std::count_if(order.begin(), order.end(), cached)) : 0;
+    // Bound the upload rings for larger expert records.
+    const int batchExperts = nativeV41 || directD4 ? 8 : Pipeline::experts;
     const int routeCapacity = disk ? kV41DiskStreamedRoutes : nativeV41 ? kV41StreamedRoutes :
-        glm5 ? INT32_MAX : (paired || workspace.cudaWorkspace) ? 4096 : 65520;
+        glm5 ? INT32_MAX : (directD4 || paired || workspace.cudaWorkspace) ? 4096 : 65520;
     size_t metaBytes = 0;
     auto reserve = [&](size_t bytes) { const size_t at = metaBytes; metaBytes += Align(bytes); return at; };
-    for (size_t begin = 0; begin < order.size(); begin += batchExperts) {
+    for (size_t begin = 0; begin < order.size();) {
         Batch batch;
-        const size_t end = std::min(order.size(), begin + batchExperts);
+        const size_t end = begin < residentExperts ? residentExperts : std::min(order.size(), begin + batchExperts);
         batch.experts.assign(order.begin() + begin, order.begin() + end);
+        begin = end;
         batch.pointersOffset = reserve(2 * batch.experts.size() * sizeof(void *));
         std::vector<size_t> consumed(batch.experts.size(), 0);
         bool more;
@@ -283,23 +310,34 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
             // Split only activations for a heavily routed group. Its weights
             // stay in the same device slots until every slice finishes; neither
             // SSD reads nor H2D copies are repeated by this workspace bound.
-            // CUDA grid.y is limited to 65535. Keep weights uploaded once,
-            // slicing only skewed route groups when a larger prompt needs it.
             int remaining = routeCapacity;
             more = false;
             for (size_t j = 0; j < batch.experts.size(); ++j) {
-                const auto &selected = routes[batch.experts[j]];
-                const size_t take = std::min(selected.size() - consumed[j], size_t(remaining));
+                const int e = batch.experts[j];
+                const size_t take = std::min(routeCount(e) - consumed[j], size_t(remaining));
                 work.counts.push_back(take);
-                work.routes.insert(work.routes.end(), selected.begin() + consumed[j],
-                    selected.begin() + consumed[j] + take);
+                const auto first = routes.begin() + offsets[e] + consumed[j];
+                work.routes.insert(work.routes.end(), first, first + take);
                 const int padded = (take + 15) / 16 * 16;
                 work.routes.resize(work.offsets.back() + padded, -1);
                 work.offsets.push_back(work.routes.size());
-                work.tiles.insert(work.tiles.end(), padded / 16, j);
+                if (!directD4) work.tiles.insert(work.tiles.end(), padded / 16, j);
                 consumed[j] += take;
                 remaining -= padded;
-                more |= consumed[j] < selected.size();
+                more |= consumed[j] < size_t(routeCount(e));
+            }
+            if (directD4) {
+                for (int bucket = 0; bucket < 3; ++bucket) {
+                    for (int e = 0; e < int(work.counts.size()); ++e) {
+                        for (int at = 0; at < work.counts[e]; at += 128) {
+                            const int n = work.counts[e] - at;
+                            if (bucket == (n > 64 ? 0 : n > 32 ? 1 : 2)) {
+                                work.tiles.push_back((e << 16) | (at / 16));
+                                ++work.buckets[bucket];
+                            }
+                        }
+                    }
+                }
             }
             capacity = std::max(capacity, int(work.routes.size()));
             work.countsOffset = reserve(work.counts.size() * sizeof(int));
@@ -336,11 +374,10 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     const size_t computeOffset = metaOffset + (direct && !paired ? metaBytes : std::max(metaBytes, pooledMetadata));
     const int allocationCapacity = (nativeV41 || paired)
         ? std::min(routeCapacity, (rows * topk + 15 * batchExperts + 15) / 16 * 16)
-        : (direct || workspace.cudaWorkspace)
-        ? capacity : rows * topk + 15 * batchExperts;
+        : capacity;
     // The quantizer can consume gate/up products without a full activation
     // plane. Keep a bounded slice even for skewed routing after warmup.
-    const bool compactScratch = paired || (workspace.cudaWorkspace && !glm5 && !nativeV41);
+    const bool compactScratch = directD4 || paired || (workspace.cudaWorkspace && !glm5 && !nativeV41);
     const size_t bytes = Align(computeOffset + StreamedMoeWorkspaceBytes(
         rows, hidden, inter, topk, allocationCapacity, nativeV41, compactScratch));
     const size_t gateBytes = nativeV41 || compactScratch ? 0 : size_t(rows) * topk * inter * (input.dataType == q4core::FLOAT32 ? 4 : 2);
@@ -544,6 +581,7 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     auto run = [&](StreamedMoePhase phase, StreamedMoeBatch batch) {
         batch.compactScratch = compactScratch;
         batch.interleavedGate = paired;
+        batch.directD4 = directD4;
         q4core::Q4Check(RunStreamedMoe(phase, input, gate, output, base + computeOffset,
             capacity, hidden, inter, topk, gt, dt, batch,
             reinterpret_cast<const float *>(base + metaOffset + scoreOffset), glm5, swigluLimit,
@@ -578,6 +616,7 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
         for (const auto &slice : batch.work) {
             StreamedMoeBatch work;
             work.experts = batch.experts.size(); work.rows = slice.routes.size();
+            std::copy_n(slice.buckets, 3, work.tiles);
             work.diskIQ1M = disk && !nativeV41 && !glm5 && gt == GGML_TYPE_IQ1_M;
             work.weights = reinterpret_cast<const uint8_t *const *>(base + metaOffset + batch.pointersOffset);
             work.counts = reinterpret_cast<const int *>(base + metaOffset + slice.countsOffset);
@@ -642,7 +681,9 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
         }
     } else {
         for (size_t g = 0; g < batches.size(); ++g) {
-            if (g >= Pipeline::groups) CUDA_CHECK(cudaStreamWaitEvent(
+            // The canonical resident batch uses no upload slots. The first
+            // lap of misses can fill the entire ring while it computes.
+            if (g >= Pipeline::groups + (residentExperts != 0)) CUDA_CHECK(cudaStreamWaitEvent(
                 pipeline.dma, pipeline.released[g % Pipeline::groups], 0));
             finishBatch(g);
         }
@@ -652,7 +693,7 @@ static bool RunPipelined(const q4core::Data &input, q4core::Data &gate,
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (rows >= 1024 && !glm5 && !nativeV41 && pipeline.prefetch) {
         if (paired) std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            return routes[a].size() > routes[b].size();
+            return routeCount(a) > routeCount(b);
         });
         pipeline.prefillOrder[weights] = std::move(order);
     }

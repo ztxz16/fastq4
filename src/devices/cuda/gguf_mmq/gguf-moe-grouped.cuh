@@ -1658,14 +1658,18 @@ static void LaunchMatrix(const uint8_t *const *weights, int part, Workspace &w,
             w.counts, w.offsets, w.tileExperts, experts, columns, width, w.capacity,
             int(ggml_row_size(Type, columns)));
 }
+
+// Select the activation layout independently of the expert weight format.
+enum class ActivationLayout { Native, Glm5Stream, Grouped, StreamedD4 };
+
 static void Matrix(int type, const uint8_t *const *weights, int part, Workspace &w,
-                    int experts, int columns, int width, cudaStream_t stream, bool hybridStream = false, bool standardMmq = false) {
+                    int experts, int columns, int width, cudaStream_t stream, ActivationLayout layout = ActivationLayout::Native) {
     // Short expert batches waste half of a 64-row tile on Turing. Use a
     // narrower tile based on the routed batch, independent of model dimensions.
     const bool compactTuring = w.inputRows >= Q4CudaGGUFExpertGroups::wideBatchRows &&
         int64_t(w.activeRows) <= int64_t(experts) * 48 &&
         ggml_cuda_info().devices[ggml_cuda_get_device()].cc == CC_TURING;
-    if (hybridStream && w.inputRows >= Q4CudaGGUFExpertGroups::wideBatchRows &&
+    if (layout == ActivationLayout::Glm5Stream && w.inputRows >= Q4CudaGGUFExpertGroups::wideBatchRows &&
         ggml_cuda_info().devices[ggml_cuda_get_device()].cc == CC_TURING) {
 #define HYBRID_MATRIX(T) case GGML_TYPE_##T: \
         LaunchMatrix<GGML_TYPE_##T, 16, true>(weights, part, w, experts, columns, width, stream); \
@@ -1677,16 +1681,22 @@ static void Matrix(int type, const uint8_t *const *weights, int part, Workspace 
         }
 #undef HYBRID_MATRIX
     }
-    // The grouped Q8 activations carry one D4 scale per 32 elements.
-    // Q2_K needs the block-32 dot product, not the single Q8_K scale.
-    if (standardMmq && type == GGML_TYPE_Q2_K) {
-        if (compactTuring) LaunchMatrix<GGML_TYPE_Q2_K, 32, false, true>(weights, part, w, experts, columns, width, stream);
-        else if (w.inputRows >= Q4CudaGGUFExpertGroups::wideBatchRows)
-            LaunchMatrix<GGML_TYPE_Q2_K, 64, false, true>(weights, part, w, experts, columns, width, stream);
-        else LaunchMatrix<GGML_TYPE_Q2_K, kTile, false, true>(weights, part, w, experts, columns, width, stream);
+    // D4 carries one scale per 32 values. The ordinary V4.1 loader
+    // uses one scale for the entire Q8_K block. Grouped Q4_K uses DS4.
+    if (((layout == ActivationLayout::Grouped || layout == ActivationLayout::StreamedD4) && type == GGML_TYPE_Q2_K) ||
+        (layout == ActivationLayout::StreamedD4 && type == GGML_TYPE_Q4_K)) {
+        auto launch = [&](auto tag) {
+            constexpr auto k = decltype(tag)::value;
+            if (compactTuring) LaunchMatrix<k, 32, false, true>(weights, part, w, experts, columns, width, stream);
+            else if (w.inputRows >= Q4CudaGGUFExpertGroups::wideBatchRows)
+                LaunchMatrix<k, 64, false, true>(weights, part, w, experts, columns, width, stream);
+            else LaunchMatrix<k, kTile, false, true>(weights, part, w, experts, columns, width, stream);
+        };
+        if (type == GGML_TYPE_Q2_K) launch(std::integral_constant<ggml_type, GGML_TYPE_Q2_K>{});
+        else launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
         return;
     }
-    if (standardMmq && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)) {
+    if (layout == ActivationLayout::Grouped && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)) {
         switch (type) {
 #define STD_GROUPED_CASE(T) case GGML_TYPE_##T: \
             if (w.inputRows >= Q4CudaGGUFExpertGroups::wideBatchRows) \
@@ -1928,7 +1938,7 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
         } else {
             if (soa) MatrixSoa(gt, weights, 0, w, w.products, experts, hidden, 2*inter, stream);
             else if (iq1Matrix) LaunchMatrix<GGML_TYPE_IQ1_M, 64>(weights, 0, w, experts, hidden, 2*inter, stream);
-            else Matrix(gt, weights, 0, w, experts, hidden, 2*inter, stream, false, true);
+            else Matrix(gt, weights, 0, w, experts, hidden, 2*inter, stream, ActivationLayout::Grouped);
             for (int row0 = 0; row0 < w.capacity; row0 += 32768) {
                 const int chunk = std::min(32768, w.capacity - row0);
                 if (NeedsDs4(dt))
@@ -1964,7 +1974,7 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
         }
     } else {
         if (soa) MatrixSoa(dt, weights, 1, w, w.products, experts, inter, hidden, stream);
-        else Matrix(dt, weights, 1, w, experts, inter, hidden, stream, false, true);
+        else Matrix(dt, weights, 1, w, experts, inter, hidden, stream, ActivationLayout::Grouped);
         Reduce<T, float><<<(rows*hidden+255)/256, 256, 0, stream>>>(w.products, output,
             w.routeGroups, scores, rows, hidden, topk);
     }
@@ -2122,7 +2132,7 @@ static bool RunStreamed(StreamedMoePhase phase, const T *input, T *gate, T *outp
         if (s.valid) CUDA_CHECK(cudaMemsetAsync(s.valid, 0, size_t(rows) * topk, stream));
         else CUDA_CHECK(cudaMemsetAsync(s.routes, 0, size_t(rows) * topk * hidden * sizeof(float), stream));
         if (gate) CUDA_CHECK(cudaMemsetAsync(gate, 0, size_t(rows) * topk * inter * sizeof(T), stream));
-        if (paired)
+        if (paired || batch.directD4)
             Quantize<RouteInput<T>><<<dim3(hidden/256, rows), 256, 0, stream>>>(
                 RouteInput<T>{input}, tokenInput, nullptr, nullptr, hidden, rows);
         else
@@ -2160,9 +2170,11 @@ static bool RunStreamed(StreamedMoePhase phase, const T *input, T *gate, T *outp
             } else if (dp4a)
                 MatrixStreamK(type, batch.weights, part, w, w.products, batch.experts,
                               w.activeRows, columns, width, 0, stream);
-            else Matrix(type, batch.weights, part, w, batch.experts, columns, width, stream);
+            else Matrix(type, batch.weights, part, w, batch.experts, columns, width, stream, ActivationLayout::StreamedD4);
         };
-        if (paired) {
+        if (batch.directD4) {
+            soa_prefill::StreamMatrix(gt, batch, 0, tokenInput, s.products, rows, inter, nullptr, stream);
+        } else if (paired) {
             project(gt, 0, hidden, 2 * inter);
         } else if (batch.diskIQ1M && gt == GGML_TYPE_IQ1_M) {
             DiskIQ1MStreamedGate<<<dim3((inter + 7) / 8, batch.rows), 256,
@@ -2181,6 +2193,10 @@ static bool RunStreamed(StreamedMoePhase phase, const T *input, T *gate, T *outp
             ActivateQuantizeStreamed<true><<<activationGrid, 256, 0, stream>>>(s.products, s.quantized, gate, batch.routes, inter, capacity);
         else
             ActivateQuantizeStreamed<false><<<activationGrid, 256, 0, stream>>>(s.products, s.quantized, gate, batch.routes, inter, capacity);
+        if (batch.directD4) {
+            soa_prefill::StreamMatrix(dt, batch, 1, s.quantized, s.routes, capacity, inter, s.valid, stream);
+            return cudaGetLastError() == cudaSuccess;
+        }
         project(dt, 1, inter, hidden);
         if (scatter) return cudaGetLastError() == cudaSuccess;
         if (batch.compactScratch)

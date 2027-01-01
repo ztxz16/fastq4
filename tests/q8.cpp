@@ -1,4 +1,5 @@
 #include "../src/devices/cuda/gguf_mmq/gguf-moe-q8.h"
+#include "../src/devices/cuda/gguf_mmq/gguf-moe-stream.cuh"
 #include "../src/devices/cuda/moe/moe-q8-vector.h"
 #include "../src/devices/cuda/moe/moe-gguf-resident.h"
 #include "devices/cuda/moe_api.cuh"
@@ -36,6 +37,72 @@ struct Buffer {
         assert(cudaMemcpy(v.data(), ptr, v.size()*sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
     }
 };
+
+// Vary each D4 activation scale independently. All gate weights are
+// 1/h and each 32-wide group of up weights has its own multiplier.
+// The down projection averages the quantized SwiGLU values.
+void streamedD4() {
+    using namespace q4core;
+    using namespace q4_gguf_mmq;
+    constexpr int h = 2048, f = 512, k = 8;
+    // 147 and 43 live rows cover all three tile sizes and both padded tails.
+    constexpr int first = 147, padded = 160, n = first + 43, cap = padded + 48;
+    std::vector<block_q2_K> gu(2*f*h/256);
+    std::vector<block_q4_K> dw(h*f/256);
+    for (int i = 0; i < int(gu.size()); ++i) {
+        auto &b = gu[i];
+        const int row = i / (h/256);
+        b.d = b.dmin = 0x1000; // 1/2048
+        std::memset(b.scales, row < f ? 0x12 : 0x12 + row/32 % 4, sizeof(b.scales));
+        std::memset(b.qs, 0x55, sizeof(b.qs));
+    }
+    for (auto &b : dw) {
+        b.d = b.dmin = 0x1800; // 1/512
+        // The upper groups borrow high bits. Both 2 - 1 and 34 - 33 give 1.
+        std::fill_n(b.scales, 4, 0x82);
+        std::fill_n(b.scales + 4, 4, 0x81);
+        std::fill_n(b.scales + 8, 4, 0x12);
+        std::memset(b.qs, 0x11, sizeof(b.qs));
+    }
+    std::vector<int> route(cap, -1);
+    std::vector<float> x(n*h), y(n*h);
+    for (int i = 0; i < n; ++i) {
+        route[i < first ? i : i + padded - first] = (n-1-i)*k + i%k;
+        for (int j = 0; j < h; ++j) x[i*h+j] = (1+i%3)*(1+j/32%4)*(127.f/1024);
+    }
+    Buffer<block_q2_K> g(gu);
+    Buffer<block_q4_K> d(dw);
+    Buffer<const uint8_t *> weights(std::vector<const uint8_t *>{
+        reinterpret_cast<uint8_t *>(g.ptr), reinterpret_cast<uint8_t *>(d.ptr),
+        reinterpret_cast<uint8_t *>(g.ptr), reinterpret_cast<uint8_t *>(d.ptr)});
+    Buffer<float> in(x), out(y.size()), scores(std::vector<float>(n*k, 1.f));
+    Data input(FLOAT32, {n,h}, CUDA, in.ptr), output(FLOAT32, {n,h}, CUDA, out.ptr), gate;
+    Buffer<int> counts(std::vector<int>{first, n-first}), offsets(std::vector<int>{0,padded,cap}), routes(route);
+    std::vector<int> owners(cap/16, 1);
+    std::fill_n(owners.begin(), padded/16, 0);
+    Buffer<int> fallback(owners), compact(std::vector<int>{0, 1 << 16, 8});
+    Buffer<uint8_t> work(StreamedMoeWorkspaceBytes(n,h,f,k,cap,false,true));
+    StreamedMoeBatch b{};
+    b.experts = 2; b.rows = cap; b.weights = weights.ptr;
+    b.counts = counts.ptr; b.offsets = offsets.ptr; b.routes = routes.ptr;
+    b.compactScratch = true;
+    for (bool direct : {false, true}) {
+        if (direct && Q4CudaRuntimeArch() != 75) continue;
+        b.directD4 = direct;
+        b.tileExperts = direct ? compact.ptr : fallback.ptr;
+        b.tiles[0] = b.tiles[1] = b.tiles[2] = direct;
+        for (auto phase : {StreamedMoePhase::Prepare, StreamedMoePhase::Compute, StreamedMoePhase::Finish})
+            assert(RunStreamedMoe(phase,input,gate,output,work.ptr,cap,h,f,k,GGML_TYPE_Q2_K,GGML_TYPE_Q4_K,b,scores.ptr));
+        out.read(y);
+        for (int i = 0; i < n; ++i) {
+            const float a = (1+i%3)*2.5f*(127.f/1024);
+            const float v = a/(1.f+std::exp(-a))*a;
+            float expected = 0;
+            for (int u = 1; u <= 4; ++u) expected += float(half(u*v/127.f))*(127.f/4);
+            for (int j = 0; j < h; ++j) assert(std::fabs(y[i*h+j]-expected) < 1e-5f);
+        }
+    }
+}
 
 void hostRows() {
     constexpr int width = 513, rows = 33, total = 80;
@@ -338,6 +405,7 @@ void verify(int inner, bool staged) {
 int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count || !q4_gguf_mmq::HasQ8Mma()) return 77;
+    streamedD4();
     hostRows();
     iq1Gate();
     smallK<block_q2_K,block_iq4_xs>(GGML_TYPE_Q2_K,GGML_TYPE_IQ4_XS);

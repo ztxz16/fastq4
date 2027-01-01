@@ -60,13 +60,13 @@ static bool RunGlm5Streamed(StreamedMoePhase phase, const __nv_bfloat16 *input,
         if (packedQ2 && gt == GGML_TYPE_Q2_K)
             hybrid_q2_mmq::PackSums<<<dim3((batch.rows + 7) / 8, hidden / 128), 256, 0, stream>>>(
                 s.quantized, batch.rows, capacity);
-        Matrix(gt, batch.weights, 0, w, batch.experts, hidden, 2 * inter, stream, true);
+        Matrix(gt, batch.weights, 0, w, batch.experts, hidden, 2 * inter, stream, ActivationLayout::Glm5Stream);
         ActivateQuantizeGlm5Streamed<<<dim3(inter / 256, batch.rows), 256, 0, stream>>>(
             s.products, s.quantized, gate, batch.routes, scores, inter, capacity, limit);
         if (packedQ2 && dt == GGML_TYPE_Q2_K)
             hybrid_q2_mmq::PackSums<<<dim3((batch.rows + 7) / 8, inter / 128), 256, 0, stream>>>(
                 s.quantized, batch.rows, capacity);
-        Matrix(dt, batch.weights, 1, w, batch.experts, inter, hidden, stream, true);
+        Matrix(dt, batch.weights, 1, w, batch.experts, inter, hidden, stream, ActivationLayout::Glm5Stream);
         ScatterStreamed<__nv_bfloat16><<<(batch.rows * hidden + 255) / 256, 256, 0, stream>>>(
             s.products, s.routes, batch.routes, batch.rows, hidden);
     }
