@@ -436,17 +436,16 @@ namespace q4core {
     // 其余全部上 GPU。代价有界（这几个专家本来 route 就最少），一层就能同时
     // 拿到 CPU 与 GPU 的耗时样本，不需要跑合成 benchmark。
     static int ComputeNumasMoeProbeExpertLimit(
-            const std::vector<std::vector<std::pair<int, float> > >
-                &expertTasks,
+            const std::vector<int> &routeCounts,
             Data **weights, int weightsBatch, int probeExperts,
             const std::vector<bool> &residents) {
         std::vector<int> sizes;
-        for (int e = 0; e < (int)expertTasks.size(); e++) {
+        for (int e = 0; e < (int)routeCounts.size(); e++) {
             if (e * 2 >= weightsBatch || weights[e * 2] == nullptr ||
-                expertTasks[e].empty() || residents[e]) {
+                routeCounts[e] == 0 || residents[e]) {
                 continue;
             }
-            sizes.push_back((int)expertTasks[e].size());
+            sizes.push_back(routeCounts[e]);
         }
         if ((int)sizes.size() <= probeExperts) {
             return 1;
@@ -474,7 +473,7 @@ namespace q4core {
             return *profile;
         }
 
-        void RecordGpu(int device, int expertCount, double elapsedMs) {
+        void RecordGpu(int device, int expertCount, double elapsedMs, int uploads) {
             if (AutotuneRecording()) RecordAutotuneSample("numa_gpu", tuningKey, expertCount, elapsedMs, device);
             if (device < 0 || expertCount <= 0 || !std::isfinite(elapsedMs) || elapsedMs <= 0.0) {
                 return;
@@ -486,6 +485,13 @@ namespace q4core {
                 msPerExpert[device] = sample;
             } else {
                 it->second = it->second * 0.7 + sample * 0.3;
+            }
+            // A streamed batch overlaps copies with compute. Its elapsed time
+            // per miss is an upper bound on the cost of an upload. The lowest
+            // observed bound discounts compute-bound, mostly resident layers.
+            if (uploads > 0) {
+                double &ms = msPerUpload[device];
+                ms = ms > 0.0 ? std::min(ms, elapsedMs / uploads) : elapsedMs / uploads;
             }
             gpuSamples[device]++;
         }
@@ -510,13 +516,13 @@ namespace q4core {
         }
 
         std::vector<int> SelectCpuProbe(
-                const std::vector<std::vector<std::pair<int, float>>> &expertTasks,
+                const std::vector<int> &routeCounts,
                 Data **weights, int weightsBatch, const std::vector<bool> &residents,
                 int measuredLimit) {
-            std::vector<MoePrefillExpertCost> costs(expertTasks.size(), {0, false});
-            for (int e = 0; e < int(expertTasks.size()); ++e)
+            std::vector<MoePrefillExpertCost> costs(routeCounts.size(), {0, false});
+            for (int e = 0; e < int(routeCounts.size()); ++e)
                 if (e * 2 < weightsBatch && weights[e * 2])
-                    costs[e] = {int(expertTasks[e].size()), residents[e]};
+                    costs[e] = {routeCounts[e], residents[e]};
             std::lock_guard<std::mutex> guard(locker);
             return cpuProbe.Select(costs, measuredLimit);
         }
@@ -527,8 +533,7 @@ namespace q4core {
         // 干扰），不会像单专家 + 每轮 sync 的 benchmark 那样系统性高估 GPU。
         // 样本不足时返回 0，调用方沿用原有估计。
         int PredictExpertLimit(
-                const std::vector<std::vector<std::pair<int, float> > >
-                    &expertTasks,
+                const std::vector<int> &routeCounts,
                 Data **weights, int weightsBatch,
                 const std::vector<int> &gpuDevices,
                 int minSamples,
@@ -536,13 +541,17 @@ namespace q4core {
                 const std::vector<std::vector<uint8_t>> &residents,
                 bool nativePrefill) {
             std::vector<double> unitCost;
-            double cpuUnit = 0.0;
+            double cpuUnit = 0.0, uploadUnit = 0.0;
             {
                 std::lock_guard<std::mutex> guard(locker);
                 if (cpuSamples < minSamples || cpuMsPerRoute <= 0.0) {
                     return 0;
                 }
                 cpuUnit = cpuMsPerRoute;
+                if (gpuDevices.size() == 1 && !nativePrefill) {
+                    auto it = msPerUpload.find(gpuDevices.front());
+                    if (it != msPerUpload.end()) uploadUnit = it->second;
+                }
                 for (int device : gpuDevices) {
                     auto it = msPerExpert.find(device);
                     auto countIt = gpuSamples.find(device);
@@ -560,12 +569,12 @@ namespace q4core {
 
             if (gpuDevices.size() == 1) {
                 std::vector<MoePrefillExpertCost> costs;
-                costs.reserve(expertTasks.size());
-                for (int e = 0; e < int(expertTasks.size()); ++e)
-                    if (e * 2 < weightsBatch && weights[e * 2] && !expertTasks[e].empty())
-                        costs.push_back({int(expertTasks[e].size()),
+                costs.reserve(routeCounts.size());
+                for (int e = 0; e < int(routeCounts.size()); ++e)
+                    if (e * 2 < weightsBatch && weights[e * 2] && routeCounts[e] > 0)
+                        costs.push_back({routeCounts[e],
                             !nativePrefill && residents[0][e] != 0});
-                const auto split = PredictSingleGpuPrefillSplit(costs, cpuUnit, unitCost[0]);
+                const auto split = PredictSingleGpuPrefillSplit(costs, cpuUnit, unitCost[0], uploadUnit);
                 if (outCpuMs) *outCpuMs = split.cpuMs;
                 if (outGpuMs) *outGpuMs = split.gpuMs;
                 return split.limit;
@@ -576,15 +585,15 @@ namespace q4core {
             double bestCpuMs = 0.0, bestGpuMs = 0.0;
             std::vector<double> gpuLoads;
             std::vector<int> order;
-            for (int e = 0; e < int(expertTasks.size()); ++e)
-                if (e*2 < weightsBatch && weights[e*2] && !expertTasks[e].empty()) order.push_back(e);
+            for (int e = 0; e < int(routeCounts.size()); ++e)
+                if (e*2 < weightsBatch && weights[e*2] && routeCounts[e] > 0) order.push_back(e);
             if (order.empty()) return 0;
             std::sort(order.begin(), order.end(), [&](int a, int b) {
-                return expertTasks[a].size() != expertTasks[b].size()
-                    ? expertTasks[a].size() > expertTasks[b].size() : a < b;
+                return routeCounts[a] != routeCounts[b]
+                    ? routeCounts[a] > routeCounts[b] : a < b;
             });
             std::set<int> candidates{1};
-            for (int e : order) candidates.insert(expertTasks[e].size()+1);
+            for (int e : order) candidates.insert(routeCounts[e]+1);
             for (int t : candidates) {
                 double cpuRoutes = 0.0;
                 gpuLoads.assign(unitCost.size(), 0.0);
@@ -593,8 +602,8 @@ namespace q4core {
                     bool pinnedResident = false;
                     if (!nativePrefill)
                         for (const auto &device : residents) pinnedResident |= device[e] != 0;
-                    if (!pinnedResident && (int)expertTasks[e].size() < t) {
-                        cpuRoutes += (double)expertTasks[e].size();
+                    if (!pinnedResident && routeCounts[e] < t) {
+                        cpuRoutes += (double)routeCounts[e];
                     } else {
                         int worker = -1;
                         for (int i = 0; i < int(unitCost.size()); ++i) {
@@ -626,7 +635,7 @@ namespace q4core {
 
     private:
         std::mutex locker;
-        std::map<int, double> msPerExpert;
+        std::map<int, double> msPerExpert, msPerUpload;
         std::map<int, int> gpuSamples;
         double cpuMsPerRoute = 0.0;
         int cpuSamples = 0;
@@ -5208,7 +5217,7 @@ namespace q4core {
         int GetDynamicExpertLimit(
             Data &input, Data &output, Data &w1, Data &w2, Data &w3,
             Data **weights, Data **biass, int weightsBatch, int topk, float sharedScale,
-            const std::vector<std::vector<std::pair<int, float> > > &expertTasks,
+            const std::vector<int> &routeCounts,
             int defaultExpertLimit, int gpuCount
         ) {
             if (input.cudaData == nullptr || input.cpuData == nullptr) {
@@ -5218,11 +5227,11 @@ namespace q4core {
 
             int m = weightsBatch / 2 - 1;
             int maxTaskSize = 0;
-            for (int e = 0; e < (int)expertTasks.size(); e++) {
+            for (int e = 0; e < (int)routeCounts.size(); e++) {
                 if (e * 2 >= weightsBatch || weights[e * 2] == nullptr) {
                     continue;
                 }
-                maxTaskSize = std::max(maxTaskSize, (int)expertTasks[e].size());
+                maxTaskSize = std::max(maxTaskSize, routeCounts[e]);
             }
             if (maxTaskSize <= 0) {
                 return defaultExpertLimit;
@@ -5258,13 +5267,13 @@ namespace q4core {
                 }
             }
             std::vector<detail::MoeExpertCost> expertCosts;
-            expertCosts.reserve(expertTasks.size());
-            for (int e = 0; e < (int)expertTasks.size(); e++) {
+            expertCosts.reserve(routeCounts.size());
+            for (int e = 0; e < (int)routeCounts.size(); e++) {
                 if (e * 2 >= weightsBatch || weights[e * 2] == nullptr ||
-                    expertTasks[e].empty()) {
+                    routeCounts[e] == 0) {
                     continue;
                 }
-                const int routes = (int)expertTasks[e].size();
+                const int routes = routeCounts[e];
                 expertCosts.push_back({routes,
                     InterpolateFromMap(profile.cpuTimeUs, routes),
                     InterpolateFromMap(profile.gpuTimeUs, routes)});
@@ -7391,10 +7400,15 @@ namespace q4core {
         std::unique_ptr<Data> input, index, score;
 
         int Select(const std::unordered_set<int> &experts, const int32_t *routes,
-                   int count, int topk) {
+                   int count, int topk, int expertCount) {
+            // The dispatcher has already validated each route. Use a dense
+            // mask for this second pass instead of a hash lookup per token.
+            std::vector<uint8_t> onHost(expertCount + 1);
+            for (int e : experts) onHost[e] = 1;
+            rows.reserve(count);
             for (int r = 0; r < count; ++r) {
                 for (int j = 0; j < topk; ++j) {
-                    if (experts.count(routes[size_t(r) * topk + j] + 1)) {
+                    if (onHost[routes[size_t(r) * topk + j] + 1]) {
                         rows.push_back(r);
                         break;
                     }
@@ -7601,8 +7615,7 @@ namespace q4core {
                         pipelineWeightCount > 2 && pipelineWeights[2] &&
                         (pipelineWeights[2]->dataType == FP8_E4M3_BLOCK_128 ||
                          (!deepSeekV4Mode && rawInput.dataType == FLOAT32 &&
-                          pipelineWeights[2]->dataType == DATA_GGUF_FORMAT &&
-                          pipelineWeights[2]->ggmlType == GGML_TYPE_Q8_0)) &&
+                          pipelineWeights[2]->dataType == DATA_GGUF_FORMAT)) &&
                         MoeEnvConfig::GetInstance().GetGpuPrefill();
                     if (!deferHostInput) enqueueHostInput();
                 }
@@ -7736,7 +7749,15 @@ namespace q4core {
         auto &activeExpertList =
             q4MoeDataManagerNumas.activeExperts;
         activeExpertList.clear();
-        activeExpertList.reserve((size_t)n * topk + 1);
+        // Prefill only needs counts for placement. Keep the original token
+        // order in indexData for the workers instead of copying all pairs.
+        std::vector<int> routeCounts;
+        if (input.dims[0] >= kNumasMoeGpuPrefillMinRows) {
+            Q4Check(n == input.dims[0] && weightsBatch >= 2, "Invalid MoE prefill routing dimensions.");
+            routeCounts.resize(weightsBatch / 2);
+        } else {
+            activeExpertList.reserve(size_t(n) * topk + 1);
+        }
         Q4Check(weights[0] == nullptr || weights[1] != nullptr,
                         "NumasMergeMOE: missing shared down weight.");
         if (weights[0] != nullptr && weights[1] != nullptr) {
@@ -7748,14 +7769,18 @@ namespace q4core {
                 Q4Check(expert > 0 && expert < weightsBatch / 2 &&
                     weights[expert * 2] != nullptr && weights[expert * 2 + 1] != nullptr,
                     "NumasMergeMOE: invalid routed expert or missing weight.");
-                activeExpertList.push_back(expert);
+                if (routeCounts.empty()) activeExpertList.push_back(expert);
+                else ++routeCounts[expert];
             }
         }
-        std::sort(activeExpertList.begin(), activeExpertList.end());
-        activeExpertList.erase(
-            std::unique(
-                activeExpertList.begin(), activeExpertList.end()),
-            activeExpertList.end());
+        if (routeCounts.empty()) {
+            std::sort(activeExpertList.begin(), activeExpertList.end());
+            activeExpertList.erase(std::unique(activeExpertList.begin(), activeExpertList.end()),
+                                   activeExpertList.end());
+        } else {
+            for (int e = 1; e < int(routeCounts.size()); ++e)
+                if (routeCounts[e]) activeExpertList.push_back(e);
+        }
         bool mixedActiveTypes = false;
         bool hasActiveType = false;
         std::pair<int, int> activeType;
@@ -8670,17 +8695,7 @@ namespace q4core {
                 expertLimit = INT_MAX; // 不使用GPU时，所有专家都由CPU处理
             }
 
-            // 构建 expertTasks，用于根据 expertLimit 生成专家集合
-            std::vector <std::vector <std::pair <int, float> > > expertTasks;
-            expertTasks.resize(m + 1);
-            for (int b = 0; b < bs; b++) {
-                expertTasks[0].push_back(std::make_pair(b, sharedScale));
-                for (int j = 0; j < topk; j++) {
-                    int expertIdx = indexData[b * topk + j];
-                    float value = scoreData[b * topk + j];
-                    expertTasks[expertIdx + 1].push_back(std::make_pair(b, value));
-                }
-            }
+            routeCounts[0] = bs;
             std::vector<bool> residentExperts(m+1, false);
             bool allCacheOwners = false;
             std::vector<std::vector<uint8_t>> residentByDevice(
@@ -8780,19 +8795,19 @@ namespace q4core {
                     }
                     double predictCpuMs = 0.0, predictGpuMs = 0.0;
                     measuredLimit = speedTracker->PredictExpertLimit(
-                            expertTasks, weights, weightsBatch, gpuDevices,
+                            routeCounts, weights, weightsBatch, gpuDevices,
                             2, &predictCpuMs, &predictGpuMs, residentByDevice, allowResidentMigration);
                     // Single-expert calibration cannot model batched FP8 GEMMs
                     // or parallel uploads. Bootstrap with the smallest misses
                     // and use actual layer timings for subsequent splits.
                     if (measuredLimit <= 0 && (!measuredNativePrefill || groupedFp8)) {
                         measuredLimit = ComputeNumasMoeProbeExpertLimit(
-                            expertTasks, weights, weightsBatch, 2, residentExperts);
+                            routeCounts, weights, weightsBatch, 2, residentExperts);
                         // Avoid sending a large tied set to CPU just to probe it.
                         if (groupedFp8) measuredLimit = std::min(measuredLimit, 2);
                     } else if (!measuredNativePrefill) {
                         cpuProbeExperts = speedTracker->SelectCpuProbe(
-                            expertTasks, weights, weightsBatch, residentExperts, measuredLimit);
+                            routeCounts, weights, weightsBatch, residentExperts, measuredLimit);
                     }
                     if (profileDetail) {
                         printf(
@@ -8822,7 +8837,7 @@ namespace q4core {
                         MoeExpertSpeedEstimator::GetInstance().GetDynamicExpertLimit(
                             profileInput, output, w1, w2, w3,
                             weights, biass, weightsBatch, topk, sharedScale,
-                            expertTasks, expertLimit,
+                            routeCounts, expertLimit,
                             (int)cudaInputReplicas.size()
                         );
                 }
@@ -8830,12 +8845,12 @@ namespace q4core {
             phaseLap(phaseLimitMs);
             // 根据 expertLimit 阈值生成 cpuExperts / gpuExperts 集合
             std::unordered_set<int> cpuExperts, gpuExperts;
-            for (int e = 0; e < (int)expertTasks.size(); e++) {
+            for (int e = 0; e < (int)routeCounts.size(); e++) {
                 if (weights[e * 2] == nullptr) {
                     continue;
                 }
-                if (expertTasks[e].empty()) continue;
-                if ((!residentExperts[e] || allowResidentMigration) && (int)expertTasks[e].size() < expertLimit) {
+                if (routeCounts[e] == 0) continue;
+                if ((!residentExperts[e] || allowResidentMigration) && routeCounts[e] < expertLimit) {
                     cpuExperts.insert(e);
                 } else {
                     gpuExperts.insert(e);
@@ -8893,16 +8908,14 @@ namespace q4core {
                 const size_t outputBytes = partialOutput.GetBytes();
                 gpuExpertSets.resize(gpuWorkerCount);
                 gpuExpertLoads.assign(gpuWorkerCount, 0);
+                if (gpuWorkerCount == 1) gpuExpertSets[0].reserve(gpuExperts.size());
 
                 std::vector<int> orderedGpuExperts(
                     gpuExperts.begin(), gpuExperts.end());
                 std::sort(
                     orderedGpuExperts.begin(), orderedGpuExperts.end(),
                     [&](int a, int b) {
-                        if (expertTasks[a].size() != expertTasks[b].size()) {
-                            return expertTasks[a].size() >
-                                expertTasks[b].size();
-                        }
+                        if (routeCounts[a] != routeCounts[b]) return routeCounts[a] > routeCounts[b];
                         return a < b;
                     });
                 // 每个专家在某张卡上的代价 ≈ 该卡的「每专家实测毫秒」。专家
@@ -8937,8 +8950,8 @@ namespace q4core {
                         worker = std::min_element(predictedMs.begin(), predictedMs.end()) - predictedMs.begin();
                     Q4Check(worker >= 0, "NUMA prefill lost resident expert owner.");
                     gpuExpertSets[worker].insert(expert);
-                    gpuExpertLoads[worker] += expertTasks[expert].size();
-                    predictedMs[worker] += useMeasuredCost ? workerUnitCost[worker] : expertTasks[expert].size();
+                    gpuExpertLoads[worker] += routeCounts[expert];
+                    predictedMs[worker] += useMeasuredCost ? workerUnitCost[worker] : routeCounts[expert];
                 }
 
                 gpuId = cudaInputReplicas.front().deviceId;
@@ -9002,7 +9015,7 @@ namespace q4core {
                 if (profileDetail) {
                     size_t cpuRoutes = 0;
                     for (int expert : cpuExperts) {
-                        cpuRoutes += expertTasks[expert].size();
+                        cpuRoutes += routeCounts[expert];
                     }
                     printf(
                         "[fastq4] NUMA MoE prefill layer=%d limit=%d "
@@ -9110,11 +9123,17 @@ namespace q4core {
                             MoeGateSwiglu, deepSeekV4Mode, swigluLimit, activationQuantBlock, quantizeSharedExpert,
                             workerDevice == cudaDeviceId);
                         if (speedTracker) {
+                            int uploads = 0;
+                            if (cudaInputReplicas.size() == 1 && !deepSeekV4Mode &&
+                                weights[2] && weights[2]->dataType == DATA_GGUF_FORMAT) {
+                                for (int expert : gpuExpertSets[i])
+                                    if (expert && !residentExperts[expert]) ++uploads;
+                            }
                             speedTracker->RecordGpu(
                                 workerDevice, (int)gpuExpertSets[i].size(),
                                 std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() -
-                                    workerStart).count());
+                                    workerStart).count(), uploads);
                         }
                         // 归约的跨卡传输也在 worker 线程里发起：DoCuda... 返回
                         // 时本卡的 partial 已经算完，这一步与 root 卡的剩余
@@ -9186,7 +9205,7 @@ namespace q4core {
                         input.dataType == FLOAT32 && partialOutput.dataType == FLOAT32 &&
                         input.strides.size() == 2 && input.strides[0] == width && input.strides[1] == 1 &&
                         bs >= 256 && topk > 0 && width >= 256 && partialOutput.dims == input.dims) {
-                        const int n = compact.Select(cpuExperts, indexData, bs, topk);
+                        const int n = compact.Select(cpuExperts, indexData, bs, topk, m);
                         const size_t bytes = size_t(n) * width * sizeof(float);
                         const size_t mapBytes = n * sizeof(int);
                         if (n && bytes + mapBytes <= partialOutput.GetBytes()) {
@@ -9223,7 +9242,7 @@ namespace q4core {
                     if (speedTracker) {
                         size_t cpuRoutes = 0;
                         for (int expert : cpuExperts) {
-                            cpuRoutes += expertTasks[expert].size();
+                            cpuRoutes += routeCounts[expert];
                         }
                         speedTracker->RecordCpu(
                             cpuRoutes,

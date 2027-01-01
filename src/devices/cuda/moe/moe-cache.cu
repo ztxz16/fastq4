@@ -4099,8 +4099,14 @@ void Q4CudaPlanMoePrefill(q4core::Data **weights, int experts,
         lastRow[e] = row; ++counts[e];
     }
     auto &policy = *cache->frequency;
+    // Local GGUF prefill can stream misses. Keep an established decode
+    // working set across prompts and let prefill fill only vacant slots.
+    const bool warmLocal = !layout.deepSeekV41 && !layout.glm5 &&
+        !group->ggufSources.empty() && !NativeStandardGGUFRecords(*group) &&
+        !group->exchange && !cache->elastic && group->deviceCaches.size() == 1 &&
+        cache->prefillOwnerCount == 1 && !q4core::HybridExpertOrder::Ordered() && policy.HasWarmWorkingSet();
     const bool preserveDecode = (layout.weightType != q4core::DATA_GGUF_FORMAT ||
-        Is16BitProjectionPair(layout) || cache->PreserveWorkingSet()) && policy.HasDecodeHistory();
+        Is16BitProjectionPair(layout) || cache->PreserveWorkingSet() || warmLocal) && policy.HasDecodeHistory();
     policy.ObservePrefill(base, counts, rows, preserveDecode);
     std::vector<int> candidates;
     for (int e : selected) {

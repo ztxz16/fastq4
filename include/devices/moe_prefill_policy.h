@@ -69,7 +69,7 @@ public:
 // strict improvement retains the original lowest-threshold tie break.
 inline MoePrefillSplit PredictSingleGpuPrefillSplit(
         const std::vector<MoePrefillExpertCost> &experts,
-        double cpuMsPerRoute, double gpuMsPerExpert) {
+        double cpuMsPerRoute, double gpuMsPerExpert, double msPerUpload = 0.0) {
     std::vector<int> movable;
     size_t active = 0;
     for (const auto &e : experts) if (e.routes > 0) {
@@ -81,12 +81,17 @@ inline MoePrefillSplit PredictSingleGpuPrefillSplit(
     // Preserve the exhaustive solver's floating-point accumulation exactly.
     std::vector<double> gpuCosts(active + 1, 0);
     for (size_t i = 1; i <= active; ++i) gpuCosts[i] = gpuCosts[i - 1] + gpuMsPerExpert;
-    MoePrefillSplit best{1, 0, gpuCosts[active]};
+    // The upload stream can overlap computation, but the layer must wait
+    // for both. Only movable experts left on the GPU need staging.
+    auto gpuTime = [&](size_t assigned) {
+        return std::max(gpuCosts[active - assigned], (movable.size() - assigned) * msPerUpload);
+    };
+    MoePrefillSplit best{1, 0, gpuTime(0)};
     double routes = 0, bestCost = best.gpuMs;
     for (size_t i = 0; i < movable.size();) {
         const int count = movable[i];
         do { routes += movable[i++]; } while (i < movable.size() && movable[i] == count);
-        const double cpuMs = routes * cpuMsPerRoute, gpuMs = gpuCosts[active - i];
+        const double cpuMs = routes * cpuMsPerRoute, gpuMs = gpuTime(i);
         const double cost = std::max(cpuMs, gpuMs);
         if (cost < bestCost) { best = {count + 1, cpuMs, gpuMs}; bestCost = cost; }
     }

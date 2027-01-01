@@ -1,5 +1,6 @@
 #include "core/runtime.h"
 #include "devices/moe_frequency_policy.h"
+#include "devices/moe_prefill_policy.h"
 #include "devices/cuda/moe-exchange.h"
 #include "utils/hybrid_expert_order.h"
 #include "deny.h"
@@ -46,6 +47,12 @@ static void testHybridExpertOrder() {
         policy.EndStep();
     }
     assert(policy.HasWarmWorkingSet());
+    // A streamed prompt should not displace the established decode expert.
+    const float heat = policy.Score(2);
+    policy.ObservePrefill(0, {4096, 0, 0, 12}, 4096, true);
+    assert(policy.Score(2) == heat && policy.Owner(1) == 2);
+    assert(policy.SelectPrefill(0, 0, {}, true).slot == -1);
+    assert(policy.SelectPrefill(3, 0, {}, true).slot == 2);
     policy.Reset();
     assert(!policy.HasWarmWorkingSet());
     assert(!policy.HasDecodeHistory() && policy.Score(2) == 0 && policy.Slot(2) == -1);
@@ -54,6 +61,18 @@ static void testHybridExpertOrder() {
     assert(policy.SelectPrefill(0, 0, counts).slot == 1);
     assert(policy.SelectPrefill(1, 0, counts).slot == -1);
     assert(policy.SelectPrefill(3, 0, counts).slot == 2);
+}
+
+static void testPrefillSplit() {
+    // Resident experts are pinned. Transfers overlap GPU work and only
+    // the experts left on the device after the split need an upload.
+    const std::vector<MoePrefillExpertCost> costs{{1, true}, {1, false}, {2, false}, {8, false}};
+    const auto compute = PredictSingleGpuPrefillSplit(costs, 2., 1.);
+    assert(compute.limit == 2 && compute.cpuMs == 2 && compute.gpuMs == 3);
+    const auto cold = PredictSingleGpuPrefillSplit(costs, 2., 1., 5.);
+    assert(cold.limit == 3 && cold.cpuMs == 6 && cold.gpuMs == 5);
+    const auto hot = PredictSingleGpuPrefillSplit({{1, true}, {2, true}, {0, false}}, 2., 1., 5.);
+    assert(hot.limit == 1 && hot.cpuMs == 0 && hot.gpuMs == 2);
 }
 
 static void testDraftThreshold() {
@@ -183,6 +202,7 @@ int main() {
     assert(!GetCudaReservationFreeBytes(0, freeBytes));
     dies("mmap", []{sink = AllocateHostPages(128);});
     testHybridExpertOrder();
+    testPrefillSplit();
     testDraftThreshold();
     testPlacement();
     testPack(true);
