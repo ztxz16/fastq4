@@ -2432,7 +2432,7 @@ namespace q4core {
                     MultiThreadGemmAndCrossSwigluOp op(input + group.rowOffset * inputBytes, inputType,
                         weight.numasData[node], weight.GetDataType(),
                         reinterpret_cast<uint8_t *>(gateUp + (size_t)group.rowOffset * columns + base),
-                        FLOAT32, swiglu + (size_t)group.rowOffset * inter,
+                        FLOAT32, fuseDownInput ? nullptr : swiglu + (size_t)group.rowOffset * inter,
                         group.rows, hidden, columns, column, column + width, base,
                         fuseDownInput ? downInput + group.rowOffset * downBytes : nullptr, downType);
                     op.Run();
@@ -6571,8 +6571,9 @@ namespace q4core {
             if (submitGpu) (*submitGpu)();
             return;
         }
-        std::stable_sort(routes.begin(), routes.end(),
-            [&](int a, int b) { return indices[a] < indices[b]; });
+        std::sort(routes.begin(), routes.end(), [&](int a, int b) {
+            return indices[a] == indices[b] ? a < b : indices[a] < indices[b];
+        });
         for (int i = 0; i < (int)routes.size(); ++i) {
             const int expert = indices[routes[i]] + 1;
             // Preserve decode's GEMM rounding for arbitrarily large request
@@ -6587,27 +6588,42 @@ namespace q4core {
         const DataType downAct = HybridExpertActType(weights[3], 1);
         const size_t inputBytes = GetDataBytes(gateAct, 1, hidden);
         const size_t downBytes = GetDataBytes(downAct, 1, inter);
-        // Keep full groups on the gate worker so its SwiGLU values can be
-        // quantized in L1. Retain finer tiles when there is too little work.
-        const bool q8Down = downAct == static_cast<DataType>(DATA_GGUF_FORMAT + GGML_TYPE_Q8_0);
-        work.realInput.resize(rows * inputBytes);
+        const bool q8Down = downAct == static_cast<DataType>(DATA_GGUF_FORMAT + GGML_TYPE_Q8_0) ||
+            downAct == static_cast<DataType>(DATA_GGUF_FORMAT + GGML_TYPE_Q8_1);
         work.expandInput.resize(count * inputBytes);
         work.gateUpOutput.resize((size_t)count * inter * 2);
-        work.swigluOutput.resize((size_t)count * inter);
         work.downInput.resize(count * downBytes);
         work.downOutput.resize((size_t)count * hidden);
         auto *pool = GetHostMoePool();
         auto *config = GetNumaConfig();
         const auto interval = pool->curActivateThreadInterval;
         const int workers = interval.first == 0 && interval.second >= config->threads ? config->threads : 0;
-        // Retain the single-token activation encoding. Group only the rows
-        // owned by the CPU, including repeated experts and sparse GPU masks.
+        // Fuse complete Q8 groups when there is enough work to fill the pool.
         const bool fuse = q8Down && inter % (32 * config->numaCnt) == 0 &&
             int(groups.size()) * (inter / 32) >= workers;
-        RunMultiThreadConvertFromFloat32(work.realInput.data(), gateAct, input, rows, hidden, pool);
-        for (int i = 0; i < count; ++i)
-            std::memcpy(work.expandInput.data() + i * inputBytes,
-                work.realInput.data() + (routes[i] / topk) * inputBytes, inputBytes);
+        if (!fuse) work.swigluOutput.resize((size_t)count * inter);
+        // For short GGUF verification batches, only encode the rows that
+        // missed the device cache. Repeated routes share the first encoding.
+        constexpr int maxLocalRows = 32;
+        if (rows <= maxLocalRows && gateAct >= DATA_GGUF_FORMAT && gateAct < DATA_GGUF_FORMAT_END) {
+            int first[maxLocalRows] = {};
+            for (int i = 0; i < count; ++i) {
+                const int row = routes[i] / topk;
+                auto *dst = work.expandInput.data() + i * inputBytes;
+                if (first[row]) {
+                    std::memcpy(dst, work.expandInput.data() + (first[row] - 1) * inputBytes, inputBytes);
+                } else {
+                    ConvertFromFloat32(dst, gateAct, input + size_t(row) * hidden, 1, hidden);
+                    first[row] = i + 1;
+                }
+            }
+        } else {
+            work.realInput.resize(rows * inputBytes);
+            RunMultiThreadConvertFromFloat32(work.realInput.data(), gateAct, input, rows, hidden, pool);
+            for (int i = 0; i < count; ++i)
+                std::memcpy(work.expandInput.data() + i * inputBytes,
+                    work.realInput.data() + (routes[i] / topk) * inputBytes, inputBytes);
+        }
         work.hybridDecodeQueues.resize(config->numaCnt);
         work.hybridDecodeWorkers.resize(config->threads);
         for (int node = 0; node < config->numaCnt; ++node) {

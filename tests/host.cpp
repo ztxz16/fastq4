@@ -1,6 +1,8 @@
 #include "core/runtime.h"
 #include "devices/moe_frequency_policy.h"
 #include "devices/moe_prefill_policy.h"
+#include "devices/cpu/computeutils.h"
+#include "gguf.h"
 #include "devices/cuda/moe-exchange.h"
 #include "utils/hybrid_expert_order.h"
 #include "deny.h"
@@ -73,6 +75,31 @@ static void testPrefillSplit() {
     assert(cold.limit == 3 && cold.cpuMs == 6 && cold.gpuMs == 5);
     const auto hot = PredictSingleGpuPrefillSplit({{1, true}, {2, true}, {0, false}}, 2., 1., 5.);
     assert(hot.limit == 1 && hot.cpuMs == 0 && hot.gpuMs == 2);
+}
+
+// Compare fused worker tiles with a full SwiGLU followed by row quantization.
+static void testFusedQ8() {
+    constexpr int n = 3, m = 32, inter = 224, k = 2 * inter;
+    std::vector<float> input(n*m), weights(k*m), tmp(n*k), act(n*inter);
+    for (int i = 0; i < n*m; ++i) input[i] = (i % 13 - 6) / 8.f;
+    for (int i = 0; i < k*m; ++i) weights[i] = (i % 19 - 9) / 16.f;
+    auto run = [&](int start, int end, uint8_t *out, DataType type) {
+        MultiThreadGemmAndCrossSwigluOp op(
+            reinterpret_cast<uint8_t *>(input.data()), FLOAT32,
+            reinterpret_cast<uint8_t *>(weights.data()), FLOAT32,
+            reinterpret_cast<uint8_t *>(tmp.data()), FLOAT32, out ? nullptr : act.data(),
+            n, m, k, start, end, 0, out, type);
+        op.Run();
+    };
+    run(0, k, nullptr, FLOAT32);
+    for (auto format : {GGML_TYPE_Q8_0, GGML_TYPE_Q8_1}) {
+        const auto type = static_cast<DataType>(DATA_GGUF_FORMAT + format);
+        std::vector<uint8_t> expected(n * ggml_row_size(format, inter)), actual(expected.size(), 0xff);
+        ConvertFromFloat32(expected.data(), type, act.data(), n, inter);
+        run(0, 64, actual.data(), type);
+        run(64, k, actual.data(), type);
+        assert(actual == expected);
+    }
 }
 
 static void testDraftThreshold() {
@@ -203,6 +230,7 @@ int main() {
     dies("mmap", []{sink = AllocateHostPages(128);});
     testHybridExpertOrder();
     testPrefillSplit();
+    testFusedQ8();
     testDraftThreshold();
     testPlacement();
     testPack(true);

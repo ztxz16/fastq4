@@ -536,9 +536,13 @@ static inline float iq_scale_f32(uint16_t bits) {
 #endif
 }
 
-static inline __m256 iq_add(__m256 acc, __m256i dot, __m256 dx, const block_q8_1 *y, int b, int g) {
-    auto scale = _mm256_mul_ps(dx, _mm256_set1_ps(iq_scale_f32(y[8*b + g].d)));
+static inline __m256 iq_add(__m256 acc, __m256i dot, __m256 dx, float dy) {
+    auto scale = _mm256_mul_ps(dx, _mm256_set1_ps(dy));
     return _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(dot), acc);
+}
+
+static inline __m256 iq_add(__m256 acc, __m256i dot, __m256 dx, const block_q8_1 *y, int b, int g) {
+    return iq_add(acc, dot, dx, iq_scale_f32(y[8*b + g].d));
 }
 
 // Keep IQ2_S in its ordinary GGUF layout on AVX2 and AVX512 builds. Four 10-bit codebook
@@ -833,6 +837,18 @@ static void mul_mat_iq4_xs_native_impl(int n, const void *vx, size_t bx,
     const auto table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)values));
     const auto mask = _mm256_set1_epi8(15);
     const int blocks = n / QK_K;
+    // Every output row uses the same Q8_1 activation scales. Widen them
+    // once per tile and bound the scratch space for larger inner dimensions.
+    constexpr int maxGroups = 128;
+    float scales[Inputs][maxGroups];
+    const bool cached = Group32 && blocks <= maxGroups / 8 && outputs > 1;
+    if constexpr (Group32) {
+        if (cached) {
+            for (int t = 0; t < Inputs; ++t)
+                for (int i = 0; i < blocks * 8; ++i)
+                    scales[t][i] = iq_scale_f32(y[t][i].d);
+        }
+    }
     for (int row = 0; row < outputs; ++row) {
         const auto *x = (const block_iq4_xs *)((const char *)vx + size_t(row) * bx);
         __m256 accum[Inputs] = {};
@@ -868,8 +884,11 @@ static void mul_mat_iq4_xs_native_impl(int n, const void *vx, size_t bx,
                     const auto p1 = _mm256_maddubs_epi16(_mm256_abs_epi8(a1), _mm256_sign_epi8(q1, a1));
                     if constexpr (Group32) {
                         const auto dx = _mm256_set1_ps(iq_scale_f32(x[b].d));
-                        accum[t] = iq_add(accum[t], _mm256_madd_epi16(p0, s0), dx, y[t], b, g);
-                        accum[t] = iq_add(accum[t], _mm256_madd_epi16(p1, s1), dx, y[t], b, g + 1);
+                        const int i = 8*b + g;
+                        const float d0 = cached ? scales[t][i] : iq_scale_f32(y[t][i].d);
+                        const float d1 = cached ? scales[t][i+1] : iq_scale_f32(y[t][i+1].d);
+                        accum[t] = iq_add(accum[t], _mm256_madd_epi16(p0, s0), dx, d0);
+                        accum[t] = iq_add(accum[t], _mm256_madd_epi16(p1, s1), dx, d1);
                     } else {
                         sum0[t] = _mm256_add_epi32(sum0[t], _mm256_madd_epi16(p0, s0));
                         sum1[t] = _mm256_add_epi32(sum1[t], _mm256_madd_epi16(p1, s1));

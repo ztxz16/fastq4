@@ -81,7 +81,9 @@ int main() {
     for (auto type : {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
                       GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
                       GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0, GGML_TYPE_Q8_0}) {
-        for (int n : {512, 2048}) {
+        for (int n : {512, 2048, 4096, 4352}) {
+            // IQ4_XS covers the last cached group and the direct scale fallback.
+            if (n > 2048 && type != GGML_TYPE_IQ4_XS) continue;
             if (!replay(type, n, rng)) {
                 std::fprintf(stderr, "IQ32 replay failed for %s K=%d\n", ggml_type_name(type), n);
                 ok = false;

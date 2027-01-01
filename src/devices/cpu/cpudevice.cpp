@@ -1946,23 +1946,25 @@ namespace q4core {
             int swigluColSt = globalSt / 2;   // swiglu 输出的列起始位置
             const long ldc = GetDataBytes(gateUpOutputDataType, 1, k);
 
-            // Group-32 and GGUF Q8_0 quantization need a complete group to
+            // Group-32 and GGUF Q8_0/Q8_1 quantization need a complete group to
             // calculate quantization parameters. NUMA MergeMOE aligns tasks
-            // to 64 gate/up columns, so compute each 32-value SwiGLU group in
-            // a small L1-resident buffer and quantize it immediately. This
+            // to 64 gate/up columns. Quantize up to four complete groups at
+            // once in a small L1-resident buffer, preserving each scale. This
             // avoids both the large float intermediate write and a second
             // thread-pool pass over all routed experts.
             constexpr DataType q8_0 = static_cast<DataType>(
                 DataType::DATA_GGUF_FORMAT + GGML_TYPE_Q8_0);
+            constexpr DataType q8_1 = static_cast<DataType>(
+                DataType::DATA_GGUF_FORMAT + GGML_TYPE_Q8_1);
             if (dstOutputData != nullptr &&
                     (dstOutputDataType == DataType::INF_INT8_GROUP32 ||
-                     dstOutputDataType == q8_0)) {
+                     dstOutputDataType == q8_0 || dstOutputDataType == q8_1)) {
                 constexpr int groupSize = 32;
                 Q4Check(
                     globalSt % (groupSize * 2) == 0 &&
                         localCols % (groupSize * 2) == 0 &&
                         interDim % groupSize == 0,
-                    "MultiThreadGemmAndCrossSwigluOp: group32/Q8_0 "
+                    "MultiThreadGemmAndCrossSwigluOp: group32/Q8 "
                     "destination requires group-aligned columns.\n");
                 const size_t dstRowBytes = GetDataBytes(
                     dstOutputDataType, 1, interDim);
@@ -1974,15 +1976,13 @@ namespace q4core {
                     const float *cur = gateUpRow + st;
                     uint8_t *dst = dstOutputData + dstRowBytes * row +
                         (size_t)(swigluColSt / groupSize) * dstGroupBytes;
-                    for (int group = 0; group < swigluCols;
-                         group += groupSize) {
-                        alignas(32) float values[groupSize];
-                        CrossSwigluFloat32Chunk(
-                            cur + group * 2, groupSize, values);
-                        ConvertFromFloat32(
-                            dst, dstOutputDataType,
-                            values, 1, groupSize);
-                        dst += dstGroupBytes;
+                    constexpr int tile = 4 * groupSize;
+                    for (int col = 0; col < swigluCols; col += tile) {
+                        const int width = std::min(tile, swigluCols - col);
+                        alignas(32) float values[tile];
+                        CrossSwigluFloat32Chunk(cur + col * 2, width, values);
+                        ConvertFromFloat32(dst, dstOutputDataType, values, 1, width);
+                        dst += (width / groupSize) * dstGroupBytes;
                     }
                 }
                 return;
