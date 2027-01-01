@@ -104,6 +104,52 @@ void streamedD4() {
     }
 }
 
+// IQ4_XS verifier replay must respect the live count, scatter map and
+// missing slots. Two adjacent missing routes cross a warp boundary.
+template<int k>
+void cachedIQ4() {
+    using namespace q4core;
+    constexpr int h = 2048, f = 512, routes = 64, n = routes/k;
+    constexpr int plane = f*h/256;
+    std::vector<block_iq4_xs> weights(3*plane);
+    for (int i = 0; i < int(weights.size()); ++i) {
+        auto &b = weights[i];
+        b.d = i < 2*plane ? 0x1000 : 0x1800;
+        b.scales_h = 0xaaaa;
+        std::memset(b.scales_l, 0x11, sizeof(b.scales_l)); // scale 33-32
+        std::memset(b.qs, 0x88, sizeof(b.qs));             // IQ4 code for +1
+    }
+    std::vector<float> x(n*h), y(routes*h);
+    std::vector<int> ids(routes), order(routes);
+    for (int i = 0; i < n; ++i) std::fill_n(x.data()+i*h, h, (i+1)*(127.f/1024));
+    for (int i = 0; i < routes; ++i) order[i] = (i*13+1)%routes;
+    ids[0] = ids[31] = ids[32] = ids[55] = -1;
+    Buffer<block_iq4_xs> w(weights);
+    Buffer<int> slots(ids), map(order), live(1);
+    Buffer<float> in(x), act(routes*f), out(y.size()), scores(std::vector<float>(routes, 1.f));
+    Data input(FLOAT32, {n,h}, CUDA, in.ptr), gate(FLOAT32, {routes,f}, CUDA, act.ptr), output;
+    const size_t size = Q4CudaMoeGGUFCacheBatchWorkspaceBytes(h,f,n,k);
+    Buffer<uint8_t> scratch(size);
+    Q4CudaMoeGGUFCacheView v{reinterpret_cast<uint8_t *>(w.ptr), slots.ptr,
+        3*plane*sizeof(block_iq4_xs), 2*plane*sizeof(block_iq4_xs),
+        GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, h, f, scratch.ptr, size};
+    v.routeCount = routes; v.routeMap = map.ptr; v.activeRouteCount = live.ptr;
+    for (int count : {0, 1, 31, 32, 33, 61, routes}) {
+        assert(cudaMemcpy(live.ptr, &count, sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess);
+        assert(cudaMemset(out.ptr, 0xff, y.size()*sizeof(float)) == cudaSuccess);
+        assert(Q4CudaMoeGGUFCacheComputeStaged(input,gate,output,v,scores.ptr,k,out.ptr,{}));
+        out.read(y);
+        for (int i = 0; i < routes; ++i) {
+            const float a = x[order[i]/k*h];
+            const float expected = ids[i] < 0 ? 0.f : 127.f*float(half((a*a/(1.f+std::exp(-a)))/127.f));
+            for (int j = 0; j < h; ++j) {
+                const float got = y[order[i]*h+j];
+                assert(i >= count ? std::isnan(got) : std::fabs(got-expected) < 1e-5f);
+            }
+        }
+    }
+}
+
 void hostRows() {
     constexpr int width = 513, rows = 33, total = 80;
     std::vector<float> x(width * total), dst(x.size(), 1.0f), packed(rows * (width + 1));
@@ -406,6 +452,10 @@ int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count || !q4_gguf_mmq::HasQ8Mma()) return 77;
     streamedD4();
+    if (Q4CudaRuntimeArch() == 75) {
+        cachedIQ4<4>();
+        cachedIQ4<8>();
+    }
     hostRows();
     iq1Gate();
     smallK<block_q2_K,block_iq4_xs>(GGML_TYPE_Q2_K,GGML_TYPE_IQ4_XS);

@@ -3773,32 +3773,37 @@ __global__ void TouchResidentRoutes(const int32_t *slots, const int32_t *routes,
 __global__ void UploadExpertParallelRoutes(const int32_t *host, int stride,
         float *scores, int32_t *owners, int32_t *slots, int32_t *routes,
         unsigned long long *lastUsed, unsigned long long *step,
-        unsigned long long *hitCount, int rows, int topk, int gpuCount, int hits,
+        unsigned long long *hitCount, int rows, int topk, int hits,
         int32_t *activeRoutes, unsigned long long *missCount) {
+    // Fetch the mapped route columns while the first warp reads the header.
+    // Only the residency update depends on the live count during graph replay.
     __shared__ unsigned long long base;
-    __shared__ int gpuRoutes, residentRoutes;
-    if (threadIdx.x == 0) {
-        gpuRoutes = activeRoutes ? host[8 * stride] : gpuCount;
-        residentRoutes = activeRoutes ? host[8 * stride + 1] : hits;
+    __shared__ int residentRoutes;
+    const int tid = threadIdx.x;
+    const int n = rows * topk;
+    if (tid == 0) {
+        residentRoutes = activeRoutes ? host[8 * stride] : hits;
         if (activeRoutes) *activeRoutes = residentRoutes;
-        if (missCount) *missCount += host[8 * stride + 2];
+        if (missCount) *missCount += host[8 * stride + 1];
         if (residentRoutes || missCount) {
             base = *step;
             *step = base + rows;
             *hitCount += residentRoutes;
         }
     }
-    for (int i = threadIdx.x; i < rows * topk; i += blockDim.x) {
-        scores[i] = reinterpret_cast<const float *>(host + 2 * stride)[i];
-        owners[i] = host[4 * stride + i];
+    if (tid >= 32) {
+        for (int i = tid - 32; i < n; i += blockDim.x - 32) {
+            scores[i] = reinterpret_cast<const float *>(host + 2 * stride)[i];
+            owners[i] = host[4 * stride + i];
+            if (slots) {
+                slots[i] = host[6 * stride + i];
+                routes[i] = host[7 * stride + i];
+            }
+        }
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < gpuRoutes; i += blockDim.x) {
-        const int slot = host[6 * stride + i];
-        slots[i] = slot;
-        routes[i] = host[7 * stride + i];
-        if (i < residentRoutes) atomicMax(lastUsed + slot, base + routes[i] / topk + 1);
-    }
+    for (int i = tid; i < residentRoutes; i += blockDim.x)
+        atomicMax(lastUsed + slots[i], base + routes[i] / topk + 1);
 }
 
 __global__ void TouchSparseResidentRoutes(const int32_t *ids, const int32_t *slots,
@@ -4568,7 +4573,9 @@ struct Q4CudaMoeExpertParallel {
             // Peers read Selected() until the next routing rendezvous. Keep
             // routing storage stable when activation workspaces change size.
             if (!routes) {
-                if (cudaMallocHost(&routes, (8 * maxRoutes + 3) * sizeof(int32_t)) != cudaSuccess) return false;
+                if (cudaMallocHost(&routes, (8 * maxRoutes + 2) * sizeof(int32_t)) != cudaSuccess) return false;
+                // The mapped upload reads the full row bound, including unused lanes.
+                std::fill_n(BatchSlots(), 2 * maxRoutes, 0);
                 if (cudaHostGetDevicePointer(&mappedRoutes, routes, 0) != cudaSuccess) {
                     mappedRoutes = nullptr;
                     (void)cudaGetLastError();
@@ -5147,11 +5154,15 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
     // CPU layouts during upload. Admission is separate from execution.
     // One decision per unique expert gives every row the same CPU/GPU owner.
     DecodeOverlapWorkspace *overlap = nullptr;
-    // Single-device mailbox replay stages at most one top-k of uploads.
-    // The eager verifier shares this policy. Do not reserve a full copy of
-    // every routed record for every row when the remaining misses run on CPU.
-    const int capacity = count == 1 && work.cache && work.cache->keepDecodeHeat
-        ? std::min(kMaxTopK, routes) : std::min(routes, (layout.experts + count - 1 - rank) / count);
+    // Stage one top-k at a time for single-device GGUF verification.
+    // Extra misses stay on the host. Reserving a record for every row
+    // would grow the upload buffer with the speculative window.
+    int capacity = std::min(routes, (layout.experts + count - 1 - rank) / count);
+    if (count == 1 && work.cache) {
+        if (work.cache->keepDecodeHeat) capacity = std::min(routes, kMaxTopK);
+        else if (ordinaryGGUF && !work.group->ggufSources.empty() && !NativeStandardGGUFRecords(*work.group))
+            capacity = std::min(capacity, topk);
+    }
     if (capacity > 0 && work.cache) {
         if (work.overlapAttempted < capacity) {
             work.overlapAttempted = capacity;
@@ -5212,6 +5223,14 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
         }
     });
     const int staged = plan.selected;
+    // Mapped routes need no H2D metadata. Prepare() joined the last
+    // reader of the staging records, so DMA can overlap route packing.
+    const bool mappedUpload = batchExperts && !scoredBatch && work.cache && work.mappedRoutes;
+    const bool mappedVerify = mappedUpload && ordinaryGGUF && count == 1 && rows > 1 && !ordered;
+    if (mappedVerify) {
+        for (int i = 0; i < staged; ++i)
+            overlap->CopyExpert(*work.group, work.table, missedExperts[i], i, staged);
+    }
     const int stagedRoutes = std::count_if(stagedSlot.begin(), stagedSlot.begin() + routes,
         [](int slot) { return slot >= 0; });
     int cpuCount = 0, activeRanks = 0;
@@ -5291,12 +5310,9 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
         checkCudaErrors("EP admission stream", cudaStreamCreateWithFlags(
             &work.cache->admissionStream, cudaStreamNonBlocking));
     }
-    const bool mappedUpload = batchExperts && !scoredBatch &&
-        work.cache && work.mappedRoutes;
     const bool dynamicResident = GetBackendOptions().cudaGraph && mappedUpload && hits;
-    work.routes[8 * maxRoutes] = gpuCount;
-    work.routes[8 * maxRoutes + 1] = hits;
-    if (batchFp8) work.routes[8 * maxRoutes + 2] = std::accumulate(reuse.begin(), reuse.end(), 0);
+    work.routes[8 * maxRoutes] = hits;
+    if (batchFp8) work.routes[8 * maxRoutes + 1] = std::accumulate(reuse.begin(), reuse.end(), 0);
     auto submitGpu = [&] {
         const double dispatchStart = HybridNowUs();
         allocate(output, scoredBatch ? BFLOAT16 : FLOAT32, {rows, hidden});
@@ -5326,8 +5342,6 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
             if (dynamicResident)
                 batchView.activeRouteCount = static_cast<int32_t *>(work.batchSlots.cudaData) + maxRoutes;
         }
-        // Allocate before starting DMA: a growing scratch buffer may call
-        // cudaMalloc, which must not turn the first batch into a serial copy.
         if (gpuCount) allocate(work.gate, scoredBatch ? BFLOAT16 : FLOAT32, {batchExperts ? routes : topk, layout.inter});
         auto upload = [&] {
             if (mappedUpload) {
@@ -5335,10 +5349,10 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
                     work.mappedRoutes, maxRoutes,
                     static_cast<float *>(work.scores.cudaData),
                     static_cast<int32_t *>(work.owners.cudaData),
-                    static_cast<int32_t *>(work.batchSlots.cudaData),
+                    gpuCount ? static_cast<int32_t *>(work.batchSlots.cudaData) : nullptr,
                     static_cast<int32_t *>(work.batchRoutes.cudaData),
                     work.cache->lastUsed, work.cache->step, work.cache->hitCount,
-                    rows, topk, gpuCount, hits,
+                    rows, topk, hits,
                     dynamicResident ? static_cast<int32_t *>(work.batchSlots.cudaData) + maxRoutes : nullptr,
                     batchFp8 ? work.cache->totalMissCount : nullptr);
                 checkCudaErrors("EP mapped route upload", cudaGetLastError());
@@ -5355,7 +5369,7 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
                     gpuCount * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
             }
         };
-        if (staged) overlap->PrepareCopy(0);
+        if (staged && !mappedVerify) overlap->PrepareCopy(0);
         if (scoredBatch) {
             upload();
             TouchResidentRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
@@ -5365,7 +5379,7 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
             upload();
             TouchResidentRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
                 batchView.routeSlots, batchView.routeMap, work.cache->lastUsed, work.cache->step,
-                work.cache->hitCount, hits, rows, topk, work.cache->totalMissCount, work.routes[8 * maxRoutes + 2]);
+                work.cache->hitCount, hits, rows, topk, work.cache->totalMissCount, work.routes[8 * maxRoutes + 1]);
         } else if (!batchExperts && work.cache)
             TouchSparseResidentRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
                 static_cast<int32_t *>(work.ids.cudaData), static_cast<int32_t *>(work.selected.cudaData),
@@ -5459,7 +5473,7 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
             temporary.q8InputPrepared = hits > 0;
             overlap->SetLayout(temporary);
             for (int i = 0; i < staged; ++i) {
-                overlap->CopyExpert(*work.group, work.table, missedExperts[i], i, staged);
+                if (!mappedVerify) overlap->CopyExpert(*work.group, work.table, missedExperts[i], i, staged);
                 checkCudaErrors("Verify wait expert", cudaStreamWaitEvent(cudaStreamPerThread, overlap->expertReady[i], 0));
                 checkCudaErrors("Verify staged start", cudaEventRecord(overlap->stagedStart[i], cudaStreamPerThread));
                 temporary.routeSlots = batchView.routeSlots + stagedOffsets[i];
@@ -5504,10 +5518,8 @@ bool Q4CudaMergeMOEExpertParallel(Q4CudaMoeExpertParallel &state, int rank,
             overlap->layers[timingLayer].dispatch.Observe(HybridNowUs() - dispatchStart);
         }
     };
-    // Grouped GGUF/GLM submits GPU work from its grouped CPU queue. Native fallbacks
-    // process verifier rows separately: time their CPU work after submission
-    // so GPU dispatch cannot inflate the CPU estimate and cause over-offload.
-    // Asynchronous DMA/GPU computation still overlaps those CPU rows.
+    // Submit resident work before CPU input quantization. Exclude GPU
+    // dispatch from CPU timing so it does not bias the offload estimate.
     const bool overlapCpu = batchExperts && rank == routingRank && cpuCount > 0;
     double cpuStart = 0;
     double cpuElapsedUs = 0;

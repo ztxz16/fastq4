@@ -382,9 +382,21 @@ void LaunchQ8Projection(const block_q8_1 *input, T *gate, float *partial,
 template<class View> bool ExactSubwarpEnabled(const View &) { return false; }
 bool ExactSubwarpEnabled(const Q4CudaMoeGGUFCacheView &view) { return view.exactSubwarp; }
 
+// Tuned for the SM75 subwarp tile. Other widths retain the generic Q8 path.
+bool UseIQ4Subwarp(const Q4CudaMoeGGUFCacheView &view) {
+    return view.hidden == q4_moe_soa_sm75::kDModel && view.inter == q4_moe_soa_sm75::kDFf &&
+           Q4CudaRuntimeArch() == 75;
+}
+
 template<ggml_type Type, typename T, typename View>
 void LaunchQ8Gate(const block_q8_1 *input, T *gate, float *partial,
                   const View &view, int topk, int routes, size_t rowBytes) {
+    if constexpr (Type == GGML_TYPE_IQ4_XS && std::is_same_v<View, Q4CudaMoeGGUFCacheView> && std::is_same_v<T, float>) {
+        if (UseIQ4Subwarp(view)) {
+            LaunchQ8Projection<Type, T, true, View, 16, true>(input, gate, partial, view, topk, routes, rowBytes);
+            return;
+        }
+    }
     if (view.hidden == 2560 && view.inter == 640 && ExactSubwarpEnabled(view)) {
         LaunchQ8Projection<Type, T, true, View, 16, true>(input, gate, partial, view, topk, routes, rowBytes);
         return;
@@ -489,30 +501,40 @@ __device__ __forceinline__ float SmallKDotBlock(const Block &b, int lane, const 
     return sum;
 }
 
-// One 256-column Q4_K block per warp. Load the low/high nibble pairs
+// Q4_K and Q5_K share the same 16-byte header. Pairs 2 and 3 borrow
+// the top two bits of the scale and minimum bytes of pairs 0 and 1.
+struct KPairScales { float dLo, dHi, mLo, mHi; };
+
+__device__ __forceinline__ KPairScales DecodeKPair(uint4 header, int pair) {
+    const float d = __half2float(__ushort_as_half(header.x & 0xffff));
+    const float dm = __half2float(__ushort_as_half(header.x >> 16));
+    const int shift = (pair & 1) * 16;
+    const unsigned sc = header.y >> shift, mn = header.z >> shift, hi4 = header.w >> shift;
+    const unsigned scales = pair < 2 ? sc & 0x3f3f : (hi4 & 0x0f0f) | ((sc >> 2) & 0x3030);
+    const unsigned mins = pair < 2 ? mn & 0x3f3f : ((hi4 >> 4) & 0x0f0f) | ((mn >> 2) & 0x3030);
+    return {d * int(scales & 63), d * int(scales >> 8),
+            dm * int(mins & 63), dm * int(mins >> 8)};
+}
+
+// Accumulate one 256-column Q4_K block. Load the low/high nibble pairs
 // together but interleave the FMAs exactly as in dequantize_block_q4_K_impl.
-__device__ __forceinline__ float Q4KDownBlock(const block_q4_K &b, int lane, const float *input) {
+__device__ __forceinline__ float Q4KDotBlock(const block_q4_K &b, int lane, const float *input, float sum = 0.f) {
     const int pair = lane / 8;
-    const float d = __low2float(b.dm), dm = __high2float(b.dm);
-    uint8_t sc, m;
-    get_scale_min_k4(2 * pair, b.scales, sc, m);
-    const float d1 = d * sc, m1 = dm * m;
-    get_scale_min_k4(2 * pair + 1, b.scales, sc, m);
-    const float d2 = d * sc, m2 = dm * m;
+    static_assert(offsetof(block_q4_K, scales) == 4 && sizeof(block_q4_K) % 16 == 0);
+    const auto scales = DecodeKPair(__ldg(reinterpret_cast<const uint4 *>(&b)), pair);
     const unsigned q = __ldg(reinterpret_cast<const unsigned *>(b.qs) + lane);
     const auto *a = reinterpret_cast<const float4 *>(input) + pair * 16 + lane % 8;
     const float4 lo = a[0], hi = a[8];
     const float x[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-    float sum = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        sum = fmaf(d1 * int((q >> (8*i)) & 15) - m1, x[i], sum);
-        sum = fmaf(d2 * int((q >> (8*i+4)) & 15) - m2, x[i+4], sum);
+        sum = fmaf(scales.dLo * int((q >> (8*i)) & 15) - scales.mLo, x[i], sum);
+        sum = fmaf(scales.dHi * int((q >> (8*i+4)) & 15) - scales.mHi, x[i+4], sum);
     }
     return sum;
 }
 
-template<ggml_type type, bool ResidentDown = false, typename T>
+template<ggml_type type, typename T>
 __device__ __forceinline__ float Dot(const void *weight, const T *input,
                                       int columns, int warp, int warps) {
     const int lane = threadIdx.x % 32;
@@ -541,10 +563,15 @@ __device__ __forceinline__ float Dot(const void *weight, const T *input,
             }
             sum = fmaf(float(DequantizeCast<T>::cast(w)), float(input[b * 32 + lane]), sum);
         }
-    } else if (ResidentDown && type == GGML_TYPE_Q4_K && std::is_same_v<T, float> &&
-               columns == QK_K && !(uintptr_t(weight) & 3) && !(uintptr_t(input) & 15)) {
-        sum = Q4KDownBlock(*static_cast<const block_q4_K *>(weight), lane,
-                           reinterpret_cast<const float *>(input));
+    } else if (type == GGML_TYPE_Q4_K && std::is_same_v<T, float> &&
+               (columns == warps * QK_K || columns == 2 * warps * QK_K) &&
+               !((uintptr_t(weight) | uintptr_t(input)) & 15)) {
+        // One or two complete blocks per warp for both gate/up and down.
+        const auto *blocks = static_cast<const block_q4_K *>(weight);
+        const auto *values = reinterpret_cast<const float *>(input);
+        sum = Q4KDotBlock(blocks[warp], lane, values + warp * QK_K);
+        if (columns == 2 * warps * QK_K)
+            sum = Q4KDotBlock(blocks[warp + warps], lane, values + (warp + warps) * QK_K, sum);
     } else if (type == GGML_TYPE_Q8_0 && columns == warps * 512) {
         // Two full 256-column tiles per warp. Unroll both while keeping
         // the same lane assignment, weight rounding and FMA order as GEMV.
@@ -690,7 +717,7 @@ __global__ void Down(const T *gateOutput, T *output, View view,
     float value = 0;
     if (record != nullptr) {
         const uint8_t *weight = record + size_t(row) * rowBytes;
-        value = Dot<type, std::is_same_v<View, ResidentView>>(
+        value = Dot<type>(
             weight, gateOutput + route * view.inter, view.inter, 0, 1);
     }
     if (perExpert) {
@@ -1267,6 +1294,10 @@ bool Q4CudaMoeGGUFCacheComputeStaged(const q4core::Data &input, q4core::Data &ga
          NumaOrdinary(view.numaDownType) != view.downType ||
          !Q4CudaMoeGGUFCacheNumaSupported(view.numaGateType, view.numaDownType,
              view.hidden, view.inter, input.dims[0]))) return false;
+    if (input.dataType == q4core::FLOAT32 && kbatch_moe::CanGroupCachedIQ4(view, input.dims[0], topk)) {
+        return TrackGguf(kbatch_moe::CachedIQ4(static_cast<const float *>(input.cudaData), perExpert,
+            view, input.dims[0], topk, events), input.dims[0], view.gateType, view.downType, flrt::paths::Indexed);
+    }
     if (input.dataType == q4core::FLOAT32 && view.gateType == GGML_TYPE_Q8_0 &&
         view.downType == GGML_TYPE_Q8_0 &&
         q4_gguf_moe::SupportsVector(input.dims[0], topk, view.hidden, view.inter) &&

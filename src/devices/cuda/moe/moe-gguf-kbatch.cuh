@@ -249,25 +249,15 @@ struct KBlockLane {
         if constexpr (Type == GGML_TYPE_Q4_K || Type == GGML_TYPE_Q5_K) {
             using Block = std::conditional_t<Type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
             const auto &q = static_cast<const Block *>(weight)[blk];
-            // Both formats start with the same 16-byte header. Decode the
-            // scales/minima for two adjacent sub-blocks in parallel.
             static_assert(offsetof(Block, scales) == 4);
-            const uint4 header = load_u4_b4(reinterpret_cast<const uint8_t *>(&q));
-            const float2 dm = __half22float2(__halves2half2(__ushort_as_half(header.x & 0xffffu),
-                                                            __ushort_as_half(header.x >> 16)));
+            const auto scales = DecodeKPair(load_u4_b4(reinterpret_cast<const uint8_t *>(&q)), lane >> 1);
             half16 = lane & 1;
             subLo = lane & 6;
             subHi = subLo + 1;
-            const int shift = (lane & 2) * 8;
-            const uint32_t loS = header.y >> shift, loM = header.z >> shift, high = header.w >> shift;
-            const uint32_t scales = lane < 4 ? loS & 0x3f3fu :
-                (high & 0x0f0fu) | ((loS >> 2) & 0x3030u);
-            const uint32_t mins = lane < 4 ? loM & 0x3f3fu :
-                ((high >> 4) & 0x0f0fu) | ((loM >> 2) & 0x3030u);
-            dLo = dm.x * float(scales & 63);
-            dHi = dm.x * float(scales >> 8);
-            mLo = half16 ? 0.0f : dm.y * float(mins & 63);
-            mHi = half16 ? 0.0f : dm.y * float(mins >> 8);
+            dLo = scales.dLo;
+            dHi = scales.dHi;
+            mLo = half16 ? 0.0f : scales.mLo;
+            mHi = half16 ? 0.0f : scales.mHi;
             const uint4 qv = load_u4_b4(q.qs + lane * 16);
             const uint32_t w[4] = {qv.x, qv.y, qv.z, qv.w};
             uint4 hv{};
@@ -503,6 +493,10 @@ void KBatchGroupedGateQuant(
     const int start = plan.starts[group];
     const int end = plan.starts[group + 1];
     const uint8_t *record = reinterpret_cast<const uint8_t *>(plan.records[group]);
+    if constexpr (std::is_same_v<View, Q4CudaMoeGGUFCacheView>) {
+        if (!record) return;
+    }
+
     const uint8_t *wPtr = record + size_t(row + isUp * view.inter) * rowBytes;
     const int kBlocks = view.hidden >> 8;
     const int interBlocks = view.inter >> 5;
@@ -607,6 +601,16 @@ __global__ void KBatchGroupedDown(
     const int start = plan.starts[group];
     const int end = plan.starts[group + 1];
     const uint8_t *record = ExpertWeight<false>(view, plan.entries[start]);
+    if constexpr (std::is_same_v<View, Q4CudaMoeGGUFCacheView>) {
+        // A missing slot has zero contribution, even on a compact replay.
+        if (!record) {
+            if (lane == 0 && !view.preserveMissing) {
+                for (int i = start; i < end; ++i)
+                    partial[size_t(OriginalRoute(view, plan.entries[i])) * view.hidden + row] = 0.f;
+            }
+            return;
+        }
+    }
     const uint8_t *downPtr = record + size_t(row) * rowBytes;
     const int kBlocks = view.inter >> 8;
 
@@ -989,6 +993,67 @@ bool TryRunKBatch(const q4core::Data &input, q4core::Data &output,
         KBatchGroupedDown<decltype(type)::value, T, View, decltype(tile)::value>
             <<<dim3(view.hidden / 32, count), 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first);
     }) && reduce();
+}
+
+// PrepareCachedIQ4 scans the head masks of two warps. Check the graph's
+// capacity here, independent of the number of hits on any particular replay.
+static bool CanGroupCachedIQ4(const Q4CudaMoeGGUFCacheView &view, int rows, int topk) {
+    if (!view.activeRouteCount || !view.workspace || rows < 2 || rows * topk > 2 * 32 ||
+        view.gateType != GGML_TYPE_IQ4_XS || view.downType != GGML_TYPE_IQ4_XS ||
+        view.numaGateType >= 0 || view.numaDownType >= 0 || view.preserveMissing ||
+        view.q8InputPrepared || view.preparedQ8Input || !UseIQ4Subwarp(view)) return false;
+    const size_t needed = KBatchWorkspaceBytes(rows, view.hidden, view.inter, topk, true);
+    return needed && view.workspaceBytes >= needed;
+}
+
+// The host resolver sorts resident routes by slot. Group adjacent hits
+// directly on the GPU: the live count can change between graph replays.
+// A split run (including unsorted input) is still a valid independent tile.
+__global__ void PrepareCachedIQ4(const float *input, block_q8_1 *qInput,
+        Q4CudaMoeGGUFCacheView view, q4core::moe_routes::Plan plan) {
+    const int i = threadIdx.x;
+    if (blockIdx.x) {
+        const int k = (blockIdx.x - 1) * blockDim.x + i;
+        QuantizeQ8Tile(input, qInput, view.hidden, k / view.hidden, k % view.hidden);
+        return;
+    }
+    const int n = min(view.routeCount, max(0, *view.activeRouteCount));
+    const bool head = i < n && (!i || view.routeSlots[i] != view.routeSlots[i - 1]);
+    const unsigned mask = __ballot_sync(0xffffffff, head);
+    __shared__ int first;
+    if (!i) first = __popc(mask);
+    __syncthreads();
+    const int base = i >= 32 ? first : 0;
+    if (head) {
+        const int g = base + __popc(mask & ((1u << (i & 31)) - 1));
+        plan.records[g] = reinterpret_cast<uintptr_t>(ExpertWeight<true>(view, i));
+        plan.starts[g] = i;
+    }
+    if (i < n) plan.entries[i] = i;
+    if (i == 32) {
+        const int groups = base + __popc(mask);
+        *plan.groups = groups;
+        plan.starts[groups] = n;
+    }
+}
+
+static bool CachedIQ4(const float *input, float *partial, const Q4CudaMoeGGUFCacheView &view,
+                      int rows, int topk, const Q4CudaMoeStageEvents &events) {
+    const int routes = rows * topk;
+    const size_t offset = KBatchPlanOffset(rows, view.hidden, view.inter, topk, true);
+    q4core::moe_routes::Plan plan(static_cast<uint8_t *>(view.workspace) + offset, routes, 1);
+    auto *qInput = static_cast<block_q8_1 *>(view.workspace);
+    auto *qGate = reinterpret_cast<block_q8_1 *>(static_cast<uint8_t *>(view.workspace) + Q8Bytes(rows, view.hidden));
+    const auto stream = cudaStreamPerThread;
+    PrepareCachedIQ4<<<1 + rows * view.hidden / 256, 256, 0, stream>>>(input, qInput, view, plan);
+    KBatchGroupedGateQuant<GGML_TYPE_IQ4_XS, float, Q4CudaMoeGGUFCacheView, 4>
+        <<<dim3(view.inter / 32, view.routeCount), 512, 0, stream>>>(qInput, qGate, view, topk, plan,
+            ggml_row_size(GGML_TYPE_IQ4_XS, view.hidden), 0);
+    if (!Q4MoeWaitDown(events)) return false;
+    KBatchGroupedDown<GGML_TYPE_IQ4_XS, float, Q4CudaMoeGGUFCacheView, 4>
+        <<<dim3(view.hidden / 32, view.routeCount), 256, 0, stream>>>(qGate, partial, view, plan,
+            ggml_row_size(GGML_TYPE_IQ4_XS, view.inter), 0);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 } // namespace kbatch_moe
